@@ -82,10 +82,18 @@ before(async () => {
   }
 });
 
-after(() => {
-  for (const e of extra) e.kill('SIGTERM');
-  if (child && !child.killed) child.kill('SIGTERM');
-  if (dir) rmSync(dir, { recursive: true, force: true });
+after(async () => {
+  const procs = [...extra, ...(child && !child.killed ? [child] : [])];
+  await Promise.all(procs.map((p) => new Promise((resolve) => {
+    if (p.exitCode !== null) {
+      resolve();
+      return;
+    }
+    p.once('exit', () => resolve());
+    p.kill('SIGTERM');
+    setTimeout(resolve, 1500);
+  })));
+  if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 const cookieOf = (res, name) => {
