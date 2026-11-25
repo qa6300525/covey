@@ -938,17 +938,27 @@ class InboxTest(WebCase):
 
     def test_stop_goes_to_the_task_runner_or_is_stopped_here(self):
         self.topic()
-        job = SimpleNamespace(job_id=4, message_id="om_job", cancel_event=threading.Event(), answer_finalized=False,
-                              backend_control=object(), execution_started=True)
-        self.jobs[TOPIC] = [job]
+        job4 = SimpleNamespace(job_id=4, message_id="om_job", cancel_event=threading.Event(), answer_finalized=False,
+                               backend_control=object(), execution_started=True)
+        job5 = SimpleNamespace(job_id=5, message_id="om_job2", cancel_event=threading.Event(), answer_finalized=False,
+                               backend_control=object(), execution_started=True)
+        self.jobs[TOPIC] = [job4]
         self.web.op("stop", 1, "op-8", TOPIC)
-        self.web.op("stop", 2, "op-9", TOPIC)
-        with mock.patch("covey.app.runner_ipc.forward_card_action", side_effect=[True, False]) as forward:
+        self.web.op("stop", 2, "op-8b", TOPIC)
+        with mock.patch("covey.app.runner_ipc.forward_card_action", return_value=True) as forward:
             self.sync.inbox_once()
-        self.assertEqual(forward.call_count, 2)
+        # Second rapid stop for the same job is deduplicated so it does not spam the runner.
+        self.assertEqual(forward.call_count, 1)
         self.assertEqual([r["state"] for r in self.web.acks], ["done", "done"])
-        self.assertEqual([action["job_id"] for action in self.app.stopped], ["4"])
+        self.assertIn("已在停止中", self.web.acks[1]["message"])
         self.assertEqual(forward.call_args_list[0].args[3]["job_id"], "4")
+        self.jobs[TOPIC] = [job5]
+        self.web.op("stop", 3, "op-9", TOPIC)
+        with mock.patch("covey.app.runner_ipc.forward_card_action", return_value=False) as forward2:
+            self.sync.inbox_once()
+        self.assertEqual(forward2.call_count, 1)
+        self.assertEqual(self.web.acks[-1]["state"], "done")
+        self.assertEqual([action["job_id"] for action in self.app.stopped], ["5"])
 
     def test_a_settings_change_is_pushed_and_acked_before_the_next_one_in_the_batch_runs(self):
         order = []
@@ -1870,6 +1880,21 @@ class LeadTest(WebCase):
         self.web.op("say", 1, "op-l2", LEAD, text="补一句")
         self.sync.inbox_once()
         self.assertEqual((self.app.steered, self.app.queued), ([(4, "web-op-l2", "补一句")], []))
+
+    def test_stopping_the_lead_between_turns_prevents_its_next_wake(self):
+        self.env.topics.apps = {"claude": self.app}
+        stale = self.reload()
+        self.web.op("stop", 1, "op-stop-lead", LEAD)
+        self.sync.inbox_once()
+        self.assertEqual(self.web.acks[-1]["state"], "done")
+        self.assertIn("已暂停负责人自动开轮", self.web.acks[-1]["message"])
+        loop = app_collect.project_loop.ProjectLoop(self.runtime, self.env)
+        with mock.patch.object(loop, "enqueue", return_value=True) as enqueue:
+            loop.wake(stale, T0)
+            enqueue.assert_not_called()
+            app_collect.project_loop.owner_turn(self.state, LEAD, CHAT, "owner-next")
+            loop.wake(self.reload(), T0 + 1)
+            enqueue.assert_called_once()
 
     def test_say_to_the_lead_of_a_finished_project_opens_it_again(self):
         self.env.topics.apps = {"claude": self.app}

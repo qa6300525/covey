@@ -156,11 +156,13 @@ def switch(env, op_id, chat, topic_id, payload) -> str:
         except OSError as exc:
             env.runtime.log(f"model usage save failed: {type(exc).__name__}; the switch is done")
     text = done_text(record, choice, effort, work_mode, place, redaction, was, switched)
+    from covey.core import placement
     now = env.topics.apps.get(harness, app)
-    try:  # Feishu's thread says it too; the switch is done whether this goes out or not.
-        now.messenger.reply(target, chat, text, now.key("switch-web", str(op_id)), voice=now.voice)
-    except Exception as exc:  # noqa: BLE001 - the page has its receipt
-        env.runtime.log(f"web switch note not sent topic={str(topic_id)[:12]}: {type(exc).__name__}")
+    if not placement.feishu_quiet():
+        try:  # Feishu's thread says it too; the switch is done whether this goes out or not.
+            now.messenger.reply(target, chat, text, now.key("switch-web", str(op_id)), voice=now.voice)
+        except Exception as exc:  # noqa: BLE001 - the page has its receipt
+            env.runtime.log(f"web switch note not sent topic={str(topic_id)[:12]}: {type(exc).__name__}")
     if switched is None:
         return "已打开脱敏，会话不变" if redaction else "已关闭脱敏，会话不变"
     return _receipt(env.topics.apps, *switched, redaction, was, lead=bool(lead))

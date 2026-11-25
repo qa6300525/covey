@@ -219,6 +219,26 @@ class AntigravityEventAdapter:
 
 SLUG_RE = re.compile(r"[a-z][a-z0-9]*(?:[-._][a-z0-9]+)+")
 DEFAULT_EFFORTS = ("high", "medium")  # The budget a model's card preselects, the first it has.
+_SLASH_CMD_RE = re.compile(r"^/[a-zA-Z][a-zA-Z0-9_-]*(?:\s|$)")
+_USER_MSG_MARKERS = ("用户最新的消息：\n", "用户最新的飞书消息：\n")
+
+
+def _hoist_slash_command(prompt: str) -> tuple[str, bool]:
+    """If the owner's message starts with a slash command (/goal, /plan, /skill, ...), hoist it to
+    line 1 so ``agy`` natively expands it when ``--disable-slash-commands`` is omitted."""
+    text = str(prompt or "")
+    stripped = text.lstrip()
+    if _SLASH_CMD_RE.match(stripped):
+        return stripped, True
+    for marker in _USER_MSG_MARKERS:
+        idx = text.rfind(marker)
+        if idx < 0:
+            continue
+        after = text[idx + len(marker):]
+        first_line = after.splitlines()[0].strip() if after else ""
+        if _SLASH_CMD_RE.match(first_line):
+            return f"{first_line}\n\n{text}", True
+    return text, False
 
 
 def models_from_listing(text):
@@ -323,14 +343,22 @@ class AntigravityBackend(BackendRuntime):
         row = self.model_catalog(ctx).get(model) if model else None
         return None if row is None else [level["effort"] for level in row["supported_reasoning_levels"]]
 
-    def argv(self, ctx, session_id):
+    def argv(self, ctx, session_id, *, allow_slash=False):
         # A model the catalog lists without budgets takes no --effort (agy refuses one).
-        effort = "" if self.levels(ctx, ctx.model) == [] else ctx.effort
+        # For models whose budgets came from ``agy models``' ``<base>-<effort>`` slugs (e.g. gemini-4-neon-high),
+        # pass the native combined slug directly without ``--effort`` so agy does not reject ``--effort`` when
+        # its online catalog check is degraded.
+        levels = self.levels(ctx, ctx.model)
+        model = ctx.model
+        effort = "" if levels == [] else ctx.effort
+        if model and effort and levels and effort in levels and not model.endswith(f"-{effort}"):
+            model = f"{model}-{effort}"
+            effort = ""
         return [*ctx.backend_cmd, "--output-format", "stream-json", "--input-format", "stream-json",
-                "--disable-slash-commands",
+                *([] if allow_slash else ["--disable-slash-commands"]),
                 *(["--dangerously-skip-permissions"] if ctx.skip_permissions else []),
                 *(["--conversation", session_id] if session_id else []),
-                *(["--model", ctx.model] if ctx.model else []),
+                *(["--model", model] if model else []),
                 *(["--effort", effort] if effort else []),
                 *(["--settings", json.dumps(READ_ONLY_SETTINGS, separators=(",", ":"))]
                   if ctx.options.get(TOOL_LIMIT) == LEAD else [])]
@@ -342,8 +370,9 @@ class AntigravityBackend(BackendRuntime):
         options = {**ctx.options, "harness_id": "agy", "harness_label": "Antigravity",
                    "error_texts": {**ctx.options.get("error_texts", {}), "authentication_error": NOT_LOGGED_IN}}
         request = dataclasses.replace(request, context=dataclasses.replace(ctx, options=options))
-        stdin = json.dumps({"event": "user", "message": {"content": request.prompt}}, ensure_ascii=False) + "\n"
-        argv, env = self.argv(ctx, request.session_id), self.environment(ctx)
+        prompt_text, has_slash = _hoist_slash_command(request.prompt)
+        stdin = json.dumps({"event": "user", "message": {"content": prompt_text}}, ensure_ascii=False) + "\n"
+        argv, env = self.argv(ctx, request.session_id, allow_slash=has_slash), self.environment(ctx)
         homes = Homes(ctx)
         try:
             with extension_turn(ctx, env, run_id=request.inputs.run_id) as (env, switch):
@@ -565,12 +594,7 @@ SWITCH_NOTE = "换个环境接着做"  # The line in 执行过程 when the hook 
 
 def descendants(root):
     """The identities of this user's processes under ``root`` now (agy's commands and helpers)."""
-    parents = {}
-    for entry in os.scandir("/proc"):
-        if entry.name.isdigit():
-            row = procfs.stat(entry.name)
-            if row is not None:
-                parents[int(entry.name)] = row.ppid
+    parents = procfs.all_ppids()
     found, frontier = [], [root]
     while frontier:
         parent = frontier.pop()

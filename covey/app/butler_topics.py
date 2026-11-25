@@ -397,10 +397,11 @@ def send_root(env, path, record, chat, title, config, token) -> bool:
     return True
 
 
-def bind_topic(env, app, request, path, record, args, event, config, kind="main") -> str:
+def bind_topic(env, app, request, path, record, args, event, config, kind="main", *, defer_number=False) -> str:
     """The topic's topic.json: its Harness, where it came from (``kind``: "main" the butler's, "web" the page's,
-    app/web_launch.py), and the model settings when it starts at once; then its topic card numbered. Its label ('' when
-    it has no number yet)."""
+    app/web_launch.py), and the model settings when it starts at once; then its topic card numbered (unless
+    ``defer_number`` is True, in which case the caller numbers the card asynchronously after finalizing ``record``).
+    Its label ('' when it has no number yet)."""
     plan, title = record["plan"], record["title"]
     target = topic_context(app.harness.context, event, app.store.sessions_dir)
     origin = {"kind": kind, "request": request.id, "job_key": request.job_key, "why": record["why"],
@@ -432,7 +433,7 @@ def bind_topic(env, app, request, path, record, args, event, config, kind="main"
         if plan["start"]:
             touch_workspace(target.state_dir, target.default_workdir, plan["workspace"])
     label = topic_label(Path(env.state_dir), record["topic_id"])
-    if label and not record.get("numbered") and record.get("card_id"):
+    if not defer_number and label and not record.get("numbered") and record.get("card_id"):
         record["numbered"] = number_card(env, path, record, topic_card(title, label=label, why=record["why"],
                                                                          config=config))
     return label

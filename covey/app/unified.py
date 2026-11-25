@@ -422,6 +422,7 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             self.start_intake(ctx)  # Events come in from here; handled once the workers start (below).
             self.harnesses[self.topics.default].ensure_started(ctx)  # The first job does not check again.
             self.log_startup(ctx)
+            self.runtime.jobs.state_dir = ctx.state_dir
             self.runtime.jobs.counter = max_job_id(ctx.state_dir)
             recover_question_delivery(ctx, [app.questions for app in self.apps.values()], self.runtime.log)
             try:  # Questions an earlier run held for a project's lead, with the question triage off now: the owner's (app/triage.py).

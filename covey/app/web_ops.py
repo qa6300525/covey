@@ -73,9 +73,12 @@ Rules (AGENTS.md): nothing is sent from under a record's lock; a write to a task
 operation from running twice); a task process is not touched except through the click it already takes."""
 from __future__ import annotations
 
+import base64
 import dataclasses
 import json
+import mimetypes
 import re
+import subprocess
 import time
 from pathlib import Path
 
@@ -126,6 +129,7 @@ class Ops:
         self.hear = hear
         self.fetch = fetch  # request(method, path) of the page's /openapi (app/web_push_client.py Client.request): a say's files; None: none taken.
         self.web_settings = WebSettings(env)  # The 设置 page's snapshot (app/web_sync.py) and its changes (``settings``).
+        self._stop_forwarded: dict[int, float] = {}  # job_id -> monotonic ts of last forwarded stop (prevents duplicate spam)
 
     @property
     def runtime(self):
@@ -140,7 +144,9 @@ class Ops:
                        "dismiss": self.dismiss, "tidy_decide": self.tidy_decide, "launch": self.launch,
                        "switch": self.switch, "memory_fix": self.memory_fix, "recover": self.recover,
                        "login": self.login, "project_finish": self.project_finish, "project_stop": self.project_stop,
-                       "memory_undo": self.memory_undo, "revisit_cancel": self.revisit_cancel}.get(kind)
+                       "memory_undo": self.memory_undo, "revisit_cancel": self.revisit_cancel,
+                       "file_preview": self.file_preview, "file_open": self.file_open,
+                       "edit_resend": self.edit_resend}.get(kind)
             if handler is None:
                 raise ValueError(f"不认识的操作：{kind[:20]}")
             chat = self.runtime.access.owner_chat()
@@ -191,9 +197,12 @@ class Ops:
         if where.topic_id != topic:
             raise ValueError("这个话题现在不能收话")
         project_loop.heard(state, topic, text)  # The owner's word in a project's thread: a receipt, as a Feishu message makes.
+        want_queue = payload.get("queue") is True
         steering = app.steering
+        topic_jobs = self.runtime.jobs.topic_jobs(topic, chat)
         # The task that runs, not a message queued behind it (app/runtime.py supplement_target).
-        live = supplement_target_of(self.runtime.jobs.topic_jobs(topic, chat), steering.steer_stage)
+        # When the page asks to queue (payload.queue=true), bypass steering and enqueue as the next serial turn.
+        live = None if want_queue else supplement_target_of(topic_jobs, steering.steer_stage)
         if live is not None and steering.steer_stage(live) != "paused":
             try:
                 requeue = {"text": text, "prompt": text, **({"sender_id": owner} if owner else {})}
@@ -208,6 +217,8 @@ class Ops:
         queued = app.submission.enqueue_chat_job(where, text, chat, message, prompt_content=text, sender_id=owner)
         if queued is None:
             raise ValueError("话题现在排不上这一轮，话已记进历史但没有开始")
+        if want_queue and any(j.job_id != queued.job_id and steering.steer_stage(j) != "ended" for j in topic_jobs):
+            return f"已加入队列（#{queued.job_id}），当前轮结束后自动执行"
         return "已开下一轮"
 
     # -- say to several, or to a collaboration ------------------------------------------------------------------------------
@@ -560,7 +571,17 @@ class Ops:
             return self.stop_collab(state, chat, str(payload.get("collab")))
         from covey.app import runner_ipc
         topic = str(row.get("topic_key") or "")
-        app, ctx = self.topic(state, chat, topic)
+        lead = projects.lead_record(state, topic, chat)
+        was_lead_paused = bool(lead and lead.get("lead_wakes_paused"))
+        if lead:
+            from covey.app.butler_projects import lead_target
+            target = lead_target(self.env, lead)
+            if target is None:
+                raise ValueError("这个专项的负责人话题读不到")
+            app, ctx = target
+            project_loop.pause_lead_wakes(state, lead["id"])
+        else:
+            app, ctx = self.topic(state, chat, topic)
         jobs = sorted(self.runtime.jobs.topic_jobs(topic, chat), key=lambda job: int(job.job_id))
         job = next((job for job in reversed(jobs) if job_stage(job) != "ended"), None)
         waiting = self.asking(state, chat, topic) or any(
@@ -568,20 +589,34 @@ class Ops:
         from covey.app.launch import close_open_launches
         starts = bool(board_read.launch_card(state, topic, chat))
         if job is None and not waiting and not starts:
+            if lead and not was_lead_paused:
+                return "已暂停负责人自动开轮；给负责人发消息可继续"
+            if lead:
+                raise ValueError("这个负责人现在没有在做、排队或等你回答的任务（自动开轮已暂停）")
             raise ValueError("这个话题现在没有在做、排队或等你回答的任务")
         said = []
         if job is not None:
-            message = PREFIX + str(row.get("op_id"))
-            remember_topic_message(state, topic, chat, message)
-            stop_ctx = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": message})
-            action = {"kind": JOB_STOP_ACTION_KIND, "job_id": str(job.job_id), "message_id": job.message_id, "by": "web"}
-            click = {"chat_id": chat, "message_id": message, "event_id": f"web-stop-{row.get('op_id')}",
-                     "operator_id": self.runtime.owner_open_id or "", "action_value": action}
-            if runner_ipc.forward_card_action(self.runtime, stop_ctx, click, action):
-                said.append(f"已转给任务进程停止 #{job.job_id}")
+            now_mono = time.monotonic()
+            # Prune old entries so the dict stays tiny.
+            if len(self._stop_forwarded) > 64:
+                self._stop_forwarded = {k: v for k, v in self._stop_forwarded.items() if now_mono - v < 60.0}
+            last_fwd = self._stop_forwarded.get(int(job.job_id), 0.0)
+            if job.cancel_event.is_set() or (last_fwd and now_mono - last_fwd < 12.0):
+                said.append(f"任务 #{job.job_id} 已在停止中，请稍候")
             else:
-                app.controls.cancel_reply_job_from_card(stop_ctx, action, chat, message)
-                said.append(f"已请求停止 #{job.job_id}")
+                message = PREFIX + str(row.get("op_id"))
+                remember_topic_message(state, topic, chat, message)
+                stop_ctx = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": message})
+                action = {"kind": JOB_STOP_ACTION_KIND, "job_id": str(job.job_id), "message_id": job.message_id, "by": "web"}
+                click = {"chat_id": chat, "message_id": message, "event_id": f"web-stop-{row.get('op_id')}",
+                         "operator_id": self.runtime.owner_open_id or "", "action_value": action}
+                if runner_ipc.forward_card_action(self.runtime, stop_ctx, click, action):
+                    self._stop_forwarded[int(job.job_id)] = now_mono
+                    said.append(f"已转给任务进程停止 #{job.job_id}")
+                else:
+                    app.controls.cancel_reply_job_from_card(stop_ctx, action, chat, message)
+                    self._stop_forwarded[int(job.job_id)] = now_mono
+                    said.append(f"已请求停止 #{job.job_id}")
         if waiting:
             from covey.app import binding
             binding.retire_open_questions(self.env.topics, app, ctx, chat, reason="web_stop", job_status="cancelled", by="web",
@@ -589,6 +624,8 @@ class Ops:
             said.append("等你回答的题已收掉")
         if starts and close_open_launches(ctx, chat, getattr(self.env, "messenger", None), WEB_STOP_NOTE):
             said.append("没开工的启动卡已收掉")
+        if lead:
+            said.append("已暂停负责人自动开轮；给负责人发消息可继续")
         return "；".join(said)
 
     def stop_collab(self, state, chat, collab_id) -> str:
@@ -862,3 +899,242 @@ class Ops:
             raise ValueError("这个专项现在的停住原因不能由网页重开，请在飞书里处理")
         projects.update(state, pid, project_loop.reopen)
         return "已重新展开"
+
+    # -- 本地文件预览与本机打开 ----------------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _resolve_local_path(raw: str, *, for_preview: bool) -> Path:
+        raw_s = str(raw or "").strip()
+        if not raw_s or len(raw_s) > 1024:
+            raise ValueError("文件路径不合法")
+        if raw_s.startswith("file://"):
+            from urllib.parse import unquote, urlsplit
+            raw_s = unquote(urlsplit(raw_s).path)
+        try:
+            p = Path(raw_s).expanduser().resolve()
+        except OSError as exc:
+            raise ValueError(f"无法解析路径：{exc}") from exc
+        home = Path.home().resolve()
+        allowed_roots = (home, Path("/tmp").resolve(), Path("/private/tmp").resolve())
+        if not any(p == root or root in p.parents for root in allowed_roots):
+            raise ValueError("仅允许访问用户主目录或临时目录下的文件")
+        if not p.exists():
+            raise ValueError(f"文件不存在：{p.name}")
+        if for_preview:
+            parts_lower = {part.lower() for part in p.parts}
+            name_lower = p.name.lower()
+            blocked_dirs = {".ssh", ".gnupg", ".aws", ".kube", "keychains"}
+            blocked_names = {
+                ".netrc", ".npmrc", ".pypirc", "id_rsa", "id_ed25519", "id_ecdsa",
+                "web-openapi.key", "credentials.json", "secrets.json",
+            }
+            if (
+                parts_lower & blocked_dirs
+                or name_lower in blocked_names
+                or name_lower == ".env"
+                or name_lower.startswith(".env.")
+                or p.suffix.lower() in {".pem", ".key", ".p12", ".pfx", ".jks"}
+            ):
+                raise ValueError("出于安全原因，禁止在线预览密钥或凭据类文件（可在本机打开查看）")
+        return p
+
+    def file_preview(self, state, chat, row, payload) -> str:
+        if self.runtime.access.is_owner(self.runtime.owner_open_id or "") is not True:
+            raise ValueError("只有主人能预览本机文件")
+        p = self._resolve_local_path(payload.get("path"), for_preview=True)
+        ext = p.suffix.lower()
+        if p.is_dir():
+            entries = []
+            try:
+                children = sorted(p.iterdir(), key=lambda c: (not c.is_dir(), c.name.lower()))[:200]
+                for c in children:
+                    try:
+                        st = c.stat()
+                        entries.append({"name": c.name, "is_dir": c.is_dir(), "size": 0 if c.is_dir() else st.st_size})
+                    except OSError:
+                        continue
+            except OSError as exc:
+                raise ValueError(f"无法读取目录：{exc}") from exc
+            return json.dumps({
+                "kind": "dir",
+                "path": str(p),
+                "name": p.name,
+                "ext": "",
+                "size": len(entries),
+                "entries": entries,
+            }, ensure_ascii=False)
+
+        try:
+            size = p.stat().st_size
+        except OSError as exc:
+            raise ValueError(f"无法读取文件信息：{exc}") from exc
+
+        image_exts = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}
+        if ext in image_exts and size <= 512 * 1024:
+            mime = mimetypes.guess_type(str(p))[0] or ("image/svg+xml" if ext == ".svg" else "image/png")
+            data = p.read_bytes()
+            b64 = base64.b64encode(data).decode("ascii")
+            return json.dumps({
+                "kind": "image",
+                "path": str(p),
+                "name": p.name,
+                "ext": ext,
+                "size": size,
+                "mime": mime,
+                "data_url": f"data:{mime};base64,{b64}",
+            }, ensure_ascii=False)
+
+        binary_exts = {
+            ".pdf", ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar",
+            ".xlsx", ".xls", ".docx", ".doc", ".pptx", ".ppt", ".parquet",
+            ".db", ".sqlite", ".sqlite3", ".dmg", ".pkg", ".mp4", ".mov", ".mp3", ".wav", ".woff2", ".ttf",
+        }
+        max_bytes = 200 * 1024
+        try:
+            with p.open("rb") as fh:
+                head = fh.read(max_bytes + 1)
+        except OSError as exc:
+            raise ValueError(f"无法读取文件：{exc}") from exc
+
+        if ext in binary_exts or b"\x00" in head[:8192]:
+            return json.dumps({
+                "kind": "binary",
+                "path": str(p),
+                "name": p.name,
+                "ext": ext,
+                "size": size,
+            }, ensure_ascii=False)
+
+        truncated = len(head) > max_bytes
+        raw_bytes = head[:max_bytes]
+        text = raw_bytes.decode("utf-8", errors="replace")
+        if truncated and "\n" in text:
+            text = text.rsplit("\n", 1)[0]
+        total_lines = text.count("\n") + (1 if text else 0)
+        return json.dumps({
+            "kind": "text",
+            "path": str(p),
+            "name": p.name,
+            "ext": ext,
+            "size": size,
+            "total_lines": total_lines,
+            "truncated": truncated,
+            "content": text,
+        }, ensure_ascii=False)
+
+    def file_open(self, state, chat, row, payload) -> str:
+        if self.runtime.access.is_owner(self.runtime.owner_open_id or "") is not True:
+            raise ValueError("只有主人能在本机打开文件")
+        p = self._resolve_local_path(payload.get("path"), for_preview=False)
+        reveal = bool(payload.get("reveal"))
+        cmd = ["open", "-R", str(p)] if reveal else ["open", str(p)]
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as exc:
+            raise ValueError(f"调用本机打开失败：{exc}") from exc
+        return f"已在访达显示 {p.name}" if reveal else f"已在本机打开 {p.name}"
+
+    # -- 编辑历史用户消息并回退重跑 --------------------------------------------------------------------------------------------
+
+    def edit_resend(self, state, chat, row, payload) -> str:
+        """截断话题 history.jsonl 至指定用户消息 seq 之前，清空后端原生 session（保留之前的历史作为新会话上下文），
+        然后用修改后的内容重新开始这一轮。不自动回滚磁盘上已修改的文件。"""
+        from covey.app import binding
+        from covey.core import topics as core_topics
+        from covey.core.history_storage import history_lines
+        from covey.core.state import write_private_text
+
+        if self.runtime.access.is_owner(self.runtime.owner_open_id or "") is not True:
+            raise ValueError("只有主人能编辑历史消息并重跑")
+        topic = str(row.get("topic_key") or "")
+        text = str(payload.get("text") or "").strip()
+        seq = payload.get("seq")
+        if not text:
+            raise ValueError("修改后的内容不能为空")
+        if len(text) > SAY_CHARS:
+            raise ValueError(f"话太长（超过 {SAY_CHARS} 字）")
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
+            raise ValueError("缺少有效的历史消息序号 seq")
+        if is_butler_root(topic, chat):
+            raise ValueError("大厅暂不支持回退历史消息重跑")
+        if projects.lead_record(state, topic, chat):
+            raise ValueError("专项负责人对话暂不支持回退历史消息重跑")
+
+        app, ctx = self.topic(state, chat, topic)
+        topic_jobs = self.runtime.jobs.topic_jobs(topic, chat)
+        if any(app.steering.steer_stage(j) != "ended" for j in topic_jobs):
+            raise ValueError("本话题还有正在运行或排队的任务，请先停止后再修改历史消息重跑")
+
+        message = PREFIX + str(row.get("op_id"))
+        owner = self.runtime.owner_open_id or ""
+        remember_topic_message(state, topic, chat, message)
+        where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": message})
+        if where.topic_id != topic:
+            raise ValueError("这个话题现在不能收话")
+
+        # 1. 按 web_collect.py 相同的 1-based 过滤口径定位并截断 history.jsonl
+        hist_path = Path(where.history_path)
+        valid_lines: list[tuple[str, dict]] = []
+        for raw_line in history_lines(hist_path):
+            try:
+                parsed = json.loads(raw_line)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict) and parsed.get("role") in ("user", "assistant"):
+                valid_lines.append((raw_line, parsed))
+        if seq > len(valid_lines):
+            raise ValueError("找不到要修改的历史消息（可能已被更新或回退）")
+        if valid_lines[seq - 1][1].get("role") != "user":
+            raise ValueError("只能修改你发出的历史消息")
+
+        kept_raw = [line for line, _ in valid_lines[: seq - 1]]
+        dropped_count = len(valid_lines) - len(kept_raw)
+        write_private_text(hist_path, ("\n".join(kept_raw) + "\n") if kept_raw else "")
+
+        # 2. 清空本话题的原生 session 指针，让后端基于截断后的历史开新上下文，不带入后面轮次的污染记忆
+        tdir = hist_path.parent
+        session_candidates = {
+            tdir / "codex_session_id",
+            tdir / "agy_session_id",
+            tdir / "claude_session_id",
+            tdir / "gemini_session_id",
+        }
+        if getattr(where, "session_path", None):
+            session_candidates.add(Path(where.session_path))
+        for sp in session_candidates:
+            try:
+                if sp.is_file():
+                    sp.unlink()
+            except OSError:
+                pass
+
+        # 解绑 origin.codex_session_id，防止 codex_sync.py 把旧 rollout 里被截掉的轮次重新导回
+        t_path = topic_file(state, topic)
+        if t_path.is_file():
+            with core_topics.LOCK, core_topics._LOCK:
+                tdata = read_object(t_path)
+                origin = tdata.get("origin")
+                if isinstance(origin, dict) and origin.get("codex_session_id"):
+                    origin["prev_codex_session_id"] = origin.pop("codex_session_id")
+                    write_private_text(t_path, json.dumps(tdata, ensure_ascii=False, indent=2) + "\n")
+
+        # 3. 如有挂起的问题卡一并关闭
+        if self.asking(state, chat, topic):
+            binding.retire_open_questions(
+                self.env.topics, app, ctx, chat, reason="rewound", job_status="cancelled", by="web",
+                note="已在网页上回退并修改历史消息重跑",
+            )
+
+        # 4. 写入修改后的用户消息并按正常路径入队执行
+        project_loop.heard(state, topic, text)
+        append_history(
+            where.history_path,
+            "user",
+            text,
+            {"message_id": message, "chat_id": chat, "edited_from_seq": seq, **({"sender_id": owner} if owner else {})},
+        )
+        queued = app.submission.enqueue_chat_job(where, text, chat, message, prompt_content=text, sender_id=owner)
+        if queued is None:
+            raise ValueError("已回退历史但未能启动新一轮，请重新发送")
+        self.runtime.log(f"web edit_resend topic={topic[-8:]} seq={seq} dropped={dropped_count} job=#{queued.job_id}")
+        return f"已回退 {dropped_count} 条记录并重新开始（#{queued.job_id}）"

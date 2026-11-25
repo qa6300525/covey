@@ -10,10 +10,11 @@ import math
 import re
 import threading
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from covey.app import owner_send, pins, project_lead, project_loop, revisits as revisit_rules, topic_links, web_images, web_pairing, web_room, web_said, web_switch, web_turns
-from covey.core import board_read, collab, collab_records, look, project_library, project_memory, projects, revisits, store, turn_source, web_sync
+from covey.core import board_read, collab, collab_records, look, project_library, project_memory, projects, revisits, store, subagents as core_subagents, turn_source, web_sync
 from covey.core import owner_send as owner_send_records
 from covey.core import memory as core_memory
 from covey.core import progress as turn_progress
@@ -66,6 +67,262 @@ def estimate_of(job, turn) -> None:
         turn["estimate_seconds"] = value
     else:
         turn.pop("estimate_seconds", None)
+
+
+LIVE_PROCESS_MAX_ITEMS = 24
+LIVE_PROCESS_MAX_CHARS = 12000
+LIVE_CONTENT_STEPS_MAX = 32
+LIVE_CONTENT_DETAIL_CHARS = 2000
+_LIVE_CACHE_LOCK = threading.Lock()
+_LIVE_READ_CACHE: dict[str, tuple[tuple[int, int], list[dict]]] = {}
+_CODEX_ROLLOUT_CACHE: dict[str, Path] = {}
+
+
+def _iso_epoch(ts: object, fallback: float = 0.0) -> float:
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        return float(ts)
+    if isinstance(ts, str) and ts.strip():
+        try:
+            return datetime.fromisoformat(ts.strip().replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            pass
+    return fallback
+
+
+def _as_blockquote(text: str) -> str:
+    cleaned = re.sub(r"\n{3,}", "\n\n", text.strip())
+    if not cleaned:
+        return ""
+    lines = cleaned.splitlines()
+    return "\n".join([f"> 💭 {lines[0]}", *(f"> {line}" if line.strip() else ">" for line in lines[1:])])
+
+
+def _read_agy_live_events(job: dict) -> list[dict]:
+    sid = str(job.get("session_id") or "").strip()
+    if not sid:
+        return []
+    sessions_dir = str(job.get("sessions_dir") or "").strip()
+    base = Path(sessions_dir).expanduser().parent if sessions_dir else (Path.home() / ".gemini" / "antigravity-cli")
+    path = base / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+    try:
+        st = path.stat()
+    except OSError:
+        return []
+    stamp = (st.st_mtime_ns, st.st_size)
+    cache_key = f"agy:{path}"
+    with _LIVE_CACHE_LOCK:
+        cached = _LIVE_READ_CACHE.get(cache_key)
+        if cached is not None and cached[0] == stamp:
+            return list(cached[1])
+    try:
+        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    rows = []
+    for line in raw_lines:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            rows.append(obj)
+    start_idx = 0
+    for idx, row in enumerate(rows):
+        if row.get("type") == "USER_INPUT":
+            start_idx = idx + 1
+    events: list[dict] = []
+    fallback_ts = st.st_mtime
+    for row in rows[start_idx:]:
+        if row.get("type") != "PLANNER_RESPONSE":
+            continue
+        ts = _iso_epoch(row.get("created_at"), fallback_ts)
+        thinking = str(row.get("thinking") or "").strip()
+        if thinking and (not events or events[-1]["text"] != thinking):
+            events.append({"ts": ts, "kind": "reasoning", "text": thinking})
+        content = str(row.get("content") or "").strip()
+        if content and (not events or events[-1]["text"] != content):
+            events.append({"ts": ts, "kind": "content", "text": content})
+    with _LIVE_CACHE_LOCK:
+        if len(_LIVE_READ_CACHE) > 64:
+            _LIVE_READ_CACHE.clear()
+        _LIVE_READ_CACHE[cache_key] = (stamp, list(events))
+    return events
+
+
+def _find_codex_rollout(sid: str) -> Path | None:
+    with _LIVE_CACHE_LOCK:
+        cached = _CODEX_ROLLOUT_CACHE.get(sid)
+    if cached is not None and cached.is_file():
+        return cached
+    root = Path.home() / ".codex" / "sessions"
+    if not root.is_dir():
+        return None
+    now = datetime.now()
+    for delta_days in (0, 1, 2):
+        day = now - timedelta(days=delta_days)
+        ddir = root / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}"
+        if ddir.is_dir():
+            matches = list(ddir.glob(f"*{sid}*.jsonl"))
+            if matches:
+                with _LIVE_CACHE_LOCK:
+                    _CODEX_ROLLOUT_CACHE[sid] = matches[0]
+                return matches[0]
+    try:
+        for match in root.rglob(f"*{sid}*.jsonl"):
+            if match.is_file():
+                with _LIVE_CACHE_LOCK:
+                    if len(_CODEX_ROLLOUT_CACHE) > 128:
+                        _CODEX_ROLLOUT_CACHE.clear()
+                    _CODEX_ROLLOUT_CACHE[sid] = match
+                return match
+    except OSError:
+        return None
+    return None
+
+
+def _read_codex_live_events(job: dict) -> list[dict]:
+    sid = str(job.get("session_id") or "").strip()
+    if not sid:
+        return []
+    path = _find_codex_rollout(sid)
+    if path is None:
+        return []
+    try:
+        st = path.stat()
+    except OSError:
+        return []
+    stamp = (st.st_mtime_ns, st.st_size)
+    cache_key = f"codex:{path}"
+    with _LIVE_CACHE_LOCK:
+        cached = _LIVE_READ_CACHE.get(cache_key)
+        if cached is not None and cached[0] == stamp:
+            return list(cached[1])
+    try:
+        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    rows = []
+    for line in raw_lines:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            rows.append(obj)
+    start_idx = 0
+    for idx, row in enumerate(rows):
+        rtype = row.get("type")
+        payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        if (rtype == "event_msg" and payload.get("type") == "user_message") or (
+            rtype == "response_item" and payload.get("type") == "message" and payload.get("role") == "user"
+        ):
+            start_idx = idx + 1
+    events: list[dict] = []
+    seen_plain: set[str] = set()
+    fallback_ts = st.st_mtime
+    for row in rows[start_idx:]:
+        rtype = row.get("type")
+        payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        ptype = payload.get("type")
+        ts = _iso_epoch(row.get("timestamp"), fallback_ts)
+        if rtype == "response_item" and ptype == "reasoning":
+            parts = []
+            for s in payload.get("summary") or []:
+                if isinstance(s, dict) and s.get("text"):
+                    parts.append(str(s["text"]).strip())
+            text = "\n".join(p for p in parts if p).strip()
+            if text and text not in seen_plain:
+                seen_plain.add(text)
+                events.append({"ts": ts, "kind": "reasoning", "text": text})
+        elif rtype == "event_msg" and ptype == "agent_reasoning":
+            text = str(payload.get("text") or "").strip()
+            if text and text not in seen_plain:
+                seen_plain.add(text)
+                events.append({"ts": ts, "kind": "reasoning", "text": text})
+        elif rtype == "response_item" and ptype == "message" and payload.get("role") == "assistant":
+            parts = []
+            for block in payload.get("content") or []:
+                if isinstance(block, dict) and block.get("type") in ("output_text", "text") and block.get("text"):
+                    parts.append(str(block["text"]).strip())
+            text = "\n\n".join(p for p in parts if p).strip()
+            if text and text not in seen_plain:
+                seen_plain.add(text)
+                events.append({"ts": ts, "kind": "content", "text": text})
+    with _LIVE_CACHE_LOCK:
+        if len(_LIVE_READ_CACHE) > 64:
+            _LIVE_READ_CACHE.clear()
+        _LIVE_READ_CACHE[cache_key] = (stamp, list(events))
+    return events
+
+
+def _live_events(state: Path, job: dict, trace_notes: list[tuple[float, str]]) -> list[dict]:
+    events: list[dict] = []
+    backend = str(job.get("backend") or job.get("harness_id") or "").strip()
+    if not job.get("redaction_enabled"):
+        if backend == "agy":
+            events.extend(_read_agy_live_events(job))
+        elif backend == "codex":
+            events.extend(_read_codex_live_events(job))
+    seen = {ev["text"] for ev in events}
+    for ts, note in trace_notes:
+        text = str(note or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            events.append({"ts": ts, "kind": "content", "text": text})
+    try:
+        live_file = Path(state) / "runs" / job_key(job.get("message_id"), job.get("job_id")) / "live-text.txt"
+        if live_file.is_file():
+            live_text = live_file.read_text(encoding="utf-8", errors="replace").strip()
+            if live_text and live_text not in seen:
+                events.append({"ts": live_file.stat().st_mtime, "kind": "content", "text": live_text})
+    except OSError:
+        pass
+    events.sort(key=lambda ev: float(ev.get("ts") or 0.0))
+    return events
+
+
+def _events_to_body(events: list[dict]) -> str:
+    if not events:
+        return ""
+    items: list[str] = []
+    for ev in events:
+        txt = _as_blockquote(ev["text"]) if ev.get("kind") == "reasoning" else ev["text"]
+        if txt:
+            items.append(txt)
+    truncated = False
+    if len(items) > LIVE_PROCESS_MAX_ITEMS:
+        items = items[-LIVE_PROCESS_MAX_ITEMS:]
+        truncated = True
+    joined = "\n\n".join(items)
+    if len(joined) > LIVE_PROCESS_MAX_CHARS:
+        joined = joined[-LIVE_PROCESS_MAX_CHARS:]
+        cut_at = joined.find("\n\n")
+        if 0 < cut_at < 600:
+            joined = joined[cut_at + 2:]
+        truncated = True
+    if truncated:
+        joined = "_（较早过程已折叠，以下为最新思考与输出）_\n\n" + joined
+    return web_sync.clip(joined)
+
+
+def _pack_live_events(events: list[dict]) -> list[dict]:
+    if not events:
+        return []
+    out: list[dict] = []
+    for ev in events[-LIVE_CONTENT_STEPS_MAX:]:
+        text = str(ev.get("text") or "").strip()
+        if not text:
+            continue
+        out.append({
+            "ts": float(ev.get("ts") or 0.0),
+            "kind": "reasoning" if ev.get("kind") == "reasoning" else "content",
+            "text": text[:LIVE_CONTENT_DETAIL_CHARS],
+        })
+    return out
 
 
 class Shared:
@@ -302,6 +559,7 @@ class Collector:
         hot = {row.get("topic_id") for row in (*running, *asking) if row.get("topic_id")}
         hot |= set(board_read.starts(state, chat))  # Waiting for 开始 on a launch card: 等我 as a question is.
         hot |= self.family_live(state, chat, family)  # A turn of one runs or asks (the board does not list them).
+        hot |= core_subagents.active_topic_ids(state)  # R2/R4: keep parent topic hot while any subagent runs.
         with self.shared.lock:
             asked = set(self.shared.dirty)  # Taken off once this look went through: one given up leaves them to the next.
         touched = asked | back
@@ -433,6 +691,8 @@ class Collector:
         questions = [row for _, row in directory_store(state / "questions").query(chat_id=chat, topic_id=topic)]
         if any(row.get("status", "pending") in OPEN_QUESTIONS for row in questions):
             return None
+        if topic in core_subagents.active_topic_ids(state):
+            return None
         from covey.core import project_proposals, topic_gist
 
         files = [file_stamp(state / "topics" / topic / "history.jsonl"), file_stamp(topic_file(state, topic))]
@@ -441,9 +701,11 @@ class Collector:
         involved = sorted((cid, web_sync.rev(record)) for cid, record in self.collab_now.items()
                           if topic in parties(record)) if topic in self.collab_topics else []
         joined = sorted((pid, projects.joined_at(record, topic)) for pid, record in self.projects.items() if projects.joined_at(record, topic))
+        sub_stamp = [(r.get("thread_id"), r.get("status"), r.get("file_mtime_ns"), r.get("file_size"))
+                     for r in core_subagents.list_persisted(state, topic)]
         return web_sync.rev([records, questions, files, involved, joined, [self.room.relayed_at(record) for record in records],
                              self.board.get(topic, "") if self.board is not None else None, topic in self.unseen,
-                             self.later.get(topic), self.drafts.get(topic), self.look_rev])
+                             self.later.get(topic), self.drafts.get(topic), self.look_rev, sub_stamp])
 
     def unchanged(self, topic, inputs, now, sent) -> bool:
         """Whether the pass leaves ``topic`` unbuilt: its ``inputs`` (not None) are those of its last build, that build is not due again
@@ -670,8 +932,35 @@ class Collector:
         joined = projects.joined_at(self.projects.get(found.id) or {}, topic) if found is not None and project is None else None
         if joined:
             body["joined_at"] = joined
+        sub_cards, sub_turns_map = ([], {})
+        if not (butler or project):
+            try:
+                parent_sids = core_subagents.topic_session_ids(state, topic, records)
+                sub_cards, sub_turns_map = core_subagents.sync_topic_subagents(state, topic, parent_sids)
+            except Exception:  # noqa: BLE001 - never block topic sync
+                sub_cards, sub_turns_map = [], {}
+        if sub_cards:
+            body["subagents"] = sub_cards
         out = [web_sync.item("topic", topic, body)]
         out += [web_sync.item("turn", f"{topic}:{turn['seq']}", turn) for turn in turns]
+        for card in sub_cards:
+            tid = card["thread_id"]
+            sturns = sub_turns_map.get(tid) or []
+            for idx, st in enumerate(sturns, 1):
+                st_item = {
+                    "topic_key": f"subagent:{tid}",
+                    "seq": idx,
+                    "role": st.get("role", "agent"),
+                    "status": st.get("status", "done"),
+                    "body": web_sync.clip(st.get("body", "")),
+                    "job_id": "",
+                    "started_at": int(st.get("started_at") or 0),
+                    "ended_at": int(st.get("ended_at") or 0),
+                    "artifacts": [],
+                    "thinking": st.get("thinking") or [],
+                    "tool_calls": st.get("tool_calls") or [],
+                }
+                out.append(web_sync.item("turn", f"subagent:{tid}:{idx}", st_item))
         if not butler:
             out += [web_sync.item("turn", f"{topic}:collab-{cid}", turn) for cid, turn in self.helper_rows(topic, turns, body["last_seq"])]
         for row in questions:
@@ -839,14 +1128,27 @@ class Collector:
             if job is not None and data.get("role") == "agent":
                 self.room_fields(state, turn, job, butler=butler, lead=project is not None)
             out.append(turn)
-        job = next((record for record in reversed(records) if record.get("status") in RUNNING or (
-            record.get("status") == "waiting_user" and not board_read.set_aside(record, questions))), None)
+        job = (
+            next((r for r in reversed(records) if r.get("status") in ("running", "cancel_requested")), None)
+            or next((r for r in reversed(records) if r.get("status") == "waiting_user" and not board_read.set_aside(r, questions)), None)
+            or next((r for r in reversed(records) if r.get("status") == "queued"), None)
+        )
         if (job is not None and job.get("status") in RUNNING and rows and rows[-1].get("role") != "user"
                 and str(rows[-1].get("job_id") or "") == str(job.get("job_id"))):
             job = None  # Its answer is the last line already, its record not yet ended: no second, running turn of it.
         if job is not None:
-            out.append(self.live_turn(state, topic, total + 1, job, wakes, now, butler=butler))
-            self.mark_collab(out[-1], job.get("message_id"))
+            queued_owners = [t for t in out if t.get("role") == "owner" and t.get("status") == "queued"]
+            if queued_owners and job.get("status") != "queued":
+                base_seq = out[0]["seq"] if out else 1
+                normal = [t for t in out if not (t.get("role") == "owner" and t.get("status") == "queued")]
+                live = self.live_turn(state, topic, total + 1, job, wakes, now, butler=butler)
+                self.mark_collab(live, job.get("message_id"))
+                out = [*normal, live, *queued_owners]
+                for idx, item in enumerate(out):
+                    item["seq"] = base_seq + idx
+            else:
+                out.append(self.live_turn(state, topic, total + 1, job, wakes, now, butler=butler))
+                self.mark_collab(out[-1], job.get("message_id"))
         elif latest is not None and latest.get("status") in ("failed", "interrupted", "cancelled") and (not rows or rows[-1].get("role") == "user"):
             at = epoch_seconds(latest.get("updated_at")) or 0
             ended = {"topic_key": topic, "seq": total + 1, "role": "agent", "body": web_sync.clip(latest.get("status_message") or ""),
@@ -894,13 +1196,18 @@ class Collector:
         (``answered``): the turns that answered a question card get its ``answers``. An owner line says who said it and
         what the page shows of it (``said``)."""
         out, by_message = [], {}
+        has_active = any(r.get("status") in ("running", "cancel_requested", "waiting_user") for r in records)
+        queued_mids = ({str(r.get("message_id") or "") for r in records if r.get("status") == "queued" and r.get("message_id")}
+                       if has_active else set())
         for row, job, asked in web_pairing.pair(rows, records, questions):
             at = epoch_seconds(row.get("time")) or 0
             owner = row.get("role") == "user"
             if owner:
                 row = self.owner_row(row, topic, at, job)
             body = row.get("display_content") if owner and row.get("display_content") else row.get("content")
-            data = {"role": "owner" if owner else "agent", "body": web_sync.clip(body), "status": "done", "job_id": "",
+            mid = str(row.get("message_id") or "")
+            data = {"role": "owner" if owner else "agent", "body": web_sync.clip(body),
+                    "status": "queued" if (owner and mid and mid in queued_mids) else "done", "job_id": "",
                     "started_at": at, "ended_at": at, "artifacts": []}
             if owner:
                 self.said(data, row, asked)
@@ -1111,20 +1418,26 @@ class Collector:
                 turn["relayed_at"] = int(at)
 
     def live_turn(self, state, topic, seq, job, wakes=None, now=0.0, butler=False) -> dict:
-        notes, snapshot = [], None
+        notes: list[tuple[float, str]] = []
+        snapshot = None
         try:
             snapshot = load_trace(state, job) or {}
             steps = snapshot.get("steps") or {}
             for key in snapshot.get("step_order") or list(steps):
                 step = steps.get(key) or {}
                 if step.get("status") == "note" and step.get("title") == "进展说明" and step.get("detail"):
-                    notes.append(str(step["detail"]))
+                    ts = float(step.get("started") or step.get("ended") or 0.0)
+                    notes.append((ts, str(step["detail"])))
         except (OSError, ValueError, KeyError, TypeError):
             notes = []
-        turn = {"topic_key": topic, "seq": seq, "role": "agent", "body": web_sync.clip("\n\n".join(notes)),
+        events = _live_events(state, job, notes)
+        turn = {"topic_key": topic, "seq": seq, "role": "agent", "body": _events_to_body(events),
                 "status": "waiting" if job.get("status") == "waiting_user" else "running", "job_id": str(job.get("job_id") or ""),
                 "started_at": board_read.started_at(job), "ended_at": 0, "artifacts": []}
         turn.update(web_turns.extras(state, job, job.get("status") in RUNNING, now or time.time(), snapshot))
+        packed = _pack_live_events(events)
+        if packed:
+            turn["live_events"] = packed
         web_pairing.put_images(turn, self.images.shown(job, topic, turn["started_at"], now or time.time()) if self.images else [])
         estimate_of(job, turn)
         started = (wakes or {}).get(job_key(job.get("message_id"), job.get("job_id")))

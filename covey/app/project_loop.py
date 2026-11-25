@@ -55,6 +55,7 @@ from covey.core import board_read, collab, collab_records, projects, triage, tur
 from covey.core import env as cenv
 from covey.core.history_storage import append_history
 from covey.core.jobs import find_job_record, job_field, job_key, topic_job_records
+from covey.core.locks import resource_lock
 from covey.core.loops import every
 from covey.core.state import read_object
 from covey.core.statuses import ENDED, NOT_ENDED
@@ -331,8 +332,51 @@ def owner_spoke(record) -> None:
     the butler's ``project_send``, the web page). ``owner_at`` says when (app/project_tools.py project_finish's gate), a
     project its lead finished is open again (``unfinish``), and whatever ``reopen`` opens opens."""
     record["owner_at"] = time.time()
+    record.pop("lead_wakes_paused", None)
     unfinish(record)
     reopen(record)
+
+
+def wake_lock(state, project_id):
+    return resource_lock("project-wake", projects.record_path(state, project_id))
+
+
+FAILURE_BACKOFF_SECONDS = 30.0  # Cooldown after one failed lead turn before auto-waking again.
+FAILURE_PAUSE_STREAK = 2  # Consecutive failed lead turns pause auto-wakes until the owner speaks or switches config.
+
+
+def _lead_failure_guard(state: Path, record: dict, now: float) -> str:
+    """Prevent rapid infinite auto-wake loops when the lead fails (e.g. broken model/provider config).
+    Returns '' (ok to wake), 'cooldown' (wait FAILURE_BACKOFF_SECONDS), or 'pause' (auto-pause lead wakes)."""
+    lead = str(record.get("lead_topic_id") or "")
+    if not lead:
+        return ""
+    owner_at = float(record.get("owner_at") or 0.0)
+    ended = [r for r in topic_job_records(state, lead) if r.get("status") in ENDED]
+    if not ended:
+        return ""
+    ended.sort(key=lambda r: (float(r.get("updated_at_epoch") or 0.0), int(r.get("job_id") or 0)))
+    streak = 0
+    latest_fail_at = 0.0
+    for r in reversed(ended):
+        if r.get("status") != "failed":
+            break
+        ts = float(r.get("updated_at_epoch") or 0.0)
+        if owner_at and ts and ts < owner_at:
+            break
+        streak += 1
+        if not latest_fail_at:
+            latest_fail_at = ts
+    if streak >= FAILURE_PAUSE_STREAK:
+        return "pause"
+    if streak >= 1 and latest_fail_at and now - latest_fail_at < FAILURE_BACKOFF_SECONDS:
+        return "cooldown"
+    return ""
+
+
+def pause_lead_wakes(state, project_id) -> None:
+    with wake_lock(state, project_id):
+        projects.update(state, project_id, lambda record: record.update(lead_wakes_paused=True))
 
 
 REOPENS_KEPT = 10  # The record's ``reopened`` rows kept.
@@ -682,12 +726,21 @@ class ProjectLoop:
         state, pid, lead = Path(self.env.state_dir), record["id"], str(record.get("lead_topic_id") or "")
         if hold(record, now) == "tokens":
             return self.pause(record, "tokens", now)
+        if record.get("lead_wakes_paused"):
+            return
         pending = unread(state, pid)
         if pending:
             due = autowake_due(pending)
             if due and settling(pending, now):
                 return  # 协作 on: more ordinary receipts may come in a moment (members ending together): one turn reads them all.
             if due and not open_turns(state, [lead]):
+                guard = _lead_failure_guard(state, record, now)
+                if guard == "pause":
+                    pause_lead_wakes(state, pid)
+                    self.runtime.log(f"project lead auto-wakes paused after consecutive failures project={pid[:8]}")
+                    return
+                if guard == "cooldown":
+                    return
                 reason = hold(record, now)
                 return self.pause(record, reason, now) if reason else self.wake(record, now)
             if not due:
@@ -766,16 +819,21 @@ class ProjectLoop:
         pid, mine = record["id"], []
 
         def change(data):
+            if data.get("state") != projects.ACTIVE or data.get("lead_wakes_paused"):
+                return
             wakes = wakes_of(data)
             data["wakes"] = {"count": wakes["count"] + 1, "streak": wakes["streak"] + 1, "last_at": now,
                              "recent": [t for t in wakes["recent"] if now - t < HOUR][-projects.MAX_WAKES_HOUR:] + [now]}
             mine.append(data["wakes"]["count"])
-        projects.update(self.env.state_dir, pid, change)
-        message = projects.wake_id(pid, mine[0])
-        if self.enqueue(record, message):
-            self.runtime.log(f"project woken project={pid[:8]} message={message}")
-        else:
-            self.runtime.log(f"project wake not queued project={pid[:8]} message={message}")
+        with wake_lock(self.env.state_dir, pid):
+            fresh = projects.update(self.env.state_dir, pid, change)
+            if not mine:
+                return
+            message = projects.wake_id(pid, mine[0])
+            if self.enqueue(fresh, message):
+                self.runtime.log(f"project woken project={pid[:8]} message={message}")
+            else:
+                self.runtime.log(f"project wake not queued project={pid[:8]} message={message}")
 
     def enqueue(self, record, message) -> bool:
         """The wake-up turn queued as a message in the lead's topic (an alias makes the message the topic's)."""

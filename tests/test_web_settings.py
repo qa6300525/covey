@@ -229,6 +229,15 @@ class WebSettingsTest(UnifiedCase):
                 {"term": "Fresh term", "stand_in": "", "anywhere": False}))
             third, = sync.settings_items("dm", 4.0, False)
             self.assertEqual(third["data"]["redaction"]["terms"], ["Fresh term"])
+            from covey.app.launch_models import refresh_catalog
+            app = self.app.apps[self.app.topics.default]
+            with mock.patch.object(app.backend, "refresh_model_catalog", return_value={"replacement": {
+                    "display_name": "Replacement", "supported_reasoning_levels": [
+                        {"effort": "high", "provider": "replacement"}], "default_reasoning_level": "high"}}):
+                refresh_catalog(app, app.harness.context)
+            catalog_update, = sync.settings_items("dm", 5.0, False)
+            self.assertIn(f"{self.app.topics.default}:replacement",
+                          [model["key"] for model in catalog_update["data"]["launch"]["models"]])
 
     def test_a_change_from_the_page_is_pushed_before_its_ack_and_one_on_the_card_within_a_second(self):
         """2026-11-19 T554 on the live page: the push thread's full look took minutes, so the page's own change came back 3 min 40 s later

@@ -116,14 +116,14 @@ class WebSettings:
                                default_workdir=getattr(base, "default_workdir", None))
 
     def stamps(self) -> tuple:
-        """What a change of the settings on the card shows in, read each second: main-thread.json's, workspaces.json's and the term
-        list's (redaction/config.json) mtimes."""
+        """The settings files' mtimes, including model catalogs refreshed by the Harnesses."""
         from covey.core.workspaces import config_path
         state = Path(self.env.state_dir)
         out = []
         from covey.core.redaction import config_path as terms_path
         from covey.app.web_panels import joins_path
-        for path in (butler_settings.path(state), config_path(state), terms_path(state), joins_path(state)):
+        catalogs = (state / "launch-models" / f"{name}.json" for name in self.apps())
+        for path in (butler_settings.path(state), config_path(state), terms_path(state), joins_path(state), *catalogs):
             try:
                 out.append(path.stat().st_mtime_ns)
             except OSError:

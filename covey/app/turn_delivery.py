@@ -141,6 +141,13 @@ class TurnDelivery(AnswerParts, QuietDelivery):
             # A 协作 ask's turn (app/collab_flow.py): whatever its end, nothing is sent; its saved reply counts as delivered
             # (rule 5: its record keeps it), and its collaboration record settles it once its runner is gone.
             self.silent = True
+        if not self.silent and placement.quiet_topic(ctx.state_dir, job):
+            # COVEY_FEISHU_QUIET=1 (moderate quiet): keep questions (waiting_user) and failures in Feishu,
+            # silence routine done replies and web-initiated stops (web workbench still gets full history & status).
+            if (standalone_verified and not self.in_place and turn.status == "done") or (
+                turn.status == "cancelled" and job.cancel_requested_by == "web"
+            ):
+                self.silent = True
         self.note_standalone_result(standalone_verified and not self.in_place and not self.silent, standalone_question)
         mark(job, 'delivery_started')
         set_failure(None)

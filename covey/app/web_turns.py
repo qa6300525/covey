@@ -217,11 +217,21 @@ def artifacts_of(state, record, now=None) -> list:
     now = time.time() if now is None else now
     going = ledger.get("status") == "uploading" or (not ledger and now - (epoch_seconds(record.get("updated_at")) or 0) < UPLOAD_WAIT)
     out = []
+    home = Path.home().resolve()
+    tmp_roots = (home, Path("/tmp").resolve(), Path("/private/tmp").resolve())
     for raw in paths:
         key = artifact_key(raw)
         up = files.get(key) if isinstance(files.get(key), dict) else {}
         link = str(up.get("url") or "")
         item = {"name": str(up.get("name") or Path(raw).name or raw)[:NAME_CHARS]}
+        try:
+            lp = Path(raw).expanduser().resolve()
+            if lp.is_file() and any(lp == root or root in lp.parents for root in tmp_roots):
+                item["path"] = str(lp)
+                if "size" not in item:
+                    item["size"] = lp.stat().st_size
+        except OSError:
+            pass
         if link.startswith("https://"):
             item["link"] = link
             if type(up.get("size")) is int:

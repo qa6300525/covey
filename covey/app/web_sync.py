@@ -121,8 +121,8 @@ class WebSync:
             store.unlisten(self.heard)
 
     def heard(self, folder, name) -> None:
-        """core/store.py listen: this process wrote record ``name`` in ``folder`` (a card's answer, a job's start or end)."""
-        if folder in ("jobs", "questions"):
+        """core/store.py listen: this process wrote record ``name`` in ``folder`` (a card's answer, a job's start or end, or a topic switch)."""
+        if folder in ("jobs", "questions", "topics"):
             self.wake.set()
 
     def loop(self, label, step, seconds, reset=None, moved=None, again=False, stuck=None, wake=None, where=None) -> None:
@@ -449,8 +449,7 @@ class WebSync:
             pass
 
     def settings_items(self, chat, now, full) -> list:
-        """The ``settings`` item (app/web_settings.py) when it is due: on a full look, after the page changed a setting, when main-thread.json
-        or the workspace list or the term list changed (three stats); else none. Never raises (a 设置 that cannot be read stops nothing)."""
+        """The ``settings`` item when due: on a full look, after a page change or when the settings files changed."""
         if getattr(self.env, "settings", None) is None:
             return []
         builder = self.ops.web_settings
@@ -589,28 +588,46 @@ class WebSync:
                 continue
             known = ledger.get(op_id)
             timing = None
+            raw_message = None
+            kind_name = str(row.get("kind") or "")
             if known is None:
                 fresh += 1
                 ledger.take(op_id, seq)
                 ran = time.monotonic()
                 state, message = self.ops.run(row)
-                ledger.finish(op_id, state, message)
-                timing = (str(row.get("kind") or ""), seq, (time.monotonic() - ran) * 1000)
+                if kind_name == "file_preview" and state == "done":
+                    raw_message = message
+                    ledger.finish(op_id, state, "file_preview ok")
+                else:
+                    ledger.finish(op_id, state, message)
+                timing = (kind_name, seq, (time.monotonic() - ran) * 1000)
                 if row.get("topic_key"):
-                    self.collector.touch(row["topic_key"])
+                    tk = row["topic_key"]
+                    self.collector.touch(tk)
+                    with self.shared.lock:
+                        stuck_t = self.shared.stuck.get(tk)
+                        if stuck_t is not None and not stuck_t.is_alive():
+                            self.shared.stuck.pop(tk, None)
                 opened = self.ops.opened_topic(row)
                 if opened:  # Else the page waits a minute for the topic it has just opened.
                     self.collector.touch(opened)
                 self.wake.set()  # The quick look builds what the operation touched now, not at its next tick.
-                if row.get("kind") in ("settings", "launch"):  # A launch changes what the next one preselects.
+                if kind_name == "settings":
                     self.settings_due = wanted = True  # Pushed below, before the ack: the page reads the new settings when it sees done.
-                if row.get("kind") == "tidy_decide":
+                elif kind_name == "launch":
+                    self.settings_due = True  # Preselect refresh runs asynchronously so launch ack is not blocked.
+                if kind_name == "tidy_decide":
                     self.tidy_stamps, wanted = None, True  # Pushed below, before the ack, as the settings are.
             elif known.get("state") == "received":
                 ledger.finish(op_id, "failed", "这条执行到一半没有结果（Covey 重启或卡住了），结果不确定，没有重发")
             saved = ledger.get(op_id)
-            results.append({"seq": seq, "op_id": op_id, "state": saved["state"], "message": saved["message"]})
-            if timing is not None and timing[0] in ("settings", "launch", "tidy_decide"):
+            results.append({
+                "seq": seq,
+                "op_id": op_id,
+                "state": saved["state"],
+                "message": raw_message if raw_message is not None else saved["message"],
+            })
+            if timing is not None and timing[0] in ("settings", "launch", "tidy_decide", "file_preview", "file_open", "edit_resend", "stop", "switch"):
                 flush(timing)  # Acked at once, not after the rest of the batch.
         flush()
         return fresh

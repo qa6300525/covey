@@ -227,7 +227,7 @@ class Submission:
                                     sender_id=str(record.get("sender_id") or ""))
         return "", (getattr(job, "job_id", None) if job is not None else None)
 
-    def submit_topic_job(self, ctx, job, *, steer=False):
+    def submit_topic_job(self, ctx, job, *, steer=False, defer_card=False):
         """Decide and register under LOCK; the cards and notices after it, in this topic's order. ``steer``: a
         topic's message, which goes into the task before it when it runs (``steers_on_arrival``). The plan."""
         with topic_lock(ctx):
@@ -236,7 +236,7 @@ class Submission:
             with LOCK:
                 plan = self.reserve_submission(ctx, job, steer=steer)
             timing.mark("reserve")
-            self.publish_submission(ctx, job, plan)
+            self.publish_submission(ctx, job, plan, defer_card=defer_card)
         return plan
 
     def release_waiting(self, ctx, chat_id):
@@ -288,7 +288,7 @@ class Submission:
                 "steer": steer and self.steering is not None and steers_on_arrival(job, ahead),
                 "follow_up": steer}
 
-    def publish_submission(self, ctx, job, plan):
+    def publish_submission(self, ctx, job, plan, *, defer_card=False):
         if plan.get("wait") == "launching":
             timing.outcome("launch_waiting")
             # The launch already submitted is creating the worktree; it starts this message too.
@@ -321,6 +321,10 @@ class Submission:
                 # A topic's follow-up that starts at once (追问只发答案卡): its card too, for a few seconds (quick_hold).
                 job.card_after = quick_hold(ctx, job)
                 job.card_deferred = job.card_after > 0
+            if not job.card_deferred and defer_card and not ahead and not capacity_full and not held:
+                # Web-launched first turn: hand task-card creation cleanly to the task runner (single owner, zero race).
+                job.card_after = 0.5
+                job.card_deferred = True
             if job.card_deferred:
                 # What its card would be drawn with, its answer card's 输入 too (the workspace was "—").
                 try:
@@ -469,7 +473,7 @@ class Submission:
         self, ctx: Any, content: str, chat_id: str, message_id: str,
         *, prompt_content: str | None = None, recovery_context: dict | None = None, received_at=None, title: str = "",
         sender_id: str = "", hold: float = 0, policy_retry: dict | None = None, steer: bool = False,
-        read_only: bool = False, source: dict | None = None, top: str = "",
+        read_only: bool = False, source: dict | None = None, top: str = "", defer_card: bool = False,
     ) -> BridgeReplyJob | None:
         """Submit one message of ctx's topic as a new job of this Harness; ``sender_id`` is who sent it.
         ``hold``: seconds it waits before it starts (the butler's, app/butler.py). ``policy_retry``: an
@@ -529,7 +533,7 @@ class Submission:
         acts = turn_source.behavior(job)
         if acts.owner_words:
             project_loop.owner_turn(ctx.state_dir, job.topic_id, chat_id, message_id)  # The owner's turn in a lead's topic.
-        plan = self.submit_topic_job(ctx, job, steer=steer and acts.steers)
+        plan = self.submit_topic_job(ctx, job, steer=steer and acts.steers, defer_card=defer_card)
         if plan.get("steer") and not self.steering.steer_on_arrival(ctx, chat_id, job, message_id) and job.top_message:
             # Not taken: it stays queued behind the task it was bound to (or starts, that task having ended).
             butler_reactions.top_queued(self.messenger, ctx.profile, job, self.runtime.log, waits=True)

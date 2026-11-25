@@ -16,11 +16,18 @@ Standard library and core only: cards/streaming.py may read it.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from covey.core import butler, projects, web_sync
+from covey.core import butler, env as cenv, projects, web_sync
 from covey.core.jobs import job_field
 from covey.core.butler import Traits
+
+FEISHU_QUIET_ENV = "COVEY_FEISHU_QUIET"  # 1: moderate Feishu quiet mode (questions & failures only for topics; no task/done spam).
+
+
+def feishu_quiet() -> bool:
+    """Whether moderate Feishu quiet mode (COVEY_FEISHU_QUIET=1) is enabled."""
+    return str(cenv.get(FEISHU_QUIET_ENV, "")).strip() == "1"
 
 TOP, THREAD, CARD, NONE = "top", "thread", "card", ""
 AREA, TOPICS = "area", "topics"  # The layouts.
@@ -132,7 +139,21 @@ def plan(state_dir, of) -> Placement:
     role = ROLES.get(traits.name, TOPIC_ROLE)
     if role == TOPIC_ROLE and state_dir and projects.enabled() and projects.is_member_topic(state_dir, _topic_of(of)):
         role = MEMBER_ROLE
-    return Placement(traits, where, role, TABLE[(where, role)])
+    row = TABLE[(where, role)]
+    if feishu_quiet() and role in (TOPIC_ROLE, MEMBER_ROLE):
+        # Moderate quiet mode: keep question_copy and stop (failure alerts), silence streaming task cards and done relays.
+        row = replace(row, task_card=NONE, conclusion=NONE, quiet=True)
+    return Placement(traits, where, role, row)
+
+
+def quiet_topic(state_dir, job) -> bool:
+    """Whether ``job`` belongs to a topic/member suppressed from routine Feishu done/stop replies under COVEY_FEISHU_QUIET=1."""
+    if not feishu_quiet():
+        return False
+    try:
+        return plan(state_dir, job).role in (TOPIC_ROLE, MEMBER_ROLE)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 # An answer's continuation: the turn the owner's answer to a question card queues (app/questions.py

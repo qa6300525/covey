@@ -8,6 +8,7 @@ from pathlib import Path
 from covey.app import butler_reactions, policy_guard
 from covey.app import triage as triage_flow
 from covey.core import timing, triage
+from covey.core import subagents as core_subagents
 from covey.core.checkpoint import release_user_wait
 from covey.core.trace import CONTEXT_FIELDS, ToolTrace, finish_record_trace, task_trace
 from covey.core.turn_words import retry_hint
@@ -51,6 +52,13 @@ def _show_answer_snapshot(cards, ctx, job, data):
     text = data.get('text', '')
     if text and job.activity_monitor is not None:
         job.activity_monitor.output()
+    try:
+        run_dir = ctx.state_dir / "runs" / job_key(job.message_id, job.job_id)
+        if run_dir.is_dir():
+            live_file = run_dir / "live-text.txt"
+            live_file.write_text(str(text or ""), encoding="utf-8")
+    except OSError:
+        pass
     def flush_answer():
         with card_lock(job.progress):
             if job.progress and not job.answer_finalized:
@@ -183,6 +191,17 @@ class Interaction:
                 return
             if kind == "agent_state":
                 job.agents = {**job.agents, data["id"]: {k:v for k,v in data.items() if k != "id"}}
+                try:
+                    core_subagents.record_event(
+                        ctx.state_dir,
+                        topic_id=str(job.topic_id or ctx.topic_id or ""),
+                        parent_thread_id=str(getattr(job, "session_id", "") or ""),
+                        agent_id=str(data.get("id") or ""),
+                        data=data,
+                        model=str(getattr(ctx, "model", "") or ""),
+                    )
+                except Exception:  # noqa: BLE001 - observability never interrupts a turn
+                    pass
             urgent = (data.get("urgent") is not False if kind == "progress_note"
                       else data.get("status") in {"failed", "errored", "completed"})
             self.cards.queue_trace(ctx, job, urgent)

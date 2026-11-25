@@ -62,6 +62,7 @@ class JobRegistry:
         self.finishing: set = set()
         self.queue: queue.Queue = queue.Queue()
         self.counter = 0
+        self.state_dir = None
 
     def settling(self, message_id) -> bool:
         """``message_id``'s job is registered here, or has ended with its task runner still finishing."""
@@ -70,6 +71,9 @@ class JobRegistry:
 
     def next_id(self) -> int:
         with self.lock:
+            if self.state_dir is not None:
+                from covey.core.jobs import max_job_id
+                self.counter = max(self.counter, max_job_id(self.state_dir))
             self.counter += 1
             return self.counter
 

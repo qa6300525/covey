@@ -50,7 +50,7 @@ TOP_CARD = "card_top_level"
 # Seconds after a 停止 before the backend's process group gets SIGTERM from the stop itself. The turn's own thread stops
 # it within a second or two (it checks the stop between rows); this is for when that thread is held, as on a stalled
 # disk (held on a job record's lock for minutes, Claude ran on).
-HARD_STOP_AFTER = 5.0
+HARD_STOP_AFTER = 2.5
 
 
 RECALLED_QUEUED = "原消息已撤回，未执行"  # The record of a queued task whose message the owner recalled.
@@ -412,6 +412,7 @@ class TaskControls(Redelivery):
         goes out (it would quote a message that is gone)."""
         also = f"还有 {others} 件事在做。" if others > 0 else ""
         recalled = action.get("by") == RECALLED
+        quiet_web_stop = action.get("by") == "web" and placement.feishu_quiet()
         try:
             job_id = int(action.get("job_id") or "0")
         except ValueError:
@@ -419,7 +420,7 @@ class TaskControls(Redelivery):
         if job_id <= 0:
             return False
         job = self.runtime.jobs.find(job_id, action.get("message_id") or "")
-        if job is None and recalled:
+        if job is None and (recalled or quiet_web_stop):
             return True
         if job is None:
             self.messenger.reply(
@@ -434,7 +435,7 @@ class TaskControls(Redelivery):
             self.runtime.log(f"ignored job stop action for mismatched chat job=#{job.job_id} chat={chat_id}")
             return True
         ctx = context_for_job(ctx, job)
-        if job.cancel_event.is_set() and recalled:
+        if job.cancel_event.is_set() and (recalled or quiet_web_stop):
             return True
         if job.cancel_event.is_set():
             self.messenger.reply(
@@ -461,8 +462,8 @@ class TaskControls(Redelivery):
                                      "你撤回了这条消息，它不会执行；其他任务继续。" if recalled else "本条消息不会执行；其他任务继续。",
                                      self.voice.key("cancel-queued", message_id))
             butler_reactions.unqueue(self.messenger, ctx.state_dir, ctx.profile, job, self.runtime.log)
-            if recalled:
-                self.runtime.log(f"job cancelled for its recalled message job=#{job.job_id}")
+            if recalled or quiet_web_stop:
+                self.runtime.log(f"job cancelled ({'recalled' if recalled else 'web quiet'}) job=#{job.job_id}")
                 return True
             self.messenger.reply(ctx, chat_id, f"已取消排队任务 #{job.job_id}，其他任务继续。{also}",
                                  self.voice.key("cancel-queued-ack", message_id), voice=self.voice)
@@ -485,7 +486,7 @@ class TaskControls(Redelivery):
                     allow_replacement=False,
                 )
             self.steering.close_task_controls(ctx, job)
-        elif not recalled:
+        elif not recalled and not quiet_web_stop:
             self.messenger.reply(
                 ctx,
                 chat_id,
