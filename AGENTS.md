@@ -394,6 +394,7 @@
 | `core/menu_choice.py` | A model menu's entries and the choices on them |
 | `core/metrics.py` | Content-free job timings |
 | `core/migrate.py` | One-time migrations of old records, so the code that reads records needs no compat branch for them |
+| `core/model_health.py` | Per-model runtime health observations and circuit-breaker cooldowns under <state>/backend-health/ |
 | `core/model_names.py` | How model ids read: a readable name from an id, the budget a preset id ends with, where a budget ranks, and … |
 | `core/model_policy.py` | Bounded model safety metadata and user-facing stop reasons |
 | `core/model_settings.py` | Persisted model defaults with per-job configuration snapshots |

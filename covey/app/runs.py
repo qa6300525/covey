@@ -28,7 +28,7 @@ from covey.app.recovery_cards import paint_answered
 from covey.app.switch_handoff import capped
 from covey.cards.trace_view import BRIDGE_NOTE
 from covey.core.attachments import encoded_size, fit_images, native_image_attachments
-from covey.core import criteria, devices, subagents as core_subagents, turn_source, turn_words
+from covey.core import criteria, devices, model_health, subagents as core_subagents, turn_source, turn_words
 from covey.core.checkpoint import (audit_recovery, checkpoint_note, checkpoint_rules, gist_note, images_note,
                                             read_checkpoint, release_user_wait)
 from covey.core.harness import (CONSULT, TOOL_LIMIT, BridgeContext, JobCancelled, RunCallbacks, RunInputs, RunRequest, RunResult,
@@ -45,7 +45,10 @@ from covey.core.result import ExecutionOutcome
 from covey.core.saved_results import consume_paused_question_answer, observe_verified_reply
 from covey.core.session_guard import claim_native_session
 from covey.core.history_storage import recent_history
+from covey.core.state import read_json
 from covey.core.topics import proxy_topic, read_topic
+
+MAX_IN_TURN_FAILOVERS = 2
 
 
 def _file_size(item) -> int:
@@ -414,16 +417,110 @@ class Runs:
         """Why the turn may not start for its limit (app/tool_limits.py refusal), or '' when it may."""
         return tool_limits.refusal(ctx, backend_capabilities(self.harness.backend, ctx), self.harness.spec.title)
 
+    def _same_harness_fallbacks(self, ctx: BridgeContext, tried: set[str]) -> list[tuple[str, dict]]:
+        """Healthy same-harness fallback ``(model, entry)`` candidates from the cached launch catalog."""
+        harness_name = self.harness.spec.name
+        catalog_path = Path(ctx.state_dir) / "launch-models" / f"{harness_name}.json"
+        try:
+            saved = read_json(catalog_path)
+            models = saved.get("models") if isinstance(saved, dict) else None
+        except (OSError, ValueError, TypeError):
+            return []
+        if not isinstance(models, dict) or not models:
+            return []
+        choices = {f"{harness_name}:{m}": {**row, "harness": harness_name, "model": m}
+                   for m, row in models.items() if isinstance(row, dict)}
+        first = tuple(ctx.options.get("models_first") or ())
+        fb_list = tuple(ctx.options.get("fallback_models") or ())
+        ordered = model_health.ordered_fallbacks(
+            ctx.state_dir,
+            harness_name,
+            ctx.model,
+            choices,
+            models_first={harness_name: first} if first else None,
+            fallback_list=fb_list,
+            same_harness_only=True,
+            configured_only=True,
+            exclude={(harness_name, m) for m in tried},
+        )
+        return [(model, entry) for _, model, _, entry in ordered]
+
+    @staticmethod
+    def _compatible_effort(entry: dict, current_effort: str) -> str:
+        levels = entry.get("levels") or []
+        if not levels:
+            return ""
+        if current_effort and current_effort in levels:
+            return current_effort
+        return str(entry.get("recommended") or entry.get("default") or levels[0])
+
     def _run(self, ctx: BridgeContext, job: ReplyJob, session_id: str | None, progress_callback, callbacks, prompt: str,
              system_rules: str, attachments) -> RunResult:
-        """The turn on the backend, then what its commands left running stopped and its checkpoint question left."""
-        try:
-            result = normalize_run_result(self.harness.backend.run(RunRequest(ctx, prompt, session_id, progress_callback,
-                callbacks, RunInputs(job.cancel_event, job.checkpoint_path, tuple(attachments), job.bridge_run_id),
-                system_rules)))
-        finally:
-            # The backend has closed its Harness: what the turn's commands left running (app/leftovers.py).
-            stop_task_leftovers(self.runtime, self.interaction, ctx, job)
+        """The turn on the backend, with zero-progress in-turn failover on model unavailability, then leftovers cleanup."""
+        tried = {str(ctx.model or "")}
+        failovers = 0
+        while True:
+            try:
+                result = normalize_run_result(self.harness.backend.run(RunRequest(ctx, prompt, session_id, progress_callback,
+                    callbacks, RunInputs(job.cancel_event, job.checkpoint_path, tuple(attachments), job.bridge_run_id),
+                    system_rules)))
+            finally:
+                # The backend has closed its Harness: what the turn's commands left running (app/leftovers.py).
+                stop_task_leftovers(self.runtime, self.interaction, ctx, job)
+            outcome = result.outcome
+            fail_code = outcome.error_code if outcome is not None else ""
+            zero_progress = (
+                getattr(job.tool_trace, "total", 0) == 0
+                and result.public_reply is None
+                and not getattr(job, "verified_result_key", "")
+            )
+            can_failover = (
+                result.is_error
+                and fail_code in model_health.FAILOVER_CODES
+                and zero_progress
+                and failovers < MAX_IN_TURN_FAILOVERS
+                and not job.cancel_event.is_set()
+                and not getattr(job, "interrupted", False)
+                and ctx.options.get(TOOL_LIMIT) != CONSULT
+                and bool(ctx.model)
+            )
+            if not can_failover:
+                break
+            try:
+                model_health.observe(ctx.state_dir, self.harness.spec.name, ctx.model,
+                                     status="failed", error=fail_code, cooldown=True)
+            except OSError:
+                pass
+            candidates = self._same_harness_fallbacks(ctx, tried)
+            if not candidates:
+                break
+            fb_model, fb_entry = candidates[0]
+            fb_effort = self._compatible_effort(fb_entry, ctx.effort)
+            prev_model = ctx.model
+            failovers += 1
+            tried.add(fb_model)
+            ctx = dataclasses.replace(ctx, model=fb_model, effort=fb_effort)
+            job.model = fb_model
+            job.effort = fb_effort
+            job.backend_retry = {}
+            job.verified_reply = None
+            job.bridge_run_id = str(uuid.uuid4())
+            job.native_session_claims = set()
+            job.session_id = session_id
+            if session_id:
+                callbacks.session(session_id)
+            try:
+                upsert_job_record(ctx.state_dir, job.message_id, model=fb_model, effort=fb_effort)
+            except OSError:
+                pass
+            why = model_health.error_label(fail_code)
+            self.runtime.log(f"in-turn model failover job=#{job.job_id} harness={self.harness.spec.name} "
+                             f"from={prev_model} to={fb_model} code={fail_code}")
+            try:
+                self._bridge_note(ctx, job, f"bridge-failover-{failovers}",
+                                  f"模型 {prev_model} {why}，已自动切换到 {fb_model} 重试（第 {failovers}/{MAX_IN_TURN_FAILOVERS} 次）")
+            except Exception:  # noqa: BLE001 - failover goes on without the card note
+                pass
         self._leave_checkpoint_question(ctx, job, result)
         return result
 

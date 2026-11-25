@@ -190,7 +190,8 @@ class TaskMonitor:
         device = self.device_facts()
         steps, step_doing = step_text(self.steps, self.step_times, wall)
         waiting = cp.get("requires_user") is True and bool(question)
-        found = self.progress(wall, quiet, elapsed, waiting or bool(retry), alive)
+        retry_stalled = bool(retry) and quiet >= 120
+        found = self.progress(wall, quiet, elapsed, waiting or (bool(retry) and not retry_stalled), alive)
         return Facts(
             elapsed=elapsed, quiet=quiet, alive=alive, finished=alive is False and returncode == 0,
             phase=self.phase, last_event=self.last_event,

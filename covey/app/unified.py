@@ -29,7 +29,7 @@ from covey.app.card_lanes import CardLanes
 from covey.app.card_routing import INBOUND_DIR, CardRouting
 from covey.app.job_dispatch import JobDispatch
 from covey.app.butler import Butler
-from covey.app.harnesses import Harness, components, enabled_names, models_first
+from covey.app.harnesses import Harness, components, enabled_names, fallback_models, models_first
 from covey.app.outbox import run as run_outbox
 from covey.app.pins import configure_boards
 from covey.app.policy_guard import run as run_policy_guard
@@ -480,6 +480,9 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             first = models_first(config, name)
             if first:
                 self.harnesses[name].context.options['models_first'] = first
+            fallbacks = fallback_models(config, name)
+            if fallbacks:
+                self.harnesses[name].context.options['fallback_models'] = fallbacks
         # Controllers share these dictionaries: pruning them also restricts launch/switch choices,
         # native catalog probes, old card routes and task-runner reconstruction.
         for name in set(self.harnesses) - set(names):

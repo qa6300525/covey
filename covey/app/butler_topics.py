@@ -41,7 +41,7 @@ from covey.app.butler_model_choice import resolve
 from covey.app.launch_models import available_models
 from covey.cards.topic_card import topic_card
 from covey.app.relay_targets import butler_job_owner_message
-from covey.core import criteria, devices, butler, butler_settings, dispatch_records, placement, projects
+from covey.core import criteria, devices, butler, butler_settings, dispatch_records, model_health, placement, projects
 from covey.core.attachments import attachment_block
 from covey.core.card_sequence import file_card, reserve
 from covey.core.harness import backend_capabilities
@@ -270,6 +270,8 @@ def plan_start(env, args, settings, *, ask=False):
             "effort": found["effort"], "work_mode": getattr(base, "work_mode", "") or "", "workspace": workspace,
             "workdir": binding.value if binding else str(Path(value).expanduser().resolve()),
             "run_mode": "direct" if binding else run_mode, "redaction": bool(wanted and redacts)}
+    if found.get("fallback_from"):
+        plan["fallback_from"] = found["fallback_from"]
     if binding is not None:
         plan.update(device=binding.device, device_title=device.title)
         if run_mode == "worktree":
@@ -365,6 +367,10 @@ def _open(env, request, path, record, chat, prompt, args):
             + ("（设备上的工作区只能用原目录运行，设置里的独立 worktree 用不了，启动卡预选了原目录）"
                if plan.get("worktree_wanted") else ""))
     text += f"。可能重复：{'、'.join(twins)} 也在同一个仓库做相近的事（照开，没拦）" if twins else ""
+    fb = plan.get("fallback_from")
+    if isinstance(fb, dict) and fb.get("model"):
+        why_fb = model_health.error_label(fb.get("error", ""))
+        text += f"。默认模型 {fb.get('harness') or plan['harness']}:{fb['model']} {why_fb}冷却中，已自动改用 {plan['harness']}:{plan['model']}"
     return done(path, record, reply(True, text, topic_id=record["topic_id"], label=label, root_message_id=root,
                                      started=bool(plan["start"])))
 

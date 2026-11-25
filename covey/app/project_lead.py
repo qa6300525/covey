@@ -33,7 +33,7 @@ from pathlib import Path
 from covey.app import project_context
 from covey.app.prompts import project_memory_lines
 from covey.app.triage_view import pack_block
-from covey.core import board_read, butler, collab, devices, project_checklist, project_library, project_memory, projects, triage
+from covey.core import board_read, butler, collab, devices, model_health, project_checklist, project_library, project_memory, projects, triage
 from covey.core import memory as core_memory
 from covey.core import turn_source
 from covey.core.checkpoint import read_checkpoint
@@ -550,6 +550,9 @@ def state_pack(state_dir, record, key, *, full, receipts=None, since=None, redac
         last = reopened[-1]
         out.append(f"重开：这个专项收过尾（{cut(str(last.get('summary') or ''), 120) or '没有写结论'}），主人 {stamp(last.get('at'))} "
                    "又在专项里说话，已重新打开：按主人的新要求接着做，做完再 project_finish。")
+    health = model_health.summary_block(state_dir)
+    if health:
+        out.append(health)
     out.append(inbox_block(state_dir, receipts, record))
     return "\n\n".join(out)
 

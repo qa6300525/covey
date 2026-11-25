@@ -16,6 +16,7 @@ from pathlib import Path
 from covey.app.butler_env import arg_text
 from covey.app.launch import launch_defaults
 from covey.app.launch_models import available_models, run_choice
+from covey.core import model_health
 from covey.core.defaults import RECOMMENDED
 from covey.core.menu_choice import NATIVE, budget_effort, explicit, find_choice, plain_budget
 from covey.core.roster import NAMES
@@ -123,6 +124,39 @@ def resolve(topics, state_dir, chat, defaults, args=None, choices=None):
         if named:
             key, model = named, named.partition(":")[2]
     choice = choices.get(key)
+    fallback_from = None
+    if model and sources.get("model") != CALL:
+        cooling, info = model_health.is_cooling_down(state_dir, name, model)
+        if cooling:
+            first_map = {
+                h: tuple((getattr(a.harness.context, "options", None) or {}).get("models_first") or ())
+                for h, a in topics.apps.items()
+            }
+            fb_list = tuple((getattr(app.harness.context, "options", None) or {}).get("fallback_models") or ())
+            candidates = model_health.ordered_fallbacks(
+                state_dir,
+                name,
+                model,
+                choices,
+                models_first=first_map,
+                fallback_list=fb_list,
+                same_harness_only=(sources.get("harness") == CALL),
+            )
+            if candidates:
+                fb_harness, fb_model, fb_key, fb_entry = candidates[0]
+                fallback_from = {
+                    "harness": name,
+                    "model": model,
+                    "error": str(info.get("error") or ""),
+                    "remaining": int(info.get("cooldown_remaining") or 0),
+                }
+                name = fb_harness
+                app = topics.apps[name]
+                base = app.models.configured_context(app.harness.context)
+                listed = {k: entry for k, entry in choices.items() if entry.get("harness", k.partition(":")[0]) == name}
+                model, key, choice = fb_model, fb_key, fb_entry
+                follows = last is not None and last[0] == name
+                own = defaults.harness.lower() == name
     levels = (choice or {}).get("levels") or []
     asked = arg_text(args.get("effort"))
     if asked and asked != "default" and levels and asked not in levels:
@@ -155,5 +189,8 @@ def resolve(topics, state_dir, chat, defaults, args=None, choices=None):
         except ValueError as exc:
             return f"{model}：{exc}。"
     # The launch card offers only its menu: a model not on it preselects the Harness's first entry there.
-    return {"harness": name, "app": app, "base": base, "model": model, "label": label,
-            "model_key": key or next(iter(listed), ""), "effort": effort, "sources": sources}
+    result = {"harness": name, "app": app, "base": base, "model": model, "label": label,
+              "model_key": key or next(iter(listed), ""), "effort": effort, "sources": sources}
+    if fallback_from is not None:
+        result["fallback_from"] = fallback_from
+    return result

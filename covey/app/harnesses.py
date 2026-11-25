@@ -54,6 +54,24 @@ def models_first(config, name):
     return tuple(first)
 
 
+def fallback_models(config, name=None):
+    """Optional fallback model list in harnesses.json (per-harness ``harnesses.<name>.fallback_models`` plus top-level
+    ``fallback_models``); () without one."""
+    items = []
+    if name:
+        own = config.get('harnesses', {}).get(name, {}).get('fallback_models', [])
+        if not isinstance(own, list) or not all(isinstance(x, str) and x for x in own):
+            raise ValueError('fallback_models must be a list of model ids: ' + name)
+        items.extend(own)
+    shared = config.get('fallback_models', [])
+    if not isinstance(shared, list) or not all(isinstance(x, str) and x for x in shared):
+        raise ValueError('fallback_models must be a list of model ids')
+    for x in shared:
+        if x not in items:
+            items.append(x)
+    return tuple(items)
+
+
 STARTUP_RETRY_SECONDS = 60  # A failed backend startup check is not run again sooner.
 
 

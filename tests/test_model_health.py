@@ -1,0 +1,264 @@
+"""Tests for per-model health tracking, circuit-breaker cooldowns, retry fast-fail, and automatic failover."""
+from __future__ import annotations
+
+import queue
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from support import make_job
+from support.world import UnifiedCase
+
+from covey.app import availability, butler, butler_model_choice, project_lead
+from covey.backends.agy import bridge as agy_bridge
+from covey.backends.codex import turn as codex_turn
+from covey.core import model_health, projects
+from covey.core.harness import BridgeContext, RunResult
+from covey.core.result import ExecutionOutcome, VerifiedRootReply
+from covey.core.state import write_json
+from covey.core.trace import task_trace
+
+
+class ModelHealthCoreTest(unittest.TestCase):
+    def test_cooldown_lifecycle_and_cancelled_preserves_retry_fault(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            t0 = 1_700_000_000.0
+            model_health.observe(state, "codex", "trial/opus", status="degraded", error="rate_limited", retries=1, now=t0)
+            cooling, info = model_health.is_cooling_down(state, "codex", "trial/opus", now=t0 + 5)
+            self.assertFalse(cooling)
+            self.assertEqual(info["health_state"], "degraded")
+
+            # Owner manually cancels the stuck retrying task -> promoted to cooldown, NOT overwritten as cancelled.
+            model_health.observe(state, "codex", "trial/opus", status="failed", error="cancelled",
+                                 preserve_cooldown=True, now=t0 + 20)
+            cooling, info = model_health.is_cooling_down(state, "codex", "trial/opus", now=t0 + 30)
+            self.assertTrue(cooling)
+            self.assertEqual(info["error"], "rate_limited")
+            self.assertGreater(info["cooldown_remaining"], 200)
+
+            # A subsequent successful response clears cooldown.
+            model_health.observe(state, "codex", "trial/opus", status="responded", error="", now=t0 + 40)
+            cooling, info = model_health.is_cooling_down(state, "codex", "trial/opus", now=t0 + 45)
+            self.assertFalse(cooling)
+            self.assertEqual(info["health_state"], "healthy")
+
+    def test_degraded_enters_cooldown_at_retry_threshold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            t0 = 1_700_000_000.0
+            model_health.observe(state, "codex", "maso/argon", status="degraded", error="server_fault", retries=2, now=t0)
+            cooling, info = model_health.is_cooling_down(state, "codex", "maso/argon", now=t0 + 10)
+            self.assertTrue(cooling)
+            self.assertEqual(info["error"], "server_fault")
+
+    def test_summary_block_only_renders_when_unhealthy_models_exist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            t0 = 1_700_000_000.0
+            model_health.observe(state, "codex", "ny/opus", status="responded", now=t0)
+            self.assertEqual(model_health.summary_block(state, now=t0 + 10), "")
+
+            model_health.observe(state, "codex", "trial/opus", status="failed", error="rate_limited", now=t0 + 5)
+            block = model_health.summary_block(state, now=t0 + 15)
+            self.assertIn("模型可用性", block)
+            self.assertIn("codex:trial/opus", block)
+            self.assertIn("上游限流", block)
+            self.assertIn("codex:ny/opus", block)
+
+    def test_ordered_fallbacks_respects_priority_and_skips_cooling_models(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            t0 = 1_700_000_000.0
+            model_health.observe(state, "codex", "m1", status="failed", error="rate_limited", now=t0)
+            model_health.observe(state, "codex", "m2", status="failed", error="server_fault", now=t0)
+            model_health.observe(state, "codex", "m3", status="responded", now=t0)
+            choices = {
+                "codex:m1": {"harness": "codex", "model": "m1", "levels": ["high"]},
+                "codex:m2": {"harness": "codex", "model": "m2", "levels": ["high"]},
+                "codex:m3": {"harness": "codex", "model": "m3", "levels": ["high"]},
+                "agy:g1": {"harness": "agy", "model": "g1", "levels": ["high"]},
+            }
+            cands = model_health.ordered_fallbacks(
+                state, "codex", "m1", choices,
+                models_first={"codex": ("m1", "m2", "m3"), "agy": ("g1",)},
+                now=t0 + 10,
+            )
+            self.assertEqual([(h, m) for h, m, _, _ in cands], [("codex", "m3"), ("agy", "g1")])
+
+            same_only = model_health.ordered_fallbacks(
+                state, "codex", "m1", choices,
+                models_first={"codex": ("m1", "m2", "m3")},
+                same_harness_only=True,
+                now=t0 + 10,
+            )
+            self.assertEqual([(h, m) for h, m, _, _ in same_only], [("codex", "m3")])
+
+
+class BackendClassificationAndFastFailTest(unittest.TestCase):
+    def test_codex_failure_code_classifies_upstream_messages_and_retry_fallback(self):
+        self.assertEqual(codex_turn.codex_failure_code({"message": "503 Service Unavailable"}), "server_fault")
+        self.assertEqual(codex_turn.codex_failure_code({"message": "Upstream temporarily unavailable"}), "server_fault")
+        self.assertEqual(codex_turn.codex_failure_code({"message": "HTTP 429 too many requests"}), "rate_limited")
+        self.assertEqual(codex_turn.codex_failure_code({"message": "User location is not supported for the API use."}), "region_blocked")
+        self.assertEqual(codex_turn.codex_failure_code({"message": "opaque error"}, last_retry_code="server_fault"), "server_fault")
+        self.assertEqual(codex_turn.codex_failure_code({"message": "opaque error"}), "root_failed")
+
+    def test_agy_classifies_region_blocked_and_skips_startup_retry(self):
+        err = "FAILED_PRECONDITION (code 400): User location is not supported for the API use."
+        self.assertEqual(agy_bridge.error_code(err), "region_blocked")
+        rows = SimpleNamespace(sid=None, result={"error": err}, kinds={})
+        adapter = SimpleNamespace(steps=SimpleNamespace(steps={}))
+        self.assertFalse(agy_bridge._can_startup_retry(rows, adapter, "failed", "region_blocked", err))
+
+    def test_codex_read_turn_fast_fails_on_pre_progress_retry_loop_and_records_cooldown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            events = queue.Queue()
+            for _ in range(3):
+                events.put({
+                    "method": "error",
+                    "params": {
+                        "threadId": "thr-1",
+                        "turnId": "turn-1",
+                        "willRetry": True,
+                        "error": {"message": "503 Service Unavailable"},
+                    },
+                    "_received_at": time.time(),
+                })
+            interrupted = []
+            rpc = SimpleNamespace(
+                events=events,
+                thread_id="thr-1",
+                turn_id="turn-1",
+                request=lambda method, params, timeout=3: interrupted.append((method, params)) or {},
+            )
+            ctx = SimpleNamespace(state_dir=state, model="maso/argon", timeout=0)
+            req = SimpleNamespace(inputs=SimpleNamespace(cancel_event=threading.Event()))
+            emitted = []
+            status, code, text, native_q, paused_id, finished = codex_turn.read_turn(
+                rpc, req, ctx, None, None, None, 0.0,
+                lambda k, d, r: emitted.append((k, d)),
+                time.monotonic(), None, "",
+            )
+            self.assertEqual((status, code, finished), ("failed", "server_fault", False))
+            self.assertEqual(len(interrupted), 1)
+            self.assertEqual(interrupted[0][0], "turn/interrupt")
+            cooling, info = model_health.is_cooling_down(state, "codex", "maso/argon")
+            self.assertTrue(cooling)
+            self.assertEqual(info["error"], "server_fault")
+
+
+class PreDispatchAndInTurnFailoverTest(UnifiedCase):
+    def test_butler_model_choice_falls_back_when_default_model_is_cooling_down(self):
+        state = self.ctx.state_dir
+        write_json(state / "launch-models" / "codex.json", {
+            "updated_at": time.time(),
+            "models": {
+                "trial/opus": {"display_name": "Opus Trial", "levels": ["high"], "default": "high"},
+                "ny/opus": {"display_name": "Opus NY", "levels": ["high"], "default": "high"},
+            },
+        })
+        self.app.apps["codex"].harness.context.options["models_first"] = ("trial/opus", "ny/opus")
+        model_health.observe(state, "codex", "trial/opus", status="failed", error="rate_limited")
+
+        from covey.core.butler_settings import TopicDefaults
+        chosen = butler_model_choice.resolve(
+            self.app.topics, state, "oc_chat",
+            TopicDefaults(harness="codex", model="trial/opus", effort="high"),
+            args={},
+        )
+        self.assertIsInstance(chosen, dict)
+        self.assertEqual((chosen["harness"], chosen["model"]), ("codex", "ny/opus"))
+        self.assertEqual(chosen["fallback_from"]["model"], "trial/opus")
+        self.assertEqual(chosen["fallback_from"]["error"], "rate_limited")
+
+    def test_runs_in_turn_zero_progress_failover_switches_model_and_clears_stale_claims(self):
+        codex_app = self.app.apps["codex"]
+        state = self.ctx.state_dir
+        write_json(state / "launch-models" / "codex.json", {
+            "updated_at": time.time(),
+            "models": {
+                "trial/opus": {"display_name": "Opus Trial", "levels": ["high"], "default": "high"},
+                "ny/opus": {"display_name": "Opus NY", "levels": ["high"], "default": "high"},
+            },
+        })
+        ctx = BridgeContext(
+            profile="test",
+            workspace_name="ws",
+            default_workdir=self.work,
+            workdir=self.work,
+            state_dir=state,
+            history_path=state / "topics" / "t1" / "history.jsonl",
+            session_path=state / "topics" / "t1" / "codex_session_id",
+            sessions_dir=state / "sessions",
+            model="trial/opus",
+            effort="high",
+            timeout=0,
+            backend_cmd=["codex"],
+            skip_permissions=True,
+            options={"harness_id": "codex", "models_first": ("trial/opus", "ny/opus")},
+            topic_id="t1",
+        )
+        job = make_job(
+            job_id=77,
+            message_id="web-failover-1",
+            topic_id="t1",
+            chat_id="oc_chat",
+            model="trial/opus",
+            effort="high",
+            tool_trace=task_trace(),
+            checkpoint_path=str(state / "checkpoints" / "web-failover-1.json"),
+        )
+        seen_models = []
+
+        def fake_backend_run(req):
+            seen_models.append(req.context.model)
+            if len(seen_models) == 1:
+                req.observers.session("00000000-0000-0000-0000-000000000001")
+                return RunResult(
+                    "限流", "00000000-0000-0000-0000-000000000001", True, None,
+                    ExecutionOutcome("failed", "rate_limited", cleanup_confirmed=True, protection_confirmed=True),
+                )
+            sid = "00000000-0000-0000-0000-000000000002"
+            req.observers.session(sid)
+            reply = VerifiedRootReply("codex", req.inputs.run_id, sid, ("b1",), ("m1",), "成功完成")
+            return RunResult(
+                "成功完成", sid, False, reply,
+                ExecutionOutcome("completed", "", True, True, True, True, reply.fingerprint),
+            )
+
+        try:
+            with mock.patch.object(codex_app.harness.backend, "run", side_effect=fake_backend_run):
+                callbacks = codex_app.runs._callbacks(SimpleNamespace(ctx=ctx, rules_session=False), job, None)
+                result = codex_app.runs._run(ctx, job, None, lambda *a: None, callbacks, "hi", "", [])
+        finally:
+            codex_app.cards.finalize_trace(ctx, job)
+
+        self.assertEqual(seen_models, ["trial/opus", "ny/opus"])
+        self.assertFalse(result.is_error)
+        self.assertEqual(job.model, "ny/opus")
+        # Stale session claim from failed attempt 1 must not pollute attempt 2's claims.
+        self.assertEqual(job.native_session_claims, {"00000000-0000-0000-0000-000000000002"})
+        cooling, _ = model_health.is_cooling_down(state, "codex", "trial/opus")
+        self.assertTrue(cooling)
+
+    def test_butler_snapshot_and_lead_pack_show_unhealthy_models(self):
+        state = self.ctx.state_dir
+        model_health.observe(state, "codex", "trial/opus", status="failed", error="rate_limited")
+        snap = butler.take_snapshot(self.ctx, "oc_chat", "job-1", full=True, save=False)
+        self.assertIn("模型可用性", snap)
+        self.assertIn("codex:trial/opus", snap)
+
+        rec = {"id": "proj1234", "name": "测试专项", "goal": "测试", "threads": [], "state": projects.ACTIVE}
+        pack = project_lead.state_pack(state, rec, "lead-1", full=True, receipts=[])
+        self.assertIn("模型可用性", pack)
+        self.assertIn("codex:trial/opus", pack)
+
+
+if __name__ == "__main__":
+    unittest.main()

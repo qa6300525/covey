@@ -50,7 +50,7 @@ from covey.backends.agy.home import PrivateHome
 from covey.core.harness import (BackendConfig, BackendRuntime, HARNESS_REGISTRY, HarnessCapabilities, HarnessSpec,
                                 JobCancelled, LEAD, TOOL_LIMIT, UUID_RE, for_device)
 from covey.core import env as cenv
-from covey.core import extensions, procfs
+from covey.core import extensions, model_health, procfs
 from covey.core.process import device_of, is_owned, process_identity, stop_group, stream_subprocess_lines
 from covey.core.process_env import child_process_env, process_device
 from covey.core.protocol import retry_note
@@ -66,6 +66,10 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 STDERR_LINES = 40
 MODELS_SECONDS = 60  # How long ``agy models`` may take for the launch catalog.
 # What agy's error says when the turn failed for the account, not the task (its own words, matched loosely).
+REGION_RE = re.compile(
+    r"location is not supported|region.{0,24}not supported|country.{0,24}not supported|unsupported_country_region",
+    re.I,
+)
 AUTH_RE = re.compile(r"authenticat|sign(ed)? ?in|log(ged)? ?in|unauthori[sz]ed|\b401\b|credential", re.I)
 LIMIT_RE = re.compile(r"\b429\b|rate.?limit|resource.?exhausted|too many requests", re.I)
 QUOTA_RE = re.compile(r"quota|credits?\b.*(exhausted|insufficient|out)|out of credits|usage limit", re.I)
@@ -530,9 +534,11 @@ class StreamRows:
 
 
 def error_code(error):
-    """The failure code agy's ``result.error`` names, '' for none of these: a login (never retried), a safety block
-    ('': never retried), a spent quota (never retried), a limit or a quota that resets by itself (``rate_limited``), a
-    passing server fault (``server_fault``); the last two are what app/auto_retry.py retries."""
+    """The failure code agy's ``result.error`` names, '' for none of these: a region block, a login (never retried),
+    a safety block ('': never retried), a spent quota (never retried), a limit or a quota that resets by itself
+    (``rate_limited``), a passing server fault (``server_fault``); the last two are what app/auto_retry.py retries."""
+    if REGION_RE.search(error):
+        return "region_blocked"
     if AUTH_RE.search(error):
         return "authentication_error"
     if POLICY_RE.search(error):
@@ -750,7 +756,7 @@ def outcome(rows, rc, stderr, cancel_event):
 
 def _can_startup_retry(rows, adapter, status, code, stderr) -> bool:
     """Whether a pre-tool startup failure is transient and safe to retry immediately inside the same turn."""
-    if status != "failed" or code in ("authentication_error", "protocol_error", "quota_exhausted"):
+    if status != "failed" or code in ("authentication_error", "protocol_error", "quota_exhausted", "region_blocked", "model_blocked"):
         return False
     if adapter.steps.steps or any(k in ("tool", "subagent") for k in rows.kinds.values()):
         return False
@@ -832,6 +838,11 @@ def run_stream(request, argv, stdin, env, switch=None):
                 note = retry_note(startup_retries, reason, received_at=now, limit=len(STARTUP_DELAYS))
                 note["text"] = f"{reason}，正在自动重试（第 {startup_retries}/{len(STARTUP_DELAYS)} 次）…"
                 adapter.emit("progress_note", note)
+                if getattr(ctx, "state_dir", None) and getattr(ctx, "model", ""):
+                    try:
+                        model_health.observe(ctx.state_dir, "agy", ctx.model, status="degraded", error=code, retries=startup_retries)
+                    except OSError:
+                        pass
                 if cancel_event.wait(delay) or control.closing:
                     break
                 argv, stdin = next_words(rows, argv, stdin)

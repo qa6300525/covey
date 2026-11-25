@@ -20,7 +20,7 @@ ERROR_CODES = frozenset({"", "child_error", "child_aborted", "child_unknown", "s
     "protocol_error", "session_guard", "process_exit", "identity_mismatch", "output_missing", "storage_failed",
     "max_turns", "budget_exceeded", "authentication_error", "rate_limited", "workspace_routing_timeout",
     "workdir_missing", "background_timeout", "quota_exhausted", "model_blocked", "redaction_failed",
-    "read_only_refused", "server_fault"}) | POLICY_CODES
+    "read_only_refused", "server_fault", "region_blocked"}) | POLICY_CODES
 
 
 # What the user can do next, where a failure has a clear way on. The plain words replace
@@ -44,6 +44,9 @@ RECOVERY = {
                            "带上本话题最近的对话；被停止的后台任务不会自动重跑。"),
     "redaction_failed": "问题解决后，在本话题再发一条消息即可接着做。",
     "read_only_refused": "点任务卡上的“🔁 换配置”换到 Claude 或 Codex 的模型，再在本话题发一条消息。",
+    "region_blocked": ("本轮没有产出回复。\n\n**怎么继续**\n"
+                       "- 当前出口地区不被该模型服务支持，重试不会成功。\n"
+                       "- 点任务卡上的“🔁 换配置”换其他模型，或检查代理出口地区。"),
 }
 RECOVERY_DEFAULT = "未取得可交付的已验证公开回复，原生会话不可续接。"
 # The line before a saved reply sent despite the failure, where the default wording misleads.
@@ -59,6 +62,7 @@ STATUS_MESSAGES = {
     "server_fault": "模型服务临时故障，本轮没有产出回复",
     "quota_exhausted": "模型服务额度已用完，本轮没有产出回复",
     "model_blocked": "模型服务因安全拒绝拦截了当前账号，本轮没有产出回复",
+    "region_blocked": "当前网络出口地区不被该模型服务支持，本轮没有产出回复",
     "background_timeout": "已到任务的时间上限，后台任务已停止，发出最后一条完整回复",
     "cancelled": "任务已停止，发出停止前最后一条完整回复",
 }
@@ -96,6 +100,7 @@ DETAILS = {
     "background_timeout": "回复之后仍有后台任务在运行，已到任务的时间上限，机器人已停止执行进程和这些后台任务。",
     "redaction_failed": "本话题开着敏感词脱敏，但本轮没法脱敏，没有发给模型服务。",
     "read_only_refused": "这个群的群成员只读，这个 Harness 做不到只读，后端没有启动。",
+    "region_blocked": "模型服务拒绝了当前网络出口地区（User location is not supported），请换模型或检查代理出口。",
 }
 # The whole failure text of Codex, Pi and dsh by error code (core/reply_state.failure_text), the Harness that
 # failed named by {label}. The same codes are worded twice for now, in DETAILS and here.
@@ -106,6 +111,7 @@ FAILURES = {
     "rate_limited": "{label} 模型服务限流或当前用量额度不足。",
     "server_fault": "{label} 模型服务临时故障（过载、服务端错误或连接中断），与任务内容无关。",
     "quota_exhausted": "{label} 模型服务的用量额度已用完，与任务内容无关。",
+    "region_blocked": "{label} 当前网络出口地区不被该模型服务支持，请换模型或检查代理出口。",
     "root_incomplete": "{label} 本轮完整回复无法确认，原生会话不可续接。",
     "output_missing": "{label} 未返回本轮有效正文，原生会话不可续接。",
     "identity_mismatch": "{label} 返回的任务身份不匹配，原生会话不可续接。",

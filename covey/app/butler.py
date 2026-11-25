@@ -42,7 +42,7 @@ from covey.app.butler_tracks import Tracks
 from covey.app.prompts import first_turn_message, butler_message, resume_message, earlier_history, tool_nudge
 from covey.core import butler as contract
 from covey.core import butler_tracks
-from covey.core import board_read, butler_opened, butler_settings, placement, projects, timing, turn_words
+from covey.core import board_read, butler_opened, butler_settings, model_health, placement, projects, timing, turn_words
 from covey.core import progress as turn_progress
 from covey.core.board_read import ended_at, topic_label as topic_words
 from covey.core.attachments import message_words
@@ -626,6 +626,9 @@ def take_snapshot(ctx, chat, key, *, full, now=None, save=True) -> str:
     groups = snapshot_groups(ctx, chat, now)
     text = render_snapshot(groups, previous if isinstance(previous, dict) else {}, full=full,
                            at=time.strftime("%m-%d %H:%M", time.localtime(now)), receipts=(ctx.state_dir / SEEN_FILE).exists())
+    health = model_health.summary_block(ctx.state_dir, now=now)
+    if health:
+        text = text + "\n\n" + health
     if save:
         write_json(path, {"schema_version": 1, "job": key, "at": now, "groups": groups}, ensure_ascii=False)
     return text
