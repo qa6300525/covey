@@ -321,7 +321,7 @@ class Artifacts:
                 reply_to = str(record.get("reply_to_message_id") or "")
                 content = {"msg_type": "file", "content": json.dumps({"file_key": saved["file_key"]}),
                            "uuid": self.voice.safe_key("artifact-" + ledger.stem)}
-                if reply_to:
+                if reply_to.startswith("om_"):
                     result = self.messenger.cardkit(
                         ctx.profile, "POST", f"/open-apis/im/v1/messages/{reply_to}/reply",
                         {**content, **({"reply_in_thread": True}

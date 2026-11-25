@@ -759,3 +759,138 @@ class ResultFileTest(Case):
         call = self.send("om_1")
         self.assertEqual(call.args[2], "/open-apis/im/v1/messages/om_1/reply")
         self.assertNotIn("receive_id", call.args[3])
+
+
+class ActionableFeishuQuietTest(DeliverCase):
+    """COVEY_FEISHU_QUIET=1: only actionable items notify Feishu; Web chats, Lead wakes, handoffs, topic cards, and retry-pending failures stay silent."""
+
+    def test_web_butler_lead_and_topic_done_turns_stay_silent_while_feishu_om_replies(self):
+        from covey.core import projects
+
+        lead_topic = projects.lead_topic_id(CHAT, "proj0001")
+        write_json(self.state / "topics" / lead_topic / "topic.json", {"project": {"id": "proj0001", "role": "lead"}})
+        normal_topic = "a" * 32
+        with mock.patch.dict(os.environ, {placement.FEISHU_QUIET_ENV: "1", "COVEY_PROJECTS": "1"}):
+            # Web Butler chat -> silent in Feishu, saved in history
+            d1 = self.deliver(self.job(topic=BUTLER, message="web-op1"), reply="网页管家回复")
+            self.assertTrue(d1.silent)
+            self.send_text.assert_not_called()
+
+            # Web Lead chat -> silent in Feishu
+            d2 = self.deliver(self.job(topic=lead_topic, message="web-op2"), reply="网页负责人回复")
+            self.assertTrue(d2.silent)
+            self.send_text.assert_not_called()
+
+            # Lead auto-wake stage report -> silent in Feishu even if project_loop.silent were False
+            with mock.patch("covey.app.project_loop.silent", return_value=False):
+                d3 = self.deliver(self.job(topic=lead_topic, message="lead-proj0001-12"), reply="阶段进展汇报")
+            self.assertTrue(d3.silent)
+            self.send_text.assert_not_called()
+
+            # Background dispatched topic done -> silent in Feishu
+            d4 = self.deliver(self.job(topic=normal_topic, message="main-tok1"), reply="话题已完成")
+            self.assertTrue(d4.silent)
+            self.send_text.assert_not_called()
+
+            # Direct Feishu message (om_...) to Butler -> DOES reply in Feishu!
+            d5 = self.deliver(self.job(topic=BUTLER, message="om_user1"), reply="飞书直接回复")
+            self.assertFalse(d5.silent)
+            self.send_text.assert_called_once()
+
+    def test_retry_pending_failures_are_silent_until_retries_exhausted(self):
+        planned = auto_retry.Planned(time.time() + 10, 1, "server_fault")
+        normal_topic = "b" * 32
+        with mock.patch.dict(os.environ, {placement.FEISHU_QUIET_ENV: "1"}):
+            # Transient failure with automatic retry scheduled -> silent in Feishu, retry preserved
+            d_retry = self.deliver(
+                self.job(topic=normal_topic, message="web-op3"),
+                status="failed",
+                reply="connection reset",
+                verified=False,
+                retry=planned,
+            )
+            self.assertTrue(d_retry.silent)
+            self.assertEqual(d_retry.retry, planned)
+            self.send_text.assert_not_called()
+
+            # Terminal failure with retry=None -> notifies Feishu!
+            d_stop = self.deliver(
+                self.job(topic=normal_topic, message="web-op4"),
+                status="failed",
+                reply="重试耗尽彻底停住",
+                verified=False,
+                retry=None,
+            )
+            self.assertFalse(d_stop.silent)
+            self.send_text.assert_called_once()
+
+    def test_waiting_user_question_still_notifies_feishu_at_top_level(self):
+        normal_topic = "c" * 32
+        ctx_quiet_root = self.ctx.__class__(**{**vars(self.ctx), "topic_id": normal_topic, "reply_to_message_id": "quiet-topic-tok9"})
+        with mock.patch.dict(os.environ, {placement.FEISHU_QUIET_ENV: "1"}):
+            job = self.job(topic=normal_topic, message="web-op5", reply_to_message_id="quiet-topic-tok9")
+            self.ctx = ctx_quiet_root
+            questions = mock.Mock()
+            questions.deliver_checkpoint_questions.return_value = True
+            delivered = SimpleNamespace(text="需要确认环境", fingerprint="fq1")
+            turn = SimpleNamespace(
+                status="waiting_user",
+                status_message="",
+                final_text="需要确认环境",
+                verified_delivery=delivered,
+                verified_outcome=SimpleNamespace(status="completed", notice=lambda: "", error_code=""),
+                outcome=None,
+                allow_resume=True,
+            )
+            send_text = mock.Mock(return_value=True)
+            delivery = TurnDelivery(
+                job, ctx_quiet_root, turn, prefix="p", cards=self.cards(), runtime=mock.Mock(),
+                artifacts=mock.Mock(), questions=questions, steering=mock.Mock(),
+                record_job_state=mock.Mock(), send_text=send_text,
+            )
+            with mock.patch.object(TurnDelivery, "texts", return_value=("需要确认环境", "需要确认环境", False)), \
+                    mock.patch.object(TurnDelivery, "ask_block", return_value=ASK), \
+                    mock.patch.object(TurnDelivery, "answer_tail", return_value=([], False, None)):
+                delivery.deliver(None)
+            self.assertFalse(delivery.silent)
+            send_text.assert_called_once()
+            # Pre-question body fell back cleanly to top-level chat (reply_to_message_id="") instead of synthetic quiet-topic-tok9
+            self.assertEqual(send_text.call_args.args[0].reply_to_message_id, "")
+            questions.deliver_checkpoint_questions.assert_called_once()
+
+    def test_send_root_hand_line_and_project_cards_respect_feishu_quiet(self):
+        from covey.app import butler_topics, project_cards
+
+        env = SimpleNamespace(
+            state_dir=self.state,
+            profile="p",
+            messenger=mock.Mock(),
+            voice=SimpleNamespace(key=lambda tag, k: f"{tag}-{k}"),
+            runtime=SimpleNamespace(log=mock.Mock()),
+            topics=SimpleNamespace(apps={}),
+        )
+        path = self.root / "opened.json"
+        rec_direct = {"why": "网页开的", "plan": {"start": True}}
+        rec_worktree = {"why": "需要选worktree", "plan": {"start": False}}
+        env.messenger.create_and_send_card.return_value = ("cid1", "om_root1")
+
+        with mock.patch.dict(os.environ, {placement.FEISHU_QUIET_ENV: "1", "COVEY_PROJECTS": "1"}):
+            # Direct start topic -> synthetic local root, 0 Feishu cards
+            self.assertTrue(butler_topics.send_root(env, path, rec_direct, CHAT, "测试话题", ("Claude",), "tok1"))
+            self.assertEqual(rec_direct["root_message_id"], "quiet-topic-tok1")
+            env.messenger.create_and_send_card.assert_not_called()
+
+            # Worktree topic waiting for launch card click -> still sends Feishu root card so user can click Start
+            self.assertTrue(butler_topics.send_root(env, path, rec_worktree, CHAT, "Worktree话题", ("Claude",), "tok2"))
+            self.assertEqual(rec_worktree["root_message_id"], "om_root1")
+            env.messenger.create_and_send_card.assert_called_once()
+
+            # Handoff line -> silent
+            env.messenger.reply.reset_mock()
+            butler_topics.hand_line(env, self.ctx, CHAT, SimpleNamespace(job_key="om_1"), {}, "next", SimpleNamespace(lead="", said=""), "继续", [], "tok3")
+            env.messenger.reply.assert_not_called()
+
+            # Routine project card creation -> silent, while pause_ask still sends
+            env.messenger.create_and_send_card.reset_mock()
+            self.assertEqual(project_cards.created(env, {"id": "p1", "chat_id": CHAT}), "")
+            env.messenger.create_and_send_card.assert_not_called()

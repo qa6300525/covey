@@ -61,6 +61,12 @@ def card_json(card) -> dict:
     return {"type": "card_json", "data": json.dumps(card, ensure_ascii=False)}
 
 
+def _feishu_reply_to(reply_to_message_id: str) -> str:
+    """Only real Feishu message IDs (``om_...``) can be replied to; synthetic quiet-topic roots fall back to top-level chat."""
+    value = str(reply_to_message_id or "")
+    return value if value.startswith("om_") else ""
+
+
 class Messenger:
     """Sends for every Harness of the Bridge. CardKit and card messages go through
     ``covey.feishu.cardkit``, looked up at each call.
@@ -87,7 +93,7 @@ class Messenger:
             fallback_chunk_limit=FALLBACK_MESSAGE_CHUNK_LIMIT,
             log=self.log,
             fallback_key_prefix=voice.key_prefix,
-            reply_to_message_id=reply_to_message_id,
+            reply_to_message_id=_feishu_reply_to(reply_to_message_id),
             card=card,
             on_sent=on_sent,
             on_card=on_card,
@@ -235,7 +241,7 @@ class Messenger:
         ``reply_to_message_id`` in its thread as any reply (feishu/message_request.py message_argv), else to
         ``chat_id``. Run in its folder (lark-cli takes the image by a relative path). Its message ID, '' when it was
         not sent (logged)."""
-        argv = message_argv(profile, chat_id=chat_id, reply_to=reply_to_message_id, key=voice.safe_key(key),
+        argv = message_argv(profile, chat_id=chat_id, reply_to=_feishu_reply_to(reply_to_message_id), key=voice.safe_key(key),
                             flag="--image", value=path.name)
         try:
             proc = run_cli(argv, runner=subprocess.run, cwd=str(path.parent), capture_output=True, text=True,
@@ -312,7 +318,7 @@ class Messenger:
         if update_only:
             raise ValueError("来源卡片已过期或不属于本话题，请使用本话题最新的任务卡")
         cid, mid = self.create_and_send_card(ctx.profile, chat_id, card, voice.key("browse", event_id), voice=voice,
-                                             reply_to_message_id=ctx.reply_to_message_id,
+                                             reply_to_message_id=_feishu_reply_to(ctx.reply_to_message_id),
                                              **({"card_id": card_id, "on_created": on_created}
                                                 if card_id or on_created else {}))
         if not cid:

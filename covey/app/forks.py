@@ -19,6 +19,7 @@ import hashlib
 import time
 from pathlib import Path
 
+from covey.core import placement
 from covey.core.defaults import work_mode_tag
 from covey.core.harness import backend_capabilities
 from covey.core.locks import LOCK, resource_lock
@@ -74,20 +75,24 @@ class Forks:
             done = [f for f in source.get("forks", []) if f.get("token") == token]
             if done:
                 return source.get("forks", [])
-            from covey.feishu.message_read import message_item, fetch_message_detail
             source_label = topic_label(ctx.state_dir, ctx.topic_id)
-            root, forwarded = area, False
-            if area:  # The butler's message until now: from now on the fork's (its context makes the topic).
-                claim_area_root(ctx.state_dir, chat, area)
-            if not area:
-                item = message_item(fetch_message_detail(source["root_id"], ctx.profile), source["root_id"]) or {}
-                root = self.forward_thread(ctx, chat, item["thread_id"], token) if item.get("thread_id") else ""
-                forwarded = bool(root)
-            if not root:
-                self.runtime.log(f"fork thread not forwarded topic={ctx.topic_id[:12]}; starting from a root card")
-                root = self.fork_root_card(ctx, chat, record, token, source_label)
-            if not root:
-                raise ValueError("新话题的起始消息发送失败，未创建新话题；可稍后再点")
+            quiet = placement.feishu_quiet()
+            if quiet:
+                root, forwarded = f"quiet-fork-{token}", False
+            else:
+                from covey.feishu.message_read import message_item, fetch_message_detail
+                root, forwarded = area, False
+                if area:  # The butler's message until now: from now on the fork's (its context makes the topic).
+                    claim_area_root(ctx.state_dir, chat, area)
+                if not area:
+                    item = message_item(fetch_message_detail(source["root_id"], ctx.profile), source["root_id"]) or {}
+                    root = self.forward_thread(ctx, chat, item["thread_id"], token) if item.get("thread_id") else ""
+                    forwarded = bool(root)
+                if not root:
+                    self.runtime.log(f"fork thread not forwarded topic={ctx.topic_id[:12]}; starting from a root card")
+                    root = self.fork_root_card(ctx, chat, record, token, source_label)
+                if not root:
+                    raise ValueError("新话题的起始消息发送失败，未创建新话题；可稍后再点")
             target = context_for_topic(ctx, {"chat_id": chat, "message_id": root, "root_id": root},
                                        self.harness.store.sessions_dir)
             origin = {"topic_id": ctx.topic_id, "job_id": record["job_id"], "mode": "fork", "at": time.time(),
@@ -113,7 +118,8 @@ class Forks:
                       + "；"
                       f"工作区 {cut(source.get('workspace_name'), 40, beyond=True)}\n"
                       "直接在本话题回复即可继续，原话题不受影响。")
-            self.messenger.send_message(ctx.profile, chat, header, self.voice.key("fork-header", token), reply_to_message_id=root, voice=self.voice)
+            if not quiet:
+                self.messenger.send_message(ctx.profile, chat, header, self.voice.key("fork-header", token), reply_to_message_id=root, voice=self.voice)
             with LOCK:
                 source = read_json(source_path)
                 source.setdefault("forks", []).append({"token": token, "mode": "fork", "at": origin["at"],

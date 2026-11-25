@@ -41,7 +41,7 @@ from covey.app.butler_model_choice import resolve
 from covey.app.launch_models import available_models
 from covey.cards.topic_card import topic_card
 from covey.app.relay_targets import butler_job_owner_message
-from covey.core import criteria, devices, butler, butler_settings, dispatch_records, projects
+from covey.core import criteria, devices, butler, butler_settings, dispatch_records, placement, projects
 from covey.core.attachments import attachment_block
 from covey.core.card_sequence import file_card, reserve
 from covey.core.harness import backend_capabilities
@@ -80,6 +80,8 @@ def dispatch_card(env, request, topic_id, **how):
     topic's own cards are all there is. None for a project's lead's call: the project's card is the one (phase 2's P2-4).
     topic_start and topic_fork call none: the topic they open hangs its thread under the owner's question, or has its own
     card at the chat's top level (a second topic of the question, a question not known), and a 派发卡 said the same again."""
+    if placement.feishu_quiet():
+        return
     if dispatch_cards.enabled() and lead_of(env, request) is None:
         token = dispatch_cards.created(env, request, topic_id, request.job_key, token=request_token(request), **how)
         if token and getattr(env, "projects", None) is not None and projects.enabled():
@@ -370,6 +372,11 @@ def _open(env, request, path, record, chat, prompt, args):
 def _place(env, request, path, record, chat, token):
     """Where the topic goes (``place``), decided once, and the root it takes from that: the owner's question for a
     话题区."""
+    if placement.feishu_quiet() and record.get("plan", {}).get("start", True):
+        if "area_root" not in record:
+            record["area_root"], record["area_taken"] = "", False
+            save(path, record)
+        return
     if "area_root" not in record:  # Decided once: a second try opens the topic the same way.
         record["area_root"], record["area_taken"] = place(env, request, chat)
         save(path, record)
@@ -383,6 +390,11 @@ def _place(env, request, path, record, chat, token):
 def send_root(env, path, record, chat, title, config, token) -> bool:
     """The topic card at the top level as the topic's root, when ``_place`` gave it none; whether it has a root."""
     if record.get("root_message_id"):
+        return True
+    if placement.feishu_quiet() and record.get("plan", {}).get("start", True):
+        # Quiet direct launch: assign a deterministic local root without sending a Feishu topic card.
+        record["root_message_id"] = f"quiet-topic-{token}"
+        save(path, record)
         return True
     def created(card_id):
         record["card_id"] = card_id  # Kept first: a second try sends the same card.
@@ -508,6 +520,8 @@ def hand_line(env, ctx, chat, request, record, kind, owner, text, items, token):
     a card whose whole block opens the owner's message at its place in the chat (thread_card), as text when that place cannot be read. The card's message id is
     the request record's ``thread_message_id``: the hook under the owner's message opens the thread at it
     (app/butler_reply.py hook_topics). Its key is the one the text always had, the card's that key's "-card"."""
+    if placement.feishu_quiet():
+        return
     from covey.app.answer_cards import ask_url
 
     try:
