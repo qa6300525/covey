@@ -28,7 +28,7 @@ from covey.app.recovery_cards import paint_answered
 from covey.app.switch_handoff import capped
 from covey.cards.trace_view import BRIDGE_NOTE
 from covey.core.attachments import encoded_size, fit_images, native_image_attachments
-from covey.core import criteria, devices, turn_source, turn_words
+from covey.core import criteria, devices, subagents as core_subagents, turn_source, turn_words
 from covey.core.checkpoint import (audit_recovery, checkpoint_note, checkpoint_rules, gist_note, images_note,
                                             read_checkpoint, release_user_wait)
 from covey.core.harness import (CONSULT, TOOL_LIMIT, BridgeContext, JobCancelled, RunCallbacks, RunInputs, RunRequest, RunResult,
@@ -328,12 +328,26 @@ class Runs:
             # A 协作 ask: no checkpoint file, no context or repository note; its limit's words last.
             prompt += ("\n\n" + collab_channel.RECORD_NOTE if ctx.options.get(collab_channel.RECORD_ONLY) else "") + tool_limits.note(ctx)
         else:
-            prompt += self._checkpoint_note(ctx, job) + self._context_note(ctx, job, session_id) + self._repo_note(ctx, job) + tool_limits.note(ctx)
+            prompt += self._checkpoint_note(ctx, job) + self._context_note(ctx, job, session_id) + self._repo_note(ctx, job) + self._subagents_note(ctx, job) + tool_limits.note(ctx)
         attachments = self._image_attachments(ctx, prompt)
         if ctx.device:
             prompt, attachments, live.ctx = self._stage_attachments(ctx, job, prompt, attachments)
         prompt, attachments = self._fit_images(live.ctx, job, caps, prompt, attachments)
         return prompt, rules, system, attachments
+
+    def _subagents_note(self, ctx: BridgeContext, job: ReplyJob) -> str:
+        """R6: Attach independently tracked active/newly-completed subagents to every ordinary topic turn."""
+        if self.slim(ctx, job) or proxy_topic(ctx):
+            return ""
+        topic_id = str(getattr(job, "topic_id", "") or ctx.topic_id or "")
+        if not topic_id:
+            return ""
+        try:
+            records = self.harness.topic_records(ctx, job.chat_id)
+            sids = core_subagents.topic_session_ids(ctx.state_dir, topic_id, records)
+            return core_subagents.prompt_block(ctx.state_dir, topic_id, sids)
+        except Exception:  # noqa: BLE001 - never block a turn
+            return ""
 
     def _stage_attachments(self, ctx: BridgeContext, job: ReplyJob, prompt: str, attachments):
         """(prompt, attachments, context) of a device turn with the files the prompt names put on the device (app/device_files.py):

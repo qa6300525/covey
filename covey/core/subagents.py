@@ -1,0 +1,881 @@
+"""Persistent subagent tracker for Codex sub-agents (and grandchildren).
+
+Tracks subagents independently of a parent turn's lifecycle:
+1. Live ``agent_state`` events from ``CodexEventAdapter`` register/update a subagent under
+   ``<state_dir>/subagents/<thread_id>.json`` immediately upon spawn.
+2. Rollout discovery scans recent ``~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`` files
+   (reading only line 0 ``session_meta``, cached by mtime+size) to discover subagents whose
+   ``parent_thread_id`` belongs to any session ever used by a topic (or to an existing subagent
+   of that topic, supporting grandchildren).
+3. Incremental rollout parsing extracts live status, nickname, model, task summary, recent
+   1-3 steps, token totals, full conclusion, artifact paths, and full conversation turns for
+   the Web Workbench.
+4. ``prompt_block(state_dir, topic_id, ...)`` formats an R6 summary block injected into
+   subsequent main turns of the parent topic so a resumed or new main session always knows
+   about running and recently completed subagents.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from covey.core.model_names import model_name
+from covey.core.state import epoch_seconds
+
+SUBAGENTS_DIR = "subagents"
+SCAN_DAYS = 7
+RECENT_STEPS_MAX = 3
+MAX_CARDS_PER_TOPIC = 30
+CONCLUSION_CARD_MAX = 3000
+TURN_OUTPUT_MAX = 2000
+TURN_TOTAL_OUTPUT_BUDGET = 24000
+TURN_BODY_MAX = 16000
+MAX_TURNS_SYNCED = 60
+IDLE_WARN_SECONDS = 600  # 10 minutes without new activity
+
+_LOCK = threading.Lock()
+# Cached rollout line-0 metadata: path_str -> ((mtime_ns, size), meta_dict | None)
+_META_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any] | None]] = {}
+# Cached full rollout parse: path_str -> ((mtime_ns, size), parsed_dict)
+_PARSE_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+# Throttle full sessions directory listing and cache per-day directory snapshots by mtime.
+_INDEX_CACHE: dict[str, Any] = {"at": 0.0, "by_parent": {}, "by_id": {}, "dir_stamps": {}}
+# Per-topic sync result cache: (state_dir, topic_id, seed_tuple) -> (at, cards, turns_by_tid, has_active)
+_TOPIC_SYNC_CACHE: dict[tuple[str, str, tuple[str, ...]], tuple[float, list[dict[str, Any]], dict[str, list[dict[str, Any]]], bool]] = {}
+
+_STATUS_MAP = {
+    "pendingInit": "preparing",
+    "running": "running",
+    "waiting": "waiting",
+    "completed": "completed",
+    "shutdown": "completed",
+    "errored": "failed",
+    "failed": "failed",
+    "interrupted": "interrupted",
+    "cancelled": "interrupted",
+}
+ACTIVE_STATUSES = frozenset({"preparing", "running", "waiting"})
+
+_BOILERPLATE_PREFIXES = (
+    "# AGENTS.md instructions",
+    "<environment_context>",
+    "<permissions instructions>",
+    "<collaboration_mode>",
+    "<app-context>",
+    "<INSTRUCTIONS>",
+)
+
+_ARTIFACT_RE = re.compile(
+    r"(?:`([^`\n]{4,220})`|((?:/Users/|/home/|/tmp/|hdfs://|https?://bytedance\.feishu|R/|[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})[^\s`\"'<>()，。；、）]*))"
+)
+
+
+def _subagents_dir(state_dir: Path | str) -> Path:
+    return Path(state_dir) / SUBAGENTS_DIR
+
+
+def _safe_id(thread_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.:-]", "_", str(thread_id or "").strip())[:128]
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _extract_artifacts(text: str) -> list[str]:
+    if not text:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _ARTIFACT_RE.finditer(text):
+        raw = (match.group(1) or match.group(2) or "").strip().strip("*`").rstrip(".,;:)")
+        if not raw or raw in seen:
+            continue
+        if "/" not in raw and not raw.startswith(("hdfs://", "http://", "https://")):
+            continue
+        if len(raw) < 4 or " " in raw or re.fullmatch(r"[\d.,%/*+-]+", raw):
+            continue
+        seen.add(raw)
+        found.append(raw)
+        if len(found) >= 12:
+            break
+    return found
+
+
+def _is_boilerplate(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return True
+    return any(stripped.startswith(prefix) for prefix in _BOILERPLATE_PREFIXES)
+
+
+def _tool_summary(name: str, raw_args: Any) -> str:
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            raw_args = parsed
+        else:
+            # e.g. apply_patch input text
+            first_file = re.search(r"\*\*\* (?:Update|Add|Delete) File:\s*(.+)", raw_args)
+            if first_file:
+                return first_file.group(1).strip()[:180]
+            return " ".join(raw_args.split())[:180]
+    if isinstance(raw_args, dict):
+        for key in ("cmd", "command", "CommandLine", "path", "AbsolutePath", "file_path", "url", "query", "pattern", "prompt", "message"):
+            val = raw_args.get(key)
+            if isinstance(val, str) and val.strip():
+                return " ".join(val.split())[:180]
+        return " ".join(json.dumps(raw_args, ensure_ascii=False).split())[:180]
+    return ""
+
+
+def _read_session_meta(path: Path) -> dict[str, Any] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    stamp = (st.st_mtime_ns, st.st_size)
+    key = str(path)
+    with _LOCK:
+        cached = _META_CACHE.get(key)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+    meta: dict[str, Any] | None = None
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            first_line = fh.readline()
+        if first_line.strip():
+            row = json.loads(first_line)
+            if isinstance(row, dict) and row.get("type") == "session_meta" and isinstance(row.get("payload"), dict):
+                pl = row["payload"]
+                src = pl.get("source")
+                sub = src.get("subagent") if isinstance(src, dict) else None
+                spawn = sub.get("thread_spawn") if isinstance(sub, dict) else {}
+                spawn = spawn if isinstance(spawn, dict) else {}
+                parent_id = str(pl.get("parent_thread_id") or spawn.get("parent_thread_id") or "").strip()
+                tid = str(pl.get("id") or "").strip()
+                is_sub = (pl.get("thread_source") == "subagent") or bool(parent_id) or bool(spawn)
+                if tid and is_sub and parent_id:
+                    meta = {
+                        "thread_id": tid,
+                        "parent_thread_id": parent_id,
+                        "session_id": str(pl.get("session_id") or ""),
+                        "name": str(pl.get("agent_nickname") or spawn.get("agent_nickname") or spawn.get("agent_path") or "").strip(),
+                        "agent_path": str(spawn.get("agent_path") or "").strip(),
+                        "role": str(pl.get("agent_role") or spawn.get("agent_role") or "").strip(),
+                        "depth": int(spawn.get("depth") or 1),
+                        "cwd": str(pl.get("cwd") or ""),
+                        "originator": str(pl.get("originator") or ""),
+                        "started_at": int(epoch_seconds(pl.get("timestamp") or row.get("timestamp")) or st.st_mtime),
+                        "rollout_path": str(path),
+                    }
+    except (OSError, ValueError, TypeError):
+        meta = None
+    with _LOCK:
+        if len(_META_CACHE) > 2048:
+            _META_CACHE.clear()
+        _META_CACHE[key] = (stamp, meta)
+    return meta
+
+
+def _scan_codex_subagents(force: bool = False) -> tuple[dict[str, list[dict[str, Any]]], dict[str, dict[str, Any]]]:
+    now = time.time()
+    with _LOCK:
+        if not force and now - _INDEX_CACHE["at"] < 6.0:
+            return dict(_INDEX_CACHE["by_parent"]), dict(_INDEX_CACHE["by_id"])
+    root = Path.home() / ".codex" / "sessions"
+    dirs: list[Path] = []
+    dir_stamps: dict[str, int] = {}
+    if root.is_dir():
+        today = datetime.now()
+        for delta in range(SCAN_DAYS + 1):
+            day = today - timedelta(days=delta)
+            ddir = root / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}"
+            try:
+                if ddir.is_dir():
+                    dirs.append(ddir)
+                    dir_stamps[str(ddir)] = ddir.stat().st_mtime_ns
+            except OSError:
+                continue
+    with _LOCK:
+        if not force and dir_stamps and dir_stamps == _INDEX_CACHE.get("dir_stamps"):
+            _INDEX_CACHE["at"] = now
+            return dict(_INDEX_CACHE["by_parent"]), dict(_INDEX_CACHE["by_id"])
+    by_parent: dict[str, list[dict[str, Any]]] = {}
+    by_id: dict[str, dict[str, Any]] = {}
+    for ddir in dirs:
+        try:
+            files = sorted(ddir.glob("rollout-*.jsonl"))
+        except OSError:
+            continue
+        for fp in files:
+            meta = _read_session_meta(fp)
+            if not meta:
+                continue
+            tid = meta["thread_id"]
+            by_id[tid] = meta
+            by_parent.setdefault(meta["parent_thread_id"], []).append(meta)
+    with _LOCK:
+        _INDEX_CACHE["at"] = now
+        _INDEX_CACHE["by_parent"] = by_parent
+        _INDEX_CACHE["by_id"] = by_id
+        _INDEX_CACHE["dir_stamps"] = dir_stamps
+    return by_parent, by_id
+
+
+def parse_rollout(path: Path | str) -> dict[str, Any] | None:
+    """Parse a Codex subagent rollout JSONL into card summary + full conversation turns (mtime+size cached)."""
+    fp = Path(path)
+    try:
+        st = fp.stat()
+    except OSError:
+        return None
+    stamp = (st.st_mtime_ns, st.st_size)
+    key = str(fp)
+    with _LOCK:
+        cached = _PARSE_CACHE.get(key)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+    try:
+        raw_lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+
+    meta: dict[str, Any] = {}
+    model = ""
+    task = ""
+    started_at = int(st.st_mtime)
+    last_activity_at = int(st.st_mtime)
+    ended_at = 0
+    last_ordinal = 0
+    status = "preparing"
+    conclusion = ""
+    tokens = {"input": 0, "output": 0, "cache_read": 0, "total": 0}
+    steps: list[dict[str, Any]] = []
+    step_by_call: dict[str, dict[str, Any]] = {}
+
+    # Build chronological conversation turns for R5 detail view.
+    turns: list[dict[str, Any]] = []
+    current_agent: dict[str, Any] | None = None
+    call_to_tc: dict[str, dict[str, Any]] = {}
+    last_assistant_text = ""
+
+    def flush_agent() -> None:
+        nonlocal current_agent
+        if current_agent is None:
+            return
+        if current_agent["body"] or current_agent["thinking"] or current_agent["tool_calls"]:
+            turns.append(current_agent)
+        current_agent = None
+
+    def ensure_agent(at_ts: int) -> dict[str, Any]:
+        nonlocal current_agent
+        if current_agent is None:
+            current_agent = {
+                "role": "agent",
+                "status": "done",
+                "body": "",
+                "thinking": [],
+                "tool_calls": [],
+                "started_at": at_ts,
+                "ended_at": at_ts,
+            }
+        current_agent["ended_at"] = max(current_agent["ended_at"], at_ts)
+        return current_agent
+
+    for line in raw_lines:
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        ts = int(epoch_seconds(row.get("timestamp")) or 0)
+        if ts:
+            last_activity_at = max(last_activity_at, ts)
+        ordinal = row.get("ordinal")
+        if isinstance(ordinal, int):
+            last_ordinal = max(last_ordinal, ordinal)
+        rtype = row.get("type")
+        pl = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+
+        if rtype == "session_meta":
+            src = pl.get("source")
+            sub = src.get("subagent") if isinstance(src, dict) else None
+            spawn = sub.get("thread_spawn") if isinstance(sub, dict) else {}
+            spawn = spawn if isinstance(spawn, dict) else {}
+            meta = {
+                "thread_id": str(pl.get("id") or ""),
+                "parent_thread_id": str(pl.get("parent_thread_id") or spawn.get("parent_thread_id") or ""),
+                "name": str(pl.get("agent_nickname") or spawn.get("agent_nickname") or spawn.get("agent_path") or "").strip(),
+                "agent_path": str(spawn.get("agent_path") or "").strip(),
+                "role": str(pl.get("agent_role") or spawn.get("agent_role") or "").strip(),
+                "depth": int(spawn.get("depth") or 1),
+                "cwd": str(pl.get("cwd") or ""),
+                "originator": str(pl.get("originator") or ""),
+            }
+            s_ts = int(epoch_seconds(pl.get("timestamp") or row.get("timestamp")) or 0)
+            if s_ts:
+                started_at = s_ts
+        elif rtype == "turn_context":
+            if pl.get("model"):
+                model = str(pl["model"])
+        elif rtype == "event_msg":
+            ptype = pl.get("type")
+            if ptype == "task_started":
+                status = "running"
+                ended_at = 0
+            elif ptype == "task_complete":
+                status = "completed"
+                ended_at = ts or last_activity_at
+                msg = str(pl.get("last_agent_message") or "").strip()
+                if msg:
+                    conclusion = msg
+            elif ptype == "turn_aborted":
+                status = "interrupted"
+                ended_at = ts or last_activity_at
+            elif ptype == "token_count":
+                info = pl.get("info") if isinstance(pl.get("info"), dict) else {}
+                total_u = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else {}
+                if total_u:
+                    tokens = {
+                        "input": int(total_u.get("input_tokens") or 0),
+                        "output": int(total_u.get("output_tokens") or 0),
+                        "cache_read": int(total_u.get("cached_input_tokens") or 0),
+                        "total": int(total_u.get("total_tokens") or 0),
+                    }
+        elif rtype == "response_item":
+            ptype = pl.get("type")
+            if ptype == "message":
+                role = pl.get("role")
+                parts = []
+                for blk in pl.get("content") or []:
+                    if isinstance(blk, dict) and blk.get("type") in ("input_text", "output_text", "text") and blk.get("text"):
+                        parts.append(str(blk["text"]))
+                text = "\n\n".join(parts).strip()
+                if role == "user":
+                    if not _is_boilerplate(text):
+                        if not task:
+                            task = text
+                        flush_agent()
+                        turns.append({
+                            "role": "owner",
+                            "status": "done",
+                            "body": text[:TURN_BODY_MAX],
+                            "thinking": [],
+                            "tool_calls": [],
+                            "started_at": ts or started_at,
+                            "ended_at": ts or started_at,
+                        })
+                elif role == "assistant" and text:
+                    last_assistant_text = text
+                    ag = ensure_agent(ts or last_activity_at)
+                    ag["body"] = (ag["body"] + "\n\n" + text).strip()[:TURN_BODY_MAX] if ag["body"] else text[:TURN_BODY_MAX]
+                    if status == "preparing":
+                        status = "running"
+            elif ptype == "reasoning":
+                parts = []
+                for s in pl.get("summary") or []:
+                    if isinstance(s, dict) and s.get("text"):
+                        parts.append(str(s["text"]).strip())
+                rtext = "\n".join(p for p in parts if p).strip()
+                if rtext:
+                    ag = ensure_agent(ts or last_activity_at)
+                    if not ag["thinking"] or ag["thinking"][-1] != rtext:
+                        ag["thinking"].append(rtext[:2000])
+                if status == "preparing":
+                    status = "running"
+            elif ptype in ("function_call", "custom_tool_call"):
+                cname = str(pl.get("name") or "tool")
+                cid = str(pl.get("call_id") or pl.get("id") or f"call-{len(steps)}")
+                raw_input = pl.get("arguments") if ptype == "function_call" else pl.get("input")
+                detail = _tool_summary(cname, raw_input)
+                step_entry = {
+                    "name": cname,
+                    "detail": detail,
+                    "at": ts or last_activity_at,
+                    "status": "running",
+                }
+                steps.append(step_entry)
+                step_by_call[cid] = step_entry
+                tc = {
+                    "id": cid,
+                    "name": cname,
+                    "detail": detail,
+                    "status": "running",
+                    "at": ts or last_activity_at,
+                    "output": "",
+                    "error": False,
+                }
+                call_to_tc[cid] = tc
+                ag = ensure_agent(ts or last_activity_at)
+                ag["tool_calls"].append(tc)
+                if status == "preparing":
+                    status = "running"
+            elif ptype in ("function_call_output", "custom_tool_call_output"):
+                cid = str(pl.get("call_id") or "")
+                out_raw = pl.get("output")
+                out_str = out_raw if isinstance(out_raw, str) else json.dumps(out_raw, ensure_ascii=False) if out_raw is not None else ""
+                is_err = bool(re.search(r"Process exited with code [1-9]|Exit code:\s*[1-9]|\"error\":", out_str))
+                if cid in step_by_call:
+                    step_by_call[cid]["status"] = "failed" if is_err else "done"
+                if cid in call_to_tc:
+                    call_to_tc[cid]["status"] = "failed" if is_err else "done"
+                    call_to_tc[cid]["error"] = is_err
+                    if len(out_str) > TURN_OUTPUT_MAX:
+                        call_to_tc[cid]["output"] = out_str[:TURN_OUTPUT_MAX] + f"\n…（已截断，总长 {len(out_str)} 字）"
+                    else:
+                        call_to_tc[cid]["output"] = out_str
+
+    flush_agent()
+    if status == "completed" and not conclusion and last_assistant_text:
+        conclusion = last_assistant_text
+    if status in ACTIVE_STATUSES and turns and turns[-1]["role"] == "agent":
+        turns[-1]["status"] = "running"
+    elif status == "completed" and conclusion and (not turns or turns[-1]["role"] != "agent" or conclusion[:120] not in turns[-1]["body"]):
+        turns.append({
+            "role": "agent",
+            "status": "done",
+            "body": conclusion[:TURN_BODY_MAX],
+            "thinking": [],
+            "tool_calls": [],
+            "started_at": ended_at or last_activity_at,
+            "ended_at": ended_at or last_activity_at,
+        })
+
+    if len(turns) > MAX_TURNS_SYNCED:
+        turns = [turns[0], *turns[-(MAX_TURNS_SYNCED - 1):]]
+    # Keep each turn compact (<60 KB) and NUL-free for Postgres JSONB & 1 MiB web sync batches.
+    for turn in turns:
+        turn["body"] = str(turn.get("body") or "").replace("\x00", "")[:TURN_BODY_MAX]
+        ths = [str(x).replace("\x00", "")[:600] for x in (turn.get("thinking") or []) if x]
+        if len(ths) > 15:
+            ths = ths[-15:]
+        turn["thinking"] = ths
+        tcs = turn.get("tool_calls") or []
+        if len(tcs) > 40:
+            omitted = len(tcs) - 40
+            turn["tool_calls"] = [
+                {"id": "omitted", "name": "info", "detail": f"（较早 {omitted} 条工具调用已省略，完整内容见本机 rollout）",
+                 "status": "done", "at": tcs[0].get("at", 0), "output": "", "error": False},
+                *tcs[-40:],
+            ]
+        out_cap = 800 if len(turn.get("tool_calls") or []) > 15 else TURN_OUTPUT_MAX
+        budget = TURN_TOTAL_OUTPUT_BUDGET
+        for tc in turn.get("tool_calls") or []:
+            tc["detail"] = str(tc.get("detail") or "").replace("\x00", "")[:240]
+            out_s = str(tc.get("output") or "").replace("\x00", "")
+            limit = min(out_cap, budget)
+            if len(out_s) > limit:
+                out_s = (out_s[:limit] + "\n…（已截断，完整见本机 rollout）") if limit > 0 else "…（本轮工具输出较多，完整见本机 rollout）"
+            tc["output"] = out_s
+            budget = max(0, budget - len(out_s))
+
+    result = {
+        "meta": meta,
+        "model": model,
+        "model_name": model_name(model) if model else "",
+        "task": " ".join(task.split())[:300] if task else "",
+        "status": status,
+        "started_at": started_at,
+        "last_activity_at": last_activity_at,
+        "ended_at": ended_at,
+        "ordinal": last_ordinal,
+        "file_mtime_ns": st.st_mtime_ns,
+        "file_size": st.st_size,
+        "tokens": tokens,
+        "recent_steps": steps[-RECENT_STEPS_MAX:],
+        "step_count": len(steps),
+        "conclusion": conclusion[:CONCLUSION_CARD_MAX],
+        "artifacts": _extract_artifacts(conclusion),
+        "turns": turns,
+    }
+    with _LOCK:
+        if len(_PARSE_CACHE) > 128:
+            _PARSE_CACHE.clear()
+        _PARSE_CACHE[key] = (stamp, result)
+    return result
+
+
+def record_event(
+    state_dir: Path | str,
+    *,
+    topic_id: str,
+    parent_thread_id: str,
+    agent_id: str,
+    data: dict[str, Any],
+    model: str = "",
+) -> dict[str, Any] | None:
+    """Persist/update a subagent record immediately when an ``agent_state`` event arrives (R1/R2/R3)."""
+    tid = str(agent_id or "").strip()
+    if not tid or not topic_id:
+        return None
+    path = _subagents_dir(state_dir) / f"{_safe_id(tid)}.json"
+    now = int(time.time())
+    with _LOCK:
+        cur = _read_json(path) or {}
+        raw_status = str(data.get("status") or "")
+        mapped = _STATUS_MAP.get(raw_status, cur.get("status") or "preparing")
+        # Never downgrade a rollout-verified active/completed status to unconfirmed.
+        if cur.get("source") == "rollout" and cur.get("status") == "completed" and mapped in ACTIVE_STATUSES:
+            mapped = "completed"
+        started = int(data.get("started_at") or cur.get("started_at") or now)
+        ended = int(data.get("ended_at") or cur.get("ended_at") or (now if mapped not in ACTIVE_STATUSES else 0))
+        summary = str(data.get("summary") or "").strip()
+        conclusion = cur.get("conclusion") or ""
+        if summary and (not conclusion or len(summary) > len(conclusion)):
+            conclusion = summary[:CONCLUSION_CARD_MAX]
+        name = str(data.get("agent_nickname") or cur.get("name") or data.get("name") or tid[:8]).strip()
+        rec: dict[str, Any] = {
+            "thread_id": tid,
+            "topic_id": str(cur.get("topic_id") or topic_id),
+            "parent_thread_id": str(cur.get("parent_thread_id") or parent_thread_id or ""),
+            "parent_agent_id": str(data.get("parent_id") or cur.get("parent_agent_id") or ""),
+            "name": name,
+            "agent_path": str(data.get("name") or cur.get("agent_path") or ""),
+            "role": str(cur.get("role") or ""),
+            "depth": int(cur.get("depth") or 1),
+            "model": str(cur.get("model") or model or ""),
+            "model_name": str(cur.get("model_name") or (model_name(model) if model else "")),
+            "task": str(cur.get("task") or data.get("description") or "").strip()[:300],
+            "rollout_path": str(cur.get("rollout_path") or ""),
+            "status": mapped,
+            "started_at": started,
+            "last_activity_at": max(int(cur.get("last_activity_at") or 0), now),
+            "ended_at": ended,
+            "ordinal": int(cur.get("ordinal") or 0),
+            "file_mtime_ns": int(cur.get("file_mtime_ns") or 0),
+            "file_size": int(cur.get("file_size") or 0),
+            "tokens": cur.get("tokens") or {"input": 0, "output": 0, "cache_read": 0, "total": 0},
+            "recent_steps": cur.get("recent_steps") or [],
+            "step_count": int(cur.get("step_count") or 0),
+            "conclusion": conclusion,
+            "artifacts": cur.get("artifacts") or _extract_artifacts(conclusion),
+            "reported_to_parent_at": int(cur.get("reported_to_parent_at") or 0),
+            "source": cur.get("source") or "event",
+        }
+        try:
+            _write_json_atomic(path, rec)
+        except OSError:
+            pass
+        return rec
+
+
+def _merge_rollout_record(
+    state_dir: Path | str,
+    topic_id: str,
+    meta: dict[str, Any],
+    parsed: dict[str, Any],
+    *,
+    parent_agent_id: str = "",
+) -> dict[str, Any]:
+    tid = meta["thread_id"]
+    path = _subagents_dir(state_dir) / f"{_safe_id(tid)}.json"
+    with _LOCK:
+        cur = _read_json(path) or {}
+        name = meta.get("name") or cur.get("name") or tid[:8]
+        conclusion = parsed.get("conclusion") or cur.get("conclusion") or ""
+        rec: dict[str, Any] = {
+            "thread_id": tid,
+            "topic_id": str(cur.get("topic_id") or topic_id),
+            "parent_thread_id": str(meta.get("parent_thread_id") or cur.get("parent_thread_id") or ""),
+            "parent_agent_id": str(parent_agent_id or cur.get("parent_agent_id") or ""),
+            "name": name,
+            "agent_path": str(meta.get("agent_path") or cur.get("agent_path") or ""),
+            "role": str(meta.get("role") or cur.get("role") or ""),
+            "depth": int(meta.get("depth") or cur.get("depth") or 1),
+            "model": str(parsed.get("model") or cur.get("model") or ""),
+            "model_name": str(parsed.get("model_name") or cur.get("model_name") or ""),
+            "task": str(parsed.get("task") or cur.get("task") or ""),
+            "rollout_path": str(meta.get("rollout_path") or cur.get("rollout_path") or ""),
+            "status": str(parsed.get("status") or cur.get("status") or "preparing"),
+            "started_at": int(parsed.get("started_at") or meta.get("started_at") or cur.get("started_at") or 0),
+            "last_activity_at": int(parsed.get("last_activity_at") or cur.get("last_activity_at") or 0),
+            "ended_at": int(parsed.get("ended_at") or cur.get("ended_at") or 0),
+            "ordinal": int(parsed.get("ordinal") or cur.get("ordinal") or 0),
+            "file_mtime_ns": int(parsed.get("file_mtime_ns") or 0),
+            "file_size": int(parsed.get("file_size") or 0),
+            "tokens": parsed.get("tokens") or cur.get("tokens") or {"input": 0, "output": 0, "cache_read": 0, "total": 0},
+            "recent_steps": parsed.get("recent_steps") or cur.get("recent_steps") or [],
+            "step_count": int(parsed.get("step_count") or cur.get("step_count") or 0),
+            "conclusion": conclusion[:CONCLUSION_CARD_MAX],
+            "artifacts": parsed.get("artifacts") or cur.get("artifacts") or _extract_artifacts(conclusion),
+            "reported_to_parent_at": int(cur.get("reported_to_parent_at") or 0),
+            "source": "rollout",
+        }
+        changed = any(
+            cur.get(k) != rec.get(k)
+            for k in ("status", "ordinal", "file_mtime_ns", "file_size", "conclusion", "name", "model", "task")
+        )
+        if changed or not path.exists():
+            try:
+                _write_json_atomic(path, rec)
+            except OSError:
+                pass
+        return rec
+
+
+def list_persisted(state_dir: Path | str, topic_id: str | None = None) -> list[dict[str, Any]]:
+    sdir = _subagents_dir(state_dir)
+    if not sdir.is_dir():
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        files = list(sdir.glob("*.json"))
+    except OSError:
+        return []
+    for fp in files:
+        rec = _read_json(fp)
+        if not rec or not rec.get("thread_id"):
+            continue
+        if topic_id is not None and rec.get("topic_id") != topic_id:
+            continue
+        out.append(rec)
+    out.sort(key=lambda r: (int(r.get("started_at") or 0), str(r.get("thread_id") or "")))
+    return out
+
+
+def topic_session_ids(state_dir: Path | str, topic_id: str, records: list[dict[str, Any]] | None = None) -> set[str]:
+    """All Codex session/thread IDs ever associated with ``topic_id``."""
+    sids: set[str] = set()
+    sid_file = Path(state_dir) / "topics" / topic_id / "codex_session_id"
+    try:
+        if sid_file.is_file():
+            val = sid_file.read_text(encoding="utf-8").strip()
+            if val:
+                sids.add(val)
+    except OSError:
+        pass
+    if records is not None:
+        for r in records:
+            sid = str(r.get("session_id") or "").strip()
+            if sid:
+                sids.add(sid)
+    for rec in list_persisted(state_dir, topic_id):
+        pid = str(rec.get("parent_thread_id") or "").strip()
+        if pid:
+            sids.add(pid)
+    return sids
+
+
+def sync_topic_subagents(
+    state_dir: Path | str,
+    topic_id: str,
+    parent_sids: set[str] | list[str] | tuple[str, ...],
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Discover and refresh all subagents (and grandchildren) for ``topic_id``.
+
+    Returns ``(cards, turns_by_tid)`` where ``cards`` are web-ready SubagentCard dicts and
+    ``turns_by_tid`` maps each subagent's thread_id to its parsed dialogue turns.
+    """
+    seed_parents = {str(s).strip() for s in parent_sids if str(s).strip()}
+    cache_key = (str(state_dir), str(topic_id), tuple(sorted(seed_parents)))
+    now_mono = time.monotonic()
+    with _LOCK:
+        cached_sync = _TOPIC_SYNC_CACHE.get(cache_key)
+        if cached_sync is not None:
+            c_at, c_cards, c_turns, c_active = cached_sync
+            ttl = 3.0 if c_active else 12.0
+            if now_mono - c_at < ttl:
+                return c_cards, c_turns
+    known_records = {r["thread_id"]: r for r in list_persisted(state_dir, topic_id)}
+    for r in known_records.values():
+        if r.get("parent_thread_id"):
+            seed_parents.add(str(r["parent_thread_id"]))
+    if not seed_parents and not known_records:
+        return [], {}
+    by_parent, by_id = _scan_codex_subagents()
+
+    # BFS over parent_thread_id to catch direct children AND grandchildren.
+    discovered: dict[str, tuple[dict[str, Any], str]] = {}
+    queue = [(pid, "") for pid in seed_parents]
+    visited_parents = set(seed_parents)
+    while queue:
+        pid, parent_agent = queue.pop(0)
+        for meta in by_parent.get(pid, ()):
+            tid = meta["thread_id"]
+            if tid in discovered:
+                continue
+            discovered[tid] = (meta, parent_agent)
+            if tid not in visited_parents:
+                visited_parents.add(tid)
+                queue.append((tid, tid))
+
+    # Also refresh any persisted record whose rollout path now exists by thread_id.
+    for tid, rec in known_records.items():
+        if tid not in discovered:
+            meta = by_id.get(tid)
+            if meta:
+                discovered[tid] = (meta, str(rec.get("parent_agent_id") or ""))
+            elif rec.get("rollout_path") and Path(rec["rollout_path"]).is_file():
+                meta = _read_session_meta(Path(rec["rollout_path"]))
+                if meta:
+                    discovered[tid] = (meta, str(rec.get("parent_agent_id") or ""))
+
+    cards_by_id: dict[str, dict[str, Any]] = dict(known_records)
+    turns_by_tid: dict[str, list[dict[str, Any]]] = {}
+
+    for tid, (meta, parent_agent) in discovered.items():
+        parsed = parse_rollout(meta["rollout_path"])
+        if parsed is not None:
+            rec = _merge_rollout_record(state_dir, topic_id, meta, parsed, parent_agent_id=parent_agent)
+            cards_by_id[tid] = rec
+            turns_by_tid[tid] = parsed.get("turns") or []
+
+    ordered = sorted(
+        cards_by_id.values(),
+        key=lambda r: (0 if r.get("status") in ACTIVE_STATUSES else 1, -int(r.get("last_activity_at") or r.get("started_at") or 0)),
+    )[:MAX_CARDS_PER_TOPIC]
+    cards: list[dict[str, Any]] = []
+    for r in ordered:
+        cards.append({
+            "thread_id": r["thread_id"],
+            "parent_thread_id": r.get("parent_thread_id") or "",
+            "parent_agent_id": r.get("parent_agent_id") or "",
+            "name": str(r.get("name") or r["thread_id"][:8]).replace("\x00", ""),
+            "agent_path": str(r.get("agent_path") or "").replace("\x00", ""),
+            "role": str(r.get("role") or "").replace("\x00", ""),
+            "depth": int(r.get("depth") or 1),
+            "model": str(r.get("model") or "").replace("\x00", ""),
+            "model_name": str(r.get("model_name") or (model_name(r["model"]) if r.get("model") else "")).replace("\x00", ""),
+            "task": str(r.get("task") or "").replace("\x00", "")[:300],
+            "rollout_path": str(r.get("rollout_path") or "").replace("\x00", ""),
+            "status": r.get("status") or "preparing",
+            "started_at": int(r.get("started_at") or 0),
+            "last_activity_at": int(r.get("last_activity_at") or 0),
+            "ended_at": int(r.get("ended_at") or 0),
+            "tokens": r.get("tokens") or {"input": 0, "output": 0, "cache_read": 0, "total": 0},
+            "recent_steps": r.get("recent_steps") or [],
+            "step_count": int(r.get("step_count") or 0),
+            "conclusion": str(r.get("conclusion") or "").replace("\x00", "")[:CONCLUSION_CARD_MAX],
+            "artifacts": r.get("artifacts") or [],
+        })
+    has_active = any(c.get("status") in ACTIVE_STATUSES for c in cards)
+    with _LOCK:
+        if len(_TOPIC_SYNC_CACHE) > 256:
+            _TOPIC_SYNC_CACHE.clear()
+        _TOPIC_SYNC_CACHE[cache_key] = (time.monotonic(), cards, turns_by_tid, has_active)
+    return cards, turns_by_tid
+
+
+def active_topic_ids(state_dir: Path | str) -> set[str]:
+    """Topics that currently have an active (running/preparing/waiting) persisted subagent."""
+    return {str(r["topic_id"]) for r in list_persisted(state_dir) if r.get("topic_id") and r.get("status") in ACTIVE_STATUSES}
+
+
+def _fmt_ts(ts: int) -> str:
+    if not ts:
+        return "未知"
+    return datetime.fromtimestamp(ts).strftime("%m-%d %H:%M")
+
+
+def prompt_block(
+    state_dir: Path | str,
+    topic_id: str,
+    parent_sids: set[str] | list[str] | tuple[str, ...] = (),
+    *,
+    now: float | None = None,
+) -> str:
+    """R6: Context block injected into a parent topic's new turn listing active and unread-completed subagents."""
+    if not topic_id:
+        return ""
+    now_ts = int(time.time() if now is None else now)
+    sids = topic_session_ids(state_dir, topic_id) | {str(s).strip() for s in parent_sids if str(s).strip()}
+    try:
+        cards, _ = sync_topic_subagents(state_dir, topic_id, sids)
+    except Exception:  # noqa: BLE001
+        return ""
+    if not cards:
+        return ""
+
+    persisted = {r["thread_id"]: r for r in list_persisted(state_dir, topic_id)}
+    active_lines: list[str] = []
+    finished_lines: list[str] = []
+    to_mark: list[str] = []
+    status_cn = {
+        "preparing": "准备中",
+        "running": "运行中",
+        "waiting": "等待中",
+        "completed": "已完成",
+        "failed": "出错",
+        "interrupted": "被中断",
+    }
+
+    for c in cards:
+        tid = c["thread_id"]
+        st = c["status"]
+        last_at = int(c.get("last_activity_at") or 0)
+        idle_min = (now_ts - last_at) // 60 if last_at and now_ts > last_at else 0
+        step_hint = ""
+        if c.get("recent_steps"):
+            last_step = c["recent_steps"][-1]
+            step_hint = f"，最近步骤：{last_step.get('name', '')} {str(last_step.get('detail', ''))[:80]}".strip()
+        if st in ACTIVE_STATUSES:
+            idle_note = f"（已 {idle_min} 分钟无新活动，尚未确认结束）" if idle_min >= 10 else ""
+            active_lines.append(
+                f"- **{c['name']}**（thread_id=`{tid}`，状态：{status_cn.get(st, st)}{idle_note}，"
+                f"最后活动：{_fmt_ts(last_at)}{step_hint}，记录：`{c.get('rollout_path') or '未知'}`）"
+            )
+        else:
+            rec = persisted.get(tid) or {}
+            reported_at = int(rec.get("reported_to_parent_at") or 0)
+            ended_at = int(c.get("ended_at") or last_at or 0)
+            if reported_at == 0 or (ended_at and ended_at > reported_at):
+                excerpt = str(c.get("conclusion") or "").strip()
+                if len(excerpt) > 1000:
+                    excerpt = excerpt[:1000] + "…（完整内容见会话记录）"
+                art = f"\n  产物：{'、'.join(c['artifacts'][:6])}" if c.get("artifacts") else ""
+                finished_lines.append(
+                    f"- **{c['name']}**（thread_id=`{tid}`，终态：{status_cn.get(st, st)}，"
+                    f"结束于：{_fmt_ts(ended_at)}，记录：`{c.get('rollout_path') or '未知'}`）"
+                    + (f"\n  结论：{excerpt}" if excerpt else "")
+                    + art
+                )
+                to_mark.append(tid)
+
+    if not active_lines and not finished_lines:
+        return ""
+
+    # Mark newly reported completed subagents so we don't repeat stale conclusions forever.
+    for tid in to_mark:
+        p = _subagents_dir(state_dir) / f"{_safe_id(tid)}.json"
+        with _LOCK:
+            rec = _read_json(p)
+            if rec is not None:
+                rec["reported_to_parent_at"] = now_ts
+                try:
+                    _write_json_atomic(p, rec)
+                except OSError:
+                    pass
+
+    sections = [
+        "\n\n[本话题独立跟踪的子 Agent 状态（Covey 持久化记录，断线/新主会话仍有效）]\n"
+        "请据此判断子 Agent 进展，切勿仅凭数据机文件时间误判已停止或重复派人；如需完整细节可直接读取下方会话记录路径。"
+    ]
+    if active_lines:
+        sections.append("仍在运行 / 未结束的子 Agent：\n" + "\n".join(active_lines))
+    if finished_lines:
+        sections.append("已结束、尚未向当前主会话汇报的子 Agent 结论：\n" + "\n".join(finished_lines))
+    return "\n\n".join(sections)
