@@ -12,7 +12,7 @@ const STATUS_META: Record<SubagentCard['status'], { label: string; cls: string }
   preparing: { label: '准备中', cls: 'st-run' },
   running: { label: '运行中', cls: 'st-run' },
   waiting: { label: '等待中', cls: 'st-wait' },
-  completed: { label: '已完成', cls: 'st-done' },
+  completed: { label: '做完', cls: 'st-done' },
   failed: { label: '出错', cls: 'st-fail' },
   interrupted: { label: '被中断', cls: 'st-stop' },
 };

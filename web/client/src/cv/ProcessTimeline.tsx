@@ -232,7 +232,7 @@ const ToolBatch: React.FC<{ tools: StepView[]; live: boolean; defaultOpen: boole
           <span className="pt-htxt">
             <b>{tools.length} 个工具调用</b>
             <span className="t3">（{summarizeKinds(tools)}）</span>
-            {failedCount ? <span className="pt-bad"> · {failedCount} 个失败</span> : null}
+            {failedCount ? <span className="pt-bad"> · {failedCount} 个出错</span> : null}
           </span>
         )}
         {totalSec >= 0.5 ? <span className="pt-dur">{fmtDur(totalSec)}</span> : null}
@@ -257,7 +257,7 @@ const ToolBatch: React.FC<{ tools: StepView[]; live: boolean; defaultOpen: boole
                   <span className="pt-tic">{ICON[s.kind] ?? ICON.other}</span>
                   <span className="pt-tname" title={info.full}>{info.title}</span>
                   {info.tag ? <span className="wft">{info.tag}</span> : null}
-                  {isFail ? <span className="pt-tfail">失败</span> : null}
+                  {isFail ? <span className="pt-tfail">出错</span> : null}
                   <span className="pt-tdur">{fmtShort(dur)}</span>
                 </button>
                 {showDetail ? (

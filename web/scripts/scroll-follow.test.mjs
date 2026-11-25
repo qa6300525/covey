@@ -179,12 +179,14 @@ test('点开一轮让内容变长：不在底部附近就停止跟随', () => {
 });
 
 test('Conversation.tsx 接法：用 scrollFollow，不再自己按 800ms 窗口判断收起，也没有旧的 atBottom', () => {
-  const src = readFileSync(join(CV, 'Conversation.tsx'), 'utf8');
-  assert.match(src, /from '\.\/scrollFollow'/u);
-  assert.doesNotMatch(src, /atBottom/u);
-  assert.match(src, /F\.pulled\(/u, '程序拉到底要记进 ownTop');
-  assert.match(src, /onWheel=\{onWheel\}/u);
-  assert.match(src, /回到最新/u);
+  const conv = readFileSync(join(CV, 'Conversation.tsx'), 'utf8');
+  const hook = readFileSync(join(CV, 'useScrollFollow.ts'), 'utf8');
+  assert.match(conv, /from '\.\/useScrollFollow'/u);
+  assert.match(hook, /from '\.\/scrollFollow'/u);
+  assert.doesNotMatch(`${conv}\n${hook}`, /atBottom/u);
+  assert.match(hook, /F\.pulled\(/u, '程序拉到底要记进 ownTop');
+  assert.match(conv, /onWheel=\{onWheel\}/u);
+  assert.match(conv, /回到最新/u);
   // 全站：别处不能再写“设 scrollTop 到 scrollHeight”的自动贴底
   for (const name of ['TopicPage.tsx', 'ButlerPage.tsx', 'ProjectPage.tsx', 'Timeline.tsx', 'Waterfall.tsx', 'TopicOverview.tsx']) {
     assert.doesNotMatch(readFileSync(join(CV, name), 'utf8'), /scrollTop\s*=\s*[^=;]*scrollHeight/u, `${name} 自己贴底`);

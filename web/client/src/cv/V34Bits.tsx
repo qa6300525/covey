@@ -11,7 +11,6 @@ import { TopicBadge } from './RoleAvatar';
 import { useOutboxOp, type OpResult, type OutboxOp } from './sendOp';
 import { useTick } from './ui';
 import { canCancelRevisit, canDo, draftWords, revisitMark, revisitWords } from './v34';
-import './v34.css';
 
 /* 数据约定 v34 在网页上的几样：专项的收尾、停止，到点回来看，等你在飞书确认的代发草稿，记忆的「不对」。
  * 新按钮只在 Covey 认这个操作（settings.ops）时画：旧 Covey 照旧只读，不会点了才说“不认识的操作”。 */

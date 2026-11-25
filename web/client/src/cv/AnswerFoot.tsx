@@ -4,7 +4,6 @@ import { toast } from 'sonner';
 import type { TurnRanWith, TurnView } from '@shared/api.interface';
 import { fmtDur, fmtTok, turnStats } from './lib';
 import { criteriaSummary, deliveryBits } from './v34';
-import './v34.css';
 
 /* 回答下面的输入、输出两行和「复制」（T645）：话题页、大厅的回答和大厅里展开的话题结论（回带）共用，和飞书答案卡、回带卡一样 */
 
