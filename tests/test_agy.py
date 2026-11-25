@@ -26,7 +26,7 @@ class AntigravityTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         clean = {k: v for k, v in os.environ.items() if not k.startswith("FAKE_AGY")}
         patcher = mock.patch.dict(os.environ, {**clean, "HOME": str(self.root),
                                                "FAKE_AGY_RECORD": str(self.root / "record.json")}, clear=True)
@@ -324,7 +324,8 @@ class AntigravityTests(unittest.TestCase):
             self.ctx, model="gemini-pro-orchestrator", effort="high"))
         self.assertNotIn("--effort", record["argv"])  # agy refuses a budget for a model without any.
         _result, *_rest, record = self.run_agy("ok", ctx=dataclasses.replace(self.ctx, model="gemini-4-neon"))
-        self.assertEqual(record["argv"][-4:], ["--model", "gemini-4-neon", "--effort", "high"])
+        self.assertEqual(record["argv"][-2:], ["--model", "gemini-4-neon-high"])
+        self.assertNotIn("--effort", record["argv"])
 
     def test_tool_parameters_read_like_the_other_harnesses(self):
         self.assertEqual(tool_inputs({"CommandLine": "ls", "Cwd": "/x"}), {"command": "ls"})

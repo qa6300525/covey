@@ -51,15 +51,77 @@ def service_key(state: Path) -> str:
     return hashlib.sha256(str(state.expanduser().resolve()).encode()).hexdigest()[:24]
 
 
+def _unix_socket_dir() -> Path:
+    folder = Path(f"/tmp/covey-{os.getuid()}")
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        folder.chmod(0o700)
+    return folder
+
+
+class _LockedUnixSocket(socket.socket):
+    """AF_UNIX socket holding a companion flock file on non-Linux systems without abstract sockets."""
+
+    def __init__(self, lock_fd: int, sock_path: str):
+        super().__init__(socket.AF_UNIX)
+        self._lock_fd: int | None = lock_fd
+        self._sock_path: str | None = sock_path
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            path, self._sock_path = self._sock_path, None
+            if path:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+            fd, self._lock_fd = self._lock_fd, None
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+
 def socket_address(name: str) -> str:
-    """The abstract Unix socket named ``name``: ``instance_lock`` binds it, ``query`` asks it."""
-    return "\0lark-bridge-" + str(os.getuid()) + "-" + name
+    """The abstract Unix socket named ``name`` on Linux, or a private filesystem Unix socket on macOS."""
+    if sys.platform == "linux":
+        return "\0lark-bridge-" + str(os.getuid()) + "-" + name
+    folder = Path(f"/tmp/covey-{os.getuid()}")
+    safe = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in name)
+    candidate = str(folder / f"{safe}.sock")
+    if len(candidate.encode()) > 96:
+        candidate = str(folder / (hashlib.sha256(name.encode()).hexdigest()[:32] + ".sock"))
+    return candidate
 
 
 def instance_lock(name: str):
-    sock = socket.socket(socket.AF_UNIX)
+    if sys.platform == "linux":
+        sock = socket.socket(socket.AF_UNIX)
+        try:
+            sock.bind(socket_address(name))
+        except OSError:
+            sock.close()
+            return None
+        return sock
     try:
-        sock.bind(socket_address(name))
+        folder = _unix_socket_dir()
+        if folder.stat().st_uid != os.getuid():
+            return None
+        addr = socket_address(name)
+        lock_fd = os.open(addr + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(lock_fd)
+        return None
+    with contextlib.suppress(OSError):
+        os.unlink(addr)
+    sock = _LockedUnixSocket(lock_fd, addr)
+    try:
+        sock.bind(addr)
+        with contextlib.suppress(OSError):
+            os.chmod(addr, 0o600)
     except OSError:
         sock.close()
         return None
@@ -94,7 +156,7 @@ def process_identity(pid: int):
     if stat is None or stat.state == "Z":
         return None
     try:
-        if (Path("/proc") / str(pid)).stat().st_uid != os.getuid():
+        if procfs.pid_uid(pid) != os.getuid():
             return None
         return {"pid": pid, "start_ticks": str(stat.start_ticks), "boot_id": procfs.boot_id()}
     except (OSError, ValueError):
@@ -108,6 +170,8 @@ def is_owned(identity):
 def paths_in_use(root: Path) -> set[Path]:
     """The entries directly under ``root`` that some process of this user has as its working
     directory or holds open, read from /proc."""
+    if not os.path.isdir("/proc"):
+        return set()
     root = Path(root).absolute()
     used = set()
     for proc in Path("/proc").iterdir():
@@ -205,6 +269,33 @@ def cleanup_group(identity):
     if not identity or identity.get("boot_id") != procfs.boot_id():
         return
     pid = identity["pid"]
+    if not os.path.isdir("/proc"):
+        try:
+            out = subprocess.check_output(
+                ["ps", "-u", str(os.getuid()), "-o", "pid=,pgid=,lstart="],
+                env={**os.environ, "LC_ALL": "C"}, text=True, stderr=subprocess.DEVNULL, timeout=5,
+            )
+            min_start = int(identity["start_ticks"])
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) < 7 or not parts[0].isdigit() or not parts[1].isdigit():
+                    continue
+                other_pid, other_pgid = int(parts[0]), int(parts[1])
+                if other_pgid != pid:
+                    continue
+                try:
+                    sess = os.getsid(other_pid)
+                except OSError:
+                    continue
+                if sess != pid:
+                    continue
+                start_sec = int(time.mktime(time.strptime(" ".join(parts[2:7]), "%a %b %d %H:%M:%S %Y")))
+                if start_sec >= min_start:
+                    os.killpg(pid, signal.SIGKILL)
+                    return
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return
     for proc in Path("/proc").iterdir():
         if not proc.name.isdigit() or (stat := procfs.stat(proc.name)) is None:
             continue

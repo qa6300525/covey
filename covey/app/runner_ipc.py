@@ -105,22 +105,34 @@ def release_wake(fd) -> None:
 def wake_runner(directory: Path) -> bool:
     """Have the runner read its inbox now, not at its next look (every 0.3 s: 0.25 s a forwarded
     click, S37). Only a runner whose wake.json names it alive, and through a pidfd opened before that
-    check, so a pid reused meanwhile is never signalled. Whether the signal went."""
+    check on Linux (or identity-checked os.kill on macOS), so a pid reused meanwhile is never signalled.
+    Whether the signal went."""
     try:
         named = read_json(Path(directory) / WAKE)
         pid = int(named["pid"])
-        fd = os.pidfd_open(pid)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    except (OSError, ValueError, KeyError, TypeError):
         return False
+    if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+        try:
+            fd = os.pidfd_open(pid)
+        except OSError:
+            return False
+        try:
+            if process_identity(pid) != named:
+                return False
+            signal.pidfd_send_signal(fd, WAKE_SIGNAL)
+            return True
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
     try:
         if process_identity(pid) != named:
             return False
-        signal.pidfd_send_signal(fd, WAKE_SIGNAL)
+        os.kill(pid, WAKE_SIGNAL)
         return True
-    except (OSError, AttributeError):
+    except OSError:
         return False
-    finally:
-        os.close(fd)
 
 
 class RemoteControl:

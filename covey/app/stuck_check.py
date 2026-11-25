@@ -60,11 +60,8 @@ def _ticks(pid):
 def descendants(root):
     """[(pid, depth from ``root``)] of the processes under ``root``, from one scan of /proc's stat files."""
     parents = {}
-    for entry in os.scandir("/proc"):
-        if entry.name.isdigit():
-            stat = procfs.stat(int(entry.name))
-            if stat is not None:
-                parents.setdefault(stat.ppid, []).append(int(entry.name))
+    for pid, ppid in procfs.all_ppids().items():
+        parents.setdefault(ppid, []).append(pid)
     found, level = [], [root]
     for depth in range(1, 16):
         level = [child for pid in level for child in parents.get(pid, ())]

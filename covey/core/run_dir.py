@@ -69,6 +69,10 @@ def runner_alive(directory: Path) -> bool:
     identity = process_identity(info["pid"])
     if not identity or any(identity.get(k) != info.get(k) for k in ("start_ticks", "boot_id")):
         return False
+    if not os.path.isdir("/proc"):
+        from covey.core import procfs
+        args = procfs.pid_args(info["pid"])
+        return bool(args and str(Path(directory).absolute()) in args)
     try:
         argv = Path(f"/proc/{info['pid']}/cmdline").read_bytes().split(b"\0")
     except OSError:
