@@ -1,15 +1,26 @@
-import React from 'react';
+import React, { useEffect } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { Head } from './Shell';
-import { summaryTags, useLaunchBox } from './launch';
+import { pickWorkspace, summaryTags, useLaunchBox } from './launch';
 import { Composer } from './Composer';
 import { LaunchNote, LaunchPanel } from './LaunchPanel';
-import { SEND_KEY } from './composerText';
+import { NEWLINE_KEY, SEND_KEY } from './composerText';
 import './launch.css';
 
 /** 新话题页：和飞书私聊里点「开始任务」一样，选好就直接开工。输入框和对话里的同一个（边写边渲染、放大、附件、草稿按本页存） */
 const DRAFT_KEY = '__new_topic__';
 const NewTopicPage: React.FC = () => {
+  const [params] = useSearchParams();
   const box = useLaunchBox();
+  const wantedWs: string = (params.get('workspace') || '').trim();
+  const appliedRef = React.useRef<string>('');
+  useEffect(() => {
+    if (!box || !wantedWs || appliedRef.current === wantedWs) return;
+    if (box.data.workspaces.some((w) => w.name === wantedWs)) {
+      appliedRef.current = wantedWs;
+      box.edit((d, s) => pickWorkspace(d, s, wantedWs));
+    }
+  }, [box, wantedWs]);
   if (!box) {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
@@ -32,7 +43,7 @@ const NewTopicPage: React.FC = () => {
               launch={box}
               launchOnly
               extra={summaryTags(box.data, box.sel).join(' · ')}
-              hint={`${SEND_KEY} 开始任务 · Enter 换行 · 可以粘贴截图、拖文件进来`}
+              hint={`${SEND_KEY} 开始任务 · ${NEWLINE_KEY} 换行 · 可以粘贴截图、拖文件进来`}
             />
           </div>
           <div style={{ marginTop: 8 }}>

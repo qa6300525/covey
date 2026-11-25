@@ -20,18 +20,15 @@ export function fileSize(bytes: number | undefined): string {
   return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
-/** 产物折叠的标题和开合；没有产物是 null */
+/** 产物折叠的标题和开合；没有产物是 null。默认一律收起，支持点击直接弹出本地文件预览，不再展示云盘“上传中”干扰 */
 export function artifactFold(items: ArtifactItem[] | undefined): ArtifactFold | null {
   const list: ArtifactItem[] = (items ?? []).filter((a: ArtifactItem) => !!a?.name);
   if (!list.length) return null;
   const n: number = list.length;
-  if (list.some((a: ArtifactItem) => a.uploading && !a.link)) return { title: `产物 ${n} 个 · 上传中`, bad: '', open: false };
   const first: string = list[0].name.length > 40 ? `${list[0].name.slice(0, 39)}…` : list[0].name;
-  const left: number = list.filter((a: ArtifactItem) => !a.link).length;
-  const failed: boolean = list.some((a: ArtifactItem) => !a.link && !!a.error);
   return {
     title: `产物 ${n} 个 · ${first}${n > 1 ? ' 等' : ''}`,
-    bad: left ? `${left} 个未上传` : '',
-    open: failed,
+    bad: '',
+    open: false,
   };
 }

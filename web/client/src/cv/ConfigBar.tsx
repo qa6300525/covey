@@ -30,7 +30,13 @@ const leadNext = (changed: string[]): string =>
  * 专项负责人（kind=lead，Covey v36 起带 config）也用它，同飞书专项卡上的「换配置」：只列能当负责人的模型（bridge_tools），
  * 不画工作区、运行方式（payload 照带现在的值），从负责人下一轮起生效。管家不用它（管家的配置在设置的「配置」里）。
  */
-export const ConfigBar: React.FC<{ topic: SnapshotTopic | undefined; workspace: string; busy: boolean }> = ({ topic, workspace, busy }) => {
+export const ConfigBar: React.FC<{
+  topic: SnapshotTopic | undefined;
+  workspace: string;
+  busy: boolean;
+  onStop?: () => void;
+  stopping?: boolean;
+}> = ({ topic, workspace, busy, onStop, stopping = false }) => {
   const { data: settings } = useSettings();
   const all: LaunchData | undefined = settings?.data?.launch;
   const lead: boolean = topic?.kind === 'lead';
@@ -42,6 +48,7 @@ export const ConfigBar: React.FC<{ topic: SnapshotTopic | undefined; workspace: 
   const [sel, setSel] = useState<SwitchSel | null>(null);
   const [phase, setPhase] = useState<Phase>('idle');
   const [message, setMessage] = useState<string>('');
+  const [optimistic, setOptimistic] = useState<{ key: string; model: string; workspace: string } | null>(null);
   const alive = useRef<boolean>(true);
   const wrap = useRef<HTMLSpanElement | null>(null);
   useEffect(() => {
@@ -50,6 +57,13 @@ export const ConfigBar: React.FC<{ topic: SnapshotTopic | undefined; workspace: 
       alive.current = false;
     };
   }, []);
+  // 服务器快照已同步到新配置（或切换了话题）后，清掉乐观展示
+  useEffect(() => {
+    if (!optimistic) return;
+    if (!topic || topic.key !== optimistic.key || (config?.model === optimistic.model && (config?.workspace ?? workspace) === optimistic.workspace)) {
+      setOptimistic(null);
+    }
+  }, [optimistic, topic, config?.model, config?.workspace, workspace]);
   // 初值按整个目录补（负责人现在的模型不在负责人能用的里面时也认得出它，下面说清为什么不能确认）
   const base: SwitchSel | null = useMemo(() => (all && config ? fromConfig(all, config) : null), [all, config]);
   // 没成功的一轮上的「换个模型」（v33 how=switch）直接展开这里，不再让你去飞书点「换配置」；
@@ -94,10 +108,12 @@ export const ConfigBar: React.FC<{ topic: SnapshotTopic | undefined; workspace: 
     };
   }, [open, phase]);
 
-  const model: LaunchModel | undefined = all && config ? all.models.find((m: LaunchModel) => m.key === config.model) : undefined;
+  const effectiveModelKey: string | undefined = optimistic && topic?.key === optimistic.key ? optimistic.model : config?.model;
+  const effectiveWorkspace: string = (optimistic && topic?.key === optimistic.key ? optimistic.workspace : undefined) ?? config?.workspace ?? workspace;
+  const model: LaunchModel | undefined = all && effectiveModelKey ? all.models.find((m: LaunchModel) => m.key === effectiveModelKey) : undefined;
   const label: string = [
-    (config?.workspace ?? workspace) ? `工作区 ${config?.workspace ?? workspace}` : '',
-    model ? `${model.harness_title} · ${topic?.model_name || model.label}` : engineText(topic),
+    effectiveWorkspace ? `工作区 ${effectiveWorkspace}` : '',
+    model ? `${model.harness_title} · ${optimistic && topic?.key === optimistic.key ? model.label : (topic?.model_name || model.label)}` : engineText(topic),
   ].filter(Boolean).join(' · ');
   if (!all || !data || !config || !base) return <span className="t3 cfg-ro" style={{ fontSize: 12 }}>{label}</span>;
 
@@ -135,14 +151,15 @@ export const ConfigBar: React.FC<{ topic: SnapshotTopic | undefined; workspace: 
         fail(opWords(r.phase, r.message));
         return;
       }
-      void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
-      void qc.invalidateQueries({ queryKey: turnsKey(topic.key) });
-      toast.success(opWords('done', r.message || '已换配置'));
       if (alive.current) {
+        setOptimistic({ key: topic.key, model: payload.model, workspace: payload.workspace });
         setPhase('idle');
         setSel(null);
         setOpen(false);
       }
+      void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
+      void qc.invalidateQueries({ queryKey: turnsKey(topic.key) });
+      toast.success(opWords('done', r.message || '已换配置'));
     })();
   };
   const foot = (
@@ -152,6 +169,8 @@ export const ConfigBar: React.FC<{ topic: SnapshotTopic | undefined; workspace: 
           <span className="bad" role="alert">{message}</span>
         ) : phase === 'sending' ? (
           <span>正在换…</span>
+        ) : busy && stopping ? (
+          <span className="warn">正在停止当前任务，停止完成后即可确认更换…</span>
         ) : blocked ? (
           <span className={busy ? 'warn' : 'bad'}>{blocked}</span>
         ) : changed.length ? (
@@ -160,6 +179,11 @@ export const ConfigBar: React.FC<{ topic: SnapshotTopic | undefined; workspace: 
           <span>{lead ? '这是负责人现在的配置，改哪项点哪项' : '这是话题现在的配置，改哪项点哪项'}</span>
         )}
       </div>
+      {busy && onStop ? (
+        <button type="button" className="btn sm" onClick={stopping ? undefined : onStop} disabled={stopping || phase === 'sending'}>
+          {stopping ? '停止中…' : '先停止当前任务'}
+        </button>
+      ) : null}
       <button type="button" className="btn sm" onClick={() => setOpen(false)} disabled={phase === 'sending'}>取消</button>
       <button
         type="button"

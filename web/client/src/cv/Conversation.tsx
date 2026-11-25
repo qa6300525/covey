@@ -1,10 +1,12 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import { ArrowDown, ChevronRight, Paperclip } from 'lucide-react';
 import { toast } from 'sonner';
-import type { CollabView, OutboxView, SayFile, SnapshotTopic, TurnView } from '@shared/api.interface';
+import type { CollabView, OutboxView, SayFile, SnapshotTopic, TurnsResponse, TurnView } from '@shared/api.interface';
+import { fetchOutboxStatus, postOutbox } from '@client/src/api/workbench';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { newOpId, postOutboxQuiet, useRoomTurns, useSendOutbox, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
+import { newOpId, postOutboxQuiet, SNAPSHOT_KEY, turnsKey, useRoomTurns, useSendOutbox, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
 import {
   addPending, getDraft, getScroll, markSeenSent, patchPending, removePending, setDraft, setScroll, usePending, type Pending,
 } from '@client/src/lib/conv-store';
@@ -14,7 +16,7 @@ import { Composer, useSay, type ComposerHandle, type ComposerRoute, type KeyLike
 import { ConfigBar } from './ConfigBar';
 import { Md } from './Md';
 import { composerWords, QuestionPanel, useQuestionForm } from './Question';
-import { ctxLimitOk, fmtDur, fmtWindow, harnessName, hhmm, isRunning, isWaiting, toneOf } from './lib';
+import { ctxLimitOk, fmtDur, fmtWindow, harnessName, hhmm, isRunning, isWaiting, pref, setPref, toneOf } from './lib';
 import { FailBox, stopWords } from './Timeline';
 import { opLine, opWords } from './opWords';
 import { Hx } from './ui';
@@ -100,6 +102,8 @@ export const Conversation: React.FC<{
   head?: React.ReactNode;
   /** 滚动区最上面的内容（手机话题页的总览） */
   lead?: React.ReactNode;
+  /** 对话流最下面的附加区（例如默认收起的子 Agent 列表，点开再展开） */
+  foot?: React.ReactNode;
   /** 输入框下面那行小字；不给就是上下文 */
   extra?: React.ReactNode;
   /** 话题页：输入框下沿的配置栏（换配置，v20） */
@@ -110,7 +114,7 @@ export const Conversation: React.FC<{
   launch?: LaunchBox | null;
   /** 大厅（T624）：管家、负责人和发到私聊的话题结论一条时间线；给 lead 时只看和这位负责人有关的部分，说的话都交给它 */
   room?: { lead?: { key: string; project: string } };
-}> = ({ topicKey, mode, who = '', placeholder, butler = false, head, lead, extra, config, onUserScroll, launch, room }) => {
+}> = ({ topicKey, mode, who = '', placeholder, butler = false, head, lead, foot, extra, config, onUserScroll, launch, room }) => {
   const desktop: boolean = useIsDesktop();
   const { data: snap } = useSnapshot();
   const tq = useTurns(topicKey);
@@ -140,8 +144,15 @@ export const Conversation: React.FC<{
   const restored = useRef<boolean>(false);
   const [hl, setHl] = useState<number | null>(null);
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
+  const [liveMode, setLiveModeState] = useState<'queue' | 'steer'>(() => (pref('composer.liveMode', 'queue') === 'steer' ? 'steer' : 'queue'));
+  const setLiveMode = (m: 'queue' | 'steer'): void => {
+    setPref('composer.liveMode', m);
+    setLiveModeState(m);
+  };
   const send = useSendOutbox();
   const say = useSay(topicKey);
+  const qc = useQueryClient();
+  const [rewinding, setRewinding] = useState<boolean>(false);
 
   const topic: SnapshotTopic | undefined = snap?.topics.find((t: SnapshotTopic) => t.key === topicKey) ?? (tq.data?.topic as SnapshotTopic | undefined);
   const turns: TurnView[] = useMemo(() => (isPlaceholderData ? [] : (data?.turns ?? [])), [data, isPlaceholderData]);
@@ -150,6 +161,7 @@ export const Conversation: React.FC<{
   const running: boolean = turns.some((t: TurnView) => t.status === 'running') || (!!topic && isRunning(topic));
   const question = data?.question ?? null;
   const loaded: boolean = !isPlaceholderData;
+  const [dismissedOps, setDismissedOps] = useState<string[]>([]);
   // 底部输入框写的字：有题在等时它就是回答（或随回答带上的补充说明），问题面板也要读
   const [draft, setDraftState] = useState<{ key: string; text: string }>(() => ({ key: topicKey, text: getDraft(topicKey) }));
   const text: string = draft.key === topicKey ? draft.text : getDraft(topicKey);
@@ -444,9 +456,9 @@ export const Conversation: React.FC<{
       toast.error(sayPlan.blocked);
       return false;
     }
-    // 话题页没点人也没引用：和原来一样，就是对这个话题说
+    // 话题页没点人也没引用：按当前选择的「排队」或「插入本轮」发给这个话题
     if (!room && !picks.length && !quote) {
-      say(value, maxSeq, files);
+      say(value, maxSeq, files, mode === 'topic' && running && !butler && liveMode === 'queue' ? { queue: true } : undefined);
       return true;
     }
     const payload: Record<string, unknown> = sayPayload(value, files, planInput, sayPlan);
@@ -564,16 +576,43 @@ export const Conversation: React.FC<{
     return !!t && (isRunning(t) || isWaiting(t));
   };
 
-  const stop = (): void =>
-    send.mutate({ op_id: newOpId(), kind: 'stop', topic_key: topicKey, payload: {} }, { onError: (e: Error) => toast.error(opWords('unsent', errorText(e))) });
+  const [stopOp, setStopOp] = useState<{ id: string; topic: string } | null>(null);
+  const stopRow: OutboxView | undefined = stopOp ? outbox.find((o: OutboxView) => o.op_id === stopOp.id) : undefined;
+  const stopPending: boolean = (stopOp?.topic === topicKey)
+    || outbox.some((o: OutboxView) => o.kind === 'stop' && o.state === 'new');
+  // 任务确实已停、切换话题、收到停止失败回执、或超过 20 秒未退出时解锁「停止中…」状态
+  useEffect(() => {
+    if (!stopOp) return undefined;
+    if (stopOp.topic !== topicKey || !running || stopRow?.state === 'failed') {
+      setStopOp(null);
+      return undefined;
+    }
+    const timer: number = window.setTimeout(() => setStopOp(null), 20000);
+    return () => window.clearTimeout(timer);
+  }, [stopOp, topicKey, running, stopRow?.state]);
+
+  const stop = (): void => {
+    if (stopPending) return;
+    const id: string = newOpId();
+    setStopOp({ id, topic: topicKey });
+    send.mutate(
+      { op_id: id, kind: 'stop', topic_key: topicKey, payload: {} },
+      {
+        onError: (e: Error) => {
+          setStopOp((cur) => (cur?.id === id ? null : cur));
+          toast.error(opWords('unsent', errorText(e)));
+        },
+      },
+    );
+  };
   // 专项页里点开的成员话题也有配置栏（话题页由 TopicPage 给）：和话题页一样能换配置。
   // v36：专项页里只看这位负责人的那部分也有负责人的配置栏（同飞书专项卡上的「换配置」）；忙不忙只看负责人自己（这一路里还有专项话题的轮次）
   const leadBusy: boolean = (!!topic && (isRunning(topic) || toneOf(topic) === 'queued'))
     || roomTurns.some((t: RoomTurn) => t.topic_key === topicKey && t.status === 'running');
-  const ownConfig: React.ReactNode = mode === 'topic' && !butler && topic?.kind === 'topic'
-    ? <ConfigBar topic={topic} workspace={data?.topic.workspace ?? ''} busy={running || toneOf(topic) === 'queued'} />
+  const ownConfig: React.ReactNode = mode === 'topic' && !butler && (topic?.kind === 'topic' || topic?.kind === 'lead')
+    ? <ConfigBar topic={topic} workspace={data?.topic.workspace ?? ''} busy={running || toneOf(topic) === 'queued'} onStop={running ? stop : undefined} stopping={stopPending} />
     : room?.lead && !butler && topic?.kind === 'lead'
-      ? <ConfigBar topic={topic} workspace={tq.data?.topic.workspace ?? ''} busy={leadBusy} />
+      ? <ConfigBar topic={topic} workspace={tq.data?.topic.workspace ?? ''} busy={leadBusy} onStop={leadBusy ? stop : undefined} stopping={stopPending} />
       : undefined;
   // 大厅里负责人停住的那一轮点「换个模型」（v36 how=switch）：这一页没有它的配置栏，就去它的专项页展开（?switch=1）。
   // 已经在这位负责人的对话里还打不开（设置里还没有模型目录），就照旧说去飞书（专项卡上的「换配置」）
@@ -584,7 +623,6 @@ export const Conversation: React.FC<{
     const to: string = `/projects/${encodeURIComponent(t.project_key)}?switch=1`;
     return () => { void nav(to); };
   };
-  const stopPending: boolean = outbox.some((o: OutboxView) => o.kind === 'stop' && o.state === 'new');
 
   if (isError && !data) {
     return (
@@ -596,10 +634,33 @@ export const Conversation: React.FC<{
       </div>
     );
   }
+  const latestTurnMs: number = turns.reduce((best: number, t: TurnView) => {
+    const endMs: number = t.ended_at ? t.ended_at * 1000 : 0;
+    const startMs: number = t.started_at ? t.started_at * 1000 : 0;
+    const okEnd: number = t.status !== 'failed' && t.status !== 'stopped' ? Math.max(endMs, startMs) : 0;
+    return Math.max(best, okEnd);
+  }, 0);
+  const seenOpLines = new Set<string>();
   const recentOps: OutboxView[] = outbox
     .filter((o: OutboxView) => o.kind !== 'say' && o.kind !== 'seen')
-    .filter((o: OutboxView) => (o.state === 'done' ? (ageMs(o.created_at) ?? 0) < 60000 : o.state === 'failed' ? (ageMs(o.created_at) ?? 0) < 30 * 60000 : true))
-    .slice(0, 3);
+    .filter((o: OutboxView) => !dismissedOps.includes(o.op_id))
+    .filter((o: OutboxView) => {
+      const age: number = ageMs(o.created_at) ?? 0;
+      if (o.state === 'new') return true;
+      const opMs: number = Date.parse(o.created_at || '') || 0;
+      // 一旦该操作之后已有正常推进或完成的轮次，旧提示自动消失
+      if (opMs && latestTurnMs > opMs + 1000) return false;
+      if (o.state === 'done') return age < 30000;
+      if (o.state === 'failed') return age < 2 * 60000;
+      return false;
+    })
+    .filter((o: OutboxView) => {
+      const text: string = opLine(o);
+      if (seenOpLines.has(text)) return false;
+      seenOpLines.add(text);
+      return true;
+    })
+    .slice(0, 2);
   const waiting: boolean = !!asking || (!!topic && isWaiting(topic));
   // 有题在等、还没交时 answering 为真（上面算的）：底部输入框就是回答（和飞书一样，话题里的一句话就是这道题的回答；几道题时随回答一起发出）
   const words = composerWords(form, text);
@@ -616,6 +677,54 @@ export const Conversation: React.FC<{
     });
     if (form.missing) toast.message(`还差 ${form.missing} 题没答：答完，或写一句补充说明再提交`);
     return false;
+  };
+
+  const canEditResend: boolean = mode === 'topic' && !butler && !room && !running && !rewinding && topic?.kind === 'topic';
+  const handleEditResend = async (seq: number, editedText: string): Promise<void> => {
+    if (!canEditResend) return;
+    const opId: string = newOpId();
+    setRewinding(true);
+    const prev = qc.getQueryData<TurnsResponse>(turnsKey(topicKey));
+    if (prev) {
+      qc.setQueryData<TurnsResponse>(turnsKey(topicKey), {
+        ...prev,
+        turns: prev.turns.filter((t: TurnView) => t.seq < seq),
+        question: null,
+      });
+    }
+    addPending(topicKey, { id: opId, text: editedText, at: Date.now() / 1000, baseSeq: Math.max(0, seq - 1), phase: 'sending' });
+    try {
+      await postOutbox({ op_id: opId, kind: 'edit_resend', topic_key: topicKey, payload: { seq, text: editedText } });
+      patchPending(topicKey, opId, { phase: 'sent' });
+      const deadline: number = Date.now() + 15000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => window.setTimeout(r, 350));
+        const st = await fetchOutboxStatus(opId);
+        if (st.state === 'done') {
+          removePending(topicKey, [opId]);
+          qc.removeQueries({ queryKey: turnsKey(topicKey) });
+          void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
+          toast.message(st.message || '已回退并重新开始执行');
+          return;
+        }
+        if (st.state === 'failed') {
+          removePending(topicKey, [opId]);
+          if (prev) qc.setQueryData<TurnsResponse>(turnsKey(topicKey), prev);
+          void qc.invalidateQueries({ queryKey: turnsKey(topicKey) });
+          toast.error(st.message || '回退重发失败');
+          return;
+        }
+      }
+      removePending(topicKey, [opId]);
+      qc.removeQueries({ queryKey: turnsKey(topicKey) });
+      toast.message('已发出回退重发请求，等待 Covey 同步…');
+    } catch (err: unknown) {
+      removePending(topicKey, [opId]);
+      if (prev) qc.setQueryData<TurnsResponse>(turnsKey(topicKey), prev);
+      toast.error(errorText(err));
+    } finally {
+      setRewinding(false);
+    }
   };
 
   return (
@@ -704,6 +813,8 @@ export const Conversation: React.FC<{
                     ) : undefined}
                     hideBody={!!g.agent && stopWords(g.agent)}
                     topicKey={topicKey}
+                    onEditResend={canEditResend ? (seq: number, nextText: string) => void handleEditResend(seq, nextText) : undefined}
+                    maxSeq={maxSeq}
                   />
                 ) : room && rt && g.agent && speaker(rt, snap, butlerKey).kind === 'topic' ? (
                   <RelayTurn t={rt} topic={turnTopic(rt.topic_key)} hl={hl === rt.seq} onQuote={() => quoteOf(rt)} />
@@ -749,11 +860,24 @@ export const Conversation: React.FC<{
           {recentOps.map((o: OutboxView) => (
             <div className="mem" key={o.op_id} role={o.state === 'failed' ? 'alert' : undefined} style={{ justifyContent: 'center', color: o.state === 'failed' ? 'var(--fail)' : undefined }}>
               <span>{opLine(o)}</span>
+              {o.state !== 'new' ? (
+                <button
+                  type="button"
+                  className="a-x"
+                  aria-label="关闭提示"
+                  title="关闭提示"
+                  style={{ marginLeft: 8, fontSize: 12 }}
+                  onClick={() => setDismissedOps((prev: string[]) => (prev.includes(o.op_id) ? prev : [...prev, o.op_id]))}
+                >
+                  ×
+                </button>
+              ) : null}
             </div>
           ))}
           {mode !== 'topic' && !asking && !running && !butler && !turns[turns.length - 1]?.failure && ((!!topic && toneOf(topic) === 'stopped') || turns[turns.length - 1]?.status === 'failed') ? (
             <p className="t3" role="note" style={{ fontSize: 12, textAlign: 'center', margin: '10px 0' }}>这一轮没有做完。在下面写一句话，会开始下一轮。</p>
           ) : null}
+          {foot}
           {question ? (
             <div id="a-question">
               <QuestionPanel key={question.token} form={form} text={text} onWrite={() => input.current?.focus()} />
@@ -778,15 +902,26 @@ export const Conversation: React.FC<{
         value={text}
         onValue={onText}
         inputRef={input}
-        placeholder={answering ? words.placeholder : waiting && !butler ? '写你的回答' : placeholder}
+        placeholder={
+          answering
+            ? words.placeholder
+            : waiting && !butler
+              ? '写你的回答'
+              : mode === 'topic' && running && !butler && liveMode === 'queue'
+                ? (desktop ? '输入下一轮要做的事，回车加入队列，本轮结束后自动执行' : '加入队列…')
+                : placeholder
+        }
         hint={answering ? words.hint : undefined}
         onSubmit={answering ? answerFromComposer : undefined}
         canSubmit={answering ? form.complete(text) : undefined}
         launch={launch}
         route={route}
+        liveMode={mode === 'topic' && running && !answering && !butler ? { mode: liveMode, setMode: setLiveMode } : undefined}
+        harness={topic?.harness}
         config={config ?? ownConfig}
         sendLabel={answering ? '提交回答' : '发送'}
-        onStop={running && !butler && !stopPending ? stop : undefined}
+        onStop={running && !butler ? stop : undefined}
+        stopping={running && !butler && stopPending}
         extra={extra !== undefined ? extra : topic?.context ? (ctxLimitOk(topic.context) ? `上下文 ${Math.round(topic.context.used / 1000)}K / ${fmtWindow(topic.context.limit)}` : `上下文 ${Math.round(topic.context.used / 1000)}K`) : undefined}
       />
     </div>

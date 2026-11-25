@@ -7,7 +7,7 @@ export const TOPIC_STATES = ['等你', '在做', '做完', '已停止', '失败'
 export type TopicState = (typeof TOPIC_STATES)[number];
 
 /** memory_fix（v31）：三层记忆的纠正（改条件、只限当次、确认长期），见 MemoryFixPayload */
-export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel'] as const;
+export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'edit_resend'] as const;
 export type OutboxKind = (typeof OUTBOX_KINDS)[number];
 export const isOutboxKind = (v: string): v is OutboxKind =>
   (OUTBOX_KINDS as readonly string[]).includes(v);
@@ -86,6 +86,8 @@ export interface LibraryItem {
 /** 一轮的一个产物（Covey 数据约定 v32，和飞书答案卡的「产物」同一份）：只有文件名，没有本机路径 */
 export interface ArtifactItem {
   name: string;
+  /** 本机绝对路径（用于网页内右侧预览与本机打开） */
+  path?: string;
   /** 传到云空间后的链接（https） */
   link?: string;
   /** v32：传上去的字节数 */
@@ -96,7 +98,7 @@ export interface ArtifactItem {
   uploading?: boolean;
 }
 
-/** v32：服务端收下一轮的产物时只留认得的字段：文件名（必有，200 字内）、云空间链接（只认 https）、大小、没传上的原因、在传；最多 50 个 */
+/** v32：服务端收下一轮的产物时只留认得的字段：文件名（必有，200 字内）、本机路径、云空间链接（只认 https）、大小、没传上的原因、在传；最多 50 个 */
 export function artifactsOf(v: unknown): ArtifactItem[] {
   const out: ArtifactItem[] = [];
   for (const x of Array.isArray(v) ? v.slice(0, 50) : []) {
@@ -104,6 +106,13 @@ export function artifactsOf(v: unknown): ArtifactItem[] {
     const name: string = typeof o.name === 'string' ? o.name.trim().slice(0, 200) : '';
     if (!name) continue;
     const item: ArtifactItem = { name };
+    if (
+      typeof o.path === 'string' &&
+      o.path.length <= 1024 &&
+      (o.path.startsWith('/Users/') || o.path.startsWith('/tmp/') || o.path.startsWith('/private/tmp/') || o.path.startsWith('~/'))
+    ) {
+      item.path = o.path;
+    }
     if (typeof o.link === 'string' && /^https:\/\/[^\s]+$/u.test(o.link) && o.link.length <= 2000) item.link = o.link;
     if (typeof o.size === 'number' && Number.isFinite(o.size) && o.size >= 0) item.size = Math.round(o.size);
     if (typeof o.error === 'string' && o.error.trim()) item.error = o.error.trim().slice(0, 300);
@@ -224,6 +233,13 @@ export interface StepView {
   started_at: number | null;
   ended_at: number | null;
   status: string;
+}
+
+/** 执行过程中带时间戳的模型中间回复 / 思考摘要，用于在过程流里按时间排在对应工具调用上方 */
+export interface LiveProcessEvent {
+  ts: number;
+  kind: 'content' | 'reasoning';
+  text: string;
 }
 export interface PlanItem {
   title: string;
@@ -464,6 +480,8 @@ export interface TurnView {
   criteria?: TurnCriterion[];
   /** v34：这一轮检查点里的交付（提交号、部署到哪、怎么验的），没有就不带 */
   delivery?: TurnDelivery;
+  /** 执行过程中带时间戳的模型中间回复与思考摘要（用于过程流按时间与工具分组展示） */
+  live_events?: LiveProcessEvent[];
 }
 
 export interface TopicDetailResponse {
@@ -532,6 +550,8 @@ export interface SnapshotTopic {
   model: string;
   /** v7：Covey 给的可读模型名（Opus 5.5） */
   model_name?: string;
+  /** 工作区名（用于侧栏按「工作区 + 会话」分组） */
+  workspace?: string;
   /** 最新一轮一句话，≤120 字 */
   latest: string;
   latest_role: string;
@@ -565,6 +585,121 @@ export interface SnapshotTopic {
   revisit?: TopicRevisit;
   /** v34：等你在飞书卡上确认的代发草稿（开了代发、有草稿才有）；网页只读，确认和发送都在飞书原卡上 */
   owner_send?: OwnerSendDraft[];
+  /** 独立跟踪的子 Agent 卡片列表（不依赖主任务这一轮生命周期） */
+  subagents?: SubagentCard[];
+  /** 是否已被主人归档（跨设备持久化在服务端 sync_state） */
+  archived?: boolean;
+}
+
+export interface ArchiveTopicRequest {
+  archived: boolean;
+}
+
+export interface ArchiveTopicResponse {
+  ok: boolean;
+  key: string;
+  archived: boolean;
+}
+
+export interface RenameTopicRequest {
+  title: string;
+}
+
+export interface RenameTopicResponse {
+  ok: boolean;
+  key: string;
+  title: string;
+}
+
+export interface FilePreviewDirEntry {
+  name: string;
+  is_dir: boolean;
+  size: number;
+}
+
+export interface FilePreviewData {
+  kind: 'text' | 'image' | 'binary' | 'dir';
+  path: string;
+  name: string;
+  ext: string;
+  size: number;
+  total_lines?: number;
+  truncated?: boolean;
+  content?: string;
+  mime?: string;
+  data_url?: string;
+  entries?: FilePreviewDirEntry[];
+}
+
+export interface SubagentStep {
+  name: string;
+  detail: string;
+  at: number;
+  status: 'running' | 'done' | 'failed';
+}
+
+export interface SubagentTokens {
+  input: number;
+  output: number;
+  cache_read: number;
+  total: number;
+}
+
+export interface SubagentCard {
+  thread_id: string;
+  parent_thread_id: string;
+  parent_agent_id: string;
+  name: string;
+  agent_path: string;
+  role: string;
+  depth: number;
+  model: string;
+  model_name: string;
+  task: string;
+  rollout_path: string;
+  status: 'preparing' | 'running' | 'waiting' | 'completed' | 'failed' | 'interrupted';
+  started_at: number;
+  last_activity_at: number;
+  ended_at: number;
+  tokens: SubagentTokens;
+  recent_steps: SubagentStep[];
+  step_count: number;
+  conclusion: string;
+  artifacts: string[];
+}
+
+export interface SubagentToolCall {
+  id: string;
+  name: string;
+  detail: string;
+  status: 'running' | 'done' | 'failed';
+  at: number;
+  output: string;
+  error: boolean;
+}
+
+export interface SubagentTurnView {
+  key: string;
+  seq: number;
+  role: string;
+  status: string;
+  body: string;
+  started_at: number | null;
+  ended_at: number | null;
+  thinking: string[];
+  tool_calls: SubagentToolCall[];
+}
+
+export interface SubagentDetailResponse {
+  card: SubagentCard;
+  parent: {
+    key: string;
+    number: number | null;
+    title: string;
+    workspace: string;
+  } | null;
+  turns: SubagentTurnView[];
+  synced_at: string | null;
 }
 
 export interface RunningNow {
@@ -985,9 +1120,19 @@ export interface LaunchPreselect {
   workspace: string;
   run_mode: string;
 }
+export interface SlashCommandItem {
+  id: string;
+  kind: 'command' | 'skill';
+  harness: string;
+  name: string;
+  label: string;
+  description: string;
+  insert: string;
+}
 export interface LaunchData {
   models: LaunchModel[];
   workspaces: LaunchWorkspace[];
+  commands?: SlashCommandItem[];
   run_modes: SettingsOption[];
   preselect: LaunchPreselect;
 }
@@ -1022,6 +1167,8 @@ export interface SayQuote {
 export interface SayPayload {
   text: string;
   files?: SayFile[];
+  /** true 时加入队列等本轮结束后执行，不插入正在跑的任务 */
+  queue?: boolean;
   /** 大厅发的（不是话题页） */
   room?: boolean;
   to?: string[];

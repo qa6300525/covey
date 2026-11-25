@@ -2,6 +2,10 @@ import { Body, Controller, ForbiddenException, Get, NotFoundException, Param, Po
 import type { Request, Response } from 'express';
 import { NeedLogin } from '@lark-apaas/fullstack-nestjs-core';
 import type {
+  ArchiveTopicRequest,
+  ArchiveTopicResponse,
+  RenameTopicRequest,
+  RenameTopicResponse,
   HomeResponse,
   LocateResponse,
   OutboxRequest,
@@ -15,6 +19,7 @@ import type {
   StatsResponse,
   UsageResponse,
   SnapshotResponse,
+  SubagentDetailResponse,
   TurnsResponse,
   RoomResponse,
   TopicDetailResponse,
@@ -91,6 +96,36 @@ export class WorkbenchController {
     mustBeOwner(req);
     const n: number = after === undefined || after === '' ? NaN : Number(after);
     return timed(res, () => this.svc.turns(key, Number.isFinite(n) ? n : null));
+  }
+
+  @Get('subagents/:threadId')
+  subagent(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+    @Param('threadId') threadId: string,
+  ): Promise<SubagentDetailResponse> {
+    mustBeOwner(req);
+    return timed(res, () => this.svc.subagent(threadId));
+  }
+
+  @Post('topics/:key/archive')
+  archiveTopic(
+    @Req() req: Request,
+    @Param('key') key: string,
+    @Body() body: ArchiveTopicRequest,
+  ): Promise<ArchiveTopicResponse> {
+    mustBeOwner(req);
+    return this.svc.setTopicArchived(key, body?.archived !== false);
+  }
+
+  @Post('topics/:key/title')
+  renameTopic(
+    @Req() req: Request,
+    @Param('key') key: string,
+    @Body() body: RenameTopicRequest,
+  ): Promise<RenameTopicResponse> {
+    mustBeOwner(req);
+    return this.svc.setTopicTitle(key, body?.title ?? '');
   }
 
   @Get('room')

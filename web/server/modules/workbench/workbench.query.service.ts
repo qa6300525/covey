@@ -23,6 +23,8 @@ import {
   type ProjectDetailResponse,
   type QuestionView,
   type ActivityItem,
+  type ArchiveTopicResponse,
+  type RenameTopicResponse,
   type FeedItem,
   type OutboxStatus,
   type ReportResponse,
@@ -31,10 +33,15 @@ import {
   type StatsResponse,
   type UsageResponse,
   type StepView,
+  type LiveProcessEvent,
   type PlanItem,
   type SnapshotProject,
   type SnapshotResponse,
   type SnapshotTopic,
+  type SubagentCard,
+  type SubagentDetailResponse,
+  type SubagentToolCall,
+  type SubagentTurnView,
   type TopicKind,
   type TurnsResponse,
   type RoomResponse,
@@ -95,6 +102,7 @@ interface SnapTopicRow {
   harness: string | null;
   model: string | null;
   model_name: string | null;
+  workspace: string | null;
   latest: string | null;
   latest_role: string | null;
   round: string | null;
@@ -113,6 +121,7 @@ interface SnapTopicRow {
   config: unknown;
   revisit: unknown;
   owner_send: unknown;
+  subagents: unknown;
 }
 interface SearchRow {
   topic_key: string;
@@ -151,12 +160,12 @@ const TOPIC_SELECT = sql`select t.key, t.number, t.title, t.project_key, t.state
  * 段尾切在汉字中间就报 22021“invalid byte sequence”，整条查询失败（2026-11-18 现网首推后整页 500）。 */
 const SNAP_TOPICS = sql`select t.key, t.number, t.title, t.project_key, t.state, t.unseen, t.updated_at,
   coalesce(nullif(t.data->>'kind', ''), 'topic') as kind, t.data->>'harness' as harness, t.data->>'model' as model,
-  t.data->>'model_name' as model_name, left(l.body || '', 600) as latest, l.role as latest_role, l.status as latest_status, l.lkey as latest_key, l.ljob as latest_job, l.failure as latest_failure,
+  t.data->>'model_name' as model_name, t.data->>'workspace' as workspace, left(l.body || '', 600) as latest, l.role as latest_role, l.status as latest_status, l.lkey as latest_key, l.ljob as latest_job, l.failure as latest_failure,
   t.data->>'round' as round,
   case when jsonb_typeof(t.data->'started_at') = 'number' then (t.data->>'started_at')::float8 end as started_at,
   t.data->'context' as context, t.data->'gist' as gist, t.data->'progress' as progress, t.data->>'tone' as tone, t.data->>'board' as board,
   case when jsonb_typeof(t.data->'joined_at') = 'number' then (t.data->>'joined_at')::float8 end as joined_at, t.data->'config' as config,
-  t.data->'revisit' as revisit, t.data->'owner_send' as owner_send, r.data as rdata
+  t.data->'revisit' as revisit, t.data->'owner_send' as owner_send, t.data->'subagents' as subagents, r.data as rdata
   from topics t left join lateral (
     select ${SHOWN} as body, role, status, u.key as lkey, u.data->>'job_id' as ljob, u.data->'failure' as failure from turns u where u.topic_key = t.key and ${OWN_TURN}
       order by u.seq desc limit 1
@@ -176,6 +185,7 @@ const SAY_TO_MAX = 8;
 /** v31：say 的 to、integrator、quote、room。形状不对抛 400；旧网页发的 to（一个 key）、quote（{key, text}，Covey 从来不读）
  * 换成新形状或去掉，免得开着旧页面的人发不出去 */
 function sayRouting(payload: Record<string, unknown>, topicKey: string): void {
+  if (payload.queue !== undefined && typeof payload.queue !== 'boolean') throw new BadRequestException('queue 要是布尔');
   if (payload.room !== undefined && typeof payload.room !== 'boolean') throw new BadRequestException('room 要是布尔');
   if (typeof payload.to === 'string') payload.to = payload.to ? [payload.to] : undefined;
   if (payload.to !== undefined) {
@@ -559,6 +569,7 @@ export class WorkbenchQueryService {
       ended_at: typeof d.ended_at === 'number' ? d.ended_at : null,
       artifacts: artifactsOf(d.artifacts),
       ...(Array.isArray(d.steps) ? { steps: arr<StepView>(d.steps).map((x: StepView) => (typeof x.label === 'string' ? { ...x, label: unescapeHtml(x.label) } : x)) } : {}),
+      ...(Array.isArray(d.live_events) ? { live_events: arr<LiveProcessEvent>(d.live_events) } : {}),
       ...(Array.isArray(d.plan) ? { plan: arr<PlanItem>(d.plan) } : {}),
       ...(d.usage && typeof d.usage === 'object' ? { usage: obj(d.usage) } : {}),
       ...(typeof d.seconds === 'number' ? { seconds: d.seconds } : {}),
@@ -594,22 +605,83 @@ export class WorkbenchQueryService {
       harness: r.harness ?? '',
       model: r.model ?? '',
       ...(r.model_name ? { model_name: r.model_name } : {}),
+      ...(r.workspace ? { workspace: r.workspace } : {}),
+      ...(Array.isArray(r.subagents) && r.subagents.length ? { subagents: arr<SubagentCard>(r.subagents) } : {}),
       latest: oneLine(r.latest ?? ''),
       latest_role: r.latest_role ?? '',
       ...v4Topic(r),
     };
   }
 
+  private async archivedKeys(): Promise<Set<string>> {
+    const res = await this.db.execute(sql`select payload from outbox where op_id = 'web-archived-topics'`);
+    const row = asRows<{ payload: unknown }>(res)[0];
+    const keys = arr<unknown>(obj(row?.payload).keys).filter((k: unknown): k is string => typeof k === 'string' && !!k);
+    return new Set<string>(keys);
+  }
+
+  /** 归档或取消归档话题（存 outbox 的专用行 web-archived-topics，state='done' 不进 Covey 收件箱；满足妙搭 RLS 主人读写策略，跨设备同步） */
+  async setTopicArchived(key: string, archived: boolean): Promise<ArchiveTopicResponse> {
+    const k: string = str(key).trim();
+    if (!isId(k)) throw new BadRequestException('话题 key 不合法');
+    const set: Set<string> = await this.archivedKeys();
+    if (archived) set.add(k);
+    else set.delete(k);
+    const val: string = JSON.stringify({ keys: [...set], at: new Date().toISOString() });
+    await this.db.execute(
+      sql`insert into outbox(op_id, kind, topic_key, project_key, payload, state, message)
+        values ('web-archived-topics', 'archive_state', null, null, ${val}::jsonb, 'done', '')
+        on conflict (op_id) do update set payload = excluded.payload, state = 'done', _updated_at = now()`,
+    );
+    return { ok: true, key: k, archived };
+  }
+
+  private async customTitles(): Promise<Record<string, string>> {
+    const res = await this.db.execute(sql`select payload from outbox where op_id = 'web-topic-titles'`);
+    const row = asRows<{ payload: unknown }>(res)[0];
+    const raw = obj(obj(row?.payload).titles);
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof v === 'string' && v.trim()) out[k] = v.trim();
+    }
+    return out;
+  }
+
+  /** 重命名话题（存 outbox 的专用行 web-topic-titles，state='done' 不进 Covey 收件箱；满足妙搭 RLS 主人读写策略，跨设备同步；传空串恢复原标题） */
+  async setTopicTitle(key: string, title: string): Promise<RenameTopicResponse> {
+    const k: string = str(key).trim();
+    if (!isId(k)) throw new BadRequestException('话题 key 不合法');
+    const clean: string = str(title).replace(/\s+/gu, ' ').trim().slice(0, 120);
+    const map: Record<string, string> = await this.customTitles();
+    if (clean) map[k] = clean;
+    else delete map[k];
+    const val: string = JSON.stringify({ titles: map, at: new Date().toISOString() });
+    await this.db.execute(
+      sql`insert into outbox(op_id, kind, topic_key, project_key, payload, state, message)
+        values ('web-topic-titles', 'title_state', null, null, ${val}::jsonb, 'done', '')
+        on conflict (op_id) do update set payload = excluded.payload, state = 'done', _updated_at = now()`,
+    );
+    return { ok: true, key: k, title: clean };
+  }
+
   /** 侧栏、看板、专项页的列表都从这里来：几条 SQL 并行，一次返回 */
   async snapshot(): Promise<SnapshotResponse> {
-    const [topicRes, projectRes, questionRes, syncedAt, asks] = await Promise.all([
+    const [topicRes, projectRes, questionRes, syncedAt, asks, archivedSet, titleMap] = await Promise.all([
       this.db.execute(sql`${SNAP_TOPICS} order by t.updated_at desc`),
       this.db.execute(sql`select key, title, status, updated_at, data from projects order by updated_at desc`),
       this.db.execute(sql`select key, topic_key, turn_key, state, data from questions where state = 'open'`),
       this.syncedAt(),
       this.snapshotData('asks'),
+      this.archivedKeys(),
+      this.customTitles(),
     ]);
-    const all: SnapshotTopic[] = asRows<SnapTopicRow>(topicRes).map((r: SnapTopicRow) => this.snapTopic(r));
+    const all: SnapshotTopic[] = asRows<SnapTopicRow>(topicRes).map((r: SnapTopicRow) => {
+      const t: SnapshotTopic = this.snapTopic(r);
+      const customTitle: string | undefined = titleMap[t.key];
+      const archived: boolean = archivedSet.has(t.key);
+      if (!customTitle && !archived) return t;
+      return { ...t, ...(customTitle ? { title: customTitle } : {}), ...(archived ? { archived: true } : {}) };
+    });
     // 网页里 kind=butler 的话题只留一个（updated_at 最新，已按它倒序）
     const butler: SnapshotTopic | undefined = all.find((t: SnapshotTopic) => t.kind === 'butler');
     const topics: SnapshotTopic[] = all.filter((t: SnapshotTopic) => t.kind !== 'butler' || t === butler);
@@ -647,6 +719,46 @@ export class WorkbenchQueryService {
       // v34：Covey 算好的要你处理，和话题同一步推来；旧 Covey 没推过就不带，网页自己数
       ...(counted ? { asks: counted } : {}),
     };
+  }
+
+  /** 子 Agent 完整对话页（R5）：从父话题读卡片元数据，从 turns 表读 topic_key = 'subagent:<tid>' 的全部轮次 */
+  async subagent(threadId: string): Promise<SubagentDetailResponse> {
+    const tid: string = str(threadId).trim();
+    if (!isId(tid)) throw new BadRequestException('threadId 不合法');
+    const [parentRes, turnRes, syncedAt] = await Promise.all([
+      this.db.execute(sql`select key, number, title, data->>'workspace' as workspace, data->'subagents' as subagents
+        from topics where jsonb_typeof(data->'subagents') = 'array'`),
+      this.db.execute(sql`select key, seq, role, status, body, data from turns
+        where topic_key = ${`subagent:${tid}`} order by seq asc`),
+      this.syncedAt(),
+    ]);
+    let card: SubagentCard | null = null;
+    let parent: SubagentDetailResponse['parent'] = null;
+    for (const row of asRows<{ key: string; number: number | null; title: string; workspace: string | null; subagents: unknown }>(parentRes)) {
+      const list: SubagentCard[] = arr<SubagentCard>(row.subagents);
+      const hit: SubagentCard | undefined = list.find((c: SubagentCard) => c && c.thread_id === tid);
+      if (hit) {
+        card = hit;
+        parent = { key: row.key, number: row.number, title: row.title, workspace: row.workspace ?? '' };
+        break;
+      }
+    }
+    if (!card) throw new NotFoundException('没有找到这个子 Agent');
+    const turns: SubagentTurnView[] = asRows<TurnRow>(turnRes).map((r: TurnRow): SubagentTurnView => {
+      const d: Record<string, unknown> = obj(r.data);
+      return {
+        key: r.key,
+        seq: r.seq,
+        role: r.role,
+        status: r.status,
+        body: r.body,
+        started_at: typeof d.started_at === 'number' ? d.started_at : null,
+        ended_at: typeof d.ended_at === 'number' ? d.ended_at : null,
+        thinking: arr<string>(d.thinking).filter((x: unknown): x is string => typeof x === 'string' && !!x.trim()),
+        tool_calls: arr<SubagentToolCall>(d.tool_calls),
+      };
+    });
+    return { card, parent, turns, synced_at: syncedAt };
   }
 
   /** 增量 turns：seq > after 的，加上在跑的那一轮（每次都带）；after 省略 = 最近 200 轮 */
@@ -1105,6 +1217,21 @@ export class WorkbenchQueryService {
   }
 
   private checkPayload(kind: string, payload: Record<string, unknown>, req: OutboxRequest): void {
+    if (kind === 'edit_resend') {
+      if (!str(req.topic_key) || str(req.project_key)) throw new BadRequestException('edit_resend 要 topic_key、不带 project_key');
+      const seq = payload.seq;
+      if (typeof seq !== 'number' || !Number.isInteger(seq) || seq < 1) throw new BadRequestException('edit_resend 的 seq 要是正整数');
+      const text: string = str(payload.text).trim();
+      if (!text) throw new BadRequestException('修改后的内容不能为空');
+      if (Array.from(text).length > 20000) throw new BadRequestException('话太长（最多 20000 字）');
+      return;
+    }
+    if (kind === 'file_preview' || kind === 'file_open') {
+      if (str(req.topic_key) || str(req.project_key)) throw new BadRequestException(`${kind} 不带 topic_key、project_key`);
+      const p: string = str(payload.path).trim();
+      if (!p || p.length > 1024) throw new BadRequestException(`${kind} 的 path 不合法`);
+      return;
+    }
     if (kind === 'settings') {
       this.checkSettings(payload);
       return;

@@ -172,15 +172,16 @@ export function useLaunchBox(): LaunchBox | null {
       if (alive.current) onDone();
       show('done', r.message);
       const num: number = Number(/T(\d+)/.exec(r.message)?.[1] ?? 0);
-      // 等新话题推上来再跳（Covey 回执前就推它；现网第一次验收等了一分多钟，这里最多等 90 秒）
+      // 等新话题推上来再跳：前几次每 350ms 主动拉一次快照，尽快跳入新话题页
       for (let k = 0; num && k < 90 && alive.current; k += 1) {
-        void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
+        if (k > 0) await sleep(k < 12 ? 350 : 1000);
+        if (!alive.current) return;
+        await qc.refetchQueries({ queryKey: SNAPSHOT_KEY, type: 'active' });
         const t = qc.getQueryData<SnapshotResponse>(SNAPSHOT_KEY)?.topics.find((x) => x.number === num && x.kind === 'topic');
         if (t) {
           nav(`/topics/${encodeURIComponent(t.key)}`);
           return;
         }
-        await sleep(1000);
       }
     })();
   };

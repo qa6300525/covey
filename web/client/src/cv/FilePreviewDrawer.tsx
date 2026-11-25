@@ -1,0 +1,303 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Check, Code2, Copy, ExternalLink, FileText, Folder, FolderOpen, RefreshCw, X } from 'lucide-react';
+import { toast } from 'sonner';
+import type { FilePreviewData, OutboxStatus } from '@shared/api.interface';
+import { fetchOutboxStatus, postOutbox } from '@client/src/api/workbench';
+import { newOpId } from '@client/src/hooks/use-workbench';
+import { errorText } from '@client/src/lib/workbench-format';
+import { Md } from './Md';
+import { MarqueeTitle } from './MarqueeTitle';
+import { closeFilePreview, openFilePreview, subscribeFilePreview, type FileTarget } from './filePreview';
+
+interface CacheEntry {
+  at: number;
+  data: FilePreviewData;
+}
+const PREVIEW_CACHE = new Map<string, CacheEntry>();
+const CACHE_TTL_MS = 30000;
+
+function fmtBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function runBridgeOp(kind: 'file_preview' | 'file_open', payload: Record<string, unknown>, signal?: AbortSignal): Promise<OutboxStatus> {
+  const opId: string = newOpId();
+  await postOutbox({ op_id: opId, kind, payload });
+  const deadline: number = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) throw new Error('aborted');
+    await new Promise((r) => window.setTimeout(r, 300));
+    if (signal?.aborted) throw new Error('aborted');
+    const st: OutboxStatus = await fetchOutboxStatus(opId);
+    if (st.state === 'done' || st.state === 'failed') return st;
+  }
+  throw new Error('等待本机 Covey 响应超时，请确认本机 Covey Bridge 正在运行');
+}
+
+export const FilePreviewDrawer: React.FC = () => {
+  const [target, setTarget] = useState<FileTarget | null>(null);
+  const [loading, setLoading] = useState<boolean>(false);
+  const [data, setData] = useState<FilePreviewData | null>(null);
+  const [err, setErr] = useState<string>('');
+  const [opening, setOpening] = useState<boolean>(false);
+  const [copiedPath, setCopiedPath] = useState<boolean>(false);
+  const [copiedBody, setCopiedBody] = useState<boolean>(false);
+  const [mdSource, setMdSource] = useState<boolean>(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => subscribeFilePreview((t) => setTarget(t)), []);
+
+  const load = useCallback(async (t: FileTarget, bypassCache = false): Promise<void> => {
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    setErr('');
+    setMdSource(!!t.lineStart);
+    const cached = !bypassCache ? PREVIEW_CACHE.get(t.path) : undefined;
+    if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
+      setData(cached.data);
+      setLoading(false);
+      return;
+    }
+    setData(null);
+    setLoading(true);
+    try {
+      const st = await runBridgeOp('file_preview', { path: t.path }, ctrl.signal);
+      if (ctrl.signal.aborted) return;
+      if (st.state === 'failed') {
+        setErr(st.message || '无法预览此文件');
+      } else {
+        const parsed = JSON.parse(st.message) as FilePreviewData;
+        PREVIEW_CACHE.set(t.path, { at: Date.now(), data: parsed });
+        setData(parsed);
+      }
+    } catch (e: unknown) {
+      if (ctrl.signal.aborted) return;
+      setErr(e instanceof Error ? e.message : errorText(e));
+    } finally {
+      if (!ctrl.signal.aborted) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!target) {
+      abortRef.current?.abort();
+      setData(null);
+      setErr('');
+      setLoading(false);
+      return;
+    }
+    void load(target);
+  }, [target, load]);
+
+  // Esc 关闭抽屉
+  useEffect(() => {
+    if (!target) return undefined;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeFilePreview();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [target]);
+
+  // 定位并高亮目标行号
+  useEffect(() => {
+    if (!target?.lineStart || !data || data.kind !== 'text') return;
+    if (data.ext === '.md' && !mdSource) return;
+    const lineNum: number = target.lineStart;
+    window.requestAnimationFrame(() => {
+      const el = bodyRef.current?.querySelector(`[data-fline="${lineNum}"]`);
+      if (el instanceof HTMLElement) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    });
+  }, [target, data, mdSource]);
+
+  if (!target) return null;
+
+  const displayName: string = data?.name || target.label || target.path.split('/').pop() || target.path;
+  const fullPath: string = data?.path || target.path;
+  const isMd: boolean = data?.kind === 'text' && (data.ext === '.md' || data.ext === '.markdown' || data.ext === '.mdx');
+  const lineBadge: string = target.lineStart
+    ? target.lineEnd && target.lineEnd > target.lineStart
+      ? `L${target.lineStart}–L${target.lineEnd}`
+      : `L${target.lineStart}`
+    : '';
+
+  const onCopyPath = (): void => {
+    navigator.clipboard?.writeText(fullPath).then(() => {
+      setCopiedPath(true);
+      toast.message('已复制文件路径');
+      window.setTimeout(() => setCopiedPath(false), 1600);
+    }).catch(() => toast.error('复制失败'));
+  };
+
+  const onCopyBody = (): void => {
+    if (!data?.content) return;
+    navigator.clipboard?.writeText(data.content).then(() => {
+      setCopiedBody(true);
+      toast.message('已复制文件内容');
+      window.setTimeout(() => setCopiedBody(false), 1600);
+    }).catch(() => toast.error('复制失败'));
+  };
+
+  const onOpenLocal = async (reveal = false): Promise<void> => {
+    if (opening) return;
+    setOpening(true);
+    try {
+      const st = await runBridgeOp('file_open', { path: fullPath, reveal });
+      if (st.state === 'failed') toast.error(st.message || '本机打开失败');
+      else toast.message(st.message || `已在本机打开 ${displayName}`);
+    } catch (e: unknown) {
+      toast.error(e instanceof Error ? e.message : errorText(e));
+    } finally {
+      setOpening(false);
+    }
+  };
+
+  const lines: string[] = data?.kind === 'text' && data.content !== undefined ? data.content.split('\n') : [];
+
+  return (
+    <div className="fp-backdrop" role="dialog" aria-modal="true" aria-label={`预览 ${displayName}`} onClick={closeFilePreview}>
+      <div className="fp-drawer" onClick={(e: React.MouseEvent) => e.stopPropagation()}>
+        <div className="fp-head">
+          <div className="fp-titlebox">
+            <div className="fp-titleline">
+              {data?.kind === 'dir' ? <FolderOpen className="fp-ic" /> : <FileText className="fp-ic" />}
+              <MarqueeTitle text={displayName} className="fp-name" />
+              {lineBadge ? <span className="fp-ltag">{lineBadge}</span> : null}
+              {data && data.kind !== 'dir' ? <span className="fp-meta">{fmtBytes(data.size)}</span> : null}
+            </div>
+            <MarqueeTitle text={fullPath} className="fp-path" />
+          </div>
+          <div className="fp-acts">
+            {isMd ? (
+              <button
+                type="button"
+                className={`btn sm${mdSource ? ' on' : ''}`}
+                onClick={() => setMdSource(!mdSource)}
+                title={mdSource ? '切换为 Markdown 渲染视图' : '查看带行号的源码'}
+              >
+                <Code2 />
+                <span>{mdSource ? '渲染' : '源码'}</span>
+              </button>
+            ) : null}
+            <button type="button" className="btn sm" onClick={() => void onOpenLocal(false)} disabled={opening} title="用 Mac 默认应用在本机打开">
+              <ExternalLink />
+              <span>在本机打开</span>
+            </button>
+            <button type="button" className="btn sm" onClick={onCopyPath} title="复制绝对路径">
+              {copiedPath ? <Check /> : <Copy />}
+              <span>{copiedPath ? '已复制' : '复制路径'}</span>
+            </button>
+            <button type="button" className="fp-ib" onClick={() => void load(target, true)} disabled={loading} title="重新读取最新内容" aria-label="刷新">
+              <RefreshCw className={loading ? 'spin' : undefined} />
+            </button>
+            <button type="button" className="fp-ib" onClick={closeFilePreview} title="关闭 (Esc)" aria-label="关闭">
+              <X />
+            </button>
+          </div>
+        </div>
+
+        <div className="fp-body" ref={bodyRef}>
+          {loading ? (
+            <div className="fp-state">
+              <RefreshCw className="spin" />
+              <span>正在从本机读取文件…</span>
+            </div>
+          ) : err ? (
+            <div className="fp-state fp-err">
+              <p>{err}</p>
+              <div className="fp-state-acts">
+                <button type="button" className="btn sm" onClick={() => void onOpenLocal(false)} disabled={opening}>
+                  <ExternalLink /> 尝试在本机打开
+                </button>
+                <button type="button" className="btn sm" onClick={onCopyPath}>
+                  <Copy /> 复制路径
+                </button>
+              </div>
+            </div>
+          ) : data?.kind === 'image' && data.data_url ? (
+            <div className="fp-imgwrap">
+              <img src={data.data_url} alt={displayName} />
+            </div>
+          ) : data?.kind === 'dir' ? (
+            <div className="fp-dir">
+              <div className="fp-dir-h">共 {data.entries?.length ?? 0} 项（点击可继续预览）</div>
+              <ul className="fp-dir-list">
+                {(data.entries ?? []).map((entry) => {
+                  const childPath = `${fullPath.replace(/\/+$/u, '')}/${entry.name}`;
+                  return (
+                    <li key={entry.name}>
+                      <button
+                        type="button"
+                        className="fp-dir-row"
+                        onClick={() => openFilePreview({ path: childPath, label: entry.name })}
+                      >
+                        {entry.is_dir ? <Folder /> : <FileText />}
+                        <span className="fp-dir-nm">{entry.name}</span>
+                        {!entry.is_dir ? <span className="fp-dir-sz">{fmtBytes(entry.size)}</span> : null}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ) : data?.kind === 'binary' ? (
+            <div className="fp-state">
+              <FileText style={{ width: 28, height: 28, opacity: 0.6 }} />
+              <p>该文件为二进制格式（{data.ext || '未知'} · {fmtBytes(data.size)}），不支持网页文本预览</p>
+              <div className="fp-state-acts">
+                <button type="button" className="btn sm pri" onClick={() => void onOpenLocal(false)} disabled={opening}>
+                  <ExternalLink /> 在本机打开
+                </button>
+                <button type="button" className="btn sm" onClick={() => void onOpenLocal(true)} disabled={opening}>
+                  <FolderOpen /> 在访达显示
+                </button>
+              </div>
+            </div>
+          ) : data?.kind === 'text' ? (
+            <>
+              {data.truncated ? (
+                <div className="fp-trunc">
+                  文件较大（{fmtBytes(data.size)}），仅预览前 200 KB（约 {data.total_lines} 行）。可点击右上角「在本机打开」查看完整内容。
+                </div>
+              ) : null}
+              {isMd && !mdSource ? (
+                <div className="fp-md">
+                  <Md body={data.content ?? ''} />
+                </div>
+              ) : (
+                <div className="fp-codewrap">
+                  <div className="fp-codebar">
+                    <span className="t3">{data.total_lines ?? lines.length} 行</span>
+                    <button type="button" className="md-pre-copy" onClick={onCopyBody}>
+                      {copiedBody ? <Check /> : <Copy />}
+                      <span>{copiedBody ? '已复制内容' : '复制内容'}</span>
+                    </button>
+                  </div>
+                  <div className="fp-lines" role="region" aria-label="文件内容">
+                    {lines.map((line: string, idx: number) => {
+                      const n: number = idx + 1;
+                      const hl: boolean = !!target.lineStart && n >= target.lineStart && n <= (target.lineEnd ?? target.lineStart);
+                      return (
+                        <div key={n} data-fline={n} className={`fp-line${hl ? ' hl' : ''}`}>
+                          <span className="fp-ln">{n}</span>
+                          <span className="fp-tx">{line || ' '}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+};

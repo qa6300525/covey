@@ -1,16 +1,18 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { Share2 } from 'lucide-react';
+import { Archive, ArchiveRestore, Pencil, Share2 } from 'lucide-react';
+import { toast } from 'sonner';
 import type { SnapshotTopic, TurnView } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
-import { shortTime } from '@client/src/lib/workbench-format';
-import { ConfigBar } from './ConfigBar';
+import { useArchiveTopic, useRenameTopic, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
+import { errorText, shortTime } from '@client/src/lib/workbench-format';
 import { Conversation } from './Conversation';
 import { Head } from './Shell';
+import { MarqueeTitle } from './MarqueeTitle';
 import { Pill } from './ui';
 import { engineText, harnessName, isRunning, isWaiting, toneOf, toneWord, type ToneKey } from './lib';
 import { MobileProgress, ProgressRail, TopicOverview } from './TopicOverview';
+import { SubagentCards } from './SubagentCards';
 import { TopicBadge } from './RoleAvatar';
 import { lastAgent, listTone, stopPressing } from './topicText';
 
@@ -18,6 +20,20 @@ import { lastAgent, listTone, stopPressing } from './topicText';
 export const TopicHead: React.FC<{ t: SnapshotTopic | undefined; workspace: string; failed: boolean }> = ({ t, workspace, failed }) => {
   const nav = useNavigate();
   const desktop: boolean = useIsDesktop();
+  const archiveMut = useArchiveTopic();
+  const renameMut = useRenameTopic();
+  const [editing, setEditing] = useState<boolean>(false);
+  const [draft, setDraft] = useState<string>('');
+  const inpRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    setEditing(false);
+  }, [t?.key]);
+  useEffect(() => {
+    if (editing && inpRef.current) {
+      inpRef.current.focus();
+      inpRef.current.select();
+    }
+  }, [editing]);
   if (!t) return <Head title="话题" back="/" />;
   // 停住的跟看板走：看板不列了（看过、点了不管了）就是灰的“已停止”，不再是红的“停住了”（T550 P1-4）
   const tn: ToneKey = failed && !isRunning(t) && !isWaiting(t) ? (stopPressing(t) ? 'stopped' : 'cancelled') : listTone(t);
@@ -25,9 +41,93 @@ export const TopicHead: React.FC<{ t: SnapshotTopic | undefined; workspace: stri
   const stateText: string = t.round ? `${word} · 第 ${t.round} 轮` : word;
   const started: string = t.started_at ? `${shortTime(t.started_at).split(' ')[0]} 起` : '';
   const meta: string = [engineText(t), workspace, started].filter(Boolean).join(' · ');
+  const archived: boolean = !!t.archived;
+  const beginRename = (): void => {
+    setDraft(t.title);
+    setEditing(true);
+  };
+  const commitRename = (): void => {
+    setEditing(false);
+    const next: string = draft.replace(/\s+/gu, ' ').trim();
+    if (!next || next === t.title) return;
+    renameMut.mutate(
+      { key: t.key, title: next },
+      {
+        onSuccess: () => toast.message(`已重命名为「${next}」`),
+        onError: (err: Error) => toast.error(errorText(err)),
+      },
+    );
+  };
+  const toggleArchive = (): void => {
+    const next: boolean = !archived;
+    archiveMut.mutate(
+      { key: t.key, archived: next },
+      {
+        onSuccess: () => toast.message(next ? '已归档此会话' : '已取消归档，恢复到工作区'),
+        onError: (err: Error) => toast.error(errorText(err)),
+      },
+    );
+  };
+  const renameBtn = t.kind === 'topic' && !editing ? (
+    <button
+      type="button"
+      className="a-hd-edit"
+      onClick={beginRename}
+      disabled={renameMut.isPending}
+      title="重命名会话（也可双击标题）"
+      aria-label="重命名会话"
+    >
+      <Pencil />
+    </button>
+  ) : null;
+  const archiveBtn = t.kind === 'topic' ? (
+    <button
+      type="button"
+      className="btn sm"
+      onClick={toggleArchive}
+      disabled={archiveMut.isPending}
+      title={archived ? '取消归档，恢复到工作区列表' : '归档此会话'}
+    >
+      {archived ? <ArchiveRestore style={{ width: 13, height: 13 }} /> : <Archive style={{ width: 13, height: 13 }} />}
+      {desktop ? (archived ? '取消归档' : '归档') : null}
+    </button>
+  ) : null;
+  const titleNode: React.ReactNode = editing ? (
+    <input
+      ref={inpRef}
+      className="a-hd-inp"
+      value={draft}
+      maxLength={120}
+      aria-label="重命名会话"
+      onChange={(e: React.ChangeEvent<HTMLInputElement>) => setDraft(e.target.value)}
+      onBlur={commitRename}
+      onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => {
+        if (e.nativeEvent.isComposing) return;
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          commitRename();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          setEditing(false);
+        }
+      }}
+    />
+  ) : desktop ? (
+    <span className="a-hd-title" onDoubleClick={t.kind === 'topic' ? beginRename : undefined} title={`${t.title}（双击可重命名）`}>
+      <MarqueeTitle text={t.title} />
+      {renameBtn}
+    </span>
+  ) : !t.number ? (
+    t.title
+  ) : (
+    <>
+      <TopicBadge number={t.number} />
+      {t.title}
+    </>
+  );
   return (
     <Head
-      title={desktop || !t.number ? t.title : <><TopicBadge number={t.number} />{t.title}</>}
+      title={titleNode}
       sub={desktop ? undefined : stateText}
       back={desktop ? undefined : t.project_key ? `/projects/${encodeURIComponent(t.project_key)}` : '/'}
       tags={t.number && desktop ? <TopicBadge number={t.number} /> : undefined}
@@ -36,13 +136,19 @@ export const TopicHead: React.FC<{ t: SnapshotTopic | undefined; workspace: stri
         desktop ? (
           <span className="a-hmeta">
             <span>{meta}</span>
+            {archiveBtn}
             {t.project_key ? (
               <a className="btn sm" role="button" onClick={() => nav(`/projects/${encodeURIComponent(t.project_key ?? '')}/graph?sel=${encodeURIComponent(t.key)}`)}>
                 <Share2 /> 在全图里看
               </a>
             ) : null}
           </span>
-        ) : undefined
+        ) : (
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            {renameBtn}
+            {archiveBtn}
+          </span>
+        )
       }
     />
   );
@@ -66,9 +172,6 @@ const TopicPage: React.FC = () => {
   // 往下滚时总览收成一行；点开、或滚回顶上时展开
   const [compact, setCompact] = useState<boolean>(false);
   useEffect(() => setCompact(false), [key]);
-  // 输入框下沿的配置栏：有 config（v20）时点开能换配置；在做或排队时面板里不能确认
-  const busy: boolean = running || (!!t && toneOf(t) === 'queued');
-  const config = <ConfigBar topic={t} workspace={workspace} busy={busy} />;
   return (
     <div className="a-topic">
       <div className="a-center">
@@ -83,7 +186,6 @@ const TopicPage: React.FC = () => {
           topicKey={key}
           mode="topic"
           placeholder={placeholder}
-          config={config}
           onUserScroll={desktop ? setCompact : undefined}
           lead={
             desktop ? undefined : (
@@ -93,6 +195,7 @@ const TopicPage: React.FC = () => {
               </>
             )
           }
+          foot={<SubagentCards key={`sa-${key}`} subagents={t?.subagents} parentRunning={running} />}
         />
       </div>
       {desktop ? <ProgressRail topicKey={key} /> : null}

@@ -18,6 +18,7 @@
 .cv .cp-ic:hover:not(:disabled){background:var(--s3);color:var(--t1)}
 .cv .cp-ic.on{background:color-mix(in srgb,var(--a1) 18%,transparent);color:var(--t1)}
 .cv .cp-ic:disabled{opacity:.4;cursor:not-allowed}
+.cv .stopb:disabled,.cv .stopb.stopping{opacity:.65;cursor:wait}
 .cv .mcomp .pl:disabled{opacity:.4}
 .cv .cp-extra{flex:none;white-space:nowrap}
 
@@ -118,3 +119,25 @@
 .cv .mdsaid li.task-list-item::before{display:none}
 .cv .mdsaid ul.contains-task-list{padding-left:4px}
 .cv .mdsaid li.task-list-item input{margin:0 6px 0 0;vertical-align:-2px}
+
+/* 执行中发送方式切换：排队 / 插入本轮 */
+.cv .cp-qmode{display:inline-flex;align-items:center;padding:2px;border-radius:8px;border:1px solid var(--line2);background:var(--s2);gap:2px;flex:none}
+.cv .cp-qmode button{border:0;border-radius:6px;background:transparent;color:var(--t3);font-size:11.5px;line-height:20px;padding:0 8px;cursor:pointer;white-space:nowrap}
+.cv .cp-qmode button:hover{color:var(--t1)}
+.cv .cp-qmode button.on{background:var(--s1);color:var(--t1);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.18)}
+.cv .mcqmode{display:flex;justify-content:flex-end;margin:0 12px 4px}
+
+/* /命令 与 $skill 自动补全弹窗 */
+.cv .cp-slash{position:absolute;left:0;right:0;bottom:calc(100% + 6px);z-index:35;border:1px solid var(--line2);border-radius:10px;background:var(--s1);box-shadow:0 14px 40px -10px rgba(0,0,0,.45);overflow:hidden}
+.cv .lx-newbox .cp-slash{top:calc(100% + 6px);bottom:auto}
+.cv .cp-slash-h{display:flex;align-items:center;justify-content:space-between;padding:6px 10px;border-bottom:1px solid var(--line);font-size:11px;color:var(--t2)}
+.cv .cp-slash-list{max-height:260px;overflow-y:auto;padding:4px}
+.cv .cp-slash-item{display:flex;align-items:center;gap:8px;width:100%;padding:6px 8px;border:0;border-radius:7px;background:transparent;color:var(--t1);font-size:12.5px;text-align:left;cursor:pointer;min-width:0}
+.cv .cp-slash-item:hover,.cv .cp-slash-item.on{background:var(--hover)}
+.cv .cp-slash-lbl{flex:none;font-family:var(--mono,monospace);font-weight:600;color:var(--accent-t)}
+.cv .cp-slash-tag{flex:none;font-size:10.5px;padding:0 6px;border-radius:999px;background:var(--s2);color:var(--t3);line-height:18px}
+.cv .cp-slash-tag.command{color:var(--st-running)}
+.cv .cp-slash-desc{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--t2)}
+@media (max-width:767px){
+  .cv .cp-slash,.cv .lx-newbox .cp-slash{position:relative;top:auto;bottom:auto;margin:0 10px 6px}
+}

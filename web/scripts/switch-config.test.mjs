@@ -61,7 +61,7 @@ test('负责人换不了的情况', () => {
   const base = S.fromConfig(L, C);
   assert.equal(S.switchBlock(L, base, { ...base, effort: 'low' }, false, true), '');
   assert.equal(S.switchBlock(L, base, { ...base, model: 'codex:gpt' }, false, true), '');
-  assert.equal(S.switchBlock(L, base, { ...base, effort: 'low' }, true, true), '负责人在做时不能换，等它做完');
+  assert.equal(S.switchBlock(L, base, { ...base, effort: 'low' }, true, true), '负责人在做时不能换，请先停止');
   assert.equal(S.switchBlock(L, base, { ...base, model: 'pi:gpt' }, false, true), S.LEAD_ONLY);
   // 负责人现在的模型不能当负责人（Harness 换过能力）：没改也说清为什么
   const pi = S.fromConfig(L, { ...C, model: 'pi:gpt' });

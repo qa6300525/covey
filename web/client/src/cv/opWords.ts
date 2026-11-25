@@ -71,6 +71,7 @@ export const OP_NAME: Record<string, string> = {
   project_stop: '停止专项',
   memory_undo: '撤销记忆',
   revisit_cancel: '取消定时回看',
+  edit_resend: '修改并重发',
 };
 
 /** 话题页里一条动作（回答、补充说明、停止、换配置、恢复…）的结果行。换配置、恢复办好时直接写 Covey 的回执（从什么换成什么、任务几号） */

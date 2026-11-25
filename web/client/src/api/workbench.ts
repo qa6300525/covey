@@ -1,5 +1,7 @@
 import { axiosForBackend } from '@lark-apaas/client-toolkit/utils/getAxiosForBackend';
 import type {
+  ArchiveTopicResponse,
+  RenameTopicResponse,
   HomeResponse,
   LocateResponse,
   OutboxRequest,
@@ -14,6 +16,7 @@ import type {
   TidyResponse,
   UsageResponse,
   SnapshotResponse,
+  SubagentDetailResponse,
   TopicDetailResponse,
   TurnsResponse,
   UploadDoneResponse,
@@ -39,6 +42,14 @@ export async function fetchTurns(key: string, after: number | null): Promise<Tur
     params: after === null ? undefined : { after },
   });
   return res.data as TurnsResponse;
+}
+
+export async function fetchSubagent(threadId: string): Promise<SubagentDetailResponse> {
+  const res = await axiosForBackend({
+    url: `/api/subagents/${encodeURIComponent(threadId)}`,
+    method: 'GET',
+  });
+  return res.data as SubagentDetailResponse;
 }
 
 /** 大厅：after 是上次的 cursor，只取这之后改过的 */
@@ -69,6 +80,24 @@ export async function fetchTopic(key: string): Promise<TopicDetailResponse> {
 export async function postOutbox(body: OutboxRequest): Promise<OutboxResponse> {
   const res = await axiosForBackend({ url: '/api/outbox', method: 'POST', data: body });
   return res.data as OutboxResponse;
+}
+
+export async function postTopicArchive(key: string, archived: boolean): Promise<ArchiveTopicResponse> {
+  const res = await axiosForBackend({
+    url: `/api/topics/${encodeURIComponent(key)}/archive`,
+    method: 'POST',
+    data: { archived },
+  });
+  return res.data as ArchiveTopicResponse;
+}
+
+export async function postTopicTitle(key: string, title: string): Promise<RenameTopicResponse> {
+  const res = await axiosForBackend({
+    url: `/api/topics/${encodeURIComponent(key)}/title`,
+    method: 'POST',
+    data: { title },
+  });
+  return res.data as RenameTopicResponse;
 }
 
 export async function fetchStats(): Promise<StatsResponse> {

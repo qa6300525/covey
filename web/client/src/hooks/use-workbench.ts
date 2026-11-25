@@ -1,6 +1,8 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo } from 'react';
 import type {
+  ArchiveTopicResponse,
+  RenameTopicResponse,
   OutboxRequest,
   OutboxResponse,
   ReportResponse,
@@ -12,10 +14,11 @@ import type {
   UsageResponse,
   SnapshotResponse,
   SnapshotTopic,
+  SubagentDetailResponse,
   TurnView,
   TurnsResponse,
 } from '@shared/api.interface';
-import { fetchMe, fetchReport, fetchRoom, fetchSearch, fetchSettings, fetchStats, fetchTidy, fetchSnapshot, fetchTurns, fetchUsage, postOutbox } from '@client/src/api/workbench';
+import { fetchMe, fetchReport, fetchRoom, fetchSearch, fetchSettings, fetchStats, fetchSubagent, fetchTidy, fetchSnapshot, fetchTurns, fetchUsage, postOutbox, postTopicArchive, postTopicTitle } from '@client/src/api/workbench';
 import { mergeCollabs } from '@client/src/cv/collab';
 
 /** 所有列表来自同一份快照，每 2 秒轮询一次 */
@@ -59,8 +62,13 @@ export function afterOf(prev: TurnsResponse | undefined): number | null {
 
 export async function fetchMerged(qc: QueryClient, key: string): Promise<TurnsResponse> {
   const prev: TurnsResponse | undefined = qc.getQueryData<TurnsResponse>(turnsKey(key));
-  const res: TurnsResponse = await fetchTurns(key, afterOf(prev));
-  if (!prev) return res;
+  const after: number | null = afterOf(prev);
+  const res: TurnsResponse = await fetchTurns(key, after);
+  if (!prev || after === null) return res;
+  // 若服务端轮数回退（edit_resend / 回退），整份重拉，不保留已被删掉的旧轮次
+  if (res.topic.round < prev.topic.round) {
+    return fetchTurns(key, null);
+  }
   const byKey = new Map<string, TurnView>(prev.turns.map((t: TurnView) => [t.key, t]));
   for (const t of res.turns) byKey.set(t.key, t);
   const turns: TurnView[] = [...byKey.values()].sort((a: TurnView, b: TurnView) => a.seq - b.seq);
@@ -132,6 +140,70 @@ export function useWarmup(): void {
     const timers: number[] = list.map((k: string, i: number) => window.setTimeout(() => prefetchTurns(qc, k), 150 * i));
     return () => timers.forEach((t: number) => window.clearTimeout(t));
   }, [keys, qc]);
+}
+
+export const useSubagent = (threadId: string) =>
+  useQuery<SubagentDetailResponse>({
+    queryKey: ['subagent', threadId],
+    queryFn: () => fetchSubagent(threadId),
+    enabled: !!threadId,
+    refetchInterval: (q) => {
+      const st = q.state.data?.card.status;
+      return st === 'preparing' || st === 'running' || st === 'waiting' ? 3000 : 15000;
+    },
+    staleTime: 1500,
+    gcTime: KEEP_MS,
+  });
+
+/** 归档或取消归档话题（乐观更新快照，跨设备同步） */
+export function useArchiveTopic() {
+  const qc: QueryClient = useQueryClient();
+  return useMutation<ArchiveTopicResponse, Error, { key: string; archived: boolean }, { prev: SnapshotResponse | undefined }>({
+    mutationFn: ({ key, archived }) => postTopicArchive(key, archived),
+    onMutate: async ({ key, archived }) => {
+      await qc.cancelQueries({ queryKey: SNAPSHOT_KEY });
+      const prev: SnapshotResponse | undefined = qc.getQueryData<SnapshotResponse>(SNAPSHOT_KEY);
+      if (prev) {
+        qc.setQueryData<SnapshotResponse>(SNAPSHOT_KEY, {
+          ...prev,
+          topics: prev.topics.map((t: SnapshotTopic) => (t.key === key ? { ...t, archived: archived || undefined } : t)),
+        });
+      }
+      return { prev };
+    },
+    onError: (_err, _vars, ctx) => {
+      if (ctx?.prev) qc.setQueryData<SnapshotResponse>(SNAPSHOT_KEY, ctx.prev);
+    },
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
+    },
+  });
+}
+
+/** 重命名话题（乐观更新快照，跨设备同步） */
+export function useRenameTopic() {
+  const qc: QueryClient = useQueryClient();
+  return useMutation<RenameTopicResponse, Error, { key: string; title: string }, { prev: SnapshotResponse | undefined }>({
+    mutationFn: ({ key, title }) => postTopicTitle(key, title),
+    onMutate: async ({ key, title }) => {
+      await qc.cancelQueries({ queryKey: SNAPSHOT_KEY });
+      const prev: SnapshotResponse | undefined = qc.getQueryData<SnapshotResponse>(SNAPSHOT_KEY);
+      const clean: string = title.replace(/\s+/gu, ' ').trim().slice(0, 120);
+      if (prev && clean) {
+        qc.setQueryData<SnapshotResponse>(SNAPSHOT_KEY, {
+          ...prev,
+          topics: prev.topics.map((t: SnapshotTopic) => (t.key === key ? { ...t, title: clean } : t)),
+        });
+      }
+      return { prev };
+    },
+    onError: (_err, _vars, ctx) => {
+      if (ctx?.prev) qc.setQueryData<SnapshotResponse>(SNAPSHOT_KEY, ctx.prev);
+    },
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
+    },
+  });
 }
 
 export const useSearch = (q: string) =>

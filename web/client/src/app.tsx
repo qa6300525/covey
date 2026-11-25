@@ -9,6 +9,7 @@ import ProjectPage from './cv/ProjectPage';
 import ProjectsPage from './cv/ProjectsPage';
 import SettingsPage from './cv/Settings';
 import SearchPage from './cv/Search';
+import SubagentPage from './cv/SubagentPage';
 import TopicPage from './cv/TopicPage';
 import UsagePage from './cv/UsagePage';
 import NotFound from './pages/NotFound/NotFound';
@@ -24,6 +25,7 @@ const RoutesComponent = () => {
         <Route path="projects/:key/*" element={<ProjectPage />} />
         <Route path="topics" element={<Navigate to="/" replace />} />
         <Route path="topics/:key" element={<TopicPage />} />
+        <Route path="subagents/:tid" element={<SubagentPage />} />
         <Route path="settings" element={<SettingsPage />} />
         <Route path="settings/:tab" element={<SettingsPage />} />
         <Route path="search" element={<SearchPage />} />
