@@ -17,7 +17,6 @@ import { TopicBadge } from './RoleAvatar';
 import { ProjectOps } from './V34Bits';
 import { useOutboxOp } from './sendOp';
 import './recover.css';
-import './mproj.css';
 import { STATES } from './look.gen';
 import { byUpdated, fmtTok, hhmm, isRunning, isWaiting, toneOf, type ToneKey } from './lib';
 import { listTone } from './topicText';

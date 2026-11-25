@@ -13,14 +13,11 @@ import {
   type SettingsResponse,
   type TidyResponse,
   artifactsOf,
-  type HomeResponse,
   type LibraryItem,
   type MemoryItem,
   type OutboxRequest,
   type OutboxResponse,
   type OutboxView,
-  type ProjectBrief,
-  type ProjectDetailResponse,
   type QuestionView,
   type ActivityItem,
   type ArchiveTopicResponse,
@@ -49,11 +46,8 @@ import {
   type CollabView,
   type LocateResponse,
   type TurnRanWith,
-  type TopicBrief,
-  type TopicDetailResponse,
   type TurnImage,
   type TurnView,
-  type WaitingItem,
   type SettingsAsks,
 } from '@shared/api.interface';
 import { usageFromSnapshot } from '@shared/usage';
@@ -63,19 +57,6 @@ import {
   answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectOpShape, recoverShape, revisitCancelShape, revisitOf,
 } from './workbench.v4';
 
-interface TopicRow {
-  key: string;
-  number: number | null;
-  title: string;
-  project_key: string | null;
-  state: string;
-  unseen: boolean;
-  updated_at: number;
-  data: Record<string, unknown>;
-  latest: string | null;
-  latest_role: string | null;
-  latest_status: string | null;
-}
 interface ProjectRow {
   key: string;
   title: string;
@@ -148,12 +129,6 @@ interface TurnRow {
 const SHOWN = sql.raw(`(coalesce(nullif(u.data->>'display', ''), u.body) || '')`);
 /** v31：协助方答咨询的那几行（collab.role = helper，含回执行）不算话题自己的最新一轮：侧栏摘要、停住和“先放着”都照它自己的工作算 */
 const OWN_TURN = sql.raw(`coalesce(u.data->'collab'->>'role', '') <> 'helper'`);
-
-const TOPIC_SELECT = sql`select t.key, t.number, t.title, t.project_key, t.state, t.unseen, t.updated_at, t.data,
-  l.body as latest, l.role as latest_role, l.status as latest_status
-  from topics t left join lateral (
-    select ${SHOWN} as body, role, status from turns u where u.topic_key = t.key and ${OWN_TURN} order by u.seq desc limit 1
-  ) l on true`;
 
 /** 快照用的话题一行：每个话题带最新一轮（lateral + 索引 (topic_key, seq)），正文只取前 600 字。
  * 截正文一律先 `body || ''`：PostgreSQL 17.5 对压缩存放（TOAST）的长中文直接 left()/substring() 只解压一段，
@@ -382,24 +357,6 @@ function turnImages(v: unknown): TurnImage[] {
 export class WorkbenchQueryService {
   constructor(@Inject(DRIZZLE_DATABASE) private readonly db: PostgresJsDatabase) {}
 
-  private brief(r: TopicRow): TopicBrief {
-    return {
-      key: r.key,
-      number: r.number,
-      title: r.title,
-      project_key: r.project_key,
-      state: r.state,
-      unseen: r.unseen,
-      updated_at: num(r.updated_at),
-      harness: str(r.data?.harness),
-      model: str(r.data?.model),
-      ...(str(r.data?.model_name) ? { model_name: str(r.data?.model_name) } : {}),
-      latest: oneLine(r.latest ?? ''),
-      latest_role: r.latest_role ?? '',
-      latest_status: r.latest_status ?? '',
-    };
-  }
-
   private questionView(q: QuestionRow): QuestionView {
     const d: Record<string, unknown> = obj(q.data);
     return {
@@ -430,130 +387,6 @@ export class WorkbenchQueryService {
         : await this.db.execute(sql`select seq::int as seq, op_id, kind, topic_key, project_key, payload, state, message,
             _created_at as created_at from outbox where project_key = ${key} order by seq desc limit ${n}`);
     return asRows<OutboxView>(res);
-  }
-
-  async home(): Promise<HomeResponse> {
-    const topicRows = asRows<TopicRow>(
-      await this.db.execute(sql`${TOPIC_SELECT} order by t.updated_at desc`),
-    );
-    const questionRows = asRows<QuestionRow>(
-      await this.db.execute(sql`select key, topic_key, turn_key, state, data from questions where state = 'open'`),
-    );
-    const projectRows = asRows<ProjectRow>(
-      await this.db.execute(sql`select key, title, status, updated_at, data from projects order by updated_at desc`),
-    );
-    const briefs: TopicBrief[] = topicRows.map((r: TopicRow) => this.brief(r));
-    const byKey = new Map<string, TopicBrief>(briefs.map((b: TopicBrief) => [b.key, b]));
-    const waiting: WaitingItem[] = [];
-    const seen = new Set<string>();
-    for (const q of questionRows) {
-      const topic: TopicBrief | undefined = byKey.get(q.topic_key);
-      if (!topic) continue;
-      seen.add(topic.key);
-      waiting.push({ topic, question: this.questionView(q) });
-    }
-    for (const b of briefs) {
-      if (b.state === '等你' && !seen.has(b.key)) waiting.push({ topic: b, question: null });
-    }
-    const projects: ProjectBrief[] = projectRows.map((p: ProjectRow): ProjectBrief => {
-      const own: TopicBrief[] = briefs.filter((b: TopicBrief) => b.project_key === p.key);
-      return {
-        key: p.key,
-        title: p.title,
-        status: p.status,
-        status_reason: str(p.data?.status_reason),
-        goal: str(p.data?.goal),
-        topic_count: own.length,
-        waiting_count: own.filter((b: TopicBrief) => b.state === '等你').length,
-        running_count: own.filter((b: TopicBrief) => b.state === '在做').length,
-        updated_at: num(p.updated_at),
-      };
-    });
-    const running: TopicBrief[] = briefs.filter((b: TopicBrief) => b.state === '在做');
-    const unseen: TopicBrief[] = briefs.filter((b: TopicBrief) => b.state === '做完' && b.unseen);
-    const shown = new Set<string>([...waiting.map((w: WaitingItem) => w.topic.key), ...running.map((b: TopicBrief) => b.key), ...unseen.map((b: TopicBrief) => b.key)]);
-    const loose: TopicBrief[] = briefs.filter((b: TopicBrief) => !b.project_key && !shown.has(b.key));
-    return {
-      waiting,
-      running,
-      unseen,
-      projects,
-      loose,
-      synced_at: await this.syncedAt(),
-    };
-  }
-
-  async project(key: string): Promise<ProjectDetailResponse> {
-    const res = await this.db.execute(
-      sql`select key, title, status, updated_at, data from projects where key = ${key}`,
-    );
-    const p: ProjectRow | undefined = asRows<ProjectRow>(res)[0];
-    if (!p) throw new NotFoundException('没有这个专项');
-    const topicRows = asRows<TopicRow>(
-      await this.db.execute(sql`${TOPIC_SELECT} where t.project_key = ${key} order by t.number asc nulls last`),
-    );
-    const d: Record<string, unknown> = obj(p.data);
-    return {
-      key: p.key,
-      title: p.title,
-      goal: str(d.goal),
-      status: p.status,
-      status_reason: str(d.status_reason),
-      lead_topic_key: str(d.lead_topic_key) || null,
-      memory: arr<MemoryItem>(d.memory),
-      library: arr<LibraryItem>(d.library),
-      updated_at: num(p.updated_at),
-      topics: topicRows.map((r: TopicRow) => this.brief(r)),
-      outbox: await this.outboxFor('project_key', key, 10),
-      synced_at: await this.syncedAt(),
-    };
-  }
-
-  async topic(key: string): Promise<TopicDetailResponse> {
-    const res = await this.db.execute(sql`${TOPIC_SELECT} where t.key = ${key}`);
-    const t: TopicRow | undefined = asRows<TopicRow>(res)[0];
-    if (!t) throw new NotFoundException('没有这个话题');
-    const turnRows = asRows<TurnRow>(
-      await this.db.execute(
-        sql`select key, seq, role, status, body, data from turns where topic_key = ${key} order by seq asc`,
-      ),
-    );
-    const qRow: QuestionRow | undefined = asRows<QuestionRow>(
-      await this.db.execute(
-        sql`select key, topic_key, turn_key, state, data from questions
-          where topic_key = ${key} and (state = 'open' or data->>'restorable' = 'true') order by _created_at desc limit 1`,
-      ),
-    )[0];
-    let projectTitle: string | null = null;
-    if (t.project_key) {
-      const pr = asRows<{ title: string }>(
-        await this.db.execute(sql`select title from projects where key = ${t.project_key}`),
-      )[0];
-      projectTitle = pr?.title ?? null;
-    }
-    const turns: TurnView[] = turnRows.map((r: TurnRow): TurnView => {
-      const d: Record<string, unknown> = obj(r.data);
-      return {
-        key: r.key,
-        seq: r.seq,
-        role: r.role,
-        status: r.status,
-        body: r.body,
-        job_id: str(d.job_id) || null,
-        started_at: typeof d.started_at === 'number' ? d.started_at : null,
-        ended_at: typeof d.ended_at === 'number' ? d.ended_at : null,
-        artifacts: artifactsOf(d.artifacts),
-      };
-    });
-    return {
-      topic: this.brief(t),
-      workspace: str(t.data?.workspace),
-      project_title: projectTitle,
-      turns,
-      question: qRow ? this.questionView(qRow) : null,
-      outbox: await this.outboxFor('topic_key', key, 20),
-      synced_at: await this.syncedAt(),
-    };
   }
 
   private turnView(r: TurnRow): TurnView {

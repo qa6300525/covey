@@ -18,12 +18,7 @@ import { setCollapsed, setMenu, useUi } from './store';
 import { listTone } from './topicText';
 import { askNumbers, asks, askSum, haltWords, isHalted, stoppedSet, type Asks } from './projectData';
 import './covey.css';
-import './layout-a.css';
-import './night.css';
-import './reading.css';
-import './v2.css';
 import './tags.css';
-import './sidebar.css';
 import './unify.css';
 import './craft.css';
 

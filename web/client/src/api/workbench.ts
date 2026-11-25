@@ -2,12 +2,10 @@ import { axiosForBackend } from '@lark-apaas/client-toolkit/utils/getAxiosForBac
 import type {
   ArchiveTopicResponse,
   RenameTopicResponse,
-  HomeResponse,
   LocateResponse,
   OutboxRequest,
   OutboxResponse,
   OutboxStatus,
-  ProjectDetailResponse,
   ReportResponse,
   RoomResponse,
   SearchHit,
@@ -17,7 +15,6 @@ import type {
   UsageResponse,
   SnapshotResponse,
   SubagentDetailResponse,
-  TopicDetailResponse,
   TurnsResponse,
   UploadDoneResponse,
   UploadPartRequest,
@@ -61,20 +58,6 @@ export async function fetchRoom(after: string | null): Promise<RoomResponse> {
 export async function fetchSearch(q: string): Promise<SearchHit[]> {
   const res = await axiosForBackend({ url: '/api/search', method: 'GET', params: { q, limit: 30 } });
   return res.data as SearchHit[];
-}
-
-/* 旧接口（服务端仍保留，页面不再用） */
-export async function fetchHome(): Promise<HomeResponse> {
-  const res = await axiosForBackend({ url: '/api/home', method: 'GET' });
-  return res.data as HomeResponse;
-}
-export async function fetchProject(key: string): Promise<ProjectDetailResponse> {
-  const res = await axiosForBackend({ url: `/api/projects/${encodeURIComponent(key)}`, method: 'GET' });
-  return res.data as ProjectDetailResponse;
-}
-export async function fetchTopic(key: string): Promise<TopicDetailResponse> {
-  const res = await axiosForBackend({ url: `/api/topics/${encodeURIComponent(key)}`, method: 'GET' });
-  return res.data as TopicDetailResponse;
 }
 
 export async function postOutbox(body: OutboxRequest): Promise<OutboxResponse> {

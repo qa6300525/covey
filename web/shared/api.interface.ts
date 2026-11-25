@@ -152,51 +152,6 @@ export interface QuestionView {
   asked_at?: number | null;
 }
 
-export interface TopicBrief {
-  key: string;
-  number: number | null;
-  title: string;
-  project_key: string | null;
-  state: string;
-  unseen: boolean;
-  updated_at: number;
-  harness: string;
-  model: string;
-  /** v7：Covey 给的可读模型名（Opus 5.5） */
-  model_name?: string;
-  /** 最新一轮的一句摘要 */
-  latest: string;
-  latest_role: string;
-  latest_status: string;
-}
-
-export interface WaitingItem {
-  topic: TopicBrief;
-  question: QuestionView | null;
-}
-
-export interface ProjectBrief {
-  key: string;
-  title: string;
-  status: string;
-  status_reason: string;
-  goal: string;
-  topic_count: number;
-  waiting_count: number;
-  running_count: number;
-  updated_at: number;
-}
-
-export interface HomeResponse {
-  waiting: WaitingItem[];
-  running: TopicBrief[];
-  unseen: TopicBrief[];
-  projects: ProjectBrief[];
-  /** 不属于任何专项、也没出现在上面三栏的话题（契约外追加） */
-  loose: TopicBrief[];
-  synced_at: string | null;
-}
-
 export interface OutboxView {
   seq: number;
   op_id: string;
@@ -207,21 +162,6 @@ export interface OutboxView {
   state: string;
   message: string;
   created_at: string;
-}
-
-export interface ProjectDetailResponse {
-  key: string;
-  title: string;
-  goal: string;
-  status: string;
-  status_reason: string;
-  lead_topic_key: string | null;
-  memory: MemoryItem[];
-  library: LibraryItem[];
-  updated_at: number;
-  topics: TopicBrief[];
-  outbox: OutboxView[];
-  synced_at: string | null;
 }
 
 export interface StepView {
@@ -482,16 +422,6 @@ export interface TurnView {
   delivery?: TurnDelivery;
   /** 执行过程中带时间戳的模型中间回复与思考摘要（用于过程流按时间与工具分组展示） */
   live_events?: LiveProcessEvent[];
-}
-
-export interface TopicDetailResponse {
-  topic: TopicBrief;
-  workspace: string;
-  project_title: string | null;
-  turns: TurnView[];
-  question: QuestionView | null;
-  outbox: OutboxView[];
-  synced_at: string | null;
 }
 
 export interface OutboxRequest {
@@ -971,25 +901,6 @@ export interface SettingsRow {
 export interface SettingsError {
   error: string;
 }
-export interface SettingsTopicPage {
-  summary: string;
-  note: string;
-  rows: SettingsRow[];
-  start_note: string;
-  trusted: { key: string; text: string }[] | null;
-  more: SettingsRow[];
-  more_note: string;
-  locked: string;
-}
-export interface SettingsMainPage {
-  summary: string;
-  on: boolean;
-  harness?: string;
-  rows: SettingsRow[];
-  more?: SettingsRow[];
-  note?: string;
-  locked?: string;
-}
 /** 配置（v22，T619）：飞书设置卡的「配置」一页，分段：新话题、管家（部署允许管家时）、独立复核（开了 COVEY_REVIEW 时）、
  * 专项负责人（v36，开了 COVEY_PROJECTS 时）、更多。网页上各段都展开 */
 export interface SettingsConfigSection {
@@ -1240,9 +1151,6 @@ export interface SettingsData {
   /** v34：这个 Covey 认的网页操作；有 project_finish、project_stop、memory_undo 才画收尾、停止和记忆的「不对」，有 revisit_cancel（v35）才画定时回看的「取消」 */
   ops?: string[];
   config?: SettingsConfigPage | SettingsError;
-  /** v21 及以前：新话题、管家两页（v22 起并进 config） */
-  topic?: SettingsTopicPage | SettingsError;
-  main?: SettingsMainPage | SettingsError;
   workspace?: SettingsWorkspacePage | SettingsError;
   redaction?: SettingsRedactionPage | SettingsError;
   groups?: SettingsGroupsPage | SettingsError;

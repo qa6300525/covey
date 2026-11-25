@@ -17,8 +17,6 @@
 .cv .a-rhint{font-size:11px;color:var(--t3)}
 .cv .a-rempty{font-size:12px;line-height:1.6}
 .cv .a-rfold{display:inline-flex;align-items:center;gap:2px;margin:4px 0 6px;padding:6px 0;background:none;border:0;font-size:12px;color:var(--accent-t);cursor:pointer}
-
-/* 记忆：一行摘要，点开看全文和来源 */
 .cv .a-mwho{display:flex;gap:4px;margin:0 0 6px;flex-wrap:wrap}
 .cv .a-mwho button{height:24px;padding:0 9px;border-radius:7px;border:0;background:none;font-size:12px;color:var(--t2);cursor:pointer;box-shadow:inset 0 0 0 1px var(--line)}
 .cv .a-mwho button.on{color:var(--t1);background:var(--s3);box-shadow:inset 0 0 0 1px var(--line2)}
@@ -39,8 +37,6 @@
 .cv .a-mmeta .sp{flex:1}
 .cv .a-mwrong{background:none;border:0;padding:2px 0;font-size:12px;color:var(--t2);cursor:pointer}
 .cv .a-mwrong:hover{color:var(--fail);text-decoration:underline}
-
-/* 文件：网址直接打开；本机路径、交付说明点开看全文、能复制 */
 .cv .a-file{margin:0 -10px;border-radius:9px}
 .cv .a-file>.fi{width:100%;margin:0;border:0;background:none;text-align:left;color:inherit;font:inherit;cursor:pointer}
 .cv .a-file.open{background:var(--s2);box-shadow:inset 0 0 0 1px var(--line)}
@@ -52,12 +48,8 @@
 .cv .a-ftext{font:11.5px/1.6 var(--mono);color:var(--t2);overflow-wrap:anywhere;white-space:pre-wrap;user-select:text}
 .cv .a-fcopy{display:inline-flex;align-items:center;gap:4px;margin-top:6px;padding:0;background:none;border:0;font-size:12px;color:var(--accent-t);cursor:pointer}
 .cv .a-fcopy svg{width:12px;height:12px}
-
-/* 手机和窄屏：“记忆与文件”标签里铺满 */
 .cv .a-prmob{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;display:flex;flex-direction:column;padding-bottom:96px}
 .cv .a-prmob .rph{height:48px}
 .cv .a-prmob .a-mrow,.cv .a-prmob .a-file>.fi{min-height:40px}
 .cv .a-prmob .a-rfold,.cv .a-prmob .a-rnowmore,.cv .a-prmob .a-mwrong,.cv .a-prmob .a-fcopy{min-height:40px}
-
-/* 手机和窄屏：没有在做的话题时“此刻”只占标题一行（T626） */
 .cv .a-rnone{margin-left:auto;font-size:12px;color:var(--t3)}

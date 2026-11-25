@@ -9,14 +9,12 @@ import type {
   SettingsError,
   SettingsGroupItem,
   SettingsGroupsPage,
-  SettingsMainPage,
   SettingsNodesPage,
   SettingsProxyContact,
   SettingsProxyPage,
   SettingsRedactionPage,
   SettingsRow,
   SettingsTone,
-  SettingsTopicPage,
   SettingsWorkspaceItem,
   SettingsWorkspacePage,
 } from '@shared/api.interface';
@@ -294,40 +292,6 @@ const ErrorPage: React.FC<{ error: string; feishu: string }> = ({ error, feishu 
 const isErr = (p: unknown): p is SettingsError => !!p && typeof p === 'object' && typeof (p as SettingsError).error === 'string';
 
 /* ---------- 各页 ---------- */
-const TopicTab: React.FC<{ p: SettingsTopicPage; ops: Ops; feishu: string }> = ({ p, ops, feishu }) => (
-  <>
-    <Top summary={p.summary} feishu={feishu} />
-    <Rows rows={p.rows} ops={ops} feishu={feishu} />
-    <Note text={p.note} />
-    <Note text={p.start_note} />
-    {p.trusted ? (
-      <>
-        <h3 className="st-h">记住的工作区</h3>
-        <div className="st-list">
-          {p.trusted.length ? p.trusted.map((t) => (
-            <div key={t.key} className="st-r st-tr">
-              <div className="st-c">
-                <div className="st-ro"><span className="st-val">{t.text}</span>
-                  <button type="button" className="st-link" disabled={ops.st[`untrust:${t.key}`]?.phase === 'saving'} onClick={() => void ops.run(`untrust:${t.key}`, { what: 'untrust', key: t.key })}>移除</button>
-                </div>
-                <Receipt s={ops.st[`untrust:${t.key}`]} />
-              </div>
-            </div>
-          )) : <div className="st-r st-tr"><span className="st-faint">还没有记住的工作区</span></div>}
-        </div>
-      </>
-    ) : null}
-    {p.more.length ? (
-      <>
-        <h3 className="st-h">更多</h3>
-        <Rows rows={p.more} ops={ops} feishu={feishu} />
-        <Note text={p.more_note} />
-      </>
-    ) : null}
-    <Note text={p.locked} />
-  </>
-);
-
 /** 记住的工作区：管家问过“以后这类直接开工吗”、主人同意过的，每项可移除 */
 const Trusted: React.FC<{ items: { key: string; text: string }[]; ops: Ops }> = ({ items, ops }) => (
   <>
@@ -387,26 +351,6 @@ const ConfigTab: React.FC<{ p: SettingsConfigPage; ops: Ops; feishu: string }> =
         <Note text={p.more_note} />
       </section>
     ) : null}
-  </>
-);
-
-const MainTab: React.FC<{ p: SettingsMainPage; ops: Ops; feishu: string }> = ({ p, ops, feishu }) => (
-  <>
-    <Top summary={p.summary} feishu={feishu} />
-    <Rows
-      rows={p.rows}
-      ops={ops}
-      feishu={feishu}
-      head={p.harness ? <div className="st-r"><div className="st-l">Harness</div><div className="st-c"><div className="st-ro"><span className="st-val">{p.harness}</span></div></div></div> : undefined}
-    />
-    {p.more?.length ? (
-      <>
-        <h3 className="st-h">更多</h3>
-        <Rows rows={p.more} ops={ops} feishu={feishu} />
-      </>
-    ) : null}
-    <Note text={p.note} />
-    <Note text={p.locked} />
   </>
 );
 
@@ -924,8 +868,6 @@ const Body: React.FC<{ data: SettingsData; tab: string; ops: Ops }> = ({ data, t
   if (!page) return <ErrorPage error="这一页 Covey 还没推过来" feishu={f} />;
   switch (tab) {
     case 'config': return <ConfigTab p={page as SettingsConfigPage} ops={ops} feishu={f} />;
-    case 'topic': return <TopicTab p={page as SettingsTopicPage} ops={ops} feishu={f} />;
-    case 'main': return <MainTab p={page as SettingsMainPage} ops={ops} feishu={f} />;
     case 'workspace': return <WorkspaceTab p={page as SettingsWorkspacePage} ops={ops} feishu={f} />;
     case 'redaction': return <RedactionTab p={page as SettingsRedactionPage} ops={ops} feishu={f} />;
     case 'groups': return <GroupsTab p={page as SettingsGroupsPage} ops={ops} feishu={f} />;

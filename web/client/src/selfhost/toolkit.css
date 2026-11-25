@@ -2,24 +2,12 @@
 @layer theme, base, antd, components, utilities;
 @import 'tailwindcss' source(none);
 @source "../**/*.{ts,tsx}";
-
-@layer base {
-  * {
-    border-color: var(--border);
-    outline-color: var(--ring);
-
-    @supports (color: color-mix(in lab, red, red)) {
-      outline-color: color-mix(in oklab, var(--ring) 50%, transparent);
-    }
-  }
-
-  body {
-    background-color: var(--background);
-    color: var(--foreground);
-  }
-
-  .container {
-    margin-left: auto;
-    margin-right: auto;
-  }
+@layer base{
+  *{border-color:var(--border);outline-color:var(--ring)}
+}
+@layer base{@supports (color: color-mix(in lab, red, red)){
+  *{outline-color:color-mix(in oklab, var(--ring) 50%, transparent)}
+}}
+@layer base{
+  body{background-color:var(--background);color:var(--foreground)}
 }

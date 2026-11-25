@@ -21,6 +21,3 @@ export function openSwitch(topicKey: string): boolean {
   set.forEach((open: Opener) => open());
   return true;
 }
-
-/** 这个话题现在有没有能被打开的换配置面板 */
-export const canOpenSwitch = (topicKey: string): boolean => !!openers.get(topicKey)?.size;

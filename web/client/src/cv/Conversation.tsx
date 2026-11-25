@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ArrowDown, ChevronRight, Paperclip } from 'lucide-react';
+import { ArrowDown, Paperclip } from 'lucide-react';
 import { toast } from 'sonner';
 import type { CollabView, OutboxView, SnapshotTopic, TurnView } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
@@ -12,7 +12,7 @@ import { Composer, type ComposerHandle } from './Composer';
 import { ConfigBar } from './ConfigBar';
 import { Md } from './Md';
 import { composerWords, QuestionPanel, useQuestionForm } from './Question';
-import { ctxLimitOk, fmtDur, fmtWindow, harnessName, hhmm, isRunning, isWaiting, pref, setPref, toneOf } from './lib';
+import { ctxLimitOk, fmtWindow, harnessName, hhmm, isRunning, isWaiting, pref, setPref, toneOf } from './lib';
 import { FailBox, stopWords } from './Timeline';
 import { opLine, opWords } from './opWords';
 import { Hx } from './ui';
@@ -127,7 +127,6 @@ export const Conversation: React.FC<{
   const error: Error | null = room ? rq.error : tq.error;
   const refetch = room ? rq.refetch : tq.refetch;
   const pending: Pending[] = usePending(topicKey);
-  const [expanded, setExpanded] = useState<Set<number>>(new Set());
   const [liveMode, setLiveModeState] = useState<'queue' | 'steer'>(() => (pref('composer.liveMode', 'queue') === 'steer' ? 'steer' : 'queue'));
   const setLiveMode = (m: 'queue' | 'steer'): void => {
     setPref('composer.liveMode', m);
@@ -172,7 +171,6 @@ export const Conversation: React.FC<{
   const marks: Mark[] = useMemo(() => (desktop && loaded ? chatMarks(groups) : []), [desktop, loaded, groups]);
   const lastAgentSeq: number | null = [...groups].reverse().find((g: Group) => g.agent && g.agent.role !== 'event')?.agent?.seq ?? null;
   const topicWho: string = harnessName(topic?.harness ?? '') || 'Covey';
-  const foldBelow: number = 0;
 
   const asking = question && question.state === 'open' ? question : null;
   const answering: boolean = !butler && !!asking && asking.questions.length > 0 && !form.locked;
@@ -346,7 +344,6 @@ export const Conversation: React.FC<{
             {!loaded && !turns.length ? <p className="t3" style={{ textAlign: 'center', padding: 24 }}>载入对话…</p> : null}
             {loaded && !turns.length && !pending.length ? <p className="t3" style={{ textAlign: 'center', padding: 24 }}>还没有对话。</p> : null}
             {lead}
-            {foldBelow > 0 ? <div className="daysep">更早的 {Math.max(0, foldBelow)} 轮</div> : null}
             {groups.map((g: Group, gi: number) => {
               const rt = g.agent as RoomTurn | null;
               if (rt?.synth === 'collab') {
@@ -366,29 +363,6 @@ export const Conversation: React.FC<{
                     <span>{g.agent.body}</span>
                     <span className="t3">{hhmm(g.agent.started_at ?? g.agent.ended_at)}</span>
                   </div>
-                );
-              }
-              const folded: boolean = !!g.agent && g.n <= foldBelow && !expanded.has(g.n) && hl !== g.agent.seq;
-              if (folded && g.agent) {
-                const first: string = g.agent.body.replace(/[#>*`|_-]+/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, 60);
-                return (
-                  <button
-                    type="button"
-                    key={g.agent.key}
-                    className="old"
-                    data-seq={g.agent.seq}
-                    style={{ display: 'block', width: '100%', textAlign: 'left', cursor: 'pointer' }}
-                    aria-expanded="false"
-                    onClick={() => setExpanded((cur: Set<number>) => new Set([...cur, g.n]))}
-                  >
-                    <span className="tl1">
-                      <ChevronRight style={{ width: 14 }} />
-                      <b style={{ color: 'var(--t1)' }}>第 {g.n} 轮</b>
-                      <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--t2)' }}>{first}</span>
-                      <span>{g.agent.seconds ? fmtDur(g.agent.seconds, false) : ''}</span>
-                      <span>{hhmm(g.agent.started_at)}</span>
-                    </span>
-                  </button>
                 );
               }
               return (

@@ -48,8 +48,6 @@
 .cv .sa-open svg{width:12px;height:12px}
 .cv .sa-showall{align-self:center;border:1px solid var(--line2);background:var(--s2);color:var(--t2);font-size:12px;padding:4px 12px;border-radius:8px;cursor:pointer}
 .cv .sa-showall:hover{color:var(--t1)}
-
-/* 子 Agent 完整对话页 */
 .cv .sad-page{display:flex;flex-direction:column;flex:1;min-height:0;min-width:0}
 .cv .sad-scroll{flex:1;min-height:0;overflow-y:auto;padding:14px 20px 40px}
 .cv .sad-in{max-width:860px;margin:0 auto;display:flex;flex-direction:column;gap:14px}

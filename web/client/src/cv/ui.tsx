@@ -133,17 +133,6 @@ export const StateBar: React.FC<{ parts: [ToneKey, number][]; legend?: boolean }
   );
 };
 
-/** 进度条 progress：5px，按步数；在做时一道光从左扫到右，可能卡住时不扫、变橙 */
-export const Progress: React.FC<{ done: number; total: number; stuck?: boolean; live?: boolean }> = ({ done, total, stuck, live = true }) => {
-  if (total <= 0) return null;
-  const pct: number = Math.max(4, Math.min(100, (done / total) * 100));
-  return (
-    <div className={`nb-prog${stuck ? ' stuck' : ''}${live && !stuck ? ' live' : ''}`} role="progressbar" aria-valuemin={0} aria-valuemax={total} aria-valuenow={done}>
-      <i style={{ width: `${pct}%` }} />
-    </div>
-  );
-};
-
 export const Hx: React.FC<{ harness: string; lead?: boolean }> = ({ harness, lead }) => {
   if (lead) {
     return (

@@ -6,12 +6,10 @@ import type {
   ArchiveTopicResponse,
   RenameTopicRequest,
   RenameTopicResponse,
-  HomeResponse,
   LocateResponse,
   OutboxRequest,
   OutboxResponse,
   OutboxStatus,
-  ProjectDetailResponse,
   ReportResponse,
   SearchHit,
   SettingsResponse,
@@ -22,7 +20,6 @@ import type {
   SubagentDetailResponse,
   TurnsResponse,
   RoomResponse,
-  TopicDetailResponse,
   UploadDoneResponse,
   UploadPartRequest,
   UploadStartRequest,
@@ -172,24 +169,6 @@ export class WorkbenchController {
     const q: string = String(question ?? '').slice(0, 160);
     if (!mid && !q) throw new NotFoundException('要 message_id 或 question');
     return this.svc.locate(mid, q);
-  }
-
-  @Get('home')
-  home(@Req() req: Request): Promise<HomeResponse> {
-    mustBeOwner(req);
-    return this.svc.home();
-  }
-
-  @Get('projects/:key')
-  project(@Req() req: Request, @Param('key') key: string): Promise<ProjectDetailResponse> {
-    mustBeOwner(req);
-    return this.svc.project(key);
-  }
-
-  @Get('topics/:key')
-  topic(@Req() req: Request, @Param('key') key: string): Promise<TopicDetailResponse> {
-    mustBeOwner(req);
-    return this.svc.topic(key);
   }
 
   /** v19：一轮的图片。只有主人；浏览器只在本机缓存（private），id 是内容哈希所以不变（immutable）；没有或过期了 404 */
