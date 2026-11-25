@@ -72,6 +72,14 @@ if scenario == "logged-out" or spent == "logged-out":
     sys.exit(1)
 if scenario == "garbage":
     print("not json", flush=True); sys.exit(0)
+if scenario == "empty-cid-once":
+    marker = os.environ["FAKE_AGY_RECORD"] + ".empty_once"
+    if not os.path.exists(marker):
+        open(marker, "w").write("1")
+        print("error: failed to start conversation: backend returned an empty conversation id", file=sys.stderr)
+        emit({"event": "result", "result": {"conversation_id": "", "status": "ERROR", "response": "",
+              "error": "failed to start conversation: backend returned an empty conversation id"}})
+        sys.exit(1)
 emit({"event": "init", "conversation_id": "11111111-2222-4333-8444-555555555555" if scenario == "mismatch" else sid,
       "init": {"cwd": os.getcwd(), "tools": ["run_command", "view_file"], "permission_mode": "always-proceed"}})
 step(0, "DONE", "user_input")

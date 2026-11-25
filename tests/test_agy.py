@@ -47,7 +47,7 @@ class AntigravityTests(unittest.TestCase):
             verified_reply=replies.append), inputs=RunInputs(cancel or threading.Event(), run_id=RUN)))
         path = self.root / "record.json"
         record = json.loads(path.read_text()) if path.exists() else {}
-        for leftover in (path, path.with_name("record.json.all")):
+        for leftover in (path, path.with_name("record.json.all"), path.with_name("record.json.empty_once")):
             if leftover.exists():
                 leftover.unlink()
         return result, events, [r for r in replies if r is not None], sessions, record
@@ -191,6 +191,18 @@ class AntigravityTests(unittest.TestCase):
                     self.assertEqual(result.text, NOT_LOGGED_IN)
                     failure = [d for k, d in events if k == "backend_failure"][-1]
                     self.assertFalse([line for line in failure["stderr"] if "oauth2" in line])
+
+    def test_empty_conversation_id_on_first_launch_retries_in_turn_without_stopping(self):
+        from covey.backends.agy import bridge
+        with mock.patch.object(bridge, "STARTUP_DELAYS", (0.01, 0.01, 0.01)):
+            result, events, replies, sessions, _record = self.run_agy("empty-cid-once")
+        self.assertFalse(result.is_error, result.text)
+        self.assertEqual((result.text, result.session_id, sessions), ("完成", SID, [SID]))
+        self.assertEqual(len(replies), 1)
+        retry_notes = [d for k, d in events if k == "progress_note" and isinstance(d.get("retry"), dict)]
+        self.assertEqual(len(retry_notes), 1)
+        self.assertIn("正在自动重试（第 1/3 次）", retry_notes[0]["text"])
+        self.assertEqual([k for k, _d in events].count("backend_failure"), 0)
 
     def test_a_limit_and_a_passing_fault_are_told_from_what_no_retry_gets_past(self):
         """agy's ``result.error`` read for app/auto_retry.py: a limit or a quota that resets by itself (retried), a

@@ -53,6 +53,7 @@ from covey.core import env as cenv
 from covey.core import extensions, procfs
 from covey.core.process import device_of, is_owned, process_identity, stop_group, stream_subprocess_lines
 from covey.core.process_env import child_process_env, process_device
+from covey.core.protocol import retry_note
 from covey.core.reply_state import ReplyState
 from covey.core.result import MAX_REPLY_BYTES
 from covey.core.steer import SteerRefused, refuse_steer, steer_text
@@ -79,7 +80,10 @@ FAULT_CODES = re.compile(r"\b(?:UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)\b|\(code
 FAULT_RE = re.compile(r"\b50[0234] (?:internal|bad gateway|service unavailable|gateway time-?out)|overloaded|"
                       r"high demand|temporarily unavailable|service unavailable|connection reset|\beconnreset\b|"
                       r"broken pipe|unexpected eof|\bgoaway\b|i/o timeout|tls handshake timeout|deadline exceeded|"
-                      r"stream (?:error|closed|disconnected|ended)|network (?:issue|error)", re.I)
+                      r"stream (?:error|closed|disconnected|ended)|network (?:issue|error)|"
+                      r"failed to start conversation|empty conversation id", re.I)
+INVALID_ARG_RE = re.compile(r"invalid model|not supported|unknown flag|unknown option|invalid argument", re.I)
+STARTUP_DELAYS = (1.5, 3.0, 5.0)
 # A safety block (Gemini's finish reasons and policy words): never a limit or a fault, whatever else the error says.
 POLICY_RE = re.compile(r"\bsafety\b|prohibited.?content|blocklist|recitation|\bspii\b|violat|usage polic|"
                        r"content polic|acceptable use|flagged", re.I)
@@ -542,7 +546,7 @@ def error_code(error):
     return ""
 
 
-def stream_outcome(rows, rc, cancel_event):
+def stream_outcome(rows, rc, cancel_event, stderr=""):
     """(status, code) of a run whose output the reader has drained; ("completed", "") when the result's
     ``response`` is the reply."""
     result = rows.result or {}
@@ -550,7 +554,7 @@ def stream_outcome(rows, rc, cancel_event):
     if rows.invalid:
         return "failed", "protocol_error"
     if status == "ERROR" or (rows.result is None and type(rc) is int and rc != 0):
-        code = error_code(error)
+        code = error_code(error) or (error_code(str(stderr or "")) if rows.sid is None else "")
         if code in RETRIED and cancel_event is not None and cancel_event.is_set():
             return "cancelled", "cancelled"  # The stop's own end (a cut stream, a closed connection): no fault.
         if code:
@@ -738,10 +742,24 @@ def next_words(rows, argv, stdin):
 
 def outcome(rows, rc, stderr, cancel_event):
     """``stream_outcome``, with a process that ended before its conversation for want of a login said as one."""
-    status, code = stream_outcome(rows, rc, cancel_event)
+    status, code = stream_outcome(rows, rc, cancel_event, stderr=stderr)
     if code in ("process_exit", "root_incomplete") and rows.sid is None and auth_failure(stderr):
         code = "authentication_error"
     return status, code
+
+
+def _can_startup_retry(rows, adapter, status, code, stderr) -> bool:
+    """Whether a pre-tool startup failure is transient and safe to retry immediately inside the same turn."""
+    if status != "failed" or code in ("authentication_error", "protocol_error", "quota_exhausted"):
+        return False
+    if adapter.steps.steps or any(k in ("tool", "subagent") for k in rows.kinds.values()):
+        return False
+    combined = f"{(rows.result or {}).get('error') or ''}\n{stderr or ''}"
+    if POLICY_RE.search(combined) or INVALID_ARG_RE.search(combined):
+        return False
+    return code in ("server_fault", "rate_limited") or (
+        rows.sid is None and code in ("process_exit", "root_incomplete", "root_failed")
+    )
 
 
 def run_stream(request, argv, stdin, env, switch=None):
@@ -758,6 +776,7 @@ def run_stream(request, argv, stdin, env, switch=None):
     rc, stderr, forced_cleanup = None, "", False
     status, code, text = "failed", "root_incomplete", ""
     switches = 0
+    startup_retries = 0
     try:
         request.observers.control(control)
     except Exception:
@@ -781,26 +800,45 @@ def run_stream(request, argv, stdin, env, switch=None):
                     control.emit("steer_read", {"event_id": event_id})
                 continue
             status, code = outcome(rows, rc, stderr, cancel_event)
-            if switch is None or switches >= MAX_SWITCHES or status != "failed" or code not in SWITCHED:
-                break
-            try:
-                found = switch({"code": code, "error": str((rows.result or {}).get("error") or ""),
-                                "stderr": stderr_lines(stderr), "model": ctx.model, "conversation": rows.sid or ""})
-            except Exception:
-                logging.getLogger(__name__).warning("agy_turn switch failed", exc_info=True)
-                found = None
-            if found is None or cancel_event.is_set() or control.closing:
-                break
-            env, note = found
-            switches += 1
-            # The same conversation goes on in the other environment.
-            argv, stdin = next_words(rows, argv, stdin)
-            rows = StreamRows(request, adapter, rows.sid or rows.expected_session, control,
-                              resumed=rows.resumed or rows.sid is not None)
-            now = time.time()
-            adapter.stopped(now)
-            adapter.emit("progress_note", {"id": f"agy-switch-{switches}", "text": str(note or SWITCH_NOTE)[:300],
-                                           "received_at": now})
+            switched_env = False
+            if switch is not None and switches < MAX_SWITCHES and status == "failed" and code in SWITCHED:
+                try:
+                    found = switch({"code": code, "error": str((rows.result or {}).get("error") or ""),
+                                    "stderr": stderr_lines(stderr), "model": ctx.model, "conversation": rows.sid or ""})
+                except Exception:
+                    logging.getLogger(__name__).warning("agy_turn switch failed", exc_info=True)
+                    found = None
+                if found is not None and not cancel_event.is_set() and not control.closing:
+                    env, note = found
+                    switches += 1
+                    switched_env = True
+                    argv, stdin = next_words(rows, argv, stdin)
+                    rows = StreamRows(request, adapter, rows.sid or rows.expected_session, control,
+                                      resumed=rows.resumed or rows.sid is not None)
+                    now = time.time()
+                    adapter.stopped(now)
+                    adapter.emit("progress_note", {"id": f"agy-switch-{switches}", "text": str(note or SWITCH_NOTE)[:300],
+                                                   "received_at": now})
+            if switched_env:
+                continue
+            if (startup_retries < len(STARTUP_DELAYS)
+                    and _can_startup_retry(rows, adapter, status, code, stderr)
+                    and not cancel_event.is_set() and not control.closing):
+                startup_retries += 1
+                delay = STARTUP_DELAYS[startup_retries - 1]
+                now = time.time()
+                adapter.stopped(now)
+                reason = "上游限流" if code == "rate_limited" else "启动连接临时异常"
+                note = retry_note(startup_retries, reason, received_at=now, limit=len(STARTUP_DELAYS))
+                note["text"] = f"{reason}，正在自动重试（第 {startup_retries}/{len(STARTUP_DELAYS)} 次）…"
+                adapter.emit("progress_note", note)
+                if cancel_event.wait(delay) or control.closing:
+                    break
+                argv, stdin = next_words(rows, argv, stdin)
+                rows = StreamRows(request, adapter, rows.sid or rows.expected_session, control,
+                                  resumed=rows.resumed or rows.sid is not None)
+                continue
+            break
         status, code = outcome(rows, rc, stderr, cancel_event)
         if status == "completed":
             text = rows.reply()

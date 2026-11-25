@@ -637,7 +637,11 @@ a.rtl-nm:hover span:last-child{color:var(--accent-t)}
 .cv .a-ovmini svg{width:14px;height:14px;color:var(--t3);flex:none}
 .cv .um .a-who{display:block;font-size:11px;font-weight:600;color:var(--lk-brand);margin-bottom:2px}
 .cv .a-fail{display:flex;gap:12px;align-items:flex-start;background:color-mix(in srgb,var(--fail) 7%,transparent);border:1px solid color-mix(in srgb,var(--fail) 32%,transparent);border-radius:10px;padding:10px 12px;flex-wrap:wrap}
+.cv .a-fail.a-retrying{background:color-mix(in srgb,var(--a1) 7%,transparent);border-color:color-mix(in srgb,var(--a1) 28%,transparent)}
 .cv .a-fic{color:var(--fail);margin-top:2px}
+.cv .a-fail.a-retrying .a-fic{color:var(--a1)}
+@keyframes cv-spin{to{transform:rotate(360deg)}}
+.cv .a-spin{animation:cv-spin 2.2s linear infinite}
 .cv .a-ft{flex:1;min-width:200px}
 .cv .a-ft b{font-size:13.5px;line-height:1.5}
 .cv .a-ft details{margin-top:2px}

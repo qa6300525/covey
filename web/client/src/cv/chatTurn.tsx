@@ -243,7 +243,7 @@ const AgentTurnInner: React.FC<{
         <b>{who}</b>
         <span>{hhmm(turn.ended_at || turn.started_at)}</span>
         {live && turn.ran_with?.actual_model ? <span className="t3">{turn.ran_with.actual_model}</span> : null}
-        {live ? <Pill tone="running" /> : null}
+        {live ? <Pill tone="running" /> : turn.failure?.auto_retry?.state === 'pending' ? <Pill tone="running" text="自动重试" /> : null}
         {onQuote && !live ? <QuoteButton onClick={onQuote} /> : null}
       </div>
       {chip ? (

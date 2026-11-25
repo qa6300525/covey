@@ -21,7 +21,9 @@ from covey.backends.codex import consult
 from covey.core.harness import CONSULT, LEAD, LOOK, READ, TOOL_LIMIT, JobCancelled, RunResult
 from covey.core.paths import entry_script
 from covey.core.process import device_of
-from covey.core.protocol import deliver_event
+from covey.core.protocol import deliver_event, retry_note
+
+OPEN_DELAYS = (1.5, 3.0)
 from covey.core.reply_state import ReplyState
 from covey.core.result import is_identifier
 from covey.core.usage import ActiveGenerationClock
@@ -106,7 +108,7 @@ def thread_params(ctx, session_id, instructions="", process=None):
                 "--extra-root", str(ctx.history_path.parent / "incoming_media"),
                 "--extra-root", str(ctx.history_path.parent / "handoff")]
     params = {
-        "model": ctx.model,
+        **({"model": ctx.model} if ctx.model else {}),
         "cwd": cwd,
         "approvalPolicy": "never",
         "sandbox": sandbox_mode(ctx),
@@ -155,7 +157,7 @@ def start_turn(rpc, request, ctx, prompt, session_id):
         {
             "threadId": rpc.thread_id,
             "input": [{"type": "text", "text": prompt}] + [{"type": "localImage", "path": path} for path in image_paths(ctx, request.inputs.attachments)],
-            "model": ctx.model,
+            **({"model": ctx.model} if ctx.model else {}),
             **({"effort": ctx.effort} if ctx.effort else {}),
             # A read-only turn says so for the turn too, whatever the thread resumed with; any other turn sends nothing
             # here, as before (its thread/resume's sandbox holds).
@@ -208,10 +210,31 @@ def run_appserver(request, env):
     legacy_exception = None
     try:
         # Bound before anything can fail, so that finally closes the server.
-        rpc = AppServer([*ctx.backend_cmd, "app-server", "--stdio", "-c", "agents.max_threads=4", *server_flags(ctx)],
-                        ctx.workdir, env, **({"ctx": ctx} if device_of(ctx) else {}))
-        rpc.no_questions = ctx.options.get(TOOL_LIMIT) == CONSULT  # A 协作 ask asks nobody (backends/codex/turn.py).
-        open_thread(rpc, request, state, observe)
+        # Pre-prompt thread initialization is side-effect-free: retry transient cold-start connection hiccups in-turn.
+        argv = [*ctx.backend_cmd, "app-server", "--stdio", "-c", "agents.max_threads=4", *server_flags(ctx)]
+        open_attempts = 0
+        while True:
+            rpc = AppServer(argv, ctx.workdir, env, **({"ctx": ctx} if device_of(ctx) else {}))
+            rpc.no_questions = ctx.options.get(TOOL_LIMIT) == CONSULT  # A 协作 ask asks nobody (backends/codex/turn.py).
+            try:
+                open_thread(rpc, request, state, observe)
+                break
+            except RpcError as exc:
+                if (exc.code == "identity_mismatch" or type(rpc) is not AppServer
+                        or open_attempts >= len(OPEN_DELAYS) or request.inputs.cancel_event.is_set()):
+                    raise
+                open_attempts += 1
+                try:
+                    rpc.close()
+                except Exception:
+                    pass
+                rpc = None
+                now = time.time()
+                note = retry_note(open_attempts, "启动连接临时异常", received_at=now, limit=len(OPEN_DELAYS))
+                note["text"] = f"启动连接临时异常，正在自动重试（第 {open_attempts}/{len(OPEN_DELAYS)} 次）…"
+                event("progress_note", note, None)
+                if request.inputs.cancel_event.wait(OPEN_DELAYS[open_attempts - 1]):
+                    raise JobCancelled("任务已停止") from None
         # Its own thread is never one of its subtasks (CodexEventAdapter.agents).
         adapter = CodexEventAdapter(lambda kind, data: event(kind, data, rpc), rpc.thread_id)
         generation_clock = ActiveGenerationClock()
