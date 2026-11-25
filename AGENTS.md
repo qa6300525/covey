@@ -251,6 +251,8 @@
 | `app/web_files.py` | 网页上传的附件 (docs/web.md, COVEY_WEB=1 |
 | `app/web_images.py` | The images of a turn on the web page |
 | `app/web_launch.py` | 网页开新话题 (docs/web.md, COVEY_WEB=1 |
+| `app/web_live_events.py` | 在跑轮次的实时思考与输出流提取: reads Agy transcript and Codex rollout events for live Web Workbench turns |
+| `app/web_local_ops.py` | 网页本机文件预览、打开与历史消息编辑重发: local path sandbox, file preview/open, and history rewind-and-resend |
 | `app/web_login.py` | 网页登录确认: the page's `login` operation becomes a card in the owner's private chat, and the owner's click on it … |
 | `app/web_ops.py` | 网页上发来的操作怎么执行: `Ops.run` does one operation of the page's outbox as the owner's own and says (state, message) … |
 | `app/web_pairing.py` | 网页工作台同步里不碰 Collector 缓存的那部分 |
@@ -436,6 +438,7 @@
 | `core/serving.py` | The thread a local HTTP server serves on |
 | `core/session_guard.py` | Block only the affected native identity |
 | `core/session_state.py` | A topic's native session id in its state file, read (read_session_id) and replaced only from the revision it … |
+| `core/slash_catalog.py` | Catalog of slash commands and locally installed skills for the Web Workbench composer |
 | `core/source_book.py` | The owner's messages the Bridge still acts on, kept so a recall or an edit of one is noticed |
 | `core/spaces.py` | Spaces: the chats the Bridge works in, and what each is for |
 | `core/stale.py` | Which waiting jobs and pending questions waited too long (`stale_records`), and the notes they are closed with |
@@ -445,6 +448,7 @@
 | `core/steer.py` | What became of a supplement sent into a running task, and which are urgent |
 | `core/steps.py` | The steps an adapter publishes as `tool` events (a tool call, a command, a compaction) and the words a model … |
 | `core/store.py` | Indexed JSON records with legacy-compatible reads and isolated invalid files |
+| `core/subagents.py` | Persistent subagent tracker for Codex sub-agents (and grandchildren) |
 | `core/switches.py` | The optional switches: what a new service starts with, the 演示套餐, and which a service has set |
 | `core/task_processes.py` | What a task's commands leave running once its Harness has closed, found by the marker its runner puts in its … |
 | `core/text.py` | Text shown on a card from what a task or a tool said: secrets hidden, bounded, escaped |

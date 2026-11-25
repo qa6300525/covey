@@ -48,6 +48,43 @@ _PARSE_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
 _INDEX_CACHE: dict[str, Any] = {"at": 0.0, "by_parent": {}, "by_id": {}, "dir_stamps": {}}
 # Per-topic sync result cache: (state_dir, topic_id, seed_tuple) -> (at, cards, turns_by_tid, has_active)
 _TOPIC_SYNC_CACHE: dict[tuple[str, str, tuple[str, ...]], tuple[float, list[dict[str, Any]], dict[str, list[dict[str, Any]]], bool]] = {}
+# Session ID -> resolved rollout JSONL path cache
+_ROLLOUT_PATH_CACHE: dict[str, Path] = {}
+
+
+def find_codex_rollout(session_id: str) -> Path | None:
+    """Locate a Codex session rollout JSONL file by ``session_id`` under ``~/.codex/sessions`` with recent-day fast lookup."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return None
+    with _LOCK:
+        cached = _ROLLOUT_PATH_CACHE.get(sid)
+    if cached is not None and cached.is_file():
+        return cached
+    root = Path.home() / ".codex" / "sessions"
+    if not root.is_dir():
+        return None
+    now = datetime.now()
+    for delta_days in (0, 1, 2):
+        day = now - timedelta(days=delta_days)
+        ddir = root / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}"
+        if ddir.is_dir():
+            matches = list(ddir.glob(f"*{sid}*.jsonl"))
+            if matches:
+                with _LOCK:
+                    _ROLLOUT_PATH_CACHE[sid] = matches[0]
+                return matches[0]
+    try:
+        for match in root.rglob(f"*{sid}*.jsonl"):
+            if match.is_file():
+                with _LOCK:
+                    if len(_ROLLOUT_PATH_CACHE) > 256:
+                        _ROLLOUT_PATH_CACHE.clear()
+                    _ROLLOUT_PATH_CACHE[sid] = match
+                return match
+    except OSError:
+        return None
+    return None
 
 _STATUS_MAP = {
     "pendingInit": "preparing",
