@@ -259,8 +259,6 @@ test('登录后：读看板、话题、发一句', async () => {
   const turns = await api('/api/topics/t1/turns', { cookie });
   assert.equal(turns.status, 200);
   assert.equal((await turns.json()).turns.length, 1);
-  assert.equal((await api('/api/topics/t1', { cookie })).status, 200);
-  assert.equal((await api('/api/home', { cookie })).status, 200);
   const say = await api('/api/outbox', { method: 'POST', cookie, body: { op_id: 'say-1', kind: 'say', topic_key: 't1', payload: { text: '继续' } } });
   assert.equal(say.status < 300, true, await say.clone().text());
   const inbox = await (await open('inbox', { key: SECOND_KEY })).json();

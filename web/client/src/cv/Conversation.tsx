@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ArrowDown, Paperclip } from 'lucide-react';
 import { toast } from 'sonner';
@@ -171,6 +171,7 @@ export const Conversation: React.FC<{
   const marks: Mark[] = useMemo(() => (desktop && loaded ? chatMarks(groups) : []), [desktop, loaded, groups]);
   const lastAgentSeq: number | null = [...groups].reverse().find((g: Group) => g.agent && g.agent.role !== 'event')?.agent?.seq ?? null;
   const topicWho: string = harnessName(topic?.harness ?? '') || 'Covey';
+  const topicAvatar: React.ReactNode = useMemo(() => <Hx harness={topic?.harness ?? ''} />, [topic?.harness]);
 
   const asking = question && question.state === 'open' ? question : null;
   const answering: boolean = !butler && !!asking && asking.questions.length > 0 && !form.locked;
@@ -242,6 +243,9 @@ export const Conversation: React.FC<{
     topicKey,
     mode === 'topic' && !butler && !room && !running && topic?.kind === 'topic',
   );
+  const onEditTurn = useCallback((seq: number, nextText: string): void => {
+    void handleEditResend(seq, nextText);
+  }, [handleEditResend]);
 
   const turnTopic = (key: string): SnapshotTopic | undefined => snap?.topics.find((x: SnapshotTopic) => x.key === key);
   const roomLast: Map<string, string> = useMemo(() => {
@@ -373,8 +377,8 @@ export const Conversation: React.FC<{
                       agent={g.agent}
                       hl={hl}
                       who={topicWho}
-                      avatar={<Hx harness={topic?.harness ?? ''} />}
-                      fail={g.agent ? (
+                      avatar={topicAvatar}
+                      fail={g.agent && g.agent.status === 'failed' ? (
                         <FailBox
                           failure={g.agent.failure}
                           turn={g.agent}
@@ -386,7 +390,7 @@ export const Conversation: React.FC<{
                       ) : undefined}
                       hideBody={!!g.agent && stopWords(g.agent)}
                       topicKey={topicKey}
-                      onEditResend={canEditResend ? (seq: number, nextText: string) => void handleEditResend(seq, nextText) : undefined}
+                      onEditResend={canEditResend ? onEditTurn : undefined}
                       maxSeq={maxSeq}
                     />
                   ) : room && rt && g.agent && speaker(rt, snap, butlerKey).kind === 'topic' ? (

@@ -247,12 +247,14 @@ class ToolTrace:
             self.ttft_seconds, self.ttft_source = seconds, source
             return True
         if kind == "token_usage":
-            if isinstance(data.get("model"), str) and data["model"]:
+            model_changed = False
+            if isinstance(data.get("model"), str) and data["model"] and data["model"][:200] != self.model:
                 self.model = data["model"][:200]
+                model_changed = True
             total = data.get("output_tokens")
             if type(total) is int and total >= 0:
                 if total < (getattr(self, "output_tokens", None) or 0):
-                    return False
+                    return model_changed
                 self.output_tokens = total
                 if "input_tokens" in data:
                     incoming = data["input_tokens"]
@@ -275,6 +277,7 @@ class ToolTrace:
                     if type(value) is int and value > 0:
                         setattr(self, key, value)
                 return True
+            return model_changed
         if kind == "subtask_usage":
             report = reduce_subtask_usage(data)
             if report is None or report == self.subtask_usage:

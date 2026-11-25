@@ -726,11 +726,12 @@ class Collector:
         redaction = data.get(REDACTION_KEY) is True
         menu = None
         for turn in turns:
+            actual = str(turn.pop("actual_model", "") or "")
             job = by_job.get(str(turn.get("job_id") or "")) if turn.get("role") == "agent" else None
             if job is None:
                 continue
             menu = self.menu() if menu is None else menu
-            ran = web_turns.ran_with(job, menu, redaction, data)
+            ran = web_turns.ran_with(job, menu, redaction, data, actual_model=actual)
             if ran:
                 turn["ran_with"] = ran
 

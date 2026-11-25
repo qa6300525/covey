@@ -1141,6 +1141,23 @@ class ClaudeCompactionTests(unittest.TestCase):
         self.assertEqual((usage["context_tokens"], usage["context_window"]), (5260, 1000000))
         self.assertEqual(usage["input_tokens"], 6120)
 
+    def test_real_response_model_id_overrides_init_alias_and_ignores_synthetic(self):
+        events = []
+        adapter = ClaudeEventAdapter(lambda k, d: events.append((k, dict(d))))
+        adapter.accept({"type": "system", "subtype": "init", "session_id": SID, "model": "gw/opus"})
+        adapter.accept({"type": "stream_event", "session_id": SID, "event": {"type": "message_start", "message": {
+            "id": "m1", "model": "claude-opus-4-6-20250514",
+            "usage": {"input_tokens": 100, "cache_read_input_tokens": 0,
+                      "cache_creation_input_tokens": 0, "output_tokens": 1}}}})
+        adapter.accept({"type": "assistant", "session_id": SID, "message": {
+            "id": "syn", "model": "<synthetic>",
+            "usage": {"input_tokens": 0, "cache_read_input_tokens": 0,
+                      "cache_creation_input_tokens": 0, "output_tokens": 1}}})
+        adapter.accept({**result(), "modelUsage": {"gw/opus": {"contextWindow": 1000000}}})
+        usage = [d for k, d in events if k == "token_usage"][-1]
+        self.assertEqual(usage["model"], "claude-opus-4-6-20250514")
+        self.assertEqual(usage["context_window"], 1000000)
+
     def test_the_compaction_request_is_counted_but_is_not_generation(self):
         from covey.backends.claude.usage import ClaudeTurnUsage
         events = []

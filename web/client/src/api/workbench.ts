@@ -60,7 +60,14 @@ export async function fetchSearch(q: string): Promise<SearchHit[]> {
   return res.data as SearchHit[];
 }
 
+let lastUserActionAt = 0;
+
+export function isActionBurstWindow(windowMs = 15000): boolean {
+  return Date.now() - lastUserActionAt < windowMs;
+}
+
 export async function postOutbox(body: OutboxRequest): Promise<OutboxResponse> {
+  if (body.kind !== 'seen') lastUserActionAt = Date.now();
   const res = await axiosForBackend({ url: '/api/outbox', method: 'POST', data: body });
   return res.data as OutboxResponse;
 }

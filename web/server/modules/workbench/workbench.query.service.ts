@@ -294,13 +294,14 @@ function v34Turn(d: Record<string, unknown>): Partial<TurnView> {
   return out;
 }
 
-/** v27：这一轮用的什么配置，只留认得的字段、每个最多 60 字 */
+/** v27：这一轮用的什么配置，只留认得的字段、每个最多 60 字（真实模型 ID 最多 120 字） */
 function ranWithOf(v: unknown): TurnRanWith {
   const o: Record<string, unknown> = obj(v);
   const out: TurnRanWith = {};
   for (const k of ['harness', 'provider', 'model', 'effort', 'workspace', 'redaction'] as const) {
     if (typeof o[k] === 'string' && o[k]) out[k] = (o[k] as string).slice(0, 60);
   }
+  if (typeof o.actual_model === 'string' && o.actual_model) out.actual_model = o.actual_model.slice(0, 120);
   return out;
 }
 

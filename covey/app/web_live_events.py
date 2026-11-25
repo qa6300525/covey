@@ -8,6 +8,7 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
+from covey.backends.claude.sessions import ClaudeSessionStore
 from covey.core import subagents as core_subagents, web_sync
 from covey.core.jobs import job_key
 
@@ -15,6 +16,7 @@ LIVE_PROCESS_MAX_ITEMS = 24
 LIVE_PROCESS_MAX_CHARS = 12000
 LIVE_CONTENT_STEPS_MAX = 32
 LIVE_CONTENT_DETAIL_CHARS = 2000
+CLAUDE_LIVE_TAIL_BYTES = 2 * 1024 * 1024
 _LIVE_CACHE_LOCK = threading.Lock()
 _LIVE_READ_CACHE: dict[str, tuple[tuple[int, int], list[dict]]] = {}
 
@@ -169,6 +171,95 @@ def read_codex_live_events(job: dict) -> list[dict]:
     return events
 
 
+def _is_claude_user_prompt(row: dict) -> bool:
+    if row.get("type") != "user" or row.get("isSidechain") or row.get("parent_tool_use_id") is not None:
+        return False
+    msg = row.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(content, str):
+        return bool(content.strip())
+    if isinstance(content, list) and content:
+        return not all(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+    return False
+
+
+def read_claude_live_events(job: dict) -> list[dict]:
+    sid = str(job.get("session_id") or "").strip()
+    workdir = str(job.get("workdir") or "").strip()
+    if not sid or not workdir:
+        return []
+    path = ClaudeSessionStore().locate(workdir, sid)
+    if path is None:
+        return []
+    try:
+        st = path.stat()
+    except OSError:
+        return []
+    stamp = (st.st_mtime_ns, st.st_size)
+    cache_key = f"claude:{path}"
+    with _LIVE_CACHE_LOCK:
+        cached = _LIVE_READ_CACHE.get(cache_key)
+        if cached is not None and cached[0] == stamp:
+            return list(cached[1])
+    try:
+        with path.open("rb") as handle:
+            start = max(0, st.st_size - CLAUDE_LIVE_TAIL_BYTES)
+            if start:
+                handle.seek(start)
+            raw_bytes = handle.read()
+    except OSError:
+        return []
+    raw_lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+    if st.st_size > CLAUDE_LIVE_TAIL_BYTES and raw_lines:
+        raw_lines = raw_lines[1:]
+    rows = []
+    for line in raw_lines:
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            rows.append(obj)
+    start_idx = 0
+    for idx, row in enumerate(rows):
+        if _is_claude_user_prompt(row):
+            start_idx = idx + 1
+    events: list[dict] = []
+    seen_plain: set[str] = set()
+    fallback_ts = st.st_mtime
+    for row in rows[start_idx:]:
+        if (
+            row.get("type") != "assistant"
+            or row.get("isSidechain")
+            or row.get("parent_tool_use_id") is not None
+            or row.get("is_api_error_message") is True
+        ):
+            continue
+        msg = row.get("message") if isinstance(row.get("message"), dict) else {}
+        ts = _iso_epoch(row.get("timestamp"), fallback_ts)
+        for block in msg.get("content") or []:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "thinking" and block.get("thinking"):
+                text = str(block["thinking"]).strip()
+                if text and text not in seen_plain:
+                    seen_plain.add(text)
+                    events.append({"ts": ts, "kind": "reasoning", "text": text})
+            elif btype == "text" and block.get("text"):
+                text = str(block["text"]).strip()
+                if text and text not in seen_plain:
+                    seen_plain.add(text)
+                    events.append({"ts": ts, "kind": "content", "text": text})
+    with _LIVE_CACHE_LOCK:
+        if len(_LIVE_READ_CACHE) > 64:
+            _LIVE_READ_CACHE.clear()
+        _LIVE_READ_CACHE[cache_key] = (stamp, list(events))
+    return events
+
+
 def live_events(state: Path, job: dict, trace_notes: list[tuple[float, str]]) -> list[dict]:
     events: list[dict] = []
     backend = str(job.get("backend") or job.get("harness_id") or "").strip()
@@ -177,6 +268,8 @@ def live_events(state: Path, job: dict, trace_notes: list[tuple[float, str]]) ->
             events.extend(read_agy_live_events(job))
         elif backend == "codex":
             events.extend(read_codex_live_events(job))
+        elif backend == "claude":
+            events.extend(read_claude_live_events(job))
     seen = {ev["text"] for ev in events}
     for ts, note in trace_notes:
         text = str(note or "").strip()

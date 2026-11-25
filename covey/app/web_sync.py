@@ -56,6 +56,7 @@ STUCK_SECONDS = 60  # A step with no progress in this long is left behind (an NF
 HOT_STUCK_SECONDS = 15
 HOT_WAIT = 5.0  # Seconds a quick look waits for a store's lock (core/store.py bounded) before it gives its step up: another thread's scan may be stuck.
 HOT_GAP = 0.25  # The least time between two quick looks, however often this process writes a record.
+HOT_PUSH_SECONDS = 0.5  # Faster quick-look cadence while any topic/subagent is actively running.
 PASS_PAUSE = 1.0  # Seconds between two steps of a pass (each a slice of PASS_SLICE topics), and between two checks whether one is due.
 BUSY_EVERY = 60  # A quick look given up for a busy store is logged the first time, then every this many.
 MAX_LEFT = 3  # Left-behind steps still stuck: with this many no new thread is started until one of them ends, or LEFT_WAIT has passed.
@@ -115,7 +116,10 @@ class WebSync:
         """The quick looks' thread: every push_seconds, and at once (HOT_GAP apart at most) when this process wrote a job or a question."""
         store.listen(self.heard)
         try:
-            self.loop("push", self.push_hot, lambda: self.client.known("push_seconds", web_sync.PUSH_SECONDS), self.start_over_hot,
+            def cadence() -> float:
+                base = self.client.known("push_seconds", web_sync.PUSH_SECONDS)
+                return min(base, HOT_PUSH_SECONDS) if self.collector.hot else base
+            self.loop("push", self.push_hot, cadence, self.start_over_hot,
                       lambda: self.collector.moved, stuck=HOT_STUCK_SECONDS, wake=self.wake, where=lambda: self.collector.doing)
         finally:
             store.unlisten(self.heard)

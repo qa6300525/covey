@@ -2245,6 +2245,49 @@ class RanWithTest(WebCase):
                                                          "workspace": "ws1", "redaction": "on"})
         self.assertNotIn("ran_with", turns[f"{TOPIC}:1"])
 
+    def test_actual_model_id_from_trace_snapshot_surfaces_in_ran_with(self):
+        from covey.core.trace import task_trace
+        from covey.core.trace_store import save_trace
+        self.topic()
+        write_topic(self.state, topic_id=TOPIC, chat_id=CHAT, harness_id="claude", topic_number=7, origin={"title": "整理账单"},
+                    workspace_name="ws1", redaction=False)
+        trace = task_trace()
+        trace.accept("token_usage", {"input_tokens": 120, "output_tokens": 45, "model": "claude-opus-4-6-20250514"})
+        save_trace(self.state, f"k-{TOPIC[:4]}", trace.snapshot())
+        with mock.patch.object(app_collect.Collector, "menu", return_value=self.MENU):
+            self.sync.push_once(T0)
+        turns = {item["key"]: item["data"] for item in self.web.items("turn")}
+        self.assertEqual(turns[f"{TOPIC}:2"]["ran_with"]["model"], "Opus 5.5")
+        self.assertEqual(turns[f"{TOPIC}:2"]["ran_with"]["actual_model"], "claude-opus-4-6-20250514")
+        self.assertNotIn("actual_model", turns[f"{TOPIC}:2"])
+
+    def test_claude_live_events_extract_current_turn_thinking_and_text(self):
+        from covey.app import web_live_events
+        from covey.backends.claude.sessions import ClaudeSessionStore
+        workdir = self.state / "ws-claude"
+        workdir.mkdir(exist_ok=True)
+        cfg = self.state / "claude-cfg"
+        sdir = ClaudeSessionStore(cfg / "projects").sessions_dir(workdir)
+        sdir.mkdir(parents=True, exist_ok=True)
+        sid = "claude-live-sid-1"
+        rows = [
+            {"type": "user", "message": {"content": "old question"}},
+            {"type": "assistant", "timestamp": "2026-11-25T08:00:01Z", "message": {"content": [
+                {"type": "thinking", "thinking": "old thought"}, {"type": "text", "text": "old answer"}]}},
+            {"type": "user", "message": {"content": "new question"}},
+            {"type": "assistant", "timestamp": "2026-11-25T08:01:01Z", "message": {"content": [
+                {"type": "thinking", "thinking": "checking codebase"},
+                {"type": "tool_use", "id": "tu1", "name": "Read", "input": {"file_path": "a.py"}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu1", "content": "ok"}]}},
+            {"type": "assistant", "timestamp": "2026-11-25T08:01:03Z", "message": {"content": [
+                {"type": "text", "text": "found the issue"}]}},
+        ]
+        (sdir / f"{sid}.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(cfg)}):
+            events = web_live_events.read_claude_live_events({"session_id": sid, "workdir": str(workdir)})
+        self.assertEqual([(e["kind"], e["text"]) for e in events],
+                         [("reasoning", "checking codebase"), ("content", "found the issue")])
+
 
 class FailureOfTest(unittest.TestCase):
     """What a turn that did not succeed tells the page beside failure_view (app/web_turns.py failure_of, data contract v33): each

@@ -366,6 +366,8 @@ export interface TurnRanWith {
   harness?: string;
   provider?: string;
   model?: string;
+  /** 模型响应实际返回的真实 model ID（如 claude-opus-4-6-20250514） */
+  actual_model?: string;
   effort?: string;
   workspace?: string;
   redaction?: string;

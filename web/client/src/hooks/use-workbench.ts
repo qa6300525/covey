@@ -18,11 +18,14 @@ import type {
   TurnView,
   TurnsResponse,
 } from '@shared/api.interface';
-import { fetchMe, fetchReport, fetchRoom, fetchSearch, fetchSettings, fetchStats, fetchSubagent, fetchTidy, fetchSnapshot, fetchTurns, fetchUsage, postOutbox, postTopicArchive, postTopicTitle } from '@client/src/api/workbench';
+import { fetchMe, fetchReport, fetchRoom, fetchSearch, fetchSettings, fetchStats, fetchSubagent, fetchTidy, fetchSnapshot, fetchTurns, fetchUsage, isActionBurstWindow, postOutbox, postTopicArchive, postTopicTitle } from '@client/src/api/workbench';
 import { mergeCollabs } from '@client/src/cv/collab';
 
-/** 所有列表来自同一份快照，每 2 秒轮询一次 */
-export const POLL_MS = 2000;
+/** 空闲时默认轮询间隔；运行中或刚发完指令 15s 内自动切换到高频丝滑轮询 */
+export const POLL_MS = 2500;
+export const FAST_TURNS_MS = 600;
+export const FAST_ROOM_MS = 800;
+export const FAST_SNAPSHOT_MS = 1000;
 const KEEP_MS = 30 * 60 * 1000;
 
 export const SNAPSHOT_KEY = ['snapshot'] as const;
@@ -36,8 +39,12 @@ export const useSnapshot = () =>
   useQuery<SnapshotResponse>({
     queryKey: SNAPSHOT_KEY,
     queryFn: fetchSnapshot,
-    refetchInterval: POLL_MS,
-    staleTime: 1000,
+    refetchInterval: (q) => {
+      const d = q.state.data;
+      const active = !!d && d.topics.some((t: SnapshotTopic) => t.state === '在做' || t.tone === 'running');
+      return active || isActionBurstWindow() ? FAST_SNAPSHOT_MS : POLL_MS;
+    },
+    staleTime: 500,
     gcTime: KEEP_MS,
   });
 
@@ -83,8 +90,17 @@ export function useTurns(key: string) {
   return useQuery<TurnsResponse>({
     queryKey: turnsKey(key),
     queryFn: () => fetchMerged(qc, key),
-    refetchInterval: POLL_MS,
-    staleTime: 1000,
+    refetchInterval: (q) => {
+      const d = q.state.data;
+      const active =
+        !!d &&
+        (d.topic.state === '在做' ||
+          d.topic.tone === 'running' ||
+          d.turns.some((t: TurnView) => t.status === 'running') ||
+          d.outbox.some((o) => o.state === 'new'));
+      return active || isActionBurstWindow() ? FAST_TURNS_MS : POLL_MS;
+    },
+    staleTime: 400,
     gcTime: KEEP_MS,
     placeholderData: (prev: TurnsResponse | undefined): TurnsResponse | undefined => {
       if (prev && prev.topic.key === key) return prev;
@@ -113,8 +129,15 @@ export function useRoomTurns(enabled = true) {
       return { ...res, turns: [...byKey.values()], cursor: res.cursor ?? prev.cursor, ...(collabs?.length ? { collabs } : {}) };
     },
     enabled,
-    refetchInterval: POLL_MS,
-    staleTime: 1000,
+    refetchInterval: (q) => {
+      const d = q.state.data;
+      const active =
+        !!d &&
+        (d.turns.some((t: TurnView) => t.status === 'running') ||
+          d.outbox.some((o) => o.state === 'new'));
+      return active || isActionBurstWindow() ? FAST_ROOM_MS : POLL_MS;
+    },
+    staleTime: 500,
     gcTime: KEEP_MS,
   });
 }

@@ -171,12 +171,15 @@ def figures(record, snapshot, running, now) -> dict:
         if type(used) is int and used > 0:
             window = shown["window"]
             out["context"] = {"used": used, "limit": window if type(window) is int and window > 0 else 0}
+        actual_model = snapshot.get("model")
+        if isinstance(actual_model, str) and actual_model.strip():
+            out["actual_model"] = actual_model.strip()[:120]
     return out
 
 
-def ran_with(record, menu=None, redaction=False, topic=None) -> dict:
+def ran_with(record, menu=None, redaction=False, topic=None, actual_model="") -> dict:
     """What the turn the job ``record`` made ran with, in the words the launch card names them (data contract v27 ``ran_with``, the
-    answer's foot on the page): {harness, provider, model, effort, workspace, redaction}. ``menu`` is the launch card's model menu
+    answer's foot on the page): {harness, provider, model, actual_model?, effort, workspace, redaction}. ``menu`` is the launch card's model menu
     (app/launch_models.py available_models; {} or None: the model's own name, core/model_names.py, and no provider); ``redaction`` is the
     topic's 敏感词脱敏 now, as the record does not keep it; ``topic`` (topic.json) names the Harness and workspace of an older record that
     does not. {} without a Harness."""
@@ -191,8 +194,10 @@ def ran_with(record, menu=None, redaction=False, topic=None) -> dict:
     model = str(record.get("model") or "")
     entry = menu.get(f"{harness}:{model}") or {}
     harnesses, providers, _ = tiers(menu, harness) if menu else ({}, {}, {})
+    actual = str(actual_model or "").strip()[:120]
     out = {"harness": str(harnesses.get(harness) or harness), "provider": str(providers.get(entry.get("provider", ""), "")) if entry else "",
            "model": str(entry.get("display_name") or entry.get("label") or "") or model_name(model) or model,
+           "actual_model": actual,
            "effort": str(record.get("effort") or ""), "workspace": str(record.get("workspace_name") or topic.get("workspace_name") or ""),
            "redaction": "on" if redaction else "off"}
     return {key: value for key, value in out.items() if value}

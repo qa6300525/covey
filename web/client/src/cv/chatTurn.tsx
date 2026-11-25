@@ -44,7 +44,7 @@ const isAnswer = (o: TurnView): boolean => !!o.answers?.length || isAnswerBody(o
 const JUMP_RING = '0 0 0 2px color-mix(in srgb, var(--a1) 70%, transparent)';
 
 /** 你说的一句（或负责人、管家替你说的）：靠右的气泡。答题的那句画成“问题 → 选择”的表，选项外写的字跟在下面；改过的能看原文；话题空闲时支持编辑并回退重发 */
-export const OwnerBubble: React.FC<{
+const OwnerBubbleInner: React.FC<{
   o: TurnView; answers?: TurnAnswer[] | null; hl?: boolean;
   /** 大厅（T624）：这句交给了谁（“→ 管家 → T12”），写在时间后面 */
   route?: React.ReactNode;
@@ -181,6 +181,8 @@ export const OwnerBubble: React.FC<{
   );
 };
 
+export const OwnerBubble = React.memo(OwnerBubbleInner);
+
 /** 过程面板下面的数：token、速度、上下文 */
 const Figures: React.FC<{ turn: TurnView }> = ({ turn }) => {
   if (!turn.usage && !turn.speed && !turn.context) return null;
@@ -206,7 +208,7 @@ const Figures: React.FC<{ turn: TurnView }> = ({ turn }) => {
 };
 
 /** 回答的那一轮：谁、几点 → 工具（点开是过程）→ 正文 → 图、说明、开的话题、产物 → 没做完时的那一块 */
-export const AgentTurn: React.FC<{
+const AgentTurnInner: React.FC<{
   turn: TurnView;
   hl: boolean;
   who: string;
@@ -240,6 +242,7 @@ export const AgentTurn: React.FC<{
         {avatar ?? <span className="avc">{who.slice(0, 1)}</span>}
         <b>{who}</b>
         <span>{hhmm(turn.ended_at || turn.started_at)}</span>
+        {live && turn.ran_with?.actual_model ? <span className="t3">{turn.ran_with.actual_model}</span> : null}
         {live ? <Pill tone="running" /> : null}
         {onQuote && !live ? <QuoteButton onClick={onQuote} /> : null}
       </div>
@@ -298,8 +301,9 @@ export const AgentTurn: React.FC<{
   );
 };
 
-/** 一轮：你说的几句（气泡）和回答 */
-export const ChatRound: React.FC<{
+export const AgentTurn = React.memo(AgentTurnInner);
+
+interface ChatRoundProps {
   owner: TurnView[];
   agent: TurnView | null;
   hl: number | null;
@@ -310,7 +314,10 @@ export const ChatRound: React.FC<{
   topicKey?: string;
   onEditResend?: (seq: number, newText: string) => void;
   maxSeq?: number;
-}> = ({ owner, agent, hl, who, avatar, fail, hideBody, topicKey, onEditResend, maxSeq = 0 }) => (
+}
+
+/** 一轮：你说的几句（气泡）和回答（历史已完成轮次按引用跳过重渲染） */
+const ChatRoundInner: React.FC<ChatRoundProps> = ({ owner, agent, hl, who, avatar, fail, hideBody, topicKey, onEditResend, maxSeq = 0 }) => (
   <>
     {owner.map((o: TurnView) => (
       <OwnerBubble
@@ -325,3 +332,19 @@ export const ChatRound: React.FC<{
     {agent ? <AgentTurn turn={agent} hl={hl === agent.seq} who={who} avatar={avatar} fail={fail} hideBody={hideBody} topicKey={topicKey} /> : null}
   </>
 );
+
+const hlInRound = (hl: number | null, owner: TurnView[], agent: TurnView | null): number | null => {
+  if (hl === null) return null;
+  if (agent?.seq === hl) return hl;
+  return owner.some((o: TurnView) => o.seq === hl) ? hl : null;
+};
+
+export const ChatRound = React.memo(ChatRoundInner, (prev: ChatRoundProps, next: ChatRoundProps): boolean => {
+  if (prev.agent !== next.agent) return false;
+  if (prev.owner.length !== next.owner.length || prev.owner.some((o: TurnView, i: number) => o !== next.owner[i])) return false;
+  if (hlInRound(prev.hl, prev.owner, prev.agent) !== hlInRound(next.hl, next.owner, next.agent)) return false;
+  if (prev.who !== next.who || prev.avatar !== next.avatar || prev.fail !== next.fail) return false;
+  if (prev.hideBody !== next.hideBody || prev.topicKey !== next.topicKey || prev.onEditResend !== next.onEditResend) return false;
+  if (next.onEditResend && prev.maxSeq !== next.maxSeq) return false;
+  return true;
+});

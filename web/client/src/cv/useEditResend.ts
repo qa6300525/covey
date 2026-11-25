@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import type { TurnsResponse, TurnView } from '@shared/api.interface';
@@ -17,7 +17,7 @@ export function useEditResend(topicKey: string, enabled: boolean): {
   const [rewinding, setRewinding] = useState<boolean>(false);
   const canEditResend: boolean = enabled && !rewinding;
 
-  const handleEditResend = async (seq: number, editedText: string): Promise<void> => {
+  const handleEditResend = useCallback(async (seq: number, editedText: string): Promise<void> => {
     if (!canEditResend) return;
     const opId: string = newOpId();
     setRewinding(true);
@@ -62,7 +62,7 @@ export function useEditResend(topicKey: string, enabled: boolean): {
     } finally {
       setRewinding(false);
     }
-  };
+  }, [canEditResend, qc, topicKey]);
 
   return { rewinding, canEditResend, handleEditResend };
 }
