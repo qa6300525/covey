@@ -44,6 +44,7 @@ import {
   type RoomResponse,
   type HandedTarget,
   type CollabView,
+  type CouncilView,
   type LocateResponse,
   type TurnRanWith,
   type TurnImage,
@@ -103,6 +104,7 @@ interface SnapTopicRow {
   revisit: unknown;
   owner_send: unknown;
   subagents: unknown;
+  councils: unknown;
 }
 interface SearchRow {
   topic_key: string;
@@ -140,7 +142,7 @@ const SNAP_TOPICS = sql`select t.key, t.number, t.title, t.project_key, t.state,
   case when jsonb_typeof(t.data->'started_at') = 'number' then (t.data->>'started_at')::float8 end as started_at,
   t.data->'context' as context, t.data->'gist' as gist, t.data->'progress' as progress, t.data->>'tone' as tone, t.data->>'board' as board,
   case when jsonb_typeof(t.data->'joined_at') = 'number' then (t.data->>'joined_at')::float8 end as joined_at, t.data->'config' as config,
-  t.data->'revisit' as revisit, t.data->'owner_send' as owner_send, t.data->'subagents' as subagents, r.data as rdata
+  t.data->'revisit' as revisit, t.data->'owner_send' as owner_send, t.data->'subagents' as subagents, t.data->'councils' as councils, r.data as rdata
   from topics t left join lateral (
     select ${SHOWN} as body, role, status, u.key as lkey, u.data->>'job_id' as ljob, u.data->'failure' as failure from turns u where u.topic_key = t.key and ${OWN_TURN}
       order by u.seq desc limit 1
@@ -441,6 +443,7 @@ export class WorkbenchQueryService {
       ...(r.model_name ? { model_name: r.model_name } : {}),
       ...(r.workspace ? { workspace: r.workspace } : {}),
       ...(Array.isArray(r.subagents) && r.subagents.length ? { subagents: arr<SubagentCard>(r.subagents) } : {}),
+      ...(Array.isArray(r.councils) && r.councils.length ? { councils: arr<CouncilView>(r.councils) } : {}),
       latest: oneLine(r.latest ?? ''),
       latest_role: r.latest_role ?? '',
       ...v4Topic(r),
@@ -1117,6 +1120,31 @@ export class WorkbenchQueryService {
       }
       if (!(LAUNCH_RUN_MODES as readonly string[]).includes(str(payload.run_mode))) throw new BadRequestException('switch 的 run_mode 要是 direct 或 worktree');
       if (payload.redaction !== 'on' && payload.redaction !== 'off') throw new BadRequestException('switch 的 redaction 要是 on 或 off');
+      return;
+    }
+    if (kind === 'council') {
+      if (!str(req.topic_key) || str(req.project_key)) throw new BadRequestException('council 要 topic_key、不带 project_key');
+      const text: string = str(payload.text).trim();
+      if (!text) throw new BadRequestException('请先写清楚要讨论的问题');
+      if (Array.from(text).length > 20000) throw new BadRequestException('话太长（最多 20000 字）');
+      const models: unknown = payload.models;
+      if (!Array.isArray(models) || !models.length || models.length > 3) {
+        throw new BadRequestException('models 要是 1–3 个模型');
+      }
+      if (!models.every((m: unknown) => typeof m === 'string' && m.trim().length > 0 && m.length <= 200)) {
+        throw new BadRequestException('models 里有不合法的模型名');
+      }
+      if (payload.rounds !== undefined && payload.rounds !== 1 && payload.rounds !== 2) {
+        throw new BadRequestException('rounds 只能是 1 或 2');
+      }
+      if (payload.angle !== undefined && !['balanced', 'critique', 'architecture'].includes(str(payload.angle))) {
+        throw new BadRequestException('angle 不合法');
+      }
+      return;
+    }
+    if (kind === 'council_stop') {
+      if (!str(req.topic_key) || str(req.project_key)) throw new BadRequestException('council_stop 要 topic_key、不带 project_key');
+      if (!isId(payload.council_id)) throw new BadRequestException('council_stop 要 council_id');
       return;
     }
     if (kind === 'dismiss' || kind === 'end') {

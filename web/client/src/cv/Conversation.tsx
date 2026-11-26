@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom';
 import { ArrowDown, Paperclip } from 'lucide-react';
 import { toast } from 'sonner';
-import type { CollabView, OutboxView, SnapshotTopic, TurnView } from '@shared/api.interface';
+import type { CollabView, CouncilView, OutboxView, SnapshotTopic, TurnView } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { newOpId, postOutboxQuiet, useRoomTurns, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
 import { getDraft, markSeenSent, removePending, usePending, type Pending } from '@client/src/lib/conv-store';
@@ -25,6 +25,7 @@ import './images.css';
 import { buildRoom, onlyLead, speaker, type RoomTurn } from './room';
 import { ProjectEvent, QuestionRow, RelayTurn, RoleAvatar, RouteWho, SelectionQuote } from './RoomBits';
 import { CollabBlock, CollabReceipt } from './CollabBits';
+import { CouncilCard } from './CouncilCard';
 import { groupTurns, receiptOf, roomCollabs, topicRows, type Group } from './collab';
 import { useCollaboratorRoute } from './useCollaboratorRoute';
 import { useEditResend } from './useEditResend';
@@ -176,8 +177,32 @@ export const Conversation: React.FC<{
   const asking = question && question.state === 'open' ? question : null;
   const answering: boolean = !butler && !!asking && asking.questions.length > 0 && !form.locked;
 
+  const councils: CouncilView[] = useMemo(() => topic?.councils ?? [], [topic?.councils]);
+  const councilByMsg = useMemo(() => {
+    const m = new Map<string, CouncilView>();
+    for (const c of councils) {
+      if (c.message_id) m.set(c.message_id, c);
+    }
+    return m;
+  }, [councils]);
+  const matchedCouncilIds = useMemo(() => {
+    const s = new Set<string>();
+    if (mode !== 'topic') return s;
+    for (const g of groups) {
+      for (const o of g.owner) {
+        const hit = o.message_id ? councilByMsg.get(o.message_id) : undefined;
+        if (hit) s.add(hit.id);
+      }
+    }
+    return s;
+  }, [mode, groups, councilByMsg]);
+  const unmatchedCouncils: CouncilView[] = useMemo(
+    () => (mode === 'topic' ? councils.filter((c: CouncilView) => !matchedCouncilIds.has(c.id)) : []),
+    [mode, councils, matchedCouncilIds],
+  );
+  const councilSignal: string = councils.map((c: CouncilView) => `${c.id}:${c.status}:${c.updated_at ?? 0}`).join(',');
   const clearSelRef = useRef<() => void>(() => {});
-  const signal = `${turns.length}:${turns[turns.length - 1]?.body.length ?? 0}:${turns[turns.length - 1]?.steps?.length ?? 0}:${pending.length}:${question?.token ?? ''}:${question?.state ?? ''}:${running}`;
+  const signal = `${turns.length}:${turns[turns.length - 1]?.body.length ?? 0}:${turns[turns.length - 1]?.steps?.length ?? 0}:${pending.length}:${question?.token ?? ''}:${question?.state ?? ''}:${running}:${councilSignal}`;
   const {
     box,
     latest,
@@ -375,6 +400,10 @@ export const Conversation: React.FC<{
                     <ChatRound
                       owner={g.owner}
                       agent={g.agent}
+                      between={(() => {
+                        const hit = g.owner.map((o: TurnView) => (o.message_id ? councilByMsg.get(o.message_id) : undefined)).find(Boolean);
+                        return hit ? <CouncilCard council={hit} topicKey={topicKey} /> : undefined;
+                      })()}
                       hl={hl}
                       who={topicWho}
                       avatar={topicAvatar}
@@ -429,6 +458,9 @@ export const Conversation: React.FC<{
                 </React.Fragment>
               );
             })}
+            {unmatchedCouncils.map((c: CouncilView) => (
+              <CouncilCard key={c.id} council={c} topicKey={topicKey} />
+            ))}
             {pending.map((p: Pending) => (
               <PendingBubble key={p.id} p={p} row={outbox.find((o: OutboxView) => o.op_id === p.id)} onClose={() => removePending(topicKey, [p.id])} />
             ))}

@@ -113,10 +113,14 @@ export const RouteTop: React.FC<{
   onClearQuote: () => void;
   /** 话题页：没点人时露一个“请人一起看”（在输入框里打一个 @） */
   onInvite?: () => void;
+  /** 话题页：多模型讨论触发器或已选芯片条 */
+  councilTrigger?: React.ReactNode;
+  councilStrip?: React.ReactNode;
   /** 正文里已经有人了 */
   hasPicks: boolean;
-}> = ({ plan, quote, found, active, info, onPick, onClearQuote, onInvite, hasPicks }) => (
+}> = ({ plan, quote, found, active, info, onPick, onClearQuote, onInvite, councilTrigger, councilStrip, hasPicks }) => (
   <div className="rm-top">
+    {councilStrip}
     {found ? (
       <div className="rm-picks" role="listbox" aria-label="@ 谁" data-testid="mention-list">
         {found.length ? found.map((c: Candidate, i: number) => (
@@ -149,10 +153,15 @@ export const RouteTop: React.FC<{
         <button type="button" className="rm-x" onClick={onClearQuote} aria-label="取消引用" title="取消引用"><X /></button>
       </div>
     ) : null}
-    {onInvite && !hasPicks && !found && !quote ? (
-      <button type="button" className="rm-invite" onClick={onInvite} title="请别的话题、负责人或管家一起看，这个话题汇总" data-testid="invite">
-        <UserPlus />请人一起看
-      </button>
+    {(onInvite || councilTrigger) && !councilStrip && !hasPicks && !found && !quote ? (
+      <div className="mc-row">
+        {onInvite ? (
+          <button type="button" className="rm-invite" onClick={onInvite} title="请别的话题、负责人或管家一起看，这个话题汇总" data-testid="invite">
+            <UserPlus />请人一起看
+          </button>
+        ) : null}
+        {councilTrigger}
+      </div>
     ) : null}
   </div>
 );

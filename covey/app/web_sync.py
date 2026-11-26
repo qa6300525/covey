@@ -77,7 +77,7 @@ class WebSync:
         self.collector = Collector(env, None, runtime.log, shared=self.shared)  # The quick looks' (push_hot).
         self.passer = Collector(env, None, runtime.log, shared=self.shared)  # The pass's (pass_once).
         self.images_ready()
-        self.ops = Ops(env, hear, fetch=self.client.request, login=login)
+        self.ops = Ops(env, hear, fetch=self.client.request, login=login, on_touch=self._touch_topic)
         self.sent = {}  # (type, key) -> the rev pushed last.
         # (type, key) -> (item, whose, seq): what a pass read and the page has not got, the newest read of each; sent a batch a quick look.
         self.backlog, self.backlog_lock = {}, threading.Lock()
@@ -127,6 +127,12 @@ class WebSync:
     def heard(self, folder, name) -> None:
         """core/store.py listen: this process wrote record ``name`` in ``folder`` (a card's answer, a job's start or end, or a topic switch)."""
         if folder in ("jobs", "questions", "topics"):
+            self.wake.set()
+
+    def _touch_topic(self, topic: str) -> None:
+        """Mark ``topic`` dirty and wake the quick push thread immediately (used by live multi-model councils)."""
+        if topic:
+            self.collector.touch(topic)
             self.wake.set()
 
     def loop(self, label, step, seconds, reset=None, moved=None, again=False, stuck=None, wake=None, where=None) -> None:

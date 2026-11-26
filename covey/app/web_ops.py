@@ -120,11 +120,12 @@ class Ops:
     the owner's top-level message ``event`` as the Feishu consumer would give it and answers why it did not take it ('' when it did);
     None: the butler cannot be spoken to from the page."""
 
-    def __init__(self, env, hear=None, fetch=None, login=None) -> None:
+    def __init__(self, env, hear=None, fetch=None, login=None, on_touch=None) -> None:
         self.env = env
         self.web_login = login  # app/web_login.py WebLogin: the 网页登录确认 card of ``login``; None: ``login`` is refused.
         self.hear = hear
         self.fetch = fetch  # request(method, path) of the page's /openapi (app/web_push_client.py Client.request): a say's files; None: none taken.
+        self.on_touch = on_touch  # Optional callback(topic_key) to wake WebSync immediately on background updates.
         self.web_settings = WebSettings(env)  # The 设置 page's snapshot (app/web_sync.py) and its changes (``settings``).
         self._stop_forwarded: dict[int, float] = {}  # job_id -> monotonic ts of last forwarded stop (prevents duplicate spam)
 
@@ -143,7 +144,8 @@ class Ops:
                        "login": self.login, "project_finish": self.project_finish, "project_stop": self.project_stop,
                        "memory_undo": self.memory_undo, "revisit_cancel": self.revisit_cancel,
                        "file_preview": self.file_preview, "file_open": self.file_open,
-                       "edit_resend": self.edit_resend, "end": self.end}.get(kind)
+                       "edit_resend": self.edit_resend, "end": self.end,
+                       "council": self.council, "council_stop": self.council_stop}.get(kind)
             if handler is None:
                 raise ValueError(f"不认识的操作：{kind[:20]}")
             chat = self.runtime.access.owner_chat()
@@ -978,3 +980,45 @@ class Ops:
 
     def edit_resend(self, state, chat, row, payload) -> str:
         return web_local_ops.edit_resend(self, state, chat, row, payload)
+
+    # -- 话题内多模型讨论 (app/model_council.py) --------------------------------------------------------------------------------
+
+    def council(self, state, chat, row, payload) -> str:
+        from covey.app import model_council
+        topic = str(row.get("topic_key") or "")
+        if not topic or is_butler_root(topic, chat):
+            raise ValueError("多模型讨论需要在具体话题里发起")
+        lead = projects.lead_record(state, topic, chat)
+        if lead:
+            app = self.lead_app(state, lead)
+            topic_title = str(lead.get("title") or "专项负责人")
+            workdir = None
+        else:
+            app, ctx = self.topic(state, chat, topic)
+            meta = read_object(topic_file(state, topic))
+            topic_title = str(meta.get("title") or "")
+            raw_dir = str(meta.get("workdir") or getattr(ctx, "workdir", "") or "").strip()
+            workdir = Path(raw_dir) if raw_dir else None
+        touch = (lambda: self.on_touch(topic)) if self.on_touch is not None else None
+        return model_council.start_council(
+            self.env,
+            app,
+            state,
+            chat,
+            topic,
+            str(row.get("op_id") or ""),
+            payload,
+            topic_title=topic_title,
+            workdir=workdir,
+            on_update=touch,
+        )
+
+    def council_stop(self, state, chat, row, payload) -> str:
+        from covey.app import model_council
+        topic = str(row.get("topic_key") or "")
+        if not topic:
+            raise ValueError("缺少 topic_key")
+        if not projects.lead_record(state, topic, chat):
+            self.topic(state, chat, topic)
+        touch = (lambda: self.on_touch(topic)) if self.on_touch is not None else None
+        return model_council.stop_council(state, topic, str(payload.get("council_id") or ""), on_update=touch)

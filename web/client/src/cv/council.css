@@ -1,0 +1,568 @@
+/* 话题内多模型讨论：发起选择器 + 实时/折叠讨论卡 */
+.mc-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.mc-trigger {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.mc-invite {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: var(--s1);
+  color: var(--t2);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background .12s, border-color .12s, color .12s;
+}
+
+.mc-invite:hover,
+.mc-invite.open {
+  border-color: color-mix(in srgb, var(--a1) 45%, var(--line));
+  background: color-mix(in srgb, var(--a1) 8%, var(--s1));
+  color: var(--a1);
+}
+
+.mc-invite svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+
+.mc-pop {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 40;
+  width: min(400px, calc(100vw - 32px));
+  padding: 12px;
+  border: 1px solid var(--line2);
+  border-radius: 12px;
+  background: var(--s1);
+  box-shadow: 0 10px 30px rgb(0 0 0 / 16%);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mc-pop-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mc-pop-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--t1);
+}
+
+.mc-pop-title svg {
+  width: 14px;
+  height: 14px;
+  color: var(--a1);
+}
+
+.mc-pop-sub {
+  font-size: 11.5px;
+  color: var(--t3);
+}
+
+.mc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 220px;
+  overflow: auto;
+  padding-right: 2px;
+}
+
+.mc-opt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--t1);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background .1s, border-color .1s;
+}
+
+.mc-opt:hover {
+  background: var(--hover);
+}
+
+.mc-opt.on {
+  border-color: color-mix(in srgb, var(--a1) 42%, var(--line));
+  background: color-mix(in srgb, var(--a1) 9%, var(--s1));
+}
+
+.mc-opt:disabled {
+  opacity: .5;
+  cursor: not-allowed;
+}
+
+.mc-chk {
+  display: inline-grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  border: 1.5px solid var(--line2);
+  border-radius: 4px;
+  flex: none;
+  color: #fff;
+}
+
+.mc-opt.on .mc-chk {
+  border-color: var(--a1);
+  background: var(--a1);
+}
+
+.mc-chk svg {
+  width: 10px;
+  height: 10px;
+}
+
+.mc-mname {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.mc-mmeta {
+  font-size: 11px;
+  color: var(--t3);
+  white-space: nowrap;
+  flex: none;
+}
+
+.mc-mtag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--s2);
+  color: var(--t3);
+  font-size: 10.5px;
+  white-space: nowrap;
+  flex: none;
+}
+
+.mc-opts-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.mc-opts-label {
+  font-size: 11.5px;
+  color: var(--t3);
+  white-space: nowrap;
+}
+
+.mc-seg {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--s2);
+  gap: 2px;
+}
+
+.mc-seg button {
+  height: 22px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--t2);
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.mc-seg button.on {
+  background: var(--s1);
+  color: var(--t1);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 8%);
+}
+
+.mc-pop-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+/* 输入框上沿已选芯片条 */
+.mc-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid color-mix(in srgb, var(--a1) 30%, var(--line));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--a1) 5%, var(--s1));
+  font-size: 12px;
+}
+
+.mc-strip-hd {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+  color: var(--a1);
+  white-space: nowrap;
+}
+
+.mc-strip-hd svg {
+  width: 13px;
+  height: 13px;
+}
+
+.mc-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 6px 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--s1);
+  color: var(--t1);
+  font-size: 12px;
+}
+
+.mc-chip-x {
+  display: inline-grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--t3);
+  cursor: pointer;
+}
+
+.mc-chip-x:hover {
+  background: var(--hover);
+  color: var(--t1);
+}
+
+.mc-chip-x svg {
+  width: 10px;
+  height: 10px;
+}
+
+.mc-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--s1);
+  color: var(--t2);
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.mc-pill-btn:hover {
+  border-color: var(--line2);
+  color: var(--t1);
+}
+
+.mc-clear {
+  margin-left: auto;
+  border: 0;
+  background: transparent;
+  color: var(--t3);
+  font-size: 11.5px;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+
+.mc-clear:hover {
+  background: var(--hover);
+  color: var(--t1);
+}
+
+/* 对话流里的多模型讨论卡片 */
+.mc-card {
+  margin: 10px 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--s1);
+  overflow: hidden;
+}
+
+.mc-card.is-live {
+  border-color: color-mix(in srgb, var(--a1) 36%, var(--line));
+}
+
+.mc-card-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  background: color-mix(in srgb, var(--s2) 55%, var(--s1));
+}
+
+.mc-card.open .mc-card-bar {
+  border-bottom: 1px solid var(--line);
+}
+
+.mc-card-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--t1);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  padding: 0;
+}
+
+.mc-card-toggle svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--t3);
+}
+
+.mc-card-toggle .mc-spark {
+  color: var(--a1);
+}
+
+.mc-card-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--t2);
+}
+
+.mc-card-summary b {
+  color: var(--t1);
+  font-weight: 600;
+}
+
+.mc-card-expand {
+  font-size: 11.5px;
+  color: var(--a1);
+  white-space: nowrap;
+  flex: none;
+}
+
+.mc-stepper {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--t3);
+}
+
+.mc-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.mc-step.done {
+  color: var(--done);
+}
+
+.mc-step.active {
+  color: var(--a1);
+  font-weight: 600;
+}
+
+.mc-step svg {
+  width: 12px;
+  height: 12px;
+}
+
+.mc-arrow {
+  color: var(--t3);
+  opacity: .55;
+}
+
+.mc-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--s1);
+}
+
+.mc-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.mc-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: var(--s1);
+  color: var(--t2);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background .1s, border-color .1s, color .1s;
+}
+
+.mc-tab:hover {
+  background: var(--hover);
+  color: var(--t1);
+}
+
+.mc-tab.on {
+  border-color: color-mix(in srgb, var(--a1) 48%, var(--line));
+  background: color-mix(in srgb, var(--a1) 10%, var(--s1));
+  color: var(--t1);
+  font-weight: 600;
+}
+
+.mc-tab svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
+.mc-tab.st-done svg {
+  color: var(--done);
+}
+
+.mc-tab.st-running svg {
+  color: var(--a1);
+}
+
+.mc-tab.st-failed svg,
+.mc-tab.st-skipped svg {
+  color: var(--wait);
+}
+
+.mc-tab-sec {
+  font-size: 11px;
+  color: var(--t3);
+  font-weight: 400;
+}
+
+.mc-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mc-body {
+  padding: 12px 14px;
+}
+
+.mc-entry-hd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--t3);
+}
+
+.mc-entry-hd b {
+  color: var(--t1);
+  font-weight: 600;
+}
+
+.mc-compare {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 10px;
+  padding: 12px;
+}
+
+.mc-col {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--s2) 35%, var(--s1));
+  padding: 10px 12px;
+  min-width: 0;
+  max-height: 460px;
+  overflow: auto;
+}
+
+.mc-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 4px;
+  font-size: 12.5px;
+  color: var(--t3);
+}
+
+.mc-err {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--fail) 8%, var(--s1));
+  color: var(--fail);
+  font-size: 12.5px;
+}
+
+@keyframes mc-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.mc-spin {
+  animation: mc-spin 1s linear infinite;
+}

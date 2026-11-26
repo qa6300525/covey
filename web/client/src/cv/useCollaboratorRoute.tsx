@@ -6,6 +6,7 @@ import { newOpId, useSendOutbox } from '@client/src/hooks/use-workbench';
 import { addPending, getDraft, patchPending, setDraft } from '@client/src/lib/conv-store';
 import { errorText } from '@client/src/lib/workbench-format';
 import { useSay, type ComposerHandle, type ComposerRoute, type KeyLike } from './Composer';
+import { CouncilStrip, CouncilTrigger, DEFAULT_COUNCIL_DRAFT, type CouncilDraft } from './CouncilPicker';
 import { members as roomMembers, quoteText, speaker, type Member, type RoomTurn } from './room';
 import { RouteChip, RouteTop } from './RoomBits';
 import { dropMention, participants, plainMentions, type MentionAttrs } from './mention';
@@ -83,6 +84,10 @@ export function useCollaboratorRoute({
   const [trigger, setTrigger] = useState<Trigger | null>(null);
   const [active, setActive] = useState<number>(0);
   const [sel, setSel] = useState<TextSelectionQuote | null>(null);
+  const [councilDraft, setCouncilDraft] = useState<CouncilDraft>(() => ({ ...DEFAULT_COUNCIL_DRAFT }));
+  useEffect(() => {
+    setCouncilDraft({ ...DEFAULT_COUNCIL_DRAFT });
+  }, [topicKey]);
 
   const canPick: boolean = room ? !fixedLead : mode === 'topic' && !butler && topic?.kind === 'topic' && !answering;
   const here: string | null = room ? null : topicKey;
@@ -184,6 +189,38 @@ export function useCollaboratorRoute({
 
   const routeSend = (raw: string, files: SayFile[]): boolean => {
     const value: string = plainMentions(raw);
+    if (!room && councilDraft.models.length > 0) {
+      const clean: string = value.trim();
+      if (!clean) {
+        toast.error('请先写清楚要大家讨论的问题');
+        return false;
+      }
+      if (running) {
+        toast.error('当前话题正在执行中，等这一轮结束后再发起多模型讨论');
+        return false;
+      }
+      const id: string = newOpId();
+      addPending(topicKey, { id, text: clean, at: Date.now(), baseSeq: maxSeq, phase: 'sending' });
+      send.mutate(
+        {
+          op_id: id,
+          kind: 'council',
+          topic_key: topicKey,
+          payload: {
+            text: clean,
+            models: councilDraft.models,
+            rounds: councilDraft.models.length >= 2 ? councilDraft.rounds : 1,
+            angle: councilDraft.angle,
+          },
+        },
+        {
+          onSuccess: () => patchPending(topicKey, id, { phase: 'sent' }),
+          onError: (e: Error) => patchPending(topicKey, id, { phase: 'failed', error: errorText(e) }),
+        },
+      );
+      setCouncilDraft({ ...DEFAULT_COUNCIL_DRAFT });
+      return true;
+    }
     if (sayPlan.blocked) {
       toast.error(sayPlan.blocked);
       return false;
@@ -231,7 +268,8 @@ export function useCollaboratorRoute({
     return false;
   };
 
-  const route: ComposerRoute | null = room || canPick ? {
+  const canCouncil: boolean = !room && mode === 'topic' && !butler && !answering && (topic?.kind === 'topic' || topic?.kind === 'lead');
+  const route: ComposerRoute | null = room || canPick || canCouncil ? {
     top: (
       <RouteTop
         plan={sayPlan}
@@ -242,11 +280,26 @@ export function useCollaboratorRoute({
         onPick={pickKey}
         onClearQuote={() => setQuote(null)}
         onInvite={!room && canPick ? invite : undefined}
+        councilTrigger={canCouncil ? (
+          <CouncilTrigger
+            draft={councilDraft}
+            onChange={setCouncilDraft}
+            currentModelKey={topic?.config?.model}
+            disabled={running}
+          />
+        ) : undefined}
+        councilStrip={canCouncil && councilDraft.models.length > 0 ? (
+          <CouncilStrip
+            draft={councilDraft}
+            onChange={setCouncilDraft}
+            currentModelKey={topic?.config?.model}
+          />
+        ) : undefined}
         hasPicks={picks.length > 0}
       />
     ),
-    chip: fixedLead ? null : <RouteChip plan={sayPlan} info={infoOf} here={here} chosen={!!chosen} onIntegrator={(k: string | null) => setChosen(k)} />,
-    title: sayPlan.title,
+    chip: fixedLead || councilDraft.models.length > 0 ? null : <RouteChip plan={sayPlan} info={infoOf} here={here} chosen={!!chosen} onIntegrator={(k: string | null) => setChosen(k)} />,
+    title: councilDraft.models.length > 0 ? `邀请 ${councilDraft.models.length} 个模型讨论，再由当前话题主模型汇总` : sayPlan.title,
     keys: pickerKeys,
     send: routeSend,
     onTrigger: (t: Trigger | null) => {

@@ -306,6 +306,7 @@ export const AgentTurn = React.memo(AgentTurnInner);
 interface ChatRoundProps {
   owner: TurnView[];
   agent: TurnView | null;
+  between?: React.ReactNode;
   hl: number | null;
   who: string;
   avatar?: React.ReactNode;
@@ -317,7 +318,7 @@ interface ChatRoundProps {
 }
 
 /** 一轮：你说的几句（气泡）和回答（历史已完成轮次按引用跳过重渲染） */
-const ChatRoundInner: React.FC<ChatRoundProps> = ({ owner, agent, hl, who, avatar, fail, hideBody, topicKey, onEditResend, maxSeq = 0 }) => (
+const ChatRoundInner: React.FC<ChatRoundProps> = ({ owner, agent, between, hl, who, avatar, fail, hideBody, topicKey, onEditResend, maxSeq = 0 }) => (
   <>
     {owner.map((o: TurnView) => (
       <OwnerBubble
@@ -329,6 +330,7 @@ const ChatRoundInner: React.FC<ChatRoundProps> = ({ owner, agent, hl, who, avata
         afterCount={maxSeq > o.seq ? maxSeq - o.seq : 0}
       />
     ))}
+    {between}
     {agent ? <AgentTurn turn={agent} hl={hl === agent.seq} who={who} avatar={avatar} fail={fail} hideBody={hideBody} topicKey={topicKey} /> : null}
   </>
 );
@@ -341,6 +343,7 @@ const hlInRound = (hl: number | null, owner: TurnView[], agent: TurnView | null)
 
 export const ChatRound = React.memo(ChatRoundInner, (prev: ChatRoundProps, next: ChatRoundProps): boolean => {
   if (prev.agent !== next.agent) return false;
+  if (prev.between !== next.between) return false;
   if (prev.owner.length !== next.owner.length || prev.owner.some((o: TurnView, i: number) => o !== next.owner[i])) return false;
   if (hlInRound(prev.hl, prev.owner, prev.agent) !== hlInRound(next.hl, next.owner, next.agent)) return false;
   if (prev.who !== next.who || prev.avatar !== next.avatar || prev.fail !== next.fail) return false;

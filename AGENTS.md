@@ -150,6 +150,7 @@
 | `app/memory_panel.py` | The 设置 card's 记忆 tab, shown when COVEY_MEMORY=1 |
 | `app/memory_turn.py` | What a turn reads of the owner's memory, for app/runs.py |
 | `app/menu_panel.py` | A card the bot menu sends to the owner's private chat: no topic, no job, one card a menu click |
+| `app/model_council.py` | 话题内多模型讨论执行引擎（app/model_council.py）：在已有话题中并行邀请 1–3 个只读模型进行 1 轮独立评审或 2 轮交叉互评，并将原始讨论汇总回当前话题主模型继续定稿。 |
 | `app/model_picker.py` | The launch card's choices |
 | `app/model_probe.py` | Lightweight per-model availability probing (gateway HTTP ping or minimal CLI turn) into core/model_health.py |
 | `app/model_usage.py` | What each chat chose on the model selects: the order they list models in, and each model's usual budget |
@@ -395,6 +396,7 @@
 | `core/menu_choice.py` | A model menu's entries and the choices on them |
 | `core/metrics.py` | Content-free job timings |
 | `core/migrate.py` | One-time migrations of old records, so the code that reads records needs no compat branch for them |
+| `core/model_council.py` | 话题内多模型讨论的数据与存储（<state>/topics/<topic>/councils/<id>.json）：记录一次多模型评审/互评的参与者、各轮发言与状态。 |
 | `core/model_health.py` | Per-model runtime health observations and circuit-breaker cooldowns under <state>/backend-health/ |
 | `core/model_names.py` | How model ids read: a readable name from an id, the budget a preset id ends with, where a budget ranks, and … |
 | `core/model_policy.py` | Bounded model safety metadata and user-facing stop reasons |

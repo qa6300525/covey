@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from covey.app import owner_send, pins, project_lead, project_loop, revisits as revisit_rules, topic_links, web_images, web_live_events, web_pairing, web_room, web_said, web_switch, web_turns
-from covey.core import board_read, collab, collab_records, look, project_library, project_memory, projects, revisits, store, subagents as core_subagents, turn_source, web_ended, web_sync
+from covey.core import board_read, collab, collab_records, look, model_council as core_council, project_library, project_memory, projects, revisits, store, subagents as core_subagents, turn_source, web_ended, web_sync
 from covey.core import owner_send as owner_send_records
 from covey.core import memory as core_memory
 from covey.core import progress as turn_progress
@@ -311,6 +311,7 @@ class Collector:
         hot |= set(board_read.starts(state, chat))  # Waiting for 开始 on a launch card: 等我 as a question is.
         hot |= self.family_live(state, chat, family)  # A turn of one runs or asks (the board does not list them).
         hot |= core_subagents.active_topic_ids(state)  # R2/R4: keep parent topic hot while any subagent runs.
+        hot |= core_council.active_topic_ids(state)  # Keep topic hot while a multi-model council is active.
         with self.shared.lock:
             asked = set(self.shared.dirty)  # Taken off once this look went through: one given up leaves them to the next.
         touched = asked | back
@@ -442,7 +443,7 @@ class Collector:
         questions = [row for _, row in directory_store(state / "questions").query(chat_id=chat, topic_id=topic)]
         if any(row.get("status", "pending") in OPEN_QUESTIONS for row in questions):
             return None
-        if topic in core_subagents.active_topic_ids(state):
+        if topic in core_subagents.active_topic_ids(state) or topic in core_council.active_topic_ids(state):
             return None
         from covey.core import project_proposals, topic_gist
 
@@ -454,9 +455,11 @@ class Collector:
         joined = sorted((pid, projects.joined_at(record, topic)) for pid, record in self.projects.items() if projects.joined_at(record, topic))
         sub_stamp = [(r.get("thread_id"), r.get("status"), r.get("file_mtime_ns"), r.get("file_size"))
                      for r in core_subagents.list_persisted(state, topic)]
+        council_stamp = [(c.get("id"), c.get("status"), c.get("updated_at"))
+                         for c in core_council.list_councils(state, topic)]
         return web_sync.rev([records, questions, files, involved, joined, [self.room.relayed_at(record) for record in records],
                              self.board.get(topic, "") if self.board is not None else None, topic in self.unseen,
-                             self.later.get(topic), self.drafts.get(topic), self.look_rev, sub_stamp])
+                             self.later.get(topic), self.drafts.get(topic), self.look_rev, sub_stamp, council_stamp])
 
     def unchanged(self, topic, inputs, now, sent) -> bool:
         """Whether the pass leaves ``topic`` unbuilt: its ``inputs`` (not None) are those of its last build, that build is not due again
@@ -702,6 +705,17 @@ class Collector:
                 sub_cards, sub_turns_map = [], {}
         if sub_cards:
             body["subagents"] = sub_cards
+        if not butler:
+            try:
+                raw_councils = core_council.list_councils(state, topic)
+                if raw_councils:
+                    by_job = {str(r.get("job_id") or ""): r for r in records if r.get("job_id")}
+                    body["councils"] = [
+                        core_council.web_view(c, synth_job=by_job.get(str(c.get("synth_job_id") or "")))
+                        for c in raw_councils
+                    ]
+            except Exception:  # noqa: BLE001 - never block topic sync
+                pass
         out = [web_sync.item("topic", topic, body)]
         out += [web_sync.item("turn", f"{topic}:{turn['seq']}", turn) for turn in turns]
         for card in sub_cards:

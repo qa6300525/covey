@@ -7,7 +7,7 @@ export const TOPIC_STATES = ['等你', '在做', '做完', '已停止', '失败'
 export type TopicState = (typeof TOPIC_STATES)[number];
 
 /** memory_fix（v31）：三层记忆的纠正（改条件、只限当次、确认长期），见 MemoryFixPayload */
-export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'edit_resend', 'end'] as const;
+export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'edit_resend', 'end', 'council', 'council_stop'] as const;
 export type OutboxKind = (typeof OUTBOX_KINDS)[number];
 export const isOutboxKind = (v: string): v is OutboxKind =>
   (OUTBOX_KINDS as readonly string[]).includes(v);
@@ -519,8 +519,62 @@ export interface SnapshotTopic {
   owner_send?: OwnerSendDraft[];
   /** 独立跟踪的子 Agent 卡片列表（不依赖主任务这一轮生命周期） */
   subagents?: SubagentCard[];
+  /** 话题内多模型讨论记录列表 */
+  councils?: CouncilView[];
   /** 是否已被主人归档（跨设备持久化在服务端 sync_state） */
   archived?: boolean;
+}
+
+export type CouncilAngle = 'balanced' | 'critique' | 'architecture';
+
+export interface CouncilParticipant {
+  key: string;
+  harness: string;
+  harness_title: string;
+  model: string;
+  label: string;
+}
+
+export interface CouncilEntry {
+  round: number;
+  key: string;
+  harness: string;
+  label: string;
+  status: 'pending' | 'running' | 'done' | 'failed' | 'skipped';
+  started_at: number | null;
+  ended_at: number | null;
+  seconds: number | null;
+  body: string;
+  error: string;
+}
+
+export interface CouncilView {
+  id: string;
+  message_id: string;
+  prompt: string;
+  rounds: number;
+  angle: CouncilAngle | string;
+  status: 'running' | 'synthesizing' | 'done' | 'stopped' | 'failed';
+  stage: 'round_1' | 'round_2' | 'synthesizing' | 'done' | 'stopped' | 'failed';
+  current_round: number;
+  created_at: number | null;
+  updated_at: number | null;
+  ended_at: number | null;
+  synth_job_id: string;
+  error: string;
+  participants: CouncilParticipant[];
+  entries: CouncilEntry[];
+}
+
+export interface CouncilPayload {
+  text: string;
+  models: string[];
+  rounds?: 1 | 2;
+  angle?: CouncilAngle;
+}
+
+export interface CouncilStopPayload {
+  council_id: string;
 }
 
 export interface ArchiveTopicRequest {
