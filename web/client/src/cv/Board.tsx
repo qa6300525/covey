@@ -104,7 +104,7 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
           noJob={open}
           // 换个模型：进话题页，输入框下沿的换配置面板直接展开（?switch=1）
           onSwitch={() => { void nav(`${topicPath(t)}?switch=1`); }}
-          extra={<>{dismissBtn}<button type="button" className="btn sm" onClick={open}>打开话题</button></>}
+          extra={<><button type="button" className="btn sm" onClick={open}>打开话题</button>{dismissBtn ? <span className="rc-end">{dismissBtn}</span> : null}</>}
         />
       ) : (
         <div className="nb-btns">
@@ -123,7 +123,7 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
           ) : (
             <>
               <button type="button" className="btn sm pri" onClick={open}>打开话题</button>
-              {tone === 'stuck' && endable && t.kind === 'topic' ? <EndButton topicKey={t.key} /> : null}
+              {tone === 'stuck' && endable && t.kind === 'topic' ? <span className="rc-end"><EndButton topicKey={t.key} /></span> : null}
             </>
           )}
           <span className="nb-meta nb-proj">{p && t.kind === 'topic' ? p.title : ''}</span>

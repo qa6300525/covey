@@ -177,7 +177,7 @@ export const EndButton: React.FC<{ topicKey: string }> = ({ topicKey }) => {
       ) : (
         <button
           type="button"
-          className="btn sm txt"
+          className="btn sm txt rc-endbtn"
           onClick={() => setAsk(true)}
           title="停掉在做的任务和排着的自动重试，不再算进要你处理；在话题里说一句就重新开始"
         >
