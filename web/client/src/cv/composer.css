@@ -14,6 +14,8 @@
 .cv .cp-ic:hover:not(:disabled){background:var(--s3);color:var(--t1)}
 .cv .cp-ic.on{background:color-mix(in srgb,var(--a1) 18%,transparent);color:var(--t1)}
 .cv .cp-ic:disabled{opacity:.4;cursor:not-allowed}
+.cv .stopb{flex:none;white-space:nowrap}
+.cv .stopb svg{flex:none}
 .cv .stopb:disabled,.cv .stopb.stopping{opacity:.65;cursor:wait}
 .cv .mcomp .pl:disabled{opacity:.4}
 .cv .cp-extra{flex:none;white-space:nowrap}
@@ -74,7 +76,7 @@
 .cv .um-files{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
 .cv .um-file{display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--t2);padding:1px 8px;border-radius:999px;border:1px solid var(--line2)}
 .cv .um-file svg{width:12px;height:12px}
-.cv .cfg{min-width:0;display:inline-flex}
+.cv .cfg{flex:0 1 auto;min-width:0;max-width:100%;display:inline-flex}
 .cv .cfg-ro{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cv .cfg-btn{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:100%;padding:3px 8px;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--t3);font-size:12px;cursor:pointer}
 .cv .cfg-btn:hover,.cv .cfg-btn.on{border-color:var(--line2);background:var(--s2);color:var(--t1)}
