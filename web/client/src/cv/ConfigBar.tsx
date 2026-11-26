@@ -116,7 +116,9 @@ export const ConfigBar: React.FC<{
   const model: LaunchModel | undefined = all && effectiveModelKey ? all.models.find((m: LaunchModel) => m.key === effectiveModelKey) : undefined;
   const label: string = [
     effectiveWorkspace ? `工作区 ${effectiveWorkspace}` : '',
-    model ? `${model.harness_title} · ${optimistic && topic?.key === optimistic.key ? model.label : (topic?.model_name || model.label)}` : engineText(topic),
+    // 话题现在绑定的模型（config.model）在目录里时一律用目录名：topic.model_name 可能还是上一轮实际跑的模型，
+    // 和 harness_title 拼在一起会出现「Codex · Gemini 4 Neon」这种换了却看不出来的混搭
+    model ? `${model.harness_title} · ${model.label}` : engineText(topic),
   ].filter(Boolean).join(' · ');
   if (!all || !data || !config || !base) return <span className="t3 cfg-ro" style={{ fontSize: 12 }}>{label}</span>;
 

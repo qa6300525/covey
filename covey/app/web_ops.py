@@ -89,7 +89,8 @@ from covey.core import board_read, collab, collab_records, failure, project_memo
 from covey.core.attachments import message_words
 from covey.core.butler import is_butler_root
 from covey.core.history_storage import append_history
-from covey.core.jobs import JOB_STOP_ACTION_KIND, find_job_record, topic_job_records
+from covey.core.jobs import JOB_STOP_ACTION_KIND, find_job_record, topic_job_records, upsert_job_record
+from covey.core.locks import topic_lock
 from covey.core.state import read_object
 from covey.core.steer import SteerRefused, SteerUncertain
 from covey.core.topics import remember_topic_message, topic_file
@@ -671,6 +672,9 @@ class Ops:
         record = next((each for each in topic_job_records(state, topic, chat_id=chat) if str(each.get("job_id")) == job_id), None)
         if record is None:
             raise ValueError(f"这个话题里没有任务 #{job_id}")
+        offered = (failure.failure_view(record) or {}).get("actions") or []
+        if action == failure.RETRY and action in offered and stale_job_card(data, record):
+            return self.retry_switched(state, chat, row, topic, data, record)
         app = getattr(self.env.topics, "apps", {}).get(record.get("backend"))
         if app is None:
             raise ValueError("这个任务的 Harness 现在不可用")
@@ -688,7 +692,6 @@ class Ops:
             if (find_job_record(state, record["key"]) or {}).get("auto_retry_state") != "cancelled":
                 raise ValueError("自动重试已经开始，没有停下；要停在跑的那一轮，点它的停止")
             return "已停止自动重试；要接着做时点「检查并继续」"
-        offered = (failure.failure_view(record) or {}).get("actions") or []
         if action in (failure.CONTINUE, failure.RETRY):
             if record.get("retried_by"):  # 检查并继续 on its card, an automatic retry or another click went first.
                 moved = find_job_record(state, str(record["retried_by"])) or {}
@@ -710,6 +713,40 @@ class Ops:
         if said or started is None:
             raise ValueError(said or "这一步没有排上，话题里有说明")
         return f"{RECOVER_DONE[action]}（任务 #{started}）"
+
+    def retry_switched(self, state, chat, row, topic, data, record) -> str:
+        """现在重试 on a task from before its topic's latest 换配置: its words run again as a new turn on the topic's binding now,
+        in the context an automatic retry builds (app/auto_retry.py retry_context: a topic's, or a lead's, which has no root
+        message and is no card target), never on the switched-away model. Refused while the topic has a task at work, or once the
+        task went on (``retried_by``)."""
+        app = getattr(self.env.topics, "apps", {}).get(str(data.get("harness_id") or ""))
+        if app is None:
+            raise ValueError("话题现在的 Harness 不可用，没有执行")
+        try:
+            ctx = auto_retry.retry_context(app, record, data)
+        except (OSError, ValueError, KeyError, TypeError):
+            raise ValueError("这个话题现在读不到，没有执行") from None
+        if ctx.topic_id != topic:
+            raise ValueError("这个话题现在读不到，没有执行")
+        with topic_lock(ctx):
+            original = find_job_record(state, record["key"]) or {}
+            if original.get("retried_by"):
+                moved = find_job_record(state, str(original["retried_by"])) or {}
+                raise ValueError(f"这一轮已经接着做了（任务 #{moved.get('job_id') or '?'}），没有再开一次")
+            if self.runtime.jobs.topic_jobs(topic, chat):
+                raise ValueError("本话题还有运行或排队的任务，请完成或停止后再重试")
+            text = str(original.get("user_text") or "").strip()
+            if not text:
+                raise ValueError("这一轮没有记下原话：在话题里说一句，就按新配置开下一轮")
+            job = app.submission.enqueue_chat_job(
+                ctx, text, chat, RECOVER_PREFIX + str(row.get("op_id")),
+                prompt_content=original.get("prompt_text") or text, sender_id=original.get("sender_id") or "",
+                source=original.get("turn_source"), read_only=bool(original.get("read_only")),
+                policy_retry=original.get("policy_retry"))
+            if job is None:
+                raise ValueError("按当前配置重试没有排上，话题里有说明")
+            upsert_job_record(state, record["key"], retried_by=job.message_id)
+        return f"已按话题现在的配置重新开始（任务 #{job.job_id}）"
 
     # -- tidy --------------------------------------------------------------------------------------------------------------
 

@@ -644,8 +644,13 @@ class Collector:
         # Waiting for 开始, it runs with what its launch card has chosen, not the binding it was given to wait with (the
         # default Harness and workspace of a reply that opened it, 2026-11-21 T622: Codex and the default workspace on the
         # page, Claude Code · Opus 5.5 · covey on the card).
+        # The model the topic is bound to now (its 换配置 writes topic.json), not the one its last turn ran: else the page reads
+        # the old model after a switch (Codex · Gemini 4 Neon). The last turn's only when the binding names none and ran on
+        # this same Harness.
+        latest_row = latest or {}
+        current_model = data.get("model") or (latest_row.get("model") if latest_row.get("backend") in (None, "", data.get("harness_id")) else "")
         choice = launch_choice(form) or {"workspace": str(data.get("workspace_name") or ""), "harness": str(data.get("harness_id") or ""),
-                                         "model": str((latest or {}).get("model") or ""), "model_name": model_name((latest or {}).get("model"))}
+                                         "model": str(current_model or ""), "model_name": model_name(current_model)}
         body = {
             "number": number, "title": title, "project_key": (project["id"] if project else found.id if found else ""), "state": word,
             "workspace": choice["workspace"], "harness": choice["harness"],
