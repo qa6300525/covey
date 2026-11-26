@@ -259,6 +259,63 @@ class PreDispatchAndInTurnFailoverTest(UnifiedCase):
         self.assertIn("模型可用性", pack)
         self.assertIn("codex:trial/opus", pack)
 
+    def test_health_badges_appear_in_web_catalog_feishu_tiers_and_models_health_tool(self):
+        from covey.app import butler_tools, model_probe, web_launch, web_settings
+        from covey.core import menu_choice
+
+        state = self.ctx.state_dir
+        write_json(state / "launch-models" / "codex.json", {
+            "updated_at": time.time(),
+            "models": {
+                "trial/opus": {"display_name": "Opus Trial", "levels": ["high"], "default": "high"},
+                "ny/opus": {"display_name": "Opus NY", "levels": ["high"], "default": "high"},
+            },
+        })
+        model_health.observe(state, "codex", "trial/opus", status="failed", error="rate_limited")
+        model_health.observe(state, "codex", "ny/opus", status="responded")
+
+        # Feishu tiers append concise suffix for observed models only.
+        from covey.app.launch_models import available_models
+        choices = available_models(self.app.topics, self.ctx)
+        _, _, models_map = menu_choice.tiers(choices, "codex")
+        self.assertIn(" · 冷却 ", models_map["codex:trial/opus"])
+        self.assertTrue(models_map["codex:ny/opus"].endswith(" · 可用"))
+
+        # Web catalog keeps clean label and attaches structured health badge.
+        env = SimpleNamespace(
+            topics=self.app.topics,
+            runtime=self.app.runtime,
+            state_dir=state,
+            profile="test-bot",
+            settings=None,
+        )
+        cat = web_launch.catalog(env, self.ctx, "chat")
+        by_key = {item["key"]: item for item in cat["models"]}
+        self.assertEqual(by_key["codex:trial/opus"]["label"], "Opus Trial")
+        self.assertEqual(by_key["codex:trial/opus"]["health"]["state"], "cooldown")
+        self.assertEqual(by_key["codex:ny/opus"]["health"]["state"], "healthy")
+        self.assertEqual(by_key["codex:ny/opus"]["health"]["label"], "可用")
+
+        # Butler / Lead models_health tool reads states and supports on-demand probe.
+        ans = butler_tools.models_health(env, SimpleNamespace(args={"harness": "codex"}))
+        self.assertTrue(ans["ok"])
+        self.assertIn("codex:trial/opus", ans["text"])
+        self.assertIn("codex:ny/opus", ans["text"])
+
+        def fake_probe(topics, sdir, harness, model, timeout=35):
+            row = model_health.observe(sdir, harness, model, status="responded")
+            return {"ok": True, "harness": harness, "model": model, "error": "", "elapsed_ms": 800,
+                    "badge": model_health.badge_from_state(model_health.evaluate(row))}
+
+        with mock.patch.object(model_probe, "probe_one", side_effect=fake_probe):
+            ws = web_settings.WebSettings(env)
+            before_stamp = ws.stamps()
+            receipt = ws.change_probe_model(self.ctx, {"what": "probe_model", "model": "codex:trial/opus"})
+            self.assertIn("可用", receipt)
+            after_stamp = ws.stamps()
+            self.assertNotEqual(before_stamp, after_stamp)
+            self.assertEqual(model_health.badge(state, "codex", "trial/opus")["state"], "healthy")
+
 
 if __name__ == "__main__":
     unittest.main()

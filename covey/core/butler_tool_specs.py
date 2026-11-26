@@ -70,6 +70,15 @@ TOOLS = (
     {"name": "workspaces_list",
      "description": "列出可用的工作区：名字、路径、主人写的一行用途、最近在这里开的话题。开话题前用它选工作区。",
      "input_schema": {"type": "object", "properties": {}}},
+    {"name": "models_health",
+     "description": "查看当前已启用 Harness 的可选模型及实时可用性状态（可用 / 冷却中 / 地区不支持 / 重试中 / 待复测 / 未测）。"
+                    "开话题前想确认哪些模型可用、或主人问哪些模型通不通时用它。"
+                    "默认只读不消耗额度；传 probe: true 可对指定模型（或当前默认与优先备选模型，最多 6 个）发一次轻量探活并立刻更新状态。",
+     "input_schema": {"type": "object", "properties": {
+         "harness": {"type": "string", "description": "可选：只查看某个 Harness（如 codex、agy、claude）"},
+         "models": {"type": "array", "maxItems": 8, "items": {"type": "string"},
+                    "description": "可选：指定要查看或探活的模型（可写 harness:model 或模型 id）"},
+         "probe": {"type": "boolean", "description": "true：发起轻量真实探活并写回健康状态；false（默认）：只读当前状态"}}}},
     {"name": "topic_start",
      "description": "为一件新的事开一个话题去做（可能超过一两分钟的、要改代码或文件的、主人说开话题的），而不是在自己这一轮里做；"
                     "只读、一两分钟能做完的查询和命令你自己做。话题挂在主人这条提问下面；和已有话题是同一件事时不要新开，用 topic_send。"
@@ -369,7 +378,7 @@ RENAMED_TOOLS = {"project_thread_start": "project_topic_start", "project_thread_
 def current_name(name):
     """``name``, or the new name of a tool the list no longer has under it (RENAMED_TOOLS)."""
     return RENAMED_TOOLS.get(name, name) if isinstance(name, str) else name
-LEAD_READ = ("topics_list", "topic_read", "topics_search", "workspaces_list")  # What of TOOLS the lead has: it reads, the topics act.
+LEAD_READ = ("topics_list", "topic_read", "topics_search", "workspaces_list", "models_health")  # What of TOOLS the lead has: it reads, the topics act.
 
 
 # 专项 for the butler (COVEY_PROJECTS=1 in the server's environment, which the Bridge hands on: core/butler.py mcp_config):

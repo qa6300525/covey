@@ -55,7 +55,7 @@ EDITABLE = frozenset({cards.TOPIC_HARNESS, cards.TOPIC_PROVIDER, cards.TOPIC_MOD
 BUTLER_KINDS = frozenset({cards.HARNESS, cards.PROVIDER, cards.MODEL, cards.EFFORT, cards.COMPACT, cards.REDACTION,
                           cards.SPACE})
 CHANGES = ("row", "untrust", "note", "redaction", "terms", "group", "free", "workspace_add", "workspace_remove", "workspace_prune",
-           "node_add", "node_remove", "refresh", "proxy")  # payload["what"].
+           "node_add", "node_remove", "refresh", "proxy", "probe_model")  # payload["what"].
 PROXY_TAB, PROXY_LABEL = "proxy", "代答"  # The bot menu's own 代答 card, a tab of the page's 设置 (not of the card's).
 FREE_ON_PAGE = ("", "owner")  # 免@ the page may set: only ever tighter; 你和选中的人 and 群里所有人 stay on the card.
 MODE_TOPICS = "topics"  # cards/butler_panel.py MODE_CHOICES: 每条直接开一个话题, saved only with ``confirm`` (the card's 确定改).
@@ -128,6 +128,12 @@ class WebSettings:
                 out.append(path.stat().st_mtime_ns)
             except OSError:
                 out.append(0)
+        health_dir = state / "backend-health"
+        try:
+            health_stamp = max((p.stat().st_mtime_ns for p in health_dir.glob("*.json")), default=0) if health_dir.is_dir() else 0
+        except OSError:
+            health_stamp = 0
+        out.append(health_stamp)
         return tuple(out)
 
     # -- the snapshot ------------------------------------------------------------------------------------------------------------
@@ -491,3 +497,38 @@ class WebSettings:
         if panel is None:
             raise ValueError("这个部署没有代答")
         return web_panels.proxy_change(ctx, panel, payload)
+
+    def change_probe_model(self, ctx, payload) -> str:
+        """Probe one or a few models on demand from the web picker and refresh backend-health immediately."""
+        from covey.app import model_probe
+        from covey.core import model_health
+        raw_models = payload.get("models")
+        targets = []
+        if isinstance(raw_models, list):
+            for item in raw_models[:model_probe.MAX_BATCH]:
+                text = str(item or "").strip()
+                if ":" in text:
+                    h, _, m = text.partition(":")
+                    if h.strip() and m.strip():
+                        targets.append((h.strip().lower(), m.strip()))
+        else:
+            key = str(payload.get("model") or "").strip()
+            if ":" in key:
+                h, _, m = key.partition(":")
+                if h.strip() and m.strip():
+                    targets.append((h.strip().lower(), m.strip()))
+            elif payload.get("harness") and key:
+                targets.append((str(payload["harness"]).strip().lower(), key))
+        if not targets:
+            raise ValueError("请先选择要检测的模型")
+        results = model_probe.probe_many(self.env.topics, ctx.state_dir, targets)
+        if len(results) == 1:
+            r = results[0]
+            name = r["model"].rsplit("/", 1)[-1]
+            secs = max(0.1, round(r["elapsed_ms"] / 1000, 1))
+            if r["ok"]:
+                return f"{name} 可用（{secs}s）"
+            why = model_health.error_label(r.get("error", ""))
+            return f"{name} 暂不可用：{why}（{secs}s）"
+        ok_cnt = sum(1 for r in results if r["ok"])
+        return f"已测 {len(results)} 个模型：可用 {ok_cnt}，异常 {len(results) - ok_cnt}"

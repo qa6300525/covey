@@ -151,6 +151,7 @@
 | `app/memory_turn.py` | What a turn reads of the owner's memory, for app/runs.py |
 | `app/menu_panel.py` | A card the bot menu sends to the owner's private chat: no topic, no job, one card a menu click |
 | `app/model_picker.py` | The launch card's choices |
+| `app/model_probe.py` | Lightweight per-model availability probing (gateway HTTP ping or minimal CLI turn) into core/model_health.py |
 | `app/model_usage.py` | What each chat chose on the model selects: the order they list models in, and each model's usual budget |
 | `app/native_questions.py` | A backend's question as it arrives |
 | `app/node_alerts.py` | The nodes' alerts, sent by the Bridge |

@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import type { LaunchData, LaunchModel, SnapshotTopic, SwitchPayload } from '@shared/api.interface';
 import { newOpId, SNAPSHOT_KEY, turnsKey, useSettings } from '@client/src/hooks/use-workbench';
 import { LaunchPanel, type PanelBox } from './LaunchPanel';
+import { HealthDot } from './CustomSelect';
 import { engineText } from './lib';
 import { opWords } from './opWords';
 import { sendOp, type OpResult } from './sendOp';
@@ -95,7 +96,9 @@ export const ConfigBar: React.FC<{
   useEffect(() => {
     if (!open) return undefined;
     const away = (e: MouseEvent): void => {
-      if (phase !== 'sending' && wrap.current && !wrap.current.contains(e.target as Node)) setOpen(false);
+      const target = e.target as Element | null;
+      if (target?.closest?.('[data-cv-picker-pop]')) return;
+      if (phase !== 'sending' && wrap.current && !wrap.current.contains(target as Node)) setOpen(false);
     };
     const esc = (e: KeyboardEvent): void => {
       if (e.key === 'Escape' && phase !== 'sending') setOpen(false);
@@ -199,6 +202,7 @@ export const ConfigBar: React.FC<{
   return (
     <span className="cfg" ref={wrap}>
       <button type="button" className={`cfg-btn${open ? ' on' : ''}`} onClick={toggle} aria-expanded={open} title={lead ? '换负责人的配置：Harness、模型、思考预算' : '换配置：Harness、模型、思考预算、工作区…'} data-testid="config-bar">
+        <HealthDot health={model?.health} />
         <span className="cfg-tx">{label}</span>
         {open ? <ChevronUp /> : <ChevronDown />}
       </button>

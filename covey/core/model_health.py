@@ -237,6 +237,95 @@ def _duration_words(seconds: int) -> str:
     return f"{max(1, int(seconds))} 秒"
 
 
+def _compact_duration(seconds: int) -> str:
+    if seconds >= 3600:
+        return f"{max(1, round(seconds / 3600))}小时"
+    if seconds >= 60:
+        return f"{max(1, round(seconds / 60))}分"
+    return f"{max(1, int(seconds))}秒"
+
+
+HARD_UNAVAILABLE_ERRORS = frozenset({"region_blocked", "authentication_error", "quota_exhausted", "model_blocked"})
+
+
+def badge_from_state(info: dict) -> dict:
+    """Compact UI health badge payload derived from an evaluated ``model_state`` dict."""
+    state = str(info.get("health_state") or "unknown")
+    error = str(info.get("error") or "")
+    rem = int(info.get("cooldown_remaining") or 0)
+    age = info.get("age_seconds")
+    checked = info.get("checked_at")
+    why = error_label(error) if error else ""
+    if state == "healthy":
+        when = "刚刚正常" if not isinstance(age, int) or age < 60 else f"{_duration_words(age)}前正常"
+        return {
+            "state": "healthy",
+            "label": "可用",
+            "detail": when,
+            "error": "",
+            "cooldown_remaining": 0,
+            "age_seconds": age,
+            "checked_at": checked,
+        }
+    if state == "degraded":
+        retries = int(info.get("retries") or 1)
+        return {
+            "state": "degraded",
+            "label": "重试中",
+            "detail": f"{why or '模型异常'}，正在重试（第 {retries} 次）",
+            "error": error,
+            "cooldown_remaining": rem,
+            "age_seconds": age,
+            "checked_at": checked,
+        }
+    if state == "cooldown":
+        if error in HARD_UNAVAILABLE_ERRORS:
+            label = why or "不可用"
+        else:
+            label = f"冷却 {_compact_duration(rem)}"
+        return {
+            "state": "cooldown",
+            "label": label,
+            "detail": f"{why or '暂不可用'} · 冷却剩 {_duration_words(rem)}（到期自动复测）",
+            "error": error,
+            "cooldown_remaining": rem,
+            "age_seconds": age,
+            "checked_at": checked,
+        }
+    if state == "half_open":
+        return {
+            "state": "half_open",
+            "label": "待复测",
+            "detail": f"上次{why or '异常'}，冷却已过，下次将重新尝试",
+            "error": error,
+            "cooldown_remaining": 0,
+            "age_seconds": age,
+            "checked_at": checked,
+        }
+    return {
+        "state": "unknown",
+        "label": "",
+        "detail": "尚未检测",
+        "error": error,
+        "cooldown_remaining": 0,
+        "age_seconds": age,
+        "checked_at": checked,
+    }
+
+
+def badge(state_dir, backend: str, model: str, now: float | None = None) -> dict:
+    """Compact UI health badge for ``(backend, model)``."""
+    return badge_from_state(model_state(state_dir, backend, model, now=now))
+
+
+def tag_suffix(info: dict | None) -> str:
+    """Short plain-text health suffix for Feishu card model options; ``''`` when unknown."""
+    if not isinstance(info, dict):
+        return ""
+    label = str(info.get("label") or "").strip()
+    return f" · {label}" if label else ""
+
+
 def summary_block(state_dir, now: float | None = None, *, limit: int = 8) -> str:
     """Compact Chinese model-availability block for Butler/Lead snapshots when any model is degraded or cooling down.
 

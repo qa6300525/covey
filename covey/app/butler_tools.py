@@ -22,8 +22,9 @@ import re
 import time
 from pathlib import Path
 
-from covey.app import pins, project_tools
-from covey.core import board_read
+from covey.app import model_probe, pins, project_tools
+from covey.app.launch_models import available_models
+from covey.core import board_read, model_health
 from covey.core.board_read import PRIORITY, TOOLS_AGE, job_number, topic_jobs, topic_questions
 from covey.app.answers import AnswerIncomplete, answer_fields
 from covey.app.butler_env import reply
@@ -517,9 +518,116 @@ def principles_list(env, request):
     return reply(True, "\n".join(map(principle_row, rows)), count=len(rows))
 
 
+def _resolve_health_targets(env, choices: dict, harness_filter: str, requested: list) -> list[tuple[str, str]]:
+    if requested:
+        targets: list[tuple[str, str]] = []
+        for item in requested:
+            text = str(item or "").strip()
+            if not text:
+                continue
+            if ":" in text:
+                h, _, m = text.partition(":")
+                targets.append((h.strip().lower(), m.strip()))
+            else:
+                matched = [(e.get("harness", k.partition(":")[0]), e.get("model", k.partition(":")[2]))
+                           for k, e in choices.items()
+                           if e.get("model") == text or str(e.get("display_name") or "").lower() == text.lower()]
+                if matched:
+                    targets.append(matched[0])
+                elif harness_filter:
+                    targets.append((harness_filter, text))
+        return targets[:model_probe.MAX_BATCH]
+    # Default probe set: current topic default + top models_first per enabled harness (capped at 6).
+    targets = []
+    settings = butler_settings.load(env.state_dir)
+    td = settings.topic_defaults
+    if td.harness and td.model and (not harness_filter or td.harness.lower() == harness_filter):
+        targets.append((td.harness.lower(), td.model))
+    for name, app in (getattr(env.topics, "apps", {}) or {}).items():
+        if harness_filter and name != harness_filter:
+            continue
+        first = tuple((getattr(app.harness.context, "options", None) or {}).get("models_first") or ())
+        for m in first[:4]:
+            if (name, m) not in targets:
+                targets.append((name, m))
+        if not first:
+            for k, entry in choices.items():
+                if entry.get("harness") == name:
+                    pair = (name, entry.get("model", k.partition(":")[2]))
+                    if pair not in targets:
+                        targets.append(pair)
+                    if sum(1 for h, _ in targets if h == name) >= 2:
+                        break
+    return targets[:6]
+
+
+def models_health(env, request):
+    """Inspect model availability (and optionally run a lightweight on-demand probe)."""
+    args = request.args or {}
+    harness_filter = str(args.get("harness") or "").strip().lower()
+    requested = args.get("models") if isinstance(args.get("models"), list) else []
+    do_probe = bool(args.get("probe"))
+    state = Path(env.state_dir)
+    ctx = type("Ctx", (), {"state_dir": state, "profile": env.profile})()
+    choices = available_models(env.topics, ctx) if getattr(env, "topics", None) is not None else {}
+
+    probed_rows = []
+    if do_probe:
+        targets = _resolve_health_targets(env, choices, harness_filter, requested)
+        if not targets:
+            return reply(False, "没有找到可探活的模型（请检查 harness 或 models 参数）。")
+        probed_rows = model_probe.probe_many(env.topics, state, targets)
+
+    rows = []
+    if requested:
+        targets = _resolve_health_targets(env, choices, harness_filter, requested)
+        for h, m in targets:
+            key = f"{h}:{m}"
+            entry = choices.get(key) or {}
+            b = model_health.badge(state, h, m)
+            rows.append((h, m, str(entry.get("display_name") or m), b))
+    else:
+        for key, entry in choices.items():
+            h = str(entry.get("harness") or key.partition(":")[0])
+            if harness_filter and h != harness_filter:
+                continue
+            m = str(entry.get("model") or key.partition(":")[2])
+            b = model_health.badge(state, h, m)
+            rows.append((h, m, str(entry.get("display_name") or m), b))
+
+    if not rows:
+        return reply(True, "当前没有匹配的模型目录。", models=[], probed=probed_rows)
+
+    icons = {"healthy": "✅", "degraded": "⚠️", "cooldown": "❌", "half_open": "🔄", "unknown": "○"}
+    lines = []
+    if probed_rows:
+        ok_cnt = sum(1 for r in probed_rows if r.get("ok"))
+        lines.append(f"已完成 {len(probed_rows)} 个模型轻量探活（通过 {ok_cnt}，异常 {len(probed_rows) - ok_cnt}）：")
+    else:
+        lines.append(f"当前共 {len(rows)} 个可选模型（传 probe=true 可按需实时探活）：")
+
+    # Show non-unknown models first, then remaining models up to 30 lines so context stays crisp.
+    rank = {"cooldown": 0, "degraded": 1, "healthy": 2, "half_open": 3, "unknown": 4}
+    rows_sorted = sorted(rows, key=lambda item: (rank.get(item[3]["state"], 9), item[0]))
+    for h, m, title, b in rows_sorted[:30]:
+        icon = icons.get(b["state"], "○")
+        tag = b["label"] or "未测"
+        detail = f"（{b['detail']}）" if b.get("detail") and b["state"] != "unknown" else ""
+        lines.append(f"- {icon} {h}:{m}（{title}）：{tag}{detail}")
+    if len(rows_sorted) > 30:
+        lines.append(f"（另有 {len(rows_sorted) - 30} 个模型未展开，可按 harness 或 models 过滤）")
+    return reply(
+        True,
+        "\n".join(lines),
+        models=[{"key": f"{h}:{m}", "harness": h, "model": m, "label": title, "health": b} for h, m, title, b in rows_sorted],
+        probed=probed_rows,
+    )
+
+
 # The project tools of a lead (app/project_tools.py) are listed to a lead's session only (core/butler_tool_specs.py); their
 # handlers refuse any other job.
 TOOLS = {"topics_list": topics_list, "topic_read": topic_read, "workspaces_list": workspaces_list,
+         "models_health": models_health,
          "topic_priority": topic_priority, "question_answer": question_answer,
          "principle_save": principle_save, "principle_delete": principle_delete, "principles_list": principles_list,
          **project_tools.TOOLS}

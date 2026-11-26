@@ -80,6 +80,7 @@ def _selection(env, choices, config, harnesses, reads, draft=None):
 def catalog(env, ctx, chat) -> dict:
     """The data contract v17 ``launch`` block (see the module's docstring)."""
     from covey.app.launch_models import available_models
+    from covey.core import model_health
     from covey.core.menu_choice import budget_options, harness_of, plain_budget, plain_budgets, tiers
     from covey.core.defaults import WORK_MODES
     from covey.core.workspaces import RUN_MODES
@@ -98,9 +99,12 @@ def catalog(env, ctx, chat) -> dict:
         options = plain_budgets(entry)
         start = plain_budget(entry, _selection(env, choices, config, harnesses, reads, draft={"model": key}).effort)
         default = plain_budget(entry, budget_options(entry)[1])
+        model_id = str(entry.get("model") or key.partition(":")[2])
+        health = entry.get("health") if isinstance(entry.get("health"), dict) else model_health.badge(ctx.state_dir, harness, model_id)
         models.append({"key": key, "harness": harness, "harness_title": names.get(harness, harness),
                        "provider": entry.get("provider", ""), "provider_title": providers.get(entry.get("provider", ""), "自带"),
-                       "label": str(entry.get("display_name") or entry.get("label") or key.partition(":")[2]),
+                       "label": str(entry.get("display_name") or entry.get("label") or model_id),
+                       "health": health,
                        "budgets": [{"value": value, "text": text} for value, text in options], "default_budget": default,
                        "start_budget": start, "redaction": bool(entry.get("redaction")),
                        # v36: a project's lead can run on it (its Harness takes the Bridge's tools, app/lead_harness.py).

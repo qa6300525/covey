@@ -1047,6 +1047,18 @@ export class WorkbenchQueryService {
       } else if (op === 'pause' || op === 'resume' || op === 'remove') {
         if (!str(payload.contact) || str(payload.contact).length > 200) throw new BadRequestException(`proxy ${op} 要 contact`);
       }
+    } else if (what === 'probe_model') {
+      if (payload.models !== undefined) {
+        if (!Array.isArray(payload.models) || !payload.models.length || payload.models.length > 8) {
+          throw new BadRequestException('probe_model 的 models 要是 1–8 个模型');
+        }
+        if (!payload.models.every((m: unknown) => typeof m === 'string' && m.trim().length > 0 && m.length <= 200)) {
+          throw new BadRequestException('probe_model 的 models 里有不合法的模型名');
+        }
+      } else {
+        const model: string = str(payload.model).trim();
+        if (!model || model.length > 200) throw new BadRequestException('probe_model 要 model');
+      }
     }
   }
 

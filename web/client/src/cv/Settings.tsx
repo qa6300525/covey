@@ -25,6 +25,7 @@ import { Head } from './Shell';
 import { setLight, useUi } from './store';
 import { ago } from './topicText';
 import { useTick } from './ui';
+import { CustomSelect, parseOptionHealth } from './CustomSelect';
 import { pickKind } from './launch';
 import { appendLines, dropLine, planTerms, type TermLine, type TermPlan } from './redactionTerms';
 import { opWords, plainReceipt } from './opWords';
@@ -161,11 +162,26 @@ const Choice: React.FC<{ row: SettingsRow; busy: boolean; onPick: (v: string) =>
     return <span className="st-one" title={row.text}>{row.options[0]?.text ?? row.text}</span>;
   }
   if (kind === 'sel') {
+    const isModelRow = row.label === '模型';
+    const opts = row.options.map((o) => {
+      const parsed = isModelRow ? parseOptionHealth(o.text) : { clean: o.text };
+      return { value: o.value, text: parsed.clean, health: parsed.health };
+    });
+    if (!opts.some((o) => o.value === row.current)) {
+      const parsed = isModelRow ? parseOptionHealth(row.text) : { clean: row.text };
+      opts.unshift({ value: row.current, text: parsed.clean, health: parsed.health });
+    }
     return (
-      <select className="st-sel" title={row.text} value={row.current} disabled={busy} aria-label={row.label} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => onPick(e.target.value)}>
-        {row.options.some((o) => o.value === row.current) ? null : <option value={row.current}>{row.text}</option>}
-        {row.options.map((o) => <option key={o.value} value={o.value} title={o.text}>{o.text}</option>)}
-      </select>
+      <CustomSelect
+        label={row.label}
+        compact
+        searchable={isModelRow}
+        showHealthDot={isModelRow}
+        options={opts}
+        value={row.current}
+        disabled={busy}
+        onPick={onPick}
+      />
     );
   }
   return (

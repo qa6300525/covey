@@ -8,6 +8,7 @@ entry from before the field, named 自带), ``display_name``, budgets (``levels`
 """
 from __future__ import annotations
 
+from covey.core import model_health
 from covey.core.defaults import (EFFORT_ORDER, ORCHESTRATION_MODES, RECOMMENDED, WORK_MODES, recommended_effort,
                                  stored_work_mode)
 from covey.core.providers import provider_of
@@ -30,7 +31,8 @@ def tiers(choices, harness, provider=None):
     harnesses = {harness_of(key, entry): entry.get('title') or harness_of(key, entry) for key, entry in choices.items()}
     providers = {entry.get('provider', ''): entry.get('provider_title') or entry.get('provider') or '自带'
                  for key, entry in choices.items() if harness_of(key, entry) == harness}
-    models = {key: entry.get('display_name') or entry.get('label') or key for key, entry in choices.items()
+    models = {key: (entry.get('display_name') or entry.get('label') or key) + model_health.tag_suffix(entry.get('health'))
+              for key, entry in choices.items()
               if harness_of(key, entry) == harness and (provider is None or entry.get('provider', '') == provider)}
     return harnesses, providers, models
 

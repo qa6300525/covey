@@ -1003,6 +1003,16 @@ export interface SettingsProxyPage {
   contacts: SettingsProxyContact[];
 }
 /* ---- v17：开新话题（settings.launch；页面用 outbox kind=launch 发，payload = LaunchPayload） ---- */
+export type ModelHealthState = 'healthy' | 'degraded' | 'cooldown' | 'half_open' | 'unknown';
+export interface ModelHealthBadge {
+  state: ModelHealthState;
+  label: string;
+  detail?: string;
+  error?: string;
+  cooldown_remaining?: number;
+  age_seconds?: number | null;
+  checked_at?: number | null;
+}
 export interface LaunchModel {
   key: string;
   harness: string;
@@ -1010,6 +1020,7 @@ export interface LaunchModel {
   provider: string;
   provider_title: string;
   label: string;
+  health?: ModelHealthBadge;
   budgets: SettingsOption[];
   default_budget: string;
   start_budget: string;
@@ -1168,7 +1179,7 @@ export interface SettingsResponse {
 /** outbox kind=settings 的 payload（v7；terms 是 v14：{add: string[], remove: string[]}） */
 export const SETTINGS_WHATS = [
   'row', 'untrust', 'note', 'redaction', 'terms', 'group',
-  'free', 'workspace_add', 'workspace_remove', 'workspace_prune', 'node_add', 'node_remove', 'refresh', 'proxy',
+  'free', 'workspace_add', 'workspace_remove', 'workspace_prune', 'node_add', 'node_remove', 'refresh', 'proxy', 'probe_model',
 ] as const;
 export type SettingsWhat = (typeof SETTINGS_WHATS)[number];
 /** v15：proxy 的 op */

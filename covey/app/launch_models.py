@@ -10,7 +10,7 @@ from typing import NamedTuple
 from covey.core.harness import backend_capabilities
 from covey.core.loops import every
 from covey.core.model_names import readable_model
-from covey.core import gateways
+from covey.core import gateways, model_health
 from covey.core.providers import RETIRED_PREFIXES, menu_name, provider_of
 from covey.core.roster import NAMES
 from covey.core.state import read_json, read_object, write_json
@@ -196,8 +196,10 @@ def available_models(topics, ctx):
             # The 换配置 card's Harness and provider selects group the entries by these (cards/switch_form.py).
             route = {'title': app.spec.title, 'provider': provider.key if provider else '',
                      'provider_title': menu_name(provider, app.spec.title)}
+            health = model_health.badge(ctx.state_dir, name, model) if getattr(ctx, 'state_dir', None) else None
+            extra = {'health': health} if isinstance(health, dict) and health.get('state') != 'unknown' else {}
             result[name + ':' + model] = {**row, **source, 'harness': name, 'model': model,
-                                          'label': model_label(app.spec.title, {**row, **source}), **route, **modes}
+                                          'label': model_label(app.spec.title, {**row, **source}), **route, **modes, **extra}
     return result
 
 
