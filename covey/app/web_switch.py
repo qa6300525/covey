@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -160,10 +161,15 @@ def switch(env, op_id, chat, topic_id, payload) -> str:
     now = env.topics.apps.get(harness, app)
     has_card = bool(projects.card_message(lead[3])) if lead else True
     if not placement.feishu_quiet() and has_card:
-        try:  # Feishu's thread says it too; the switch is done whether this goes out or not.
-            now.messenger.reply(target, chat, text, now.key("switch-web", str(op_id)), voice=now.voice)
-        except Exception as exc:  # noqa: BLE001 - the page has its receipt
-            env.runtime.log(f"web switch note not sent topic={str(topic_id)[:12]}: {type(exc).__name__}")
+        def _notify_feishu() -> None:
+            try:  # Feishu's thread says it too; run asynchronously so the web ack returns immediately.
+                now.messenger.reply(target, chat, text, now.key("switch-web", str(op_id)), voice=now.voice)
+            except Exception as exc:  # noqa: BLE001 - the page already has its receipt
+                env.runtime.log(f"web switch note not sent topic={str(topic_id)[:12]}: {type(exc).__name__}")
+
+        t = threading.Thread(target=_notify_feishu, name=f"switch-note-{str(op_id)[:8]}", daemon=True)
+        t.start()
+        t.join(timeout=0.02)
     if switched is None:
         return "已打开脱敏，会话不变" if redaction else "已关闭脱敏，会话不变"
     return _receipt(env.topics.apps, *switched, redaction, was, lead=bool(lead))

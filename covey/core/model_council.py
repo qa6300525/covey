@@ -75,8 +75,12 @@ def list_councils(state_dir: Path | str, topic_id: str, *, limit: int = MAX_KEPT
 
 
 def active_topic_ids(state_dir: Path | str) -> set[str]:
-    """Return topic IDs that currently have an active (running/synthesizing) multi-model council."""
-    topics_root = Path(state_dir) / "topics"
+    """Return topic IDs that currently have an active multi-model council."""
+    from covey.core.jobs import topic_job_records
+    from covey.core.statuses import RUNNING
+
+    state = Path(state_dir)
+    topics_root = state / "topics"
     if not topics_root.is_dir():
         return set()
     active: set[str] = set()
@@ -87,9 +91,22 @@ def active_topic_ids(state_dir: Path | str) -> set[str]:
             topic_id = folder.parent.name
             for path in folder.glob("*.json"):
                 data = read_object(path)
-                if isinstance(data, dict) and data.get("status") in ACTIVE_STATUSES:
+                if not isinstance(data, dict):
+                    continue
+                st = data.get("status")
+                if st == "running":
                     active.add(topic_id)
                     break
+                if st == "synthesizing":
+                    sjid = str(data.get("synth_job_id") or "")
+                    if not sjid:
+                        active.add(topic_id)
+                        break
+                    jobs = topic_job_records(state, topic_id)
+                    sjob = next((r for r in jobs if str(r.get("job_id") or "") == sjid), None)
+                    if sjob is None or sjob.get("status") in RUNNING:
+                        active.add(topic_id)
+                        break
     except OSError:
         return active
     return active
@@ -160,14 +177,11 @@ def web_view(record: dict[str, Any], *, synth_job: dict[str, Any] | None = None)
     ended_at = record.get("ended_at")
     if status == "synthesizing" and isinstance(synth_job, dict):
         jstatus = str(synth_job.get("status") or "")
-        if jstatus == "done":
+        if jstatus in ("done", "continued", "waiting_user", "failed", "interrupted"):
             status, stage = "done", "done"
             ended_at = ended_at or synth_job.get("updated_at") or record.get("updated_at")
         elif jstatus in ("cancelled",):
             status, stage = "stopped", "stopped"
-            ended_at = ended_at or synth_job.get("updated_at") or record.get("updated_at")
-        elif jstatus in ("failed", "interrupted"):
-            status, stage = "done", "done"
             ended_at = ended_at or synth_job.get("updated_at") or record.get("updated_at")
 
     entries = []

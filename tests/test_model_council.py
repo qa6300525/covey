@@ -45,6 +45,11 @@ class ModelCouncilTest(unittest.TestCase):
             self.assertEqual(view_done["status"], "done")
             self.assertEqual(view_done["stage"], "done")
             self.assertEqual(view_done["ended_at"], 1050.0)
+            # A synthesis turn that asked a follow-up question and moved to continued/waiting_user is also settled
+            view_cont = core_mc.web_view(loaded, synth_job={"status": "continued", "updated_at": 1060.0})
+            self.assertEqual(view_cont["status"], "done")
+            view_wait = core_mc.web_view(loaded, synth_job={"status": "waiting_user", "updated_at": 1055.0})
+            self.assertEqual(view_wait["status"], "done")
 
     def test_extract_gateway_text(self) -> None:
         self.assertEqual(app_mc._extract_gateway_text('{"output_text": "hello world"}'), "hello world")

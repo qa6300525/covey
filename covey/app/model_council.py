@@ -597,8 +597,7 @@ def start_council(
     topic_jobs = env.runtime.jobs.topic_jobs(topic_id, chat)
     if any(getattr(j, "status", "") in RUNNING for j in topic_jobs):
         raise ValueError("当前话题正在执行中，等这一轮结束后再发起多模型讨论")
-    existing = store_mc.list_councils(state, topic_id, limit=4)
-    if any(c.get("status") in store_mc.ACTIVE_STATUSES for c in existing):
+    if topic_id in store_mc.active_topic_ids(state):
         raise ValueError("当前话题已有一场正在进行的多模型讨论")
 
     _, base_ctx = base_app(env)

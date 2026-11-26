@@ -66,9 +66,9 @@ export const CouncilTrigger: React.FC<{
       : draft.models.length >= 3
         ? draft.models
         : [...draft.models, key];
-    const nextRounds: 1 | 2 = nextModels.length <= 1 ? 1 : draft.rounds;
-    onChange({ ...draft, models: nextModels, rounds: nextRounds });
+    onChange({ ...draft, models: nextModels });
   };
+  const effectiveRounds: 1 | 2 = draft.models.length <= 1 ? 1 : draft.rounds;
 
   return (
     <span className="mc-trigger" ref={wrapRef}>
@@ -117,14 +117,14 @@ export const CouncilTrigger: React.FC<{
             <div className="mc-seg" role="group" aria-label="讨论轮次">
               <button
                 type="button"
-                className={draft.rounds === 1 ? 'on' : undefined}
+                className={effectiveRounds === 1 ? 'on' : undefined}
                 onClick={() => onChange({ ...draft, rounds: 1 })}
               >
                 1 轮快评
               </button>
               <button
                 type="button"
-                className={draft.rounds === 2 ? 'on' : undefined}
+                className={effectiveRounds === 2 ? 'on' : undefined}
                 disabled={draft.models.length < 2}
                 title={draft.models.length < 2 ? '至少选 2 个模型才能开启交叉互评' : undefined}
                 onClick={() => onChange({ ...draft, rounds: 2 })}

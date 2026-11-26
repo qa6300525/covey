@@ -143,28 +143,26 @@ export const ConfigBar: React.FC<{
   const confirm = (): void => {
     if (!topic || blocked || !changed.length || phase === 'sending') return;
     const payload: SwitchPayload = { ...cur };
-    setPhase('sending');
+    const topicKey = topic.key;
+    const nextModelLabel = all.models.find((m: LaunchModel) => m.key === payload.model)?.label ?? payload.model;
+    // 乐观秒切：前端已完成本地合法性校验，立即收起面板并更新底栏配置显示；后台静默确认，仅在失败时回滚提示
+    setOptimistic({ key: topicKey, model: payload.model, workspace: payload.workspace });
+    setPhase('idle');
     setMessage('');
+    setSel(null);
+    setOpen(false);
+    toast.message(`已切换至 ${nextModelLabel}`);
     void (async (): Promise<void> => {
-      const fail = (m: string): void => {
-        if (!alive.current) return;
-        setPhase('failed');
-        setMessage(m);
-      };
-      const r: OpResult = await sendOp({ op_id: newOpId(), kind: 'switch', topic_key: topic.key, payload: { ...payload } }, undefined, () => !alive.current);
+      const r: OpResult = await sendOp({ op_id: newOpId(), kind: 'switch', topic_key: topicKey, payload: { ...payload } });
       if (r.phase !== 'done') {
-        fail(opWords(r.phase, r.message));
+        if (alive.current) {
+          setOptimistic(null);
+        }
+        toast.error(opWords(r.phase, r.message));
         return;
       }
-      if (alive.current) {
-        setOptimistic({ key: topic.key, model: payload.model, workspace: payload.workspace });
-        setPhase('idle');
-        setSel(null);
-        setOpen(false);
-      }
       void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
-      void qc.invalidateQueries({ queryKey: turnsKey(topic.key) });
-      toast.success(opWords('done', r.message || '已换配置'));
+      void qc.invalidateQueries({ queryKey: turnsKey(topicKey) });
     })();
   };
   const foot = (
