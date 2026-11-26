@@ -122,7 +122,10 @@ export const Conversation: React.FC<{
   const collabs: CollabView[] = (room ? rq.data?.collabs : tq.data?.collabs) ?? NO_COLLABS;
   const collabMap = useMemo(() => new Map<string, CollabView>(collabs.map((c: CollabView) => [c.key, c])), [collabs]);
   const butlerKey: string | null = rq.data?.butler_key ?? snap?.butler_key ?? null;
-  const data = room ? (rq.data ? { ...(tq.data ?? {}), turns: roomTurns as TurnView[], question: null, outbox: rq.data.outbox } : undefined) : tq.data;
+  const roomQuestion = butler && !room?.lead
+    ? (tq.data?.question ?? snap?.questions.find((x) => x.topic_key === topicKey) ?? null)
+    : null;
+  const data = room ? (rq.data ? { ...(tq.data ?? {}), turns: roomTurns as TurnView[], question: roomQuestion, outbox: rq.data.outbox } : undefined) : tq.data;
   const isPlaceholderData: boolean = room ? !rq.data : tq.isPlaceholderData;
   const isError: boolean = room ? rq.isError : tq.isError;
   const error: Error | null = room ? rq.error : tq.error;
@@ -146,7 +149,7 @@ export const Conversation: React.FC<{
   const text: string = draft.key === topicKey ? draft.text : getDraft(topicKey);
   const setText = (v: string): void => setDraftState({ key: topicKey, text: v });
   const input = useRef<ComposerHandle>(null);
-  const form = useQuestionForm(topicKey, butler ? null : question, outbox);
+  const form = useQuestionForm(topicKey, question, outbox, butler);
 
   useEffect(() => {
     if (butler || !topic?.unseen || topic.kind !== 'topic') return;
@@ -487,7 +490,7 @@ export const Conversation: React.FC<{
             {foot}
             {question ? (
               <div id="a-question">
-                <QuestionPanel key={question.token} form={form} text={text} onWrite={() => input.current?.focus()} />
+                <QuestionPanel key={question.token} form={form} text={butler ? '' : text} onWrite={() => input.current?.focus()} butler={butler} />
               </div>
             ) : null}
           </div>

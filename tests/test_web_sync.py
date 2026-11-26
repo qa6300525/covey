@@ -123,7 +123,7 @@ class FakeApp:
 
     def event_context(self, base, event):
         topic = message_topic(self.case.state, CHAT, event["message_id"])
-        return SimpleNamespace(topic_id=topic, history_path=self.case.state / "topics" / topic / "history.jsonl")
+        return SimpleNamespace(state_dir=self.case.state, topic_id=topic, history_path=self.case.state / "topics" / topic / "history.jsonl")
 
     def enqueue(self, ctx, content, chat, message, **fields):
         self.queued.append((ctx.topic_id, message, content))
@@ -149,7 +149,8 @@ class WebCase(Case):
         self.runtime = SimpleNamespace(log=self.logs.append, shutdown=threading.Event(), owner_open_id="ou_owner",
                                        access=SimpleNamespace(owner_chat=lambda: CHAT),
                                        jobs=SimpleNamespace(topic_jobs=lambda topic, chat: self.jobs.get(topic, [])))
-        self.env = SimpleNamespace(state_dir=self.state, runtime=self.runtime, topics=SimpleNamespace(target=self.target))
+        self.env = SimpleNamespace(state_dir=self.state, runtime=self.runtime,
+                                   topics=SimpleNamespace(target=self.target, apps={"claude": self.app}))
         self.sync = WebSync(self.runtime, self.env)
         self.sync.client.opener = http_upstream.opener(direct=True)
 
@@ -1213,14 +1214,21 @@ class ButlerSayTest(WebCase):
         self.sync.inbox_once()
         self.assertEqual([r["state"] for r in self.web.acks], ["failed"] * 3)
 
-    def test_an_answer_to_the_butlers_question_is_left_to_feishu_with_a_reason(self):
-        self.butler_topic()
+    def test_the_butlers_question_can_be_answered_or_dismissed_from_the_web(self):
+        self.butler_topic(status="waiting_user")
         self.question("tok-butler-001", topic_id=BUTLER)
         self.web.op("answer", 1, "op-b5", BUTLER, token="tok-butler-001", answers={"q1": "A"})
         self.sync.inbox_once()
-        self.assertEqual([r["state"] for r in self.web.acks], ["failed"])
-        self.assertIn("飞书", self.web.acks[0]["message"])
-        self.assertEqual(self.app.answers, [])
+        self.assertEqual([r["state"] for r in self.web.acks], ["done"])
+        self.assertEqual(self.app.answers, [(BUTLER, "tok-butler-001", {"option_0": "0", "supplement": ""}, "web-op-b5")])
+        self.question("tok-butler-002", topic_id=BUTLER)
+        self.web.op("answer", 2, "op-b6", BUTLER, token="tok-butler-002", aside=True)
+        self.sync.inbox_once()
+        self.assertEqual(self.web.acks[-1]["state"], "done")
+        self.assertIn("已收掉", self.web.acks[-1]["message"])
+        self.assertEqual(read_object(self.state / "questions" / "tok-butler-002.json")["status"], "cancelled")
+        self.assertEqual(read_object(self.state / "jobs" / "k-butler.json")["status"], "cancelled")
+        self.assertEqual(read_object(self.state / "jobs" / "k-butler.json")["cancel_requested_by"], "web")
 
 
 class NoReplyToTheWebMessageTest(WebCase):
@@ -1279,6 +1287,27 @@ class ButlerWebTest(ButlerUnifiedCase):
         self.assertEqual(state, "failed")
         self.assertIn("管家", message)
         self.assertEqual(self.app.runtime.jobs.topic_jobs(BUTLER, CHAT), [])
+
+    def test_dismissing_the_butlers_question_from_the_web_cancels_question_and_waiting_turn(self):
+        write_topic(self.state, topic_id=BUTLER, chat_id=CHAT, harness_id="claude", main_thread=True,
+                    workspace_name="ws", workdir=str(self.state))
+        write_job(self.state, "answer-0123456789abcdef", topic_id=BUTLER, chat_id=CHAT, job_id=1589,
+                  status="waiting_user", harness_id="claude", backend="claude", model="claude-sonnet-4-6")
+        tok = "1f9c1327428cd051"
+        write_json(self.state / "questions" / f"{tok}.json", {
+            "token": tok, "topic_id": BUTLER, "chat_id": CHAT, "job_id": 1589, "job_key": "answer-0123456789abcdef",
+            "harness_id": "claude", "status": "pending", "created_at": T0,
+            "questions": [{"id": "q1", "question": "放在哪做？", "options": [{"label": "A"}, {"label": "不做了"}]}],
+        })
+        env = SimpleNamespace(runtime=self.app.runtime, state_dir=self.state, topics=self.app.topics)
+        ops = web_ops.Ops(env, self.app.web_message)
+        with mock.patch.object(self.app.runtime.access, "owner_chat", return_value=CHAT):
+            state, msg = ops.run({"kind": "answer", "op_id": "op-e3", "topic_key": BUTLER, "payload": {"token": tok, "aside": True}})
+        self.assertEqual(state, "done")
+        self.assertIn("已收掉", msg)
+        self.assertEqual(read_object(self.state / "questions" / f"{tok}.json")["status"], "cancelled")
+        job = read_object(self.state / "jobs" / "answer-0123456789abcdef.json")
+        self.assertEqual((job["status"], job["cancel_requested_by"]), ("cancelled", "web"))
 
 
 class BoardGroupTest(WebCase):

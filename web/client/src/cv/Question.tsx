@@ -109,7 +109,7 @@ export interface QuestionForm {
 
 const free = (q: QuestionItem): boolean => q.options.length === 0;
 
-export function useQuestionForm(topicKey: string, question: QuestionView | null, ops: OutboxView[] = []): QuestionForm {
+export function useQuestionForm(topicKey: string, question: QuestionView | null, ops: OutboxView[] = [], standalone = false): QuestionForm {
   const token: string = question?.token ?? '';
   const [state, setState] = useState<{ token: string; choices: Record<string, Choice>; nudged: boolean }>({ token, choices: {}, nudged: false });
   // 换了一张题：选过的、写过的都清掉
@@ -125,7 +125,8 @@ export function useQuestionForm(topicKey: string, question: QuestionView | null,
   const closing: boolean = askedFor === token;
   const locked: boolean = (closing && (phase === 'sent' || phase === 'done')) || (ans.pending && askedFor === token);
   const items: QuestionItem[] = question?.questions ?? [];
-  const single: boolean = items.length === 1;
+  // standalone（大厅里的管家问题卡）不借用大厅底部的发送框，单道题也在面板内独立填写
+  const single: boolean = items.length === 1 && !standalone;
   const choice = (q: QuestionItem): Choice => cur.choices[q.id] ?? NONE;
   const set = (q: QuestionItem, c: Choice): void => setState({ ...cur, choices: { ...cur.choices, [q.id]: c } });
   const answered = (q: QuestionItem, text = ''): boolean => {
@@ -262,8 +263,8 @@ const Lesser: React.FC<{ on: boolean; label: string; disabled: boolean; onClick:
   </button>
 );
 
-/** 话题页里的问题面板：编号选项、推荐标、背景，每题可以自己写或不回答；底下是提交回答、不处理和停止这个话题。 */
-export const QuestionPanel: React.FC<{ form: QuestionForm; text: string; onWrite: () => void }> = ({ form, text, onWrite }) => {
+/** 话题页与大厅里的问题面板：编号选项、推荐标、背景，每题可以自己写或不回答；底下是提交回答、不处理和停止这个话题。 */
+export const QuestionPanel: React.FC<{ form: QuestionForm; text: string; onWrite: () => void; butler?: boolean }> = ({ form, text, onWrite, butler = false }) => {
   const desktop: boolean = useIsDesktop();
   const [folded, setFolded] = useState<boolean>(false);
   const [confirmStop, setConfirmStop] = useState<boolean>(false);
@@ -393,13 +394,13 @@ export const QuestionPanel: React.FC<{ form: QuestionForm; text: string; onWrite
         <button type="button" className="btn pri" disabled={!can} onClick={() => form.submit(text)}>
           提交回答
         </button>
-        {question.extras ? (
-          <button type="button" className="btn" disabled={locked} onClick={() => form.aside()} title={ASIDE_TIP}>
+        {question.extras || butler ? (
+          <button type="button" className="btn" disabled={locked} onClick={() => form.aside()} title={butler ? '不需要处理这道题：从要你处理里撤下' : ASIDE_TIP}>
             不处理
           </button>
         ) : null}
         <span style={{ flex: 1 }} />
-        {confirmStop ? (
+        {butler ? null : confirmStop ? (
           <span role="alertdialog" aria-label="确认停止" style={{ display: 'inline-flex', gap: 6, alignItems: 'center', fontSize: 12 }}>
             停止这个话题？在等你定的任务会结束。
             <button type="button" className="btn" disabled={form.pending} style={{ color: 'var(--fail)' }} onClick={() => { setConfirmStop(false); form.stop(); }}>

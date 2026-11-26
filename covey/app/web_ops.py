@@ -167,6 +167,32 @@ class Ops:
         app, ctx, _ = found
         return app, dataclasses.replace(ctx, topic_id=str(key))
 
+    def question_target(self, state, chat, key, row):
+        """(app, ctx) for answering, dismissing or stopping a question on an ordinary topic, a project lead or the butler."""
+        topic = str(key or "")
+        if is_butler_root(topic, chat):
+            from covey.core.topics import load_topic
+            try:
+                data = load_topic(state, topic)
+            except (OSError, ValueError):
+                data = {}
+            if not data or data.get("chat_id") != chat or data.get("retired"):
+                raise ValueError("这个话题不认识，或不在你的私聊里，或已经结束")
+            app = (getattr(self.env.topics, "apps", None) or {}).get(data.get("harness_id"))
+            if app is None:
+                raise ValueError("管家的 Harness 现在不可用")
+            message = PREFIX + str(row.get("op_id"))
+            remember_topic_message(state, topic, chat, message)
+            return app, app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": message})
+        lead = projects.lead_record(state, topic, chat)
+        if lead:
+            from covey.app.butler_projects import lead_target
+            found = lead_target(self.env, lead)
+            if found is None:
+                raise ValueError("这个专项的负责人话题读不到")
+            return found
+        return self.topic(state, chat, topic)
+
     # -- say ---------------------------------------------------------------------------------------------------------------
 
     def say(self, state, chat, row, payload) -> str:
@@ -414,9 +440,7 @@ class Ops:
         if triage.held(record):
             raise ValueError("这个问题还在专项负责人手上，到时间会转给你")
         topic = str(record.get("topic_id") or topic)
-        if is_butler_root(topic, chat):
-            raise ValueError("管家的问题请在飞书里回答")
-        app, ctx = self.topic(state, chat, topic)
+        app, ctx = self.question_target(state, chat, topic, row)
         note = payload.get("note")
         note = str(note).strip() if isinstance(note, str) else ""
         # ``skip``, and ``ask`` from a page before v29 (先问一句 folded into 提交回答): the 补充说明 alone.
@@ -426,32 +450,49 @@ class Ops:
             except AnswerIncomplete:
                 raise ValueError("补充说明是空的：写上你想说的再提交") from None
             app.questions.submit_answer(ctx, chat, token, fields, PREFIX + str(row.get("op_id")))
+            if self.on_touch is not None:
+                self.on_touch(topic)
             return "补充说明已交给任务（题目算没答）"
         fields = answer_fields(record, payload.get("answers"), note, owner=True)
         app.questions.submit_answer(ctx, chat, token, fields, PREFIX + str(row.get("op_id")))
+        if self.on_touch is not None:
+            self.on_touch(topic)
         if note and not any(key.startswith(("option_", "answer_")) for key in fields):
             return "补充说明已交给任务（题目算没答）"
         return "答案已交给任务"
 
     def aside(self, state, chat, row, record, *, restore=False) -> str:
         """不处理 (or, ``restore``, its 撤销) on the question ``record`` as its card's button does (app/questions.py set_aside, restore):
-        off 等你 with every question 不回答此题, told to the topic's next turn; until then 撤销 opens it again. A question that waits no
-        more and was not set aside is refused as an answer to it is (``settled``)."""
+        off 等你 with every question 不回答此题, told to the topic's next turn; until then 撤销 opens it again. For the butler, a
+        project lead or a live/paused native question (where SET_ASIDE is not offered), ``aside`` cancels the open question and
+        ends the turn waiting on it so it leaves 要你处理 cleanly."""
+        from covey.cards.question_cards import aside_offered
         token, topic = str(record.get("token") or ""), str(record.get("topic_id") or "")
-        if is_butler_root(topic, chat):
-            raise ValueError("管家的问题请在飞书里处理")
         if not restore and record.get("status", "pending") not in ("pending", SET_ASIDE):
             return self.settled(state, record, {"skip": True})
         if not restore and triage.held(record):
             raise ValueError("这个问题还在专项负责人手上，到时间会转给你")
-        app, ctx = self.topic(state, chat, topic)
+        app, ctx = self.question_target(state, chat, topic, row)
         event = PREFIX + str(row.get("op_id"))
         if restore:
+            if is_butler_root(topic, chat) or projects.lead_record(state, topic, chat):
+                raise ValueError("这道题收掉后不能撤销；有话直接再说一句")
             if not app.questions.restore(ctx, chat, token, event):
                 return "这组题已经在等你回答了"
+            if self.on_touch is not None:
+                self.on_touch(topic)
             return "已撤销：题目重新等你回答"
+        if is_butler_root(topic, chat) or projects.lead_record(state, topic, chat) or not aside_offered(record):
+            from covey.app import binding
+            binding.retire_open_questions(self.env.topics, app, ctx, chat, reason="web_stop", job_status="cancelled", by="web",
+                                          message=WEB_STOP_NOTE)
+            if self.on_touch is not None:
+                self.on_touch(topic)
+            return "已收掉这道题：不再算进要你处理"
         if not app.questions.set_aside(ctx, chat, token, event, by=self.runtime.owner_open_id or ""):
             return "这组题已经先不管了"
+        if self.on_touch is not None:
+            self.on_touch(topic)
         return "先不管了：每题记为不回答，话题下一轮开始时告诉模型；在那之前可以撤销"
 
     @staticmethod
@@ -613,7 +654,7 @@ class Ops:
             app, ctx = target
             project_loop.pause_lead_wakes(state, lead["id"])
         else:
-            app, ctx = self.topic(state, chat, topic)
+            app, ctx = self.question_target(state, chat, topic, row)
         jobs = sorted(self.runtime.jobs.topic_jobs(topic, chat), key=lambda job: int(job.job_id))
         job = next((job for job in reversed(jobs) if job_stage(job) != "ended"), None)
         waiting = self.asking(state, chat, topic) or any(
@@ -658,6 +699,8 @@ class Ops:
             said.append("没开工的启动卡已收掉")
         if lead:
             said.append("已暂停负责人自动开轮；给负责人发消息可继续")
+        if self.on_touch is not None:
+            self.on_touch(topic)
         return "；".join(said)
 
     def stop_collab(self, state, chat, collab_id) -> str:

@@ -9,7 +9,7 @@ import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { newOpId, postOutboxQuiet, prefetchTurns, useSendOutbox, useSettings, useSnapshot, useStats, useTidy, useUsage } from '@client/src/hooks/use-workbench';
 import { fetchOutboxStatus } from '@client/src/api/workbench';
 import { errorText, oneLineText } from '@client/src/lib/workbench-format';
-import { cleanLabel, isRec, quickAnswerable, useAnswer } from './Question';
+import { cleanLabel, isRec, quickAnswerable } from './Question';
 import { Head, SyncDot } from './Shell';
 import { ConclusionBand, Dot, Pill, RollNum, Spark, StateBar, StepCells, TodoBar, useTick } from './ui';
 import { byNumberDesc, byRecent, fmtTok, hhmm, pref, setPref, staleWords, toneOf, waitText, type ToneKey } from './lib';
@@ -39,21 +39,20 @@ const Who: React.FC<{ t: SnapshotTopic; p: SnapshotProject | undefined }> = ({ t
 );
 
 /** 话题、管家、负责人的“要你处理”卡：等你、停住了、可能卡住。一张卡最多一个主按钮。
- * 等你：管家的题只能在飞书里答（Covey 不收网页替管家答），负责人的题在它的话题页答；停住了：按钮照 v33 的 failure 画，点了发 recover */
+ * 等你：话题、管家、负责人都支持在卡片上点快捷选项或点「不处理」直接收掉；停住了：按钮照 v33 的 failure 画，点了发 recover */
 const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotResponse; q?: QuestionView }> = ({ t, tone, snap, q }) => {
   const nav = useNavigate();
   const qc = useQueryClient();
   const now: number = useTick(30000);
-  const ans = useAnswer(t.key);
+  const waitOp = useOutboxOp();
   const board: boolean = useBoardOn();
   const settingsData = useSettings().data?.data;
-  const feishu: string = settingsData?.feishu ?? '';
   // 终结（Covey 认 end 时）：停掉、取消自动重试、不再算进要你处理；旧 Covey 退回「不管了」（要开着 Pin 看板）
   const endable: boolean = canDo(settingsData?.ops, 'end');
   const p: SnapshotProject | undefined = snap.projects.find((x: SnapshotProject) => x.key === t.project_key);
   const item = q?.questions[0];
   const butler: boolean = t.kind === 'butler';
-  const quick: boolean = tone === 'waiting' && !butler && !!q && quickAnswerable(q) && (item?.options.length ?? 0) <= 3;
+  const quick: boolean = tone === 'waiting' && !!q && quickAnswerable(q) && (item?.options.length ?? 0) <= 3;
   const f = t.latest_failure;
   const since: string = waitText(Math.max(60, now - t.updated_at));
   let line: React.ReactNode;
@@ -71,12 +70,19 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
     line = <>{t.progress?.last_activity ? `${t.progress.last_activity}，` : ''}{quiet}</>;
     meta = t.progress?.plan_total ? `${t.progress.plan_done ?? 0}/${t.progress.plan_total} 步` : '';
   }
-  // 负责人的题在它的话题页答（专项页的负责人对话里没有问题面板）；管家的在大厅看、去飞书答
   const where: string = butler ? '/butler' : topicPath(t);
   const open = (): void => { void nav(where); };
   // 不管了：告诉 Covey 把话题从看板拿掉（同飞书看板卡），推回来 board 为空就不算要你处理了；不再在本机另记（P1-C3）
   const dismissBtn: React.ReactNode =
     t.kind !== 'topic' ? null : endable ? <EndButton topicKey={t.key} /> : board ? <DismissButton topicKey={t.key} /> : null;
+  const dismissWaiting = (): void => {
+    if (q) {
+      void waitOp.run({ op_id: newOpId(), kind: 'answer', topic_key: t.key, payload: { token: q.token, aside: true } });
+    } else {
+      void waitOp.run({ op_id: newOpId(), kind: 'stop', topic_key: t.key, payload: {} });
+    }
+  };
+  const waitDone: boolean = tone === 'waiting' && waitOp.phase === 'done';
   return (
     <article className={`nb-act tone-${tone}`} onMouseEnter={() => prefetchTurns(qc, t.key)} onTouchStart={() => prefetchTurns(qc, t.key)}>
       <div className="nb-acth">
@@ -88,10 +94,17 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
       </div>
       <Link to={where} className="nb-actt" title={t.kind === 'topic' && t.number ? `${tno(t)} ${t.title}` : undefined}><Who t={t} p={p} /></Link>
       <p className="nb-clamp2">{line}</p>
-      {quick && q && item ? (
+      {quick && q && item && !waitDone ? (
         <div className="nb-opts">
           {item.options.map((o) => (
-            <button type="button" key={o.label} className={`btn sm${isRec(o) ? ' pri' : ''}`} disabled={ans.pending} onClick={() => ans.send(q, { [item.id]: o.label })} title="点一下就写入回答">
+            <button
+              type="button"
+              key={o.label}
+              className={`btn sm${isRec(o) ? ' pri' : ''}`}
+              disabled={waitOp.busy}
+              onClick={() => void waitOp.run({ op_id: newOpId(), kind: 'answer', topic_key: t.key, payload: { token: q.token, answers: { [item.id]: o.label }, note: '' } })}
+              title="点一下就写入回答"
+            >
               {cleanLabel(o)}
             </button>
           ))}
@@ -112,15 +125,13 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
       ) : (
         <div className="nb-btns">
           {tone === 'waiting' ? (
-            butler ? (
+            waitDone ? null : (
               <>
-                {feishu ? <a className="btn sm pri" href={feishu} target="_blank" rel="noopener noreferrer">去飞书回答</a> : null}
-                <button type="button" className={`btn sm${feishu ? '' : ' pri'}`} onClick={open}>打开大厅</button>
-              </>
-            ) : (
-              <>
-                {quick ? null : <button type="button" className="btn sm pri" onClick={open}>去回答</button>}
-                <button type="button" className="btn sm" onClick={open}>打开话题</button>
+                {quick ? null : <button type="button" className="btn sm pri" onClick={open}>{butler ? '打开大厅回答' : '去回答'}</button>}
+                <button type="button" className="btn sm" disabled={waitOp.busy} onClick={dismissWaiting} title="不需要处理这道题：从要你处理里撤下">
+                  不处理
+                </button>
+                {quick ? <button type="button" className="btn sm" onClick={open}>{butler ? '打开大厅' : '打开话题'}</button> : null}
               </>
             )
           ) : (
@@ -129,7 +140,7 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
           <span className="nb-meta nb-proj">{p && t.kind === 'topic' ? p.title : ''}</span>
         </div>
       )}
-      {ans.error ? <div role="alert" className="a-errt">{opWords('unsent', ans.error)}</div> : null}
+      {waitOp.line ? <div role={waitOp.phase === 'failed' || waitOp.phase === 'unsent' ? 'alert' : 'status'} className={`nb-meta${waitOp.phase === 'failed' || waitOp.phase === 'unsent' ? ' a-errt' : ''}`}>{waitOp.line}</div> : null}
     </article>
   );
 };
