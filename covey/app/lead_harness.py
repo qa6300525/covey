@@ -89,19 +89,22 @@ def binding(apps, root, call=None, settings=None) -> dict:
             "effort": str(root.get("effort") or ""), "source": "butler"}
 
 
-def target(topics, state_dir, topic_id, chat, project=None):
+def target(topics, state_dir, topic_id, chat, project=None, *, allow_alias: bool = False):
     """(app, context, topic.json, project record) of a project's lead ``topic_id`` in ``chat``, for a 换配置 of it (the 专项卡's,
     app/harness_switch.py, or the web page's, app/web_switch.py): the context that of the 专项卡's message, which routes to the
-    lead (a reply to it is the lead's, quoting it at the chat's top level). ``project``: the project's id the click named
-    (None: the one ``topic_id`` leads). None when it is not a lead of this chat (or projects are off), that project's card
-    was never sent, or its topic.json or its Harness's app is missing."""
+    lead (a reply to it is the lead's, quoting it at the chat's top level). When ``allow_alias`` is True (web_switch.py) and
+    the project was opened quietly from the web without a Feishu card message, falls back to ``project-lead-<id>`` alias."""
     state = Path(state_dir)
     record = projects.lead_record(state, str(topic_id or ""), chat or None)
     if not record or (project is not None and record.get("id") != project) or record.get("chat_id") != chat:
         return None
     message = projects.card_message(record)
     if not message:
-        return None
+        if not allow_alias:
+            return None
+        from covey.core.topics import move_topic_message
+        message = projects.LEAD_ALIAS_PREFIX + str(record["id"])
+        move_topic_message(state, str(topic_id), chat, message)
     try:
         topic = load_topic(state, topic_id)
     except (OSError, ValueError):

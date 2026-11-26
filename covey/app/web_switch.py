@@ -108,7 +108,7 @@ def switch(env, op_id, chat, topic_id, payload) -> str:
     from covey.core.menu_choice import chosen_work_mode
     from covey.core.topics import topic_label
     state = Path(env.state_dir)
-    lead = lead_harness.target(env.topics, state, str(topic_id or ""), chat)  # A project's lead (v36), else None.
+    lead = lead_harness.target(env.topics, state, str(topic_id or ""), chat, allow_alias=True)  # A project's lead (v36), else None.
     found = lead[:3] if lead else env.topics.target(state, str(topic_id or ""), chat)
     if found is None:
         raise ValueError("这个话题不认识，或不在你的私聊里，或已经结束")
@@ -156,9 +156,10 @@ def switch(env, op_id, chat, topic_id, payload) -> str:
         except OSError as exc:
             env.runtime.log(f"model usage save failed: {type(exc).__name__}; the switch is done")
     text = done_text(record, choice, effort, work_mode, place, redaction, was, switched)
-    from covey.core import placement
+    from covey.core import placement, projects
     now = env.topics.apps.get(harness, app)
-    if not placement.feishu_quiet():
+    has_card = bool(projects.card_message(lead[3])) if lead else True
+    if not placement.feishu_quiet() and has_card:
         try:  # Feishu's thread says it too; the switch is done whether this goes out or not.
             now.messenger.reply(target, chat, text, now.key("switch-web", str(op_id)), voice=now.voice)
         except Exception as exc:  # noqa: BLE001 - the page has its receipt

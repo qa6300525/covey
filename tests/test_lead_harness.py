@@ -283,6 +283,26 @@ class CardSwitchTest(UpCase):
             refused = ops.run({"kind": "switch", "op_id": "op-w4", "topic_key": butler.butler_topic_id(CHAT), "payload": config})
         self.assertEqual(refused, ("failed", "管家的配置在设置的「配置」里改"))
 
+    def test_the_web_pages_switch_works_when_project_has_no_feishu_card_message(self):
+        from covey.app import web_launch
+        # Simulate a project created quietly from the web workbench without a Feishu card message_id.
+        projects.update_card(self.state, self.pid, card_id="", message_id="", sequence=0)
+        ops = Ops(self.env)
+        models = {model["key"]: model for model in
+                  web_launch.catalog(self.env, self.app.apps["claude"].harness.context, CHAT)["models"]}
+        config = {**web_switch.topic_config(self.topic()), "model": "codex:codex-model",
+                  "effort": models["codex:codex-model"]["start_budget"]}
+        replies = []
+        for each in self.app.topics.apps.values():
+            each.messenger.reply = mock.Mock(side_effect=lambda *a, **k: replies.append((a[0], a[2])))
+        with mock.patch.object(self.app.runtime.access, "owner_chat", return_value=CHAT), \
+                mock.patch.object(self.app.topics.runtime.jobs, "in_topic", return_value=False):
+            state, words = ops.run({"kind": "switch", "op_id": "op-w-nocard", "topic_key": self.lead, "payload": config})
+        self.assertEqual(state, "done", words)
+        self.assertTrue(words.endswith("负责人下一轮起由新会话接着做"), words)
+        self.assertEqual(self.topic()["harness_id"], "codex")
+        self.assertEqual(replies, [])
+
     def test_a_failed_lead_turns_other_model_is_the_pages_switch(self):
         record = {"topic_id": self.lead, "chat_id": CHAT, "status": "failed", "execution_status": "failed",
                   "failure_code": "quota_exhausted", "harness_id": "claude", "binding_revision": 1, "job_id": 3}
