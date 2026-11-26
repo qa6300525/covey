@@ -229,28 +229,28 @@
 
 /* ---------- 2. T 号徽标三种风格（默认：bmode-soft 低饱和微彩） ---------- */
 
-/* 默认：低饱和微彩（保留每个 T 号的专属色相，但褪去高饱和荧光感，安静耐看） */
+/* 默认：低饱和微彩（极浅矿物色淡底 + 高对比深色字，对比度 > 8:1，清晰柔和） */
 .cv.bmode-soft .a-tbadge:not(.none),
 .cv.bmode-soft :is(.msg .who, .mtop h1) .a-tbadge:not(.none) {
-  background: color-mix(in srgb, var(--tb-c, var(--a1)) 14%, var(--s1));
-  color: color-mix(in srgb, var(--tb-c, var(--a1)) 80%, var(--t1));
+  background: color-mix(in srgb, var(--tb-c, var(--a1)) 13%, #ffffff);
+  color: color-mix(in srgb, var(--tb-c, var(--a1)) 72%, #0f172a);
   text-shadow: none;
   font-weight: 600;
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tb-c, var(--a1)) 25%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tb-c, var(--a1)) 24%, transparent);
 }
 
 .cv:not(.light).bmode-soft .a-tbadge:not(.none),
 .cv:not(.light).bmode-soft :is(.msg .who, .mtop h1) .a-tbadge:not(.none) {
-  background: color-mix(in srgb, var(--tb-c, var(--a1)) 20%, var(--s2));
-  color: color-mix(in srgb, var(--tb-c, var(--a1)) 68%, #ffffff);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tb-c, var(--a1)) 34%, transparent);
+  background: color-mix(in srgb, var(--tb-c, var(--a1)) 22%, var(--s2));
+  color: color-mix(in srgb, var(--tb-c, var(--a1)) 42%, #ffffff);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tb-c, var(--a1)) 36%, transparent);
 }
 
 /* 极简单色 */
 .cv.bmode-mono .a-tbadge:not(.none),
 .cv.bmode-mono :is(.msg .who, .mtop h1) .a-tbadge:not(.none) {
   background: var(--s2);
-  color: var(--t2);
+  color: var(--t1);
   text-shadow: none;
   font-family: var(--mono);
   font-weight: 600;
@@ -258,7 +258,8 @@
 }
 
 /* 经典醒目 */
-.cv.bmode-vivid .a-tbadge:not(.none) {
+.cv.bmode-vivid .a-tbadge:not(.none),
+.cv.bmode-vivid :is(.msg .who, .mtop h1) .a-tbadge:not(.none) {
   background: var(--tb-c, var(--a1));
   color: #ffffff;
 }

@@ -17,10 +17,10 @@ export const RoleAvatar: React.FC<{ name?: string; size?: number }> = ({ name, s
     : <UserRound className="a-avatar a-avatar-empty" aria-hidden="true" width={size} height={size} />;
 };
 
-/** 话题头像：通过 --tb-c 变量注入专属色，由根部 bmode-soft（默认低饱和微彩）/ bmode-mono / bmode-vivid 控制呈现 */
+/** 话题头像：只注入 CSS 变量 --tb-c（绝不写内联 background，否则会压住主题样式导致深底深字看不清） */
 export const TopicBadge: React.FC<{ number: number | null | undefined }> = ({ number }) => {
   const color: string | null = topicColor(number);
   return color
-    ? <span className="a-tbadge" style={{ '--tb-c': color, background: color } as React.CSSProperties} aria-hidden="true">T{number}</span>
+    ? <span className="a-tbadge" style={{ '--tb-c': color } as React.CSSProperties} aria-hidden="true">T{number}</span>
     : <span className="a-tbadge none" aria-hidden="true">T</span>;
 };
