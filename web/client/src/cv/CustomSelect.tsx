@@ -122,7 +122,7 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
     const r = el.getBoundingClientRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const width = Math.min(Math.max(r.width, 230), Math.min(420, vw - 20));
+    const width = Math.min(Math.max(r.width, 260), Math.min(480, vw - 20));
     const left = Math.max(10, Math.min(r.left, vw - width - 10));
     const spaceBelow = vh - r.bottom - 14;
     const spaceAbove = r.top - 14;
@@ -210,6 +210,10 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
 
   const showSearch = searchable && options.length >= 7;
 
+  const portalHost: Element | null =
+    typeof document === 'undefined' ? null : (triggerRef.current?.closest('.cv') ?? document.body);
+  const needsThemeClass = portalHost === (typeof document === 'undefined' ? null : document.body);
+
   return (
     <>
       <button
@@ -229,9 +233,12 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
         <HealthPill health={selected?.health} />
         <ChevronDown className="cs-chev" aria-hidden="true" />
       </button>
-      {open && rect && typeof document !== 'undefined'
+      {open && rect && portalHost
         ? createPortal(
-            <div className={isLight ? 'cv light cv-portal-root' : 'cv cv-portal-root'} data-cv-picker-pop="1">
+            <div
+              className={needsThemeClass ? (isLight ? 'cv light cv-portal-root' : 'cv cv-portal-root') : 'cv-portal-root'}
+              data-cv-picker-pop="1"
+            >
               <div
                 ref={menuRef}
                 className="cs-menu"
@@ -298,7 +305,7 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
                 </div>
               </div>
             </div>,
-            document.body,
+            portalHost,
           )
         : null}
     </>

@@ -1,7 +1,21 @@
 /* 自定义 Harness / 供应商 / 模型选择器与可用性标签（颜色只用 token，适配浅色/深色主题） */
-.cv-portal-root {
+.cv-portal-root,
+.cv.cv-portal-root,
+.cv.light.cv-portal-root {
   position: fixed;
-  inset: 0;
+  top: 0;
+  left: 0;
+  right: auto;
+  bottom: auto;
+  width: 0;
+  height: 0;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overflow: visible;
   pointer-events: none;
   z-index: 120;
 }
