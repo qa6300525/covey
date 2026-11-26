@@ -156,7 +156,7 @@ const TopicRow = React.memo(function TopicRow({
               <button
                 type="button"
                 className={`a-tparch${archived ? ' show' : ''}`}
-                title={archived ? '取消归档，恢复到原工作区' : '归档会话'}
+                title={archived ? '取消归档，恢复到原位置' : '归档会话'}
                 aria-label={archived ? `取消归档 ${name}` : `归档 ${name}`}
                 onClick={() => onArchive(t, !archived)}
               >
@@ -289,8 +289,9 @@ const ProjectGroup: React.FC<{
   x: SideProject;
   snap: SnapshotResponse;
   stoppedKeys: ReadonlySet<string>;
+  onArchive: (t: SnapshotTopic, archived: boolean) => void;
   onRename: (t: SnapshotTopic, title: string) => void;
-}> = ({ x, snap, stoppedKeys, onRename }) => {
+}> = ({ x, snap, stoppedKeys, onArchive, onRename }) => {
   const loc = useLocation();
   const { p } = x;
   const base: string = `/projects/${encodeURIComponent(p.key)}`;
@@ -344,7 +345,7 @@ const ProjectGroup: React.FC<{
       {show ? (
         <div className="a-grpb">
           {list.map((t: SnapshotTopic) => (
-            <TopicRow key={t.key} t={t} active={t === activeTopic} stopped={stoppedKeys.has(t.key)} onRename={onRename} />
+            <TopicRow key={t.key} t={t} active={t === activeTopic} stopped={stoppedKeys.has(t.key)} onArchive={onArchive} onRename={onRename} />
           ))}
           {ordered.length > list.length || all ? (
             <button type="button" className="a-more" onClick={() => setAll(!all)}>
@@ -585,7 +586,7 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }
   const running: number = topics.filter((t: SnapshotTopic) => toneOf(t) === 'running').length;
   const ids = new Set<string>(data.projects.map((p: SnapshotProject) => p.key));
   const groups: SideProject[] = data.projects.map((p: SnapshotProject): SideProject => {
-    const own: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key).sort(byRecent);
+    const own: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key && !t.archived).sort(byRecent);
     return {
       p,
       topics: own,
@@ -602,7 +603,7 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }
   const old: SideProject[] = groups.filter(quiet).sort((a: SideProject, b: SideProject) => b.last - a.last);
   const hot = (t: SnapshotTopic): boolean => isWaiting(t) || isRunning(t) || qKeys.has(t.key) || stoppedKeys.has(t.key);
   const loose: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => !t.project_key || !ids.has(t.project_key)).sort(byRecent);
-  const archivedTopics: SnapshotTopic[] = loose.filter((t: SnapshotTopic) => !!t.archived);
+  const archivedTopics: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => !!t.archived).sort(byRecent);
   const activeLoose: SnapshotTopic[] = loose.filter((t: SnapshotTopic) => !t.archived);
   const looseHot: SnapshotTopic[] = activeLoose.filter(hot);
   const numbered: SnapshotTopic[] = [...looseHot, ...activeLoose.filter((t: SnapshotTopic) => !hot(t) && !!t.number)];
@@ -710,7 +711,7 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }
                 </div>
               ) : null}
               {live.map((x: SideProject) => (
-                <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} onRename={handleRename} />
+                <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} onArchive={handleArchive} onRename={handleRename} />
               ))}
               {old.length ? (
                 <section className={`a-archive${oldOpen ? ' open' : ''}`} aria-label="更早的专项">
@@ -723,7 +724,7 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }
                   {oldOpen ? (
                     <div className="a-archive-list" id={`${drawer ? 'drawer' : 'side'}-earlier-projects`}>
                       {old.map((x: SideProject) => (
-                        <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} onRename={handleRename} />
+                        <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} onArchive={handleArchive} onRename={handleRename} />
                       ))}
                     </div>
                   ) : null}
