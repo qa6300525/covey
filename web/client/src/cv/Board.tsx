@@ -19,7 +19,8 @@ import { etaText, FALLBACK_FAILURE, listTone, progressNote, splitTitle } from '.
 import { UsageBars } from './UsageBars';
 import { cachePct, shownDays, spanOf, weekWord } from './usageData';
 import { askNumbers, asks, askSum, haltWords, isHalted, type Asks } from './projectData';
-import { DismissButton, RecoverActions, useBoardOn } from './RecoverBits';
+import { DismissButton, EndButton, RecoverActions, useBoardOn } from './RecoverBits';
+import { canDo } from './v34';
 import { RoleAvatar, TopicBadge } from './RoleAvatar';
 import { useOutboxOp } from './sendOp';
 import { LaterPanel, ProjectOps } from './V34Bits';
@@ -45,7 +46,10 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
   const now: number = useTick(30000);
   const ans = useAnswer(t.key);
   const board: boolean = useBoardOn();
-  const feishu: string = useSettings().data?.data?.feishu ?? '';
+  const settingsData = useSettings().data?.data;
+  const feishu: string = settingsData?.feishu ?? '';
+  // 终结（Covey 认 end 时）：停掉、取消自动重试、不再算进要你处理；旧 Covey 退回「不管了」（要开着 Pin 看板）
+  const endable: boolean = canDo(settingsData?.ops, 'end');
   const p: SnapshotProject | undefined = snap.projects.find((x: SnapshotProject) => x.key === t.project_key);
   const item = q?.questions[0];
   const butler: boolean = t.kind === 'butler';
@@ -71,7 +75,8 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
   const where: string = butler ? '/butler' : topicPath(t);
   const open = (): void => { void nav(where); };
   // 不管了：告诉 Covey 把话题从看板拿掉（同飞书看板卡），推回来 board 为空就不算要你处理了；不再在本机另记（P1-C3）
-  const dismissBtn: React.ReactNode = board && t.kind === 'topic' ? <DismissButton topicKey={t.key} /> : null;
+  const dismissBtn: React.ReactNode =
+    t.kind !== 'topic' ? null : endable ? <EndButton topicKey={t.key} /> : board ? <DismissButton topicKey={t.key} /> : null;
   return (
     <article className={`nb-act tone-${tone}`} onMouseEnter={() => prefetchTurns(qc, t.key)} onTouchStart={() => prefetchTurns(qc, t.key)}>
       <div className="nb-acth">
@@ -116,7 +121,10 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
               </>
             )
           ) : (
-            <button type="button" className="btn sm pri" onClick={open}>打开话题</button>
+            <>
+              <button type="button" className="btn sm pri" onClick={open}>打开话题</button>
+              {tone === 'stuck' && endable && t.kind === 'topic' ? <EndButton topicKey={t.key} /> : null}
+            </>
           )}
           <span className="nb-meta nb-proj">{p && t.kind === 'topic' ? p.title : ''}</span>
         </div>

@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from covey.app import owner_send, pins, project_lead, project_loop, revisits as revisit_rules, topic_links, web_images, web_live_events, web_pairing, web_room, web_said, web_switch, web_turns
-from covey.core import board_read, collab, collab_records, look, project_library, project_memory, projects, revisits, store, subagents as core_subagents, turn_source, web_sync
+from covey.core import board_read, collab, collab_records, look, project_library, project_memory, projects, revisits, store, subagents as core_subagents, turn_source, web_ended, web_sync
 from covey.core import owner_send as owner_send_records
 from covey.core import memory as core_memory
 from covey.core import progress as turn_progress
@@ -666,6 +666,11 @@ class Collector:
             body["progress"] = turn_progress.progress(live, now=now or time.time(), history=turn_progress.turn_seconds(
                 records, exclude=live.get("job_id")))
         body["tone"] = self.tone(records, latest, questions, body["unseen"], body.get("progress"), starts)
+        # 终结 on the page (core/web_ended.py): 已停止 until a newer task, whatever the board's switches.
+        if not (butler or project) and body["tone"] in web_ended.ENDABLE:
+            newest = max(records, key=lambda r: int(r.get("job_id") or 0), default=None)
+            if web_ended.holds(web_ended.entry(state, chat, topic), newest):
+                body["tone"], body["ended"] = "cancelled", True
         if self.board is not None and not (butler or project):
             body["board"] = self.board.get(topic, "")
         # What it runs with, for 换配置 on the page (data contract v21, app/web_switch.py; a project's lead's too, v36); none while
@@ -746,7 +751,8 @@ class Collector:
         butler's and the leads' questions and 整理专项's proposals, 停住了 with the projects a guard paused, 可能卡住), from the look
         just taken (``looked``: app/pins.py PinnedTopics, its topics taken off left out); None when it cannot be read."""
         try:
-            off = dict(looked.dismissed)
+            off = {**{topic: {"group": "", "at": value.get("at", 0)} for topic, value in web_ended.active(state, chat).items()},
+                   **dict(looked.dismissed)}
             found = board_read.waits(state, chat, now, off=off)
             return dict(looked.asks(state, chat, found, now, off, proposals=True).counts())
         except (OSError, ValueError, KeyError, TypeError, AttributeError):

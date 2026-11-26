@@ -143,7 +143,7 @@ class Ops:
                        "login": self.login, "project_finish": self.project_finish, "project_stop": self.project_stop,
                        "memory_undo": self.memory_undo, "revisit_cancel": self.revisit_cancel,
                        "file_preview": self.file_preview, "file_open": self.file_open,
-                       "edit_resend": self.edit_resend}.get(kind)
+                       "edit_resend": self.edit_resend, "end": self.end}.get(kind)
             if handler is None:
                 raise ValueError(f"不认识的操作：{kind[:20]}")
             chat = self.runtime.access.owner_chat()
@@ -506,6 +506,39 @@ class Ops:
         if not dismissable():
             raise ValueError("没开看板（手上的事和 Pin），只记在这台设备上")
         return "已从看板拿掉" if dismiss(state, chat, [topic], time.time(), "waiting") else "已经拿掉了"
+
+    def end(self, state, chat, row, payload) -> str:
+        """终结 on the page's 看板: the topic's task at work stopped (as 停止 does), its pending automatic retry cancelled (as
+        停止自动重试 does), and the topic recorded as ended (core/web_ended.py), so it leaves 要你处理 and shows 已停止 until its next
+        turn. Works with the pinned board off; with it on the topic is taken off the board too (``dismiss``). Never the butler's."""
+        from covey.app.overview import dismissable
+        from covey.app.pins import dismiss
+        from covey.core import web_ended
+        topic = str(row.get("topic_key") or "")
+        if not TOPIC_ID.fullmatch(topic):
+            raise ValueError("没有话题编号")
+        data = read_object(topic_file(state, topic))
+        if not data or data.get("chat_id") != chat or data.get("retired"):
+            raise ValueError("这个话题不认识，或不在你的私聊里，或已经结束")
+        if is_butler_root(topic, chat):
+            raise ValueError("管家的对话不能终结")
+        done = []
+        if self.runtime.jobs.topic_jobs(topic, chat):
+            self.stop(state, chat, row, {})
+            done.append("停了在做的任务")
+        records = sorted(topic_job_records(state, topic, chat_id=chat), key=lambda r: int(r.get("job_id") or 0))
+        pending = [r for r in records if auto_retry.pending(r)]
+        for record in pending:
+            try:
+                self.recover(state, chat, row, {"action": STOP_AUTO_RETRY, "job_id": record.get("job_id")})
+            except ValueError as exc:
+                self.runtime.log(f"web end topic={topic[:12]} auto retry #{record.get('job_id')} kept: {exc}")
+        if pending:
+            done.append("取消了自动重试")
+        web_ended.mark(state, chat, topic, time.time())
+        if dismissable():
+            dismiss(state, chat, [topic], time.time(), "stopped")
+        return "已终结" + (f"（{'，'.join(done)}）" if done else "") + "：不再算进要你处理，在话题里说一句就重新开始"
 
     # -- seen --------------------------------------------------------------------------------------------------------------
 

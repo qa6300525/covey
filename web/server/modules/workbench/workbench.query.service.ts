@@ -1119,9 +1119,9 @@ export class WorkbenchQueryService {
       if (payload.redaction !== 'on' && payload.redaction !== 'off') throw new BadRequestException('switch 的 redaction 要是 on 或 off');
       return;
     }
-    if (kind === 'dismiss') {
-      if (!str(req.topic_key)) throw new BadRequestException('dismiss 要 topic_key');
-      if (Object.keys(payload).length) throw new BadRequestException('dismiss 的 payload 要是空的');
+    if (kind === 'dismiss' || kind === 'end') {
+      if (!str(req.topic_key)) throw new BadRequestException(`${kind} 要 topic_key`);
+      if (Object.keys(payload).length) throw new BadRequestException(`${kind} 的 payload 要是空的`);
       return;
     }
     if (kind === 'tidy') {
