@@ -10,7 +10,7 @@
   .nb-frac, .nb-pc, .nb-eta, .td-tag, .td-more, .td-open, .td-state, .td-cnt, .td-rn, .td-out, .td-go, .td-act, .td-x,
   .rt, .elb, .rpt-flag, .rtl-ok, .lbx-n,
   .st-tag, .st-cnt, .st-when, .lx-tag, .rm-tno,
-  .cp-slash-tag, .sa-tag, .sa-pill, .sa-cnt
+  .cp-slash-tag, .sa-tag, .sa-pill, .sa-cnt, .mh-pill
 ){white-space:nowrap;flex-shrink:0}
 
 /* 问题卡的选项：序号一列、文字一列、徽标一列。徽标在自己的列里，有没有它，序号和文字的左边都不动 */

@@ -76,7 +76,6 @@ export const CouncilTrigger: React.FC<{
         type="button"
         className={`mc-invite${open || draft.models.length ? ' open' : ''}`}
         onClick={() => setOpen(!open)}
-        disabled={disabled}
         title="在当前话题内邀请 1–3 个模型并行评审或互评，再由主模型汇总定稿"
         data-testid="council-invite"
       >
@@ -108,7 +107,7 @@ export const CouncilTrigger: React.FC<{
                   <HealthDot health={m.health} />
                   <span className="mc-mname" title={`${m.harness_title} · ${m.label}`}>{m.label}</span>
                   <span className="mc-mmeta">{m.harness_title}</span>
-                  {isMain ? <span className="mc-mtag">主模型</span> : null}
+                  {isMain ? <span className="mc-main-note">主模型</span> : null}
                 </button>
               );
             })}
@@ -151,7 +150,11 @@ export const CouncilTrigger: React.FC<{
           </div>
           <div className="mc-pop-foot">
             <span className="mc-pop-sub">
-              {draft.models.length ? '选好后在下方输入问题回车即发' : '勾选受邀模型，主模型最后统一汇总'}
+              {disabled
+                ? '当前轮执行中，可先选好模型，结束后发送'
+                : draft.models.length
+                  ? '选好后在下方输入问题回车即发'
+                  : '勾选受邀模型，主模型最后统一汇总'}
             </span>
             <button type="button" className="btn sm pri" onClick={() => setOpen(false)}>完成</button>
           </div>

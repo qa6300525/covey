@@ -159,7 +159,7 @@ export function isStopped(t: SnapshotTopic, now: number): boolean {
   if (t.kind !== 'topic') return false;
   if (typeof t.board === 'string') return t.board === 'stopped';
   const k = toneOf(t);
-  if (isRunningTone(k) || k === 'waiting') return false;
+  if (isRunningTone(k) || k === 'waiting' || k === 'cancelled') return false;
   return (k === 'stopped' || t.latest_status === 'failed') && now - t.updated_at < STOP_WINDOW;
 }
 

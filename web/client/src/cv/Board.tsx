@@ -81,7 +81,10 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
     <article className={`nb-act tone-${tone}`} onMouseEnter={() => prefetchTurns(qc, t.key)} onTouchStart={() => prefetchTurns(qc, t.key)}>
       <div className="nb-acth">
         <Pill tone={tone} />
-        <span className="nb-meta">{meta}</span>
+        <span className="nb-acth-right">
+          <span className="nb-meta">{meta}</span>
+          {(tone === 'stopped' || tone === 'stuck') && dismissBtn ? <span className="nb-end-slot">{dismissBtn}</span> : null}
+        </span>
       </div>
       <Link to={where} className="nb-actt" title={t.kind === 'topic' && t.number ? `${tno(t)} ${t.title}` : undefined}><Who t={t} p={p} /></Link>
       <p className="nb-clamp2">{line}</p>
@@ -104,7 +107,7 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
           noJob={open}
           // 换个模型：进话题页，输入框下沿的换配置面板直接展开（?switch=1）
           onSwitch={() => { void nav(`${topicPath(t)}?switch=1`); }}
-          extra={<><button type="button" className="btn sm" onClick={open}>打开话题</button>{dismissBtn ? <span className="rc-end">{dismissBtn}</span> : null}</>}
+          extra={<button type="button" className="btn sm" onClick={open}>打开话题</button>}
         />
       ) : (
         <div className="nb-btns">
@@ -121,10 +124,7 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
               </>
             )
           ) : (
-            <>
-              <button type="button" className="btn sm pri" onClick={open}>打开话题</button>
-              {tone === 'stuck' && endable && t.kind === 'topic' ? <span className="rc-end"><EndButton topicKey={t.key} /></span> : null}
-            </>
+            <button type="button" className="btn sm pri" onClick={open}>打开话题</button>
           )}
           <span className="nb-meta nb-proj">{p && t.kind === 'topic' ? p.title : ''}</span>
         </div>

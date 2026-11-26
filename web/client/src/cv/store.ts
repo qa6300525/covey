@@ -1,15 +1,38 @@
 import { useSyncExternalStore } from 'react';
 import { dropLegacy, pref, setPref } from './lib';
+import { isBadgeStyle, isPaletteKey, paletteMeta, type BadgeStyle, type PaletteKey } from './palettes';
 
-/** 界面小状态：主题、侧栏收起、手机侧栏抽屉。主题和收起记在本地。 */
-interface UiState {
+/** 界面小状态：精选配色方案、T 号徽标风格、侧栏收起、手机侧栏抽屉。主题和收起记在本地。 */
+export interface UiState {
   light: boolean;
+  palette: PaletteKey;
+  badgeStyle: BadgeStyle;
   collapsed: boolean;
   menu: boolean;
   /** 手机底部标签打开抽屉时滚到哪一段：专项或话题 */
   focus: '' | 'projects' | 'topics';
 }
-let state: UiState = { light: pref('theme', 'dark') === 'light', collapsed: pref('collapsed', '0') === '1', menu: false, focus: '' };
+
+function initialPalette(): PaletteKey {
+  const saved: string = pref('palette', '');
+  if (isPaletteKey(saved)) return saved;
+  return pref('theme', 'light') === 'dark' ? 'obsidian' : 'mist';
+}
+
+function initialBadgeStyle(): BadgeStyle {
+  const saved: string = pref('badge_style', 'soft');
+  return isBadgeStyle(saved) ? saved : 'soft';
+}
+
+const initPal: PaletteKey = initialPalette();
+let state: UiState = {
+  palette: initPal,
+  light: paletteMeta(initPal).light,
+  badgeStyle: initialBadgeStyle(),
+  collapsed: pref('collapsed', '0') === '1',
+  menu: false,
+  focus: '',
+};
 const listeners = new Set<() => void>();
 const set = (p: Partial<UiState>): void => {
   state = { ...state, ...p };
@@ -23,9 +46,18 @@ export const useUi = (): UiState =>
     },
     () => state,
   );
+export const setPalette = (k: PaletteKey): void => {
+  const meta = paletteMeta(k);
+  setPref('palette', k);
+  setPref('theme', meta.light ? 'light' : 'dark');
+  set({ palette: k, light: meta.light });
+};
+export const setBadgeStyle = (s: BadgeStyle): void => {
+  setPref('badge_style', s);
+  set({ badgeStyle: s });
+};
 export const setLight = (v: boolean): void => {
-  setPref('theme', v ? 'light' : 'dark');
-  set({ light: v });
+  setPalette(v ? 'mist' : 'obsidian');
 };
 export const setCollapsed = (v: boolean): void => {
   setPref('collapsed', v ? '1' : '0');
@@ -33,8 +65,6 @@ export const setCollapsed = (v: boolean): void => {
 };
 export const setMenu = (v: boolean, focus: UiState['focus'] = ''): void => set({ menu: v, focus });
 
-/* 以前的「先放着」只记在这台浏览器上（covey.later）、只改这一端的计数；T647 P1-C3 起并成会告诉 Covey 的「不管了」（dismiss，
- * RecoverBits.tsx DismissButton）。旧缓存打开页面时删掉（lib.ts dropLegacy），不再读 */
 try {
   dropLegacy(typeof window === 'undefined' ? null : window.localStorage);
 } catch {

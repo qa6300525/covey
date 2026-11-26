@@ -22,7 +22,9 @@ import { fetchOutboxStatus, postOutbox } from '@client/src/api/workbench';
 import { newOpId, SETTINGS_KEY, useSettings } from '@client/src/hooks/use-workbench';
 import { errorText } from '@client/src/lib/workbench-format';
 import { Head } from './Shell';
-import { setLight, useUi } from './store';
+import { BADGE_STYLES, PALETTES } from './palettes';
+import { TopicBadge } from './RoleAvatar';
+import { setBadgeStyle, setPalette, useUi } from './store';
 import { ago } from './topicText';
 import { useTick } from './ui';
 import { CustomSelect, parseOptionHealth } from './CustomSelect';
@@ -858,18 +860,65 @@ const ProxyTab: React.FC<{ p: SettingsProxyPage; ops: Ops; feishu: string }> = (
 /** 自托管构建才有的“已登录的浏览器”（妙搭上不渲染，也不会加载这一块） */
 const SessionsPanel = lazy(() => import('@client/src/selfhost/SessionsPanel'));
 
-/** 页底的外观：所有标签页下面都有 */
+/** 页底的外观：所有标签页下面都有（精选多套配色方案 + T 号徽标风格） */
 const Appearance: React.FC = () => {
   const ui = useUi();
   return (
     <>
-      <h3 className="st-h">外观</h3>
+      <h3 className="st-h">外观与配色</h3>
       <div className="st-list">
-        <div className="st-r st-sw-r st-cell">
-          <div className="st-l">主题</div>
-          <div className="st-opts" role="radiogroup" aria-label="主题">
-            <button type="button" role="radio" aria-checked={!ui.light} className={`st-opt${ui.light ? '' : ' on'}`} onClick={() => setLight(false)}>深色</button>
-            <button type="button" role="radio" aria-checked={ui.light} className={`st-opt${ui.light ? ' on' : ''}`} onClick={() => setLight(true)}>浅色</button>
+        <div className="st-pal-grid" role="radiogroup" aria-label="主题配色">
+          {PALETTES.map((p) => {
+            const on: boolean = ui.palette === p.key;
+            return (
+              <button
+                key={p.key}
+                type="button"
+                role="radio"
+                aria-checked={on}
+                className={`st-pal-card${on ? ' on' : ''}`}
+                onClick={() => setPalette(p.key)}
+              >
+                <div className="st-pal-preview" style={{ background: p.swatches.bg }}>
+                  <span className="st-pal-side" style={{ background: p.swatches.side }}>
+                    <i style={{ background: p.swatches.accent, width: '68%' }} />
+                    <i style={{ background: p.light ? '#94a3b8' : '#64748b', width: '85%' }} />
+                    <i style={{ background: p.light ? '#cbd5e1' : '#475569', width: '55%' }} />
+                  </span>
+                  <span className="st-pal-canvas" style={{ background: p.swatches.bg }}>
+                    <span className="st-pal-mini-card" style={{ background: p.swatches.card }} />
+                    <span className="st-pal-dot" style={{ background: p.swatches.accent }} />
+                  </span>
+                </div>
+                <div className="st-pal-meta">
+                  <span className="st-pal-name">{p.name}</span>
+                  <span className="st-faint" style={{ fontSize: 11 }}>{p.light ? '浅色' : '深色'}</span>
+                </div>
+                <div className="st-pal-desc">{p.desc}</div>
+              </button>
+            );
+          })}
+        </div>
+        <div className="st-r st-sw-r st-cell" style={{ borderTop: '1px solid var(--line)' }}>
+          <div className="st-l" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <span>T 号风格</span>
+            <TopicBadge number={59} />
+            <TopicBadge number={35} />
+          </div>
+          <div className="st-opts" role="radiogroup" aria-label="T 号风格">
+            {BADGE_STYLES.map((b) => (
+              <button
+                key={b.key}
+                type="button"
+                role="radio"
+                title={b.desc}
+                aria-checked={ui.badgeStyle === b.key}
+                className={`st-opt${ui.badgeStyle === b.key ? ' on' : ''}`}
+                onClick={() => setBadgeStyle(b.key)}
+              >
+                {b.name}
+              </button>
+            ))}
           </div>
         </div>
       </div>

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Link, Outlet, useLocation, useNavigate, useMatch } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { Archive, ArchiveRestore, ArrowLeft, Bot, ChevronDown, ChevronRight, FolderOpen, LayoutDashboard, ListTree, Menu, PanelLeft, Pencil, Plus, Search, Settings, Share2, Sparkles } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowLeft, Bot, ChevronDown, ChevronRight, FolderOpen, LayoutDashboard, ListTree, Menu, Palette, PanelLeft, Pencil, Plus, Search, Settings, Share2, Sparkles } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -14,13 +14,15 @@ import { Avatar, Dot, useTick } from './ui';
 import { RoleAvatar, TopicBadge } from './RoleAvatar';
 import { MarqueeTitle } from './MarqueeTitle';
 import { FilePreviewDrawer } from './FilePreviewDrawer';
-import { setCollapsed, setMenu, useUi } from './store';
+import { setBadgeStyle, setCollapsed, setMenu, setPalette, useUi } from './store';
+import { BADGE_STYLES, PALETTES, paletteMeta } from './palettes';
 import { listTone } from './topicText';
 import { askNumbers, asks, askSum, haltWords, isHalted, stoppedSet, type Asks } from './projectData';
 import './covey.css';
 import './tags.css';
 import './unify.css';
 import './craft.css';
+import './themes.css';
 
 
 /** 侧栏话题行右下角画状态点的状态：要你处理、告诉你一声和在做的；做完、空闲、排队、已停止不画（灰点不带信息） */
@@ -829,6 +831,7 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }
           <Settings />
           {mini ? null : <span>设置</span>}
         </Link>
+        {mini ? null : <QuickThemePicker />}
         {mini ? null : <Avatar />}
       </div>
       {!mini && !drawer ? (
@@ -981,6 +984,77 @@ export const Head: React.FC<{
   );
 };
 
+/** 侧栏底栏快捷配色按钮：不跳页即可实时切换 6 套精选配色与 3 种 T 号风格 */
+const QuickThemePicker: React.FC = () => {
+  const ui = useUi();
+  const [open, setOpen] = useState<boolean>(false);
+  const wrapRef = React.useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!open) return undefined;
+    const onDown = (e: MouseEvent): void => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+  const cur = paletteMeta(ui.palette);
+  return (
+    <span className="sf-theme-wrap" ref={wrapRef}>
+      <button
+        type="button"
+        className={`sf-theme-btn${open ? ' on' : ''}`}
+        onClick={() => setOpen(!open)}
+        title={`切换配色（当前：${cur.name}）`}
+        aria-label="切换配色"
+      >
+        <Palette />
+        <span>配色</span>
+      </button>
+      {open ? (
+        <div className="sf-theme-pop" role="dialog" aria-label="快捷切换外观配色">
+          <div className="sf-theme-hd">主题配色</div>
+          <div className="sf-swatches">
+            {PALETTES.map((p) => (
+              <button
+                key={p.key}
+                type="button"
+                className={`sf-swatch${ui.palette === p.key ? ' on' : ''}`}
+                onClick={() => setPalette(p.key)}
+                title={p.desc}
+              >
+                <span className="sf-ring" style={{ background: `linear-gradient(135deg, ${p.swatches.bg} 45%, ${p.swatches.accent} 45%)` }} />
+                <span>{p.name}</span>
+              </button>
+            ))}
+          </div>
+          <div className="sf-theme-hd" style={{ marginTop: 2 }}>T 号风格</div>
+          <div className="mc-seg" role="group" aria-label="T 号风格" style={{ width: '100%' }}>
+            {BADGE_STYLES.map((b) => (
+              <button
+                key={b.key}
+                type="button"
+                style={{ flex: 1 }}
+                className={ui.badgeStyle === b.key ? 'on' : undefined}
+                title={b.desc}
+                onClick={() => setBadgeStyle(b.key)}
+              >
+                {b.name === '低饱和微彩' ? '微彩' : b.name === '极简单色' ? '单色' : '醒目'}
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : null}
+    </span>
+  );
+};
+
 const Shell: React.FC = () => {
   const desktop: boolean = useIsDesktop();
   const ui = useUi();
@@ -989,7 +1063,7 @@ const Shell: React.FC = () => {
   useWarmup();
   useEffect(() => setMenu(false), [loc.pathname]);
   useMatch('/');
-  const cls: string = `cv${ui.light ? ' light' : ''}${desktop ? '' : ' m'}`;
+  const cls: string = `cv${ui.light ? ' light' : ''} pal-${ui.palette} bmode-${ui.badgeStyle}${desktop ? '' : ' m'}`;
   if (isLoading) {
     return (
       <div className={cls} data-testid="first-load">
