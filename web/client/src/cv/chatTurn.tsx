@@ -129,12 +129,12 @@ const OwnerBubbleInner: React.FC<{
         />
         <div className="um-edit-foot">
           <span className="um-edit-note">
-            {afterCount > 0 ? `将回退此条及之后 ${afterCount} 条记录并重跑（不回滚已改文件）` : '将用新内容重新执行本轮'}
+            {afterCount > 0 ? `将舍去此条之后的 ${afterCount} 条轨迹并按新内容重跑（不回滚已改文件）` : '将按新内容重新执行本轮'}
           </span>
           <div className="um-edit-acts">
             <button type="button" className="btn sm" onClick={() => setEditing(false)}>取消</button>
             <button type="button" className="btn sm pri" disabled={!draft.trim()} onClick={submitEdit}>
-              <RotateCcw /> 回退并重发
+              <RotateCcw /> 修改并重跑
             </button>
           </div>
         </div>
@@ -144,7 +144,7 @@ const OwnerBubbleInner: React.FC<{
 
   return (
     <div className={`um${o.images?.length ? ' has-img' : ''}${qa ? ' has-qa' : ''}${queued ? ' um-queued' : ''}`} data-seq={o.seq} style={hl ? { boxShadow: JUMP_RING } : undefined}>
-      <div className="um-tx">
+      <div className="um-tx" onDoubleClick={canEdit ? beginEdit : undefined} title={canEdit ? '双击或点下方「编辑」可修改此条并舍去后续轨迹重跑' : undefined}>
         {label ? (
           <span className="a-who">
             {label}

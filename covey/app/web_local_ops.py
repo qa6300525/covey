@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from covey.app import binding, project_loop
-from covey.core import projects, topics as core_topics, web_sync
+from covey.core import projects, queued_inputs, topics as core_topics, web_sync
 from covey.core.butler import is_butler_root
 from covey.core.history_storage import append_history, history_lines
 from covey.core.state import read_object, write_private_text
@@ -229,8 +229,12 @@ def edit_resend(ops, state, chat, row: dict, payload: dict) -> str:
     if ops.asking(state, chat, topic):
         binding.retire_open_questions(
             ops.env.topics, app, ctx, chat, reason="rewound", job_status="cancelled", by="web",
-            note="已在网页上回退并修改历史消息重跑",
+            message="已在网页上回退并修改历史消息重跑",
         )
+
+    # 舍去被修改消息之后的待发队列（属于旧轨迹）
+    for q_item in queued_inputs.list_items(state, topic):
+        queued_inputs.remove_item(state, topic, str(q_item.get("id") or ""))
 
     project_loop.heard(state, topic, text)
     append_history(
@@ -242,5 +246,7 @@ def edit_resend(ops, state, chat, row: dict, payload: dict) -> str:
     queued = app.submission.enqueue_chat_job(where, text, chat, message, prompt_content=text, sender_id=owner)
     if queued is None:
         raise ValueError("已回退历史但未能启动新一轮，请重新发送")
+    if ops.on_touch is not None:
+        ops.on_touch(topic)
     ops.runtime.log(f"web edit_resend topic={topic[-8:]} seq={seq} dropped={dropped_count} job=#{queued.job_id}")
-    return f"已回退 {dropped_count} 条记录并重新开始（#{queued.job_id}）"
+    return f"已舍去之后 {max(0, dropped_count - 1)} 条记录并按新内容重跑（#{queued.job_id}）"

@@ -70,6 +70,31 @@ class QueuedInputsTest(WebCase):
         self.assertEqual([i["id"] for i in queued_inputs.list_items(self.state, TOPIC)], ["q-hold-1"])
         self.assertEqual(self.app.queued, [])
 
+    def test_edit_resend_truncates_history_clears_queue_retires_question_and_prunes_stale_turns(self):
+        self.topic(status="done", lines=(
+            ("user", "第一句"),
+            ("assistant", "第一答"),
+            ("user", "第二句"),
+            ("assistant", "第二答"),
+        ))
+        self.question()
+        queued_inputs.enqueue_item(self.state, TOPIC, "q-old-1", "旧轨迹排队")
+        self.sync.push_once(1795750000.0)
+        self.runtime.access.is_owner = lambda uid: True
+        self.web.outbox.append({
+            "seq": 1, "op_id": "op-edit-1", "kind": "edit_resend", "topic_key": TOPIC,
+            "project_key": "", "payload": {"seq": 1, "text": "修改后的第一句"},
+        })
+        self.sync.inbox_once()
+        self.assertEqual(self.web.acks[-1]["state"], "done")
+        # Queued inputs from discarded trajectory are cleared and open question is cancelled.
+        self.assertEqual(queued_inputs.list_items(self.state, TOPIC), [])
+        # Stale turns > seq=1 were pruned via /sync/upsert deleted payload.
+        deleted = [d for batch in self.web.upserts for d in batch.get("deleted", [])]
+        deleted_keys = {d["key"] for d in deleted if d["type"] == "turn"}
+        self.assertTrue({f"{TOPIC}:2", f"{TOPIC}:3", f"{TOPIC}:4"}.issubset(deleted_keys))
+        self.assertEqual(self.app.queued[-1][2], "修改后的第一句")
+
 
 if __name__ == "__main__":
     unittest.main()

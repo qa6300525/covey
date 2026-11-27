@@ -194,7 +194,7 @@
 .cv .afiles-btn:hover{color:var(--accent-t)}
 .cv .afiles-btn:hover .afiles-n{text-decoration:underline}
 .cv .afiles-cloud{margin-left:4px;color:var(--t3)}
-.cv .um-edit-btn{display:inline-flex;align-items:center;gap:3px;padding:1px 6px;margin-right:6px;border:1px solid transparent;border-radius:5px;background:transparent;color:var(--t3);font:500 11px/16px var(--font);cursor:pointer;opacity:0;transition:opacity 0.14s var(--ease), background 0.14s var(--ease), color 0.14s var(--ease), border-color 0.14s var(--ease)}
+.cv .um-edit-btn{display:inline-flex;align-items:center;gap:3px;padding:1px 6px;margin-right:6px;border:1px solid transparent;border-radius:5px;background:transparent;color:var(--t3);font:500 11px/16px var(--font);cursor:pointer;opacity:0.65;transition:opacity 0.14s var(--ease), background 0.14s var(--ease), color 0.14s var(--ease), border-color 0.14s var(--ease)}
 .cv .um:hover .um-edit-btn,.cv .um:focus-within .um-edit-btn{opacity:1}
 .cv .um-edit-btn:hover{background:var(--s1);border-color:var(--line2);color:var(--t1)}
 .cv .um-edit-btn svg{width:11px;height:11px}

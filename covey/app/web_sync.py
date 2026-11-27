@@ -562,6 +562,32 @@ class WebSync:
 
     # -- inbox ----------------------------------------------------------------------------------------------------------
 
+    def prune_rewound_turns(self, topic_key: str, payload: Any) -> None:
+        """Delete stale turn rows above the rewound seq from the web store immediately so discarded trajectory never reappears."""
+        seq = payload.get("seq") if isinstance(payload, dict) else None
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
+            return
+        prefix = f"{topic_key}:"
+        stale_keys: list[str] = []
+        with self.backlog_lock:
+            for kind, key in list(self.sent):
+                if kind == "turn" and key.startswith(prefix):
+                    tail = key[len(prefix):]
+                    if tail.isdigit() and int(tail) > seq:
+                        stale_keys.append(key)
+                        self.sent.pop((kind, key), None)
+                        self.backlog.pop((kind, key), None)
+        if not stale_keys:
+            return
+        try:
+            self.client.request("POST", "/sync/upsert", {
+                "items": [],
+                "deleted": [{"type": "turn", "key": key} for key in sorted(stale_keys)],
+            })
+            self.sent_changed = True
+        except Exception as exc:  # noqa: BLE001 - next pass still reconciles
+            self.runtime.log(f"web prune rewound turns failed topic={topic_key[:12]}: {type(exc).__name__}")
+
     def inbox_once(self) -> int:
         """Fetch, do and acknowledge the page's operations; how many were new."""
         if not self.env.state_dir:
@@ -613,6 +639,8 @@ class WebSync:
                 timing = (kind_name, seq, (time.monotonic() - ran) * 1000)
                 if row.get("topic_key"):
                     tk = row["topic_key"]
+                    if kind_name == "edit_resend" and state == "done":
+                        self.prune_rewound_turns(tk, row.get("payload"))
                     self.collector.touch(tk)
                     with self.shared.lock:
                         stuck_t = self.shared.stuck.get(tk)
