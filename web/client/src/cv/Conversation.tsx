@@ -222,28 +222,49 @@ export const Conversation: React.FC<{
   const answering: boolean = !butler && !!asking && asking.questions.length > 0 && !form.locked;
 
   const councils: CouncilView[] = useMemo(() => topic?.councils ?? [], [topic?.councils]);
-  const councilByMsg = useMemo(() => {
-    const m = new Map<string, CouncilView>();
+  const { groupCouncils, unmatchedCouncils } = useMemo(() => {
+    const byGroup = new Map<number, CouncilView[]>();
+    const tail: CouncilView[] = [];
+    if (mode !== 'topic' || !councils.length) return { groupCouncils: byGroup, unmatchedCouncils: tail };
+    const pushTo = (idx: number, c: CouncilView): void => {
+      const list = byGroup.get(idx);
+      if (list) list.push(c);
+      else byGroup.set(idx, [c]);
+    };
+    const groupTime = (g: Group): number =>
+      g.owner[0]?.started_at ?? g.agent?.started_at ?? g.agent?.ended_at ?? 0;
     for (const c of councils) {
-      if (c.message_id) m.set(c.message_id, c);
-    }
-    return m;
-  }, [councils]);
-  const matchedCouncilIds = useMemo(() => {
-    const s = new Set<string>();
-    if (mode !== 'topic') return s;
-    for (const g of groups) {
-      for (const o of g.owner) {
-        const hit = o.message_id ? councilByMsg.get(o.message_id) : undefined;
-        if (hit) s.add(hit.id);
+      let target = -1;
+      if (c.message_id) {
+        target = groups.findIndex((g) => g.owner.some((o) => o.message_id === c.message_id));
       }
+      if (target < 0 && c.synth_job_id) {
+        target = groups.findIndex((g) => g.agent?.job_id === c.synth_job_id);
+      }
+      if (target < 0 && c.prompt) {
+        const want = c.prompt.trim();
+        for (let i = groups.length - 1; i >= 0; i -= 1) {
+          if (groups[i].owner.some((o) => o.body.trim() === want)) {
+            target = i;
+            break;
+          }
+        }
+      }
+      if (target < 0 && c.status !== 'running' && c.status !== 'synthesizing' && c.created_at && groups.length) {
+        for (let i = groups.length - 1; i >= 0; i -= 1) {
+          const t = groupTime(groups[i]);
+          if (t && t <= c.created_at + 120) {
+            target = i;
+            break;
+          }
+        }
+        if (target < 0) target = 0;
+      }
+      if (target >= 0) pushTo(target, c);
+      else tail.push(c);
     }
-    return s;
-  }, [mode, groups, councilByMsg]);
-  const unmatchedCouncils: CouncilView[] = useMemo(
-    () => (mode === 'topic' ? councils.filter((c: CouncilView) => !matchedCouncilIds.has(c.id)) : []),
-    [mode, councils, matchedCouncilIds],
-  );
+    return { groupCouncils: byGroup, unmatchedCouncils: tail };
+  }, [mode, councils, groups]);
   const councilSignal: string = councils.map((c: CouncilView) => `${c.id}:${c.status}:${c.updated_at ?? 0}`).join(',');
   const clearSelRef = useRef<() => void>(() => {});
   const signal = `${turns.length}:${turns[turns.length - 1]?.body.length ?? 0}:${turns[turns.length - 1]?.steps?.length ?? 0}:${pending.length}:${question?.token ?? ''}:${question?.state ?? ''}:${running}:${councilSignal}`;
@@ -446,8 +467,15 @@ export const Conversation: React.FC<{
                       owner={g.owner}
                       agent={g.agent}
                       between={(() => {
-                        const hit = g.owner.map((o: TurnView) => (o.message_id ? councilByMsg.get(o.message_id) : undefined)).find(Boolean);
-                        return hit ? <CouncilCard council={hit} topicKey={topicKey} /> : undefined;
+                        const hits = groupCouncils.get(gi);
+                        if (!hits || !hits.length) return undefined;
+                        return (
+                          <>
+                            {hits.map((c: CouncilView) => (
+                              <CouncilCard key={c.id} council={c} topicKey={topicKey} />
+                            ))}
+                          </>
+                        );
                       })()}
                       hl={hl}
                       who={topicWho}
