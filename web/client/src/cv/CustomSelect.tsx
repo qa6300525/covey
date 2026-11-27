@@ -53,6 +53,7 @@ export interface CustomSelectOption {
   value: string;
   text: string;
   sub?: string;
+  group?: string;
   health?: ModelHealthBadge;
   disabled?: string;
 }
@@ -275,31 +276,38 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
                   </div>
                 ) : null}
                 <div className="cs-list">
-                  {filtered.length ? (
-                    filtered.map((opt, idx) => {
+                  {filtered.length ? (() => {
+                    const groups = new Set(filtered.map((o) => o.group).filter(Boolean));
+                    const showGroups = groups.size >= 2;
+                    let lastGroup: string | undefined;
+                    return filtered.map((opt, idx) => {
                       const isSel = opt.value === value;
                       const muted = opt.health?.state === 'cooldown' || opt.health?.state === 'degraded';
+                      const needHead = showGroups && !!opt.group && opt.group !== lastGroup;
+                      if (opt.group) lastGroup = opt.group;
                       return (
-                        <button
-                          key={opt.value}
-                          type="button"
-                          role="option"
-                          aria-selected={isSel}
-                          disabled={!!opt.disabled}
-                          title={opt.disabled || opt.health?.detail || opt.text}
-                          className={`cs-item${isSel ? ' on' : ''}${idx === activeIdx ? ' hi' : ''}${muted ? ' muted' : ''}`}
-                          onMouseEnter={() => setActiveIdx(idx)}
-                          onClick={() => choose(opt)}
-                        >
-                          {showHealthDot ? <HealthDot health={opt.health} showUnknown /> : null}
-                          <span className="cs-item-tx">{opt.text}</span>
-                          {opt.sub ? <span className="cs-item-sub">{opt.sub}</span> : null}
-                          <HealthPill health={opt.health} />
-                          {isSel ? <Check className="cs-check" aria-hidden="true" /> : null}
-                        </button>
+                        <React.Fragment key={opt.value}>
+                          {needHead ? <div className="cs-group" role="presentation">{opt.group}</div> : null}
+                          <button
+                            type="button"
+                            role="option"
+                            aria-selected={isSel}
+                            disabled={!!opt.disabled}
+                            title={opt.disabled || opt.health?.detail || opt.text}
+                            className={`cs-item${isSel ? ' on' : ''}${idx === activeIdx ? ' hi' : ''}${muted ? ' muted' : ''}`}
+                            onMouseEnter={() => setActiveIdx(idx)}
+                            onClick={() => choose(opt)}
+                          >
+                            {showHealthDot ? <HealthDot health={opt.health} showUnknown /> : null}
+                            <span className="cs-item-tx">{opt.text}</span>
+                            {opt.sub ? <span className="cs-item-sub">{opt.sub}</span> : null}
+                            <HealthPill health={opt.health} />
+                            {isSel ? <Check className="cs-check" aria-hidden="true" /> : null}
+                          </button>
+                        </React.Fragment>
                       );
-                    })
-                  ) : (
+                    });
+                  })() : (
                     <div className="cs-empty">没有匹配的选项</div>
                   )}
                 </div>

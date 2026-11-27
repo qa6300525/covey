@@ -3,6 +3,7 @@ import { Check, Sparkles, X } from 'lucide-react';
 import type { CouncilAngle, LaunchModel } from '@shared/api.interface';
 import { useSettings } from '@client/src/hooks/use-workbench';
 import { HealthDot } from './CustomSelect';
+import { sortModels } from './modelSort';
 import './council.css';
 
 export interface CouncilDraft {
@@ -37,7 +38,16 @@ export const CouncilTrigger: React.FC<{
   disabled?: boolean;
 }> = ({ draft, onChange, currentModelKey, disabled = false }) => {
   const { data: settings } = useSettings();
-  const models: LaunchModel[] = useMemo(() => settings?.data?.launch?.models ?? [], [settings]);
+  const models = useMemo(
+    () =>
+      sortModels(
+        settings?.data?.launch?.models ?? [],
+        (m: LaunchModel) => m.key,
+        (m: LaunchModel) => m.label,
+        (m: LaunchModel) => m.health,
+      ),
+    [settings],
+  );
   const [open, setOpen] = useState<boolean>(false);
   const wrapRef = useRef<HTMLSpanElement | null>(null);
 
@@ -89,28 +99,35 @@ export const CouncilTrigger: React.FC<{
             <span className="mc-pop-sub">最多选 3 个 · 只读评审</span>
           </div>
           <div className="mc-list" role="listbox" aria-multiselectable="true">
-            {models.map((m: LaunchModel) => {
-              const checked: boolean = draft.models.includes(m.key);
-              const atMax: boolean = !checked && draft.models.length >= 3;
-              const isMain: boolean = !!currentModelKey && m.key === currentModelKey;
-              return (
-                <button
-                  type="button"
-                  key={m.key}
-                  role="option"
-                  aria-selected={checked}
-                  className={`mc-opt${checked ? ' on' : ''}`}
-                  disabled={atMax}
-                  onClick={() => toggleModel(m.key)}
-                >
-                  <span className="mc-chk">{checked ? <Check /> : null}</span>
-                  <HealthDot health={m.health} />
-                  <span className="mc-mname" title={`${m.harness_title} · ${m.label}`}>{m.label}</span>
-                  <span className="mc-mmeta">{m.harness_title}</span>
-                  {isMain ? <span className="mc-main-note">主模型</span> : null}
-                </button>
-              );
-            })}
+            {(() => {
+              let lastGroup = '';
+              return models.map(({ item: m, family }) => {
+                const checked: boolean = draft.models.includes(m.key);
+                const atMax: boolean = !checked && draft.models.length >= 3;
+                const isMain: boolean = !!currentModelKey && m.key === currentModelKey;
+                const needHead = family.label !== lastGroup;
+                lastGroup = family.label;
+                return (
+                  <React.Fragment key={m.key}>
+                    {needHead ? <div className="mc-group" role="presentation">{family.label}</div> : null}
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={checked}
+                      className={`mc-opt${checked ? ' on' : ''}`}
+                      disabled={atMax}
+                      onClick={() => toggleModel(m.key)}
+                    >
+                      <span className="mc-chk">{checked ? <Check /> : null}</span>
+                      <HealthDot health={m.health} />
+                      <span className="mc-mname" title={`${m.harness_title} · ${m.label}`}>{m.label}</span>
+                      <span className="mc-mmeta">{m.harness_title}</span>
+                      {isMain ? <span className="mc-main-note">主模型</span> : null}
+                    </button>
+                  </React.Fragment>
+                );
+              });
+            })()}
           </div>
           <div className="mc-opts-row">
             <span className="mc-opts-label">讨论轮次</span>

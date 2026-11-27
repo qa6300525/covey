@@ -5,6 +5,7 @@ import { toast } from 'sonner';
 import type { LaunchModel, ModelHealthBadge, SettingsOption } from '@shared/api.interface';
 import { newOpId, SETTINGS_KEY } from '@client/src/hooks/use-workbench';
 import { CustomSelect, HealthDot, type CustomSelectOption } from './CustomSelect';
+import { sortModels } from './modelSort';
 import {
   harnessOptions,
   onDevice,
@@ -54,7 +55,18 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
     [data.models, harness, provider],
   );
   const modelChoices: CustomSelectOption[] = useMemo(
-    () => visibleModels.map((x: LaunchModel) => ({ value: x.key, text: x.label, health: x.health })),
+    () =>
+      sortModels(
+        visibleModels,
+        (x: LaunchModel) => x.key,
+        (x: LaunchModel) => x.label,
+        (x: LaunchModel) => x.health,
+      ).map(({ item: x, family }) => ({
+        value: x.key,
+        text: x.label,
+        group: family.label,
+        health: x.health,
+      })),
     [visibleModels],
   );
   const modelSummary = useMemo(() => {

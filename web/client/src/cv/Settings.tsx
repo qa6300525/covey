@@ -28,6 +28,7 @@ import { setBadgeStyle, setPalette, useUi } from './store';
 import { ago } from './topicText';
 import { useTick } from './ui';
 import { CustomSelect, parseOptionHealth } from './CustomSelect';
+import { sortModels } from './modelSort';
 import { pickKind } from './launch';
 import { appendLines, dropLine, planTerms, type TermLine, type TermPlan } from './redactionTerms';
 import { opWords, plainReceipt } from './opWords';
@@ -165,13 +166,21 @@ const Choice: React.FC<{ row: SettingsRow; busy: boolean; onPick: (v: string) =>
   }
   if (kind === 'sel') {
     const isModelRow = row.label === '模型';
-    const opts = row.options.map((o) => {
+    let opts = row.options.map((o) => {
       const parsed = isModelRow ? parseOptionHealth(o.text) : { clean: o.text };
-      return { value: o.value, text: parsed.clean, health: parsed.health };
+      return { value: o.value, text: parsed.clean, health: parsed.health, group: undefined as string | undefined };
     });
     if (!opts.some((o) => o.value === row.current)) {
       const parsed = isModelRow ? parseOptionHealth(row.text) : { clean: row.text };
-      opts.unshift({ value: row.current, text: parsed.clean, health: parsed.health });
+      opts.unshift({ value: row.current, text: parsed.clean, health: parsed.health, group: undefined });
+    }
+    if (isModelRow) {
+      opts = sortModels(
+        opts,
+        (o) => o.value,
+        (o) => o.text,
+        (o) => o.health,
+      ).map(({ item, family }) => ({ ...item, group: family.label }));
     }
     return (
       <CustomSelect
