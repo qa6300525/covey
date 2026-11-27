@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from covey.app import owner_send, pins, project_lead, project_loop, revisits as revisit_rules, topic_links, web_images, web_live_events, web_pairing, web_room, web_said, web_switch, web_turns
-from covey.core import board_read, collab, collab_records, look, model_council as core_council, project_library, project_memory, projects, revisits, store, subagents as core_subagents, turn_source, web_ended, web_sync
+from covey.core import board_read, collab, collab_records, look, model_council as core_council, project_library, project_memory, projects, queued_inputs as core_queued, revisits, store, subagents as core_subagents, turn_source, web_ended, web_sync
 from covey.core import owner_send as owner_send_records
 from covey.core import memory as core_memory
 from covey.core import progress as turn_progress
@@ -457,9 +457,10 @@ class Collector:
                      for r in core_subagents.list_persisted(state, topic)]
         council_stamp = [(c.get("id"), c.get("status"), c.get("updated_at"))
                          for c in core_council.list_councils(state, topic)]
+        queue_stamp = [(q.get("id"), q.get("updated_at")) for q in core_queued.list_items(state, topic)]
         return web_sync.rev([records, questions, files, involved, joined, [self.room.relayed_at(record) for record in records],
                              self.board.get(topic, "") if self.board is not None else None, topic in self.unseen,
-                             self.later.get(topic), self.drafts.get(topic), self.look_rev, sub_stamp, council_stamp])
+                             self.later.get(topic), self.drafts.get(topic), self.look_rev, sub_stamp, council_stamp, queue_stamp])
 
     def unchanged(self, topic, inputs, now, sent) -> bool:
         """Whether the pass leaves ``topic`` unbuilt: its ``inputs`` (not None) are those of its last build, that build is not due again
@@ -714,6 +715,12 @@ class Collector:
                         core_council.web_view(c, synth_job=by_job.get(str(c.get("synth_job_id") or "")))
                         for c in raw_councils
                     ]
+            except Exception:  # noqa: BLE001 - never block topic sync
+                pass
+            try:
+                raw_queued = core_queued.list_items(state, topic)
+                if raw_queued:
+                    body["queued_inputs"] = core_queued.web_view(raw_queued)
             except Exception:  # noqa: BLE001 - never block topic sync
                 pass
         out = [web_sync.item("topic", topic, body)]

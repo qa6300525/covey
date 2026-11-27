@@ -214,9 +214,13 @@ export const Composer: React.FC<{
   route?: ComposerRoute | null;
   /** 话题执行中时：在「排队等待（默认）」与「插入本轮」之间切换 */
   liveMode?: { mode: 'queue' | 'steer'; setMode: (m: 'queue' | 'steer') => void };
+  /** 输入框上方的待发消息队列栏（Codex 风格） */
+  queuedSlot?: React.ReactNode;
+  /** 排队模式下发送：不写入对话流气泡，直接进入待发队列栏 */
+  onQueueEnqueue?: (text: string, files: SayFile[]) => void;
   /** 当前话题所用 Harness（用于优先排序 /命令 和 skill 候选） */
   harness?: string;
-}> = ({ topicKey, maxSeq, placeholder: basePlaceholder, hint, onStop, stopping = false, extra, config, value, onValue, onSubmit, canSubmit, sendLabel: baseLabel = '发送', inputRef, launch, route, launchOnly = false, liveMode, harness }) => {
+}> = ({ topicKey, maxSeq, placeholder: basePlaceholder, hint, onStop, stopping = false, extra, config, value, onValue, onSubmit, canSubmit, sendLabel: baseLabel = '发送', inputRef, launch, route, launchOnly = false, liveMode, queuedSlot, onQueueEnqueue, harness }) => {
   const [own, setOwn] = useState<string>(() => getDraft(topicKey));
   const text: string = value ?? own;
   const desktop: boolean = useIsDesktop();
@@ -433,6 +437,11 @@ export const Composer: React.FC<{
         return;
       }
       if (route.send(text, att.files)) done();
+      return;
+    }
+    if (liveMode && !onSubmit && liveMode.mode === 'queue' && onQueueEnqueue) {
+      onQueueEnqueue(text, att.files);
+      done();
       return;
     }
     say(text, maxSeq, att.files, liveMode && !onSubmit && liveMode.mode === 'queue' ? { queue: true } : undefined);
@@ -666,6 +675,7 @@ export const Composer: React.FC<{
         {box && fresh && !launchOnly && box.open ? <LaunchPanel box={box} /> : null}
         {box && fresh && !launchOnly ? <LaunchNote box={box} /> : null}
         {config ? <div className="mcfg">{config}</div> : null}
+        {queuedSlot}
         {slashPopup}
         {modeToggle ? <div className="mcqmode">{modeToggle}</div> : null}
         {route?.top ? <div className="mcroute">{route.top}</div> : null}
@@ -702,6 +712,7 @@ export const Composer: React.FC<{
   return (
     <>
       {box && fresh && !launchOnly && box.open ? <LaunchPanel box={box} /> : null}
+      {queuedSlot}
       <div className={`composer${big ? ' big' : ''}${drag ? ' drag' : ''}`} {...dropProps}>
         {slashPopup}
         {fileInput}

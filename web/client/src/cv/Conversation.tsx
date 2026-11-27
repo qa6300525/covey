@@ -2,9 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom';
 import { ArrowDown, Paperclip } from 'lucide-react';
 import { toast } from 'sonner';
-import type { CollabView, CouncilView, OutboxView, SnapshotTopic, TurnView } from '@shared/api.interface';
+import type { CollabView, CouncilView, OutboxView, QueuedInputView, SayFile, SnapshotTopic, TurnView } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { newOpId, postOutboxQuiet, useRoomTurns, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
+import { newOpId, postOutboxQuiet, useRoomTurns, useSendOutbox, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
 import { getDraft, markSeenSent, removePending, usePending, type Pending } from '@client/src/lib/conv-store';
 import { ageMs, errorText } from '@client/src/lib/workbench-format';
 import type { LaunchBox } from './launch';
@@ -26,6 +26,7 @@ import { buildRoom, onlyLead, speaker, type RoomTurn } from './room';
 import { ProjectEvent, QuestionRow, RelayTurn, RoleAvatar, RouteWho, SelectionQuote } from './RoomBits';
 import { CollabBlock, CollabReceipt } from './CollabBits';
 import { CouncilCard } from './CouncilCard';
+import { QueuedTray } from './QueuedTray';
 import { groupTurns, receiptOf, roomCollabs, topicRows, type Group } from './collab';
 import { useCollaboratorRoute } from './useCollaboratorRoute';
 import { useEditResend } from './useEditResend';
@@ -136,8 +137,48 @@ export const Conversation: React.FC<{
     setPref('composer.liveMode', m);
     setLiveModeState(m);
   };
+  const sendQueue = useSendOutbox();
+  const [optQueue, setOptQueue] = useState<QueuedInputView[]>([]);
+  useEffect(() => {
+    setOptQueue([]);
+  }, [topicKey]);
+  const onQueueEnqueue = useCallback(
+    (rawText: string, files: SayFile[]): void => {
+      const trimmed = rawText.trim();
+      if (!trimmed && !files.length) return;
+      const opId = newOpId();
+      const itemId = `q-${opId}`;
+      const nowSec = Date.now() / 1000;
+      const preview = trimmed || files.map((f) => `[附件] ${f.name}`).join(' ');
+      setOptQueue((prev) => [...prev, { id: itemId, text: preview, created_at: nowSec, updated_at: nowSec }]);
+      sendQueue.mutate(
+        {
+          op_id: opId,
+          kind: 'say',
+          topic_key: topicKey,
+          payload: { text: trimmed, ...(files.length ? { files } : {}), queue: true },
+        },
+        {
+          onError: (e: Error) => {
+            setOptQueue((prev) => prev.filter((q) => q.id !== itemId));
+            toast.error(opWords('unsent', errorText(e)));
+          },
+        },
+      );
+    },
+    [topicKey, sendQueue],
+  );
 
   const topic: SnapshotTopic | undefined = snap?.topics.find((t: SnapshotTopic) => t.key === topicKey) ?? (tq.data?.topic as SnapshotTopic | undefined);
+  const serverQueued: QueuedInputView[] = useMemo(() => topic?.queued_inputs ?? [], [topic?.queued_inputs]);
+  // 服务端快照已包含该条排队消息（或已出队且超过 15 秒）后清掉本地乐观条目
+  useEffect(() => {
+    if (!optQueue.length) return;
+    const serverIds = new Set(serverQueued.map((q) => q.id));
+    const nowSec = Date.now() / 1000;
+    const next = optQueue.filter((q) => !serverIds.has(q.id) && nowSec - q.created_at < 15);
+    if (next.length !== optQueue.length) setOptQueue(next);
+  }, [optQueue, serverQueued]);
   const turns: TurnView[] = useMemo(() => (isPlaceholderData ? [] : (data?.turns ?? [])), [data, isPlaceholderData]);
   const outbox: OutboxView[] = data?.outbox ?? [];
   const maxSeq: number = turns.length ? turns[turns.length - 1].seq : 0;
@@ -248,6 +289,7 @@ export const Conversation: React.FC<{
     answering,
     running,
     liveMode,
+    onQueueEnqueue: mode === 'topic' && !butler ? onQueueEnqueue : undefined,
     maxSeq,
     text,
     setText,
@@ -527,6 +569,18 @@ export const Conversation: React.FC<{
         launch={launch}
         route={route}
         liveMode={mode === 'topic' && running && !answering && !butler ? { mode: liveMode, setMode: setLiveMode } : undefined}
+        queuedSlot={
+          mode === 'topic' && !butler ? (
+            <QueuedTray
+              topicKey={topicKey}
+              items={serverQueued}
+              running={running}
+              optimisticItems={optQueue}
+              onOptimisticRemove={(id: string) => setOptQueue((prev) => prev.filter((q) => q.id !== id))}
+            />
+          ) : null
+        }
+        onQueueEnqueue={mode === 'topic' && !butler ? onQueueEnqueue : undefined}
         harness={topic?.harness}
         config={config ?? ownConfig}
         sendLabel={answering ? '提交回答' : '发送'}

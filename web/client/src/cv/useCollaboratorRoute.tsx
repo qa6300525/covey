@@ -31,6 +31,7 @@ export interface UseCollaboratorRouteParams {
   answering: boolean;
   running: boolean;
   liveMode: 'queue' | 'steer';
+  onQueueEnqueue?: (text: string, files: SayFile[]) => void;
   maxSeq: number;
   text: string;
   setText: (v: string) => void;
@@ -56,6 +57,7 @@ export function useCollaboratorRoute({
   answering,
   running,
   liveMode,
+  onQueueEnqueue,
   maxSeq,
   text,
   setText,
@@ -226,6 +228,10 @@ export function useCollaboratorRoute({
       return false;
     }
     if (!room && !picks.length && !quote) {
+      if (mode === 'topic' && running && !butler && liveMode === 'queue' && onQueueEnqueue) {
+        onQueueEnqueue(value, files);
+        return true;
+      }
       say(value, maxSeq, files, mode === 'topic' && running && !butler && liveMode === 'queue' ? { queue: true } : undefined);
       return true;
     }

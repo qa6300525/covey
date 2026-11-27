@@ -7,7 +7,7 @@ export const TOPIC_STATES = ['等你', '在做', '做完', '已停止', '失败'
 export type TopicState = (typeof TOPIC_STATES)[number];
 
 /** memory_fix（v31）：三层记忆的纠正（改条件、只限当次、确认长期），见 MemoryFixPayload */
-export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'edit_resend', 'end', 'council', 'council_stop'] as const;
+export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'edit_resend', 'end', 'council', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer'] as const;
 export type OutboxKind = (typeof OUTBOX_KINDS)[number];
 export const isOutboxKind = (v: string): v is OutboxKind =>
   (OUTBOX_KINDS as readonly string[]).includes(v);
@@ -521,8 +521,17 @@ export interface SnapshotTopic {
   subagents?: SubagentCard[];
   /** 话题内多模型讨论记录列表 */
   councils?: CouncilView[];
+  /** 话题内可编辑的待发消息队列（Codex 风格：当前轮执行期间暂存，执行前可改/可删/可改为插入本轮） */
+  queued_inputs?: QueuedInputView[];
   /** 是否已被主人归档（跨设备持久化在服务端 sync_state） */
   archived?: boolean;
+}
+
+export interface QueuedInputView {
+  id: string;
+  text: string;
+  created_at: number;
+  updated_at: number;
 }
 
 export type CouncilAngle = 'balanced' | 'critique' | 'architecture';

@@ -637,7 +637,17 @@ class WebSync:
                 "state": saved["state"],
                 "message": raw_message if raw_message is not None else saved["message"],
             })
-            if timing is not None and timing[0] in ("settings", "launch", "tidy_decide", "file_preview", "file_open", "edit_resend", "stop", "switch"):
+            if timing is not None and timing[0] in ("settings", "launch", "tidy_decide", "file_preview", "file_open", "edit_resend", "stop", "switch", "queue_edit", "queue_remove", "queue_steer"):
                 flush(timing)  # Acked at once, not after the rest of the batch.
         flush()
+        chat = self.runtime.access.owner_chat()
+        if chat:
+            try:
+                drained = self.ops.drain_queued_inputs(Path(self.env.state_dir), chat)
+                for tk in drained:
+                    self.collector.touch(tk)
+                if drained:
+                    self.wake.set()
+            except Exception as exc:  # noqa: BLE001 - never break inbox loop
+                self.runtime.log(f"queued inputs drain failed: {type(exc).__name__}")
         return fresh

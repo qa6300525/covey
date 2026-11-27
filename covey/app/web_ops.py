@@ -85,7 +85,7 @@ from covey.app.binding import stale_job_card
 from covey.app.runtime import job_stage, supplement_target_of
 from covey.app.web_settings import WebSettings
 from covey.app.web_turns import STOP_AUTO_RETRY
-from covey.core import board_read, collab, collab_records, failure, project_memory, projects, revisits, triage, turn_source, web_sync
+from covey.core import board_read, collab, collab_records, failure, look, project_memory, projects, queued_inputs, revisits, triage, turn_source, web_sync
 from covey.core.attachments import message_words
 from covey.core.butler import is_butler_root
 from covey.core.history_storage import append_history
@@ -145,7 +145,8 @@ class Ops:
                        "memory_undo": self.memory_undo, "revisit_cancel": self.revisit_cancel,
                        "file_preview": self.file_preview, "file_open": self.file_open,
                        "edit_resend": self.edit_resend, "end": self.end,
-                       "council": self.council, "council_stop": self.council_stop}.get(kind)
+                       "council": self.council, "council_stop": self.council_stop,
+                       "queue_edit": self.queue_edit, "queue_remove": self.queue_remove, "queue_steer": self.queue_steer}.get(kind)
             if handler is None:
                 raise ValueError(f"不认识的操作：{kind[:20]}")
             chat = self.runtime.access.owner_chat()
@@ -225,8 +226,13 @@ class Ops:
         want_queue = payload.get("queue") is True
         steering = app.steering
         topic_jobs = self.runtime.jobs.topic_jobs(topic, chat)
+        has_active = any(steering.steer_stage(j) != "ended" for j in topic_jobs)
+        if want_queue and has_active:
+            queued_inputs.enqueue_item(state, topic, f"q-{row.get('op_id')}", text)
+            if self.on_touch is not None:
+                self.on_touch(topic)
+            return "已加入待发队列，当前轮结束后自动执行（执行前随时可改可删）"
         # The task that runs, not a message queued behind it (app/runtime.py supplement_target).
-        # When the page asks to queue (payload.queue=true), bypass steering and enqueue as the next serial turn.
         live = None if want_queue else supplement_target_of(topic_jobs, steering.steer_stage)
         if live is not None and steering.steer_stage(live) != "paused":
             try:
@@ -242,8 +248,6 @@ class Ops:
         queued = app.submission.enqueue_chat_job(where, text, chat, message, prompt_content=text, sender_id=owner)
         if queued is None:
             raise ValueError("话题现在排不上这一轮，话已记进历史但没有开始")
-        if want_queue and any(j.job_id != queued.job_id and steering.steer_stage(j) != "ended" for j in topic_jobs):
-            return f"已加入队列（#{queued.job_id}），当前轮结束后自动执行"
         return "已开下一轮"
 
     # -- say to several, or to a collaboration ------------------------------------------------------------------------------
@@ -1065,3 +1069,90 @@ class Ops:
             self.topic(state, chat, topic)
         touch = (lambda: self.on_touch(topic)) if self.on_touch is not None else None
         return model_council.stop_council(state, topic, str(payload.get("council_id") or ""), on_update=touch)
+
+    # -- 可编辑待发队列 (core/queued_inputs.py) --------------------------------------------------------------------------------
+
+    def queue_edit(self, state, chat, row, payload) -> str:
+        topic = str(row.get("topic_key") or "")
+        item_id = str(payload.get("item_id") or "").strip()
+        text = str(payload.get("text") or "").strip()
+        if not topic or not item_id:
+            raise ValueError("缺少话题或队列编号")
+        if not text:
+            raise ValueError("修改后的内容不能为空")
+        if len(text) > SAY_CHARS:
+            raise ValueError(f"话太长（超过 {SAY_CHARS} 字）")
+        if not projects.lead_record(state, topic, chat):
+            self.topic(state, chat, topic)
+        if queued_inputs.update_item(state, topic, item_id, text) is None:
+            raise ValueError("这条排队消息已经发出或被移出了")
+        if self.on_touch is not None:
+            self.on_touch(topic)
+        return "已更新排队消息"
+
+    def queue_remove(self, state, chat, row, payload) -> str:
+        topic = str(row.get("topic_key") or "")
+        item_id = str(payload.get("item_id") or "").strip()
+        if not topic or not item_id:
+            raise ValueError("缺少话题或队列编号")
+        if not projects.lead_record(state, topic, chat):
+            self.topic(state, chat, topic)
+        removed = queued_inputs.remove_item(state, topic, item_id)
+        if self.on_touch is not None:
+            self.on_touch(topic)
+        return "已移出待发队列" if removed is not None else "这条排队消息已经不在队列里了"
+
+    def queue_steer(self, state, chat, row, payload) -> str:
+        topic = str(row.get("topic_key") or "")
+        item_id = str(payload.get("item_id") or "").strip()
+        if not topic or not item_id:
+            raise ValueError("缺少话题或队列编号")
+        if not projects.lead_record(state, topic, chat):
+            self.topic(state, chat, topic)
+        item = queued_inputs.remove_item(state, topic, item_id)
+        if item is None:
+            raise ValueError("这条排队消息已经发出或被移出了")
+        result = self.say(state, chat, row, {"text": item["text"]})
+        if self.on_touch is not None:
+            self.on_touch(topic)
+        return result
+
+    def drain_queued_inputs(self, state: Path, chat: str) -> list[str]:
+        """Pop and submit the head queued input for any topic whose previous turn ended normally."""
+        from covey.core.statuses import RUNNING
+        drained: list[str] = []
+        for topic in queued_inputs.topics_with_queue(state):
+            if is_butler_root(topic, chat):
+                continue
+            topic_jobs = self.runtime.jobs.topic_jobs(topic, chat)
+            if any(job_stage(j) != "ended" for j in topic_jobs):
+                continue
+            if self.asking(state, chat, topic):
+                continue
+            records = sorted(topic_job_records(state, topic, chat_id=chat), key=lambda r: int(r.get("job_id") or 0))
+            latest = records[-1] if records else None
+            if latest is not None:
+                st = str(latest.get("status") or "")
+                if st in RUNNING or st == "waiting_user":
+                    continue
+                if st == "cancelled" and str(latest.get("cancel_requested_by") or "") in look.OWNER_STOPS:
+                    continue
+            item = queued_inputs.pop_head(state, topic)
+            if not item:
+                continue
+            try:
+                lead = projects.lead_record(state, topic, chat)
+                app = self.lead_app(state, lead) if lead else self.topic(state, chat, topic)[0]
+                message = PREFIX + str(item["id"])
+                owner = self.runtime.owner_open_id or ""
+                remember_topic_message(state, topic, chat, message)
+                where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": message})
+                if where.topic_id != topic:
+                    continue
+                text = str(item["text"])
+                append_history(where.history_path, "user", text, {"message_id": message, "chat_id": chat, **({"sender_id": owner} if owner else {})})
+                app.submission.enqueue_chat_job(where, text, chat, message, prompt_content=text, sender_id=owner)
+                drained.append(topic)
+            except Exception as exc:  # noqa: BLE001 - isolate per-topic drain errors
+                self.runtime.log(f"queued input drain topic={topic[:12]} failed: {type(exc).__name__}")
+        return drained

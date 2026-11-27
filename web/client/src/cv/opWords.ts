@@ -74,6 +74,9 @@ export const OP_NAME: Record<string, string> = {
   edit_resend: '修改并重发',
   council: '多模型讨论',
   council_stop: '停止多模型讨论',
+  queue_edit: '修改排队消息',
+  queue_remove: '移出待发队列',
+  queue_steer: '插入本轮',
 };
 
 /** 话题页里一条动作（回答、补充说明、停止、换配置、恢复…）的结果行。换配置、恢复办好时直接写 Covey 的回执（从什么换成什么、任务几号） */
