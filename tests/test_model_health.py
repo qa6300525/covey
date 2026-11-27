@@ -177,6 +177,52 @@ class PreDispatchAndInTurnFailoverTest(UnifiedCase):
         self.assertEqual(chosen["fallback_from"]["model"], "trial/opus")
         self.assertEqual(chosen["fallback_from"]["error"], "rate_limited")
 
+    def test_butler_model_choice_probes_and_avoids_unavailable_models_on_start(self):
+        state = self.ctx.state_dir
+        write_json(state / "launch-models" / "codex.json", {
+            "updated_at": time.time(),
+            "models": {
+                "trial/opus": {"display_name": "Opus Trial", "levels": ["high"], "default": "high"},
+                "ny/opus": {"display_name": "Opus NY", "levels": ["high"], "default": "high"},
+            },
+        })
+        self.app.apps["codex"].harness.context.options["models_first"] = ("trial/opus", "ny/opus")
+        from covey.core.butler_settings import TopicDefaults
+        from covey.app import model_probe
+
+        probed = []
+        def fake_probe(topics, st, harness, model, timeout=20):
+            probed.append((harness, model))
+            if model == "trial/opus":
+                model_health.observe(st, harness, model, status="failed", error="quota_exhausted")
+                return {"ok": False, "error": "quota_exhausted"}
+            model_health.observe(st, harness, model, status="responded")
+            return {"ok": True, "error": ""}
+
+        with mock.patch.object(model_probe, "probe_one", side_effect=fake_probe):
+            chosen = butler_model_choice.resolve(
+                self.app.topics, state, "oc_chat",
+                TopicDefaults(harness="codex", model="trial/opus", effort="high"),
+                args={"model": "trial/opus"},
+                probe=True,
+            )
+        self.assertIsInstance(chosen, dict)
+        self.assertEqual((chosen["harness"], chosen["model"]), ("codex", "ny/opus"))
+        self.assertEqual(probed, [("codex", "trial/opus"), ("codex", "ny/opus")])
+        self.assertTrue(chosen["fallback_from"]["probed"])
+
+        # When every candidate fails probe, resolve refuses to assign an unavailable model.
+        model_health.observe(state, "codex", "ny/opus", status="failed", error="rate_limited")
+        with mock.patch.object(model_probe, "probe_one", return_value={"ok": False, "error": "server_fault"}):
+            refused = butler_model_choice.resolve(
+                self.app.topics, state, "oc_chat",
+                TopicDefaults(harness="codex", model="trial/opus", effort="high"),
+                args={"harness": "codex"},
+                probe=True,
+            )
+        self.assertIsInstance(refused, str)
+        self.assertIn("不可用", refused)
+
     def test_runs_in_turn_zero_progress_failover_switches_model_and_clears_stale_claims(self):
         codex_app = self.app.apps["codex"]
         state = self.ctx.state_dir

@@ -20,14 +20,10 @@ const FIELD_WORD: Record<string, string> = {
 };
 type Phase = 'idle' | 'sending' | 'failed';
 
-/** 负责人改了配置以后怎样（Covey 只改脱敏时会话不变，别的都开新会话、重读专项的状态） */
-const leadNext = (changed: string[]): string =>
-  changed.every((k: string) => k === 'redaction') ? '从负责人下一轮起生效，会话不变' : '从负责人下一轮起按新配置做（开新会话，重新读一遍专项的状态）';
-
 /**
  * 话题页输入框下沿的配置栏（截图红框那行，T616）：“工作区 covey · Claude Code · Opus”。
  * 话题带 config（Covey v20）且设置里有开新话题的目录（launch）时，点开是和启动卡同样各行的面板，初值是话题现在的配置，
- * 「确认更换」发 switch，同飞书 🔁 换配置的确认；旧数据没有 config 时只是一行字。
+ * 点击模型或配置项即刻生效（乐观更新并后台发 switch）；旧数据没有 config 时只是一行字。
  * 专项负责人（kind=lead，Covey v36 起带 config）也用它，同飞书专项卡上的「换配置」：只列能当负责人的模型（bridge_tools），
  * 不画工作区、运行方式（payload 照带现在的值），从负责人下一轮起生效。管家不用它（管家的配置在设置的「配置」里）。
  */
@@ -49,7 +45,7 @@ export const ConfigBar: React.FC<{
   const [sel, setSel] = useState<SwitchSel | null>(null);
   const [phase, setPhase] = useState<Phase>('idle');
   const [message, setMessage] = useState<string>('');
-  const [optimistic, setOptimistic] = useState<{ key: string; model: string; workspace: string } | null>(null);
+  const [optimistic, setOptimistic] = useState<{ key: string; sel: SwitchSel } | null>(null);
   const alive = useRef<boolean>(true);
   const wrap = useRef<HTMLSpanElement | null>(null);
   useEffect(() => {
@@ -58,15 +54,15 @@ export const ConfigBar: React.FC<{
       alive.current = false;
     };
   }, []);
+  // 初值按整个目录补（负责人现在的模型不在负责人能用的里面时也认得出它，下面说清为什么不能切换）
+  const base: SwitchSel | null = useMemo(() => (all && config ? fromConfig(all, config) : null), [all, config]);
   // 服务器快照已同步到新配置（或切换了话题）后，清掉乐观展示
   useEffect(() => {
     if (!optimistic) return;
-    if (!topic || topic.key !== optimistic.key || (config?.model === optimistic.model && (config?.workspace ?? workspace) === optimistic.workspace)) {
+    if (!topic || topic.key !== optimistic.key || (base && changedFields(base, optimistic.sel).length === 0)) {
       setOptimistic(null);
     }
-  }, [optimistic, topic, config?.model, config?.workspace, workspace]);
-  // 初值按整个目录补（负责人现在的模型不在负责人能用的里面时也认得出它，下面说清为什么不能确认）
-  const base: SwitchSel | null = useMemo(() => (all && config ? fromConfig(all, config) : null), [all, config]);
+  }, [optimistic, topic, base]);
   // 没成功的一轮上的「换个模型」（v33 how=switch）直接展开这里，不再让你去飞书点「换配置」；
   // 从看板点过来的带 ?switch=1，面板能用了就展开一次
   const live: boolean = !!base && !!topic;
@@ -92,16 +88,16 @@ export const ConfigBar: React.FC<{
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [live, asked, topic?.key, loc.key]);
-  // 点面板外面、按 Esc 收起（发送中不收，免得回执没人看）
+  // 点面板外面、按 Esc 收起
   useEffect(() => {
     if (!open) return undefined;
     const away = (e: MouseEvent): void => {
       const target = e.target as Element | null;
       if (target?.closest?.('[data-cv-picker-pop]')) return;
-      if (phase !== 'sending' && wrap.current && !wrap.current.contains(target as Node)) setOpen(false);
+      if (wrap.current && !wrap.current.contains(target as Node)) setOpen(false);
     };
     const esc = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape' && phase !== 'sending') setOpen(false);
+      if (e.key === 'Escape') setOpen(false);
     };
     document.addEventListener('mousedown', away);
     document.addEventListener('keydown', esc);
@@ -109,10 +105,11 @@ export const ConfigBar: React.FC<{
       document.removeEventListener('mousedown', away);
       document.removeEventListener('keydown', esc);
     };
-  }, [open, phase]);
+  }, [open]);
 
-  const effectiveModelKey: string | undefined = optimistic && topic?.key === optimistic.key ? optimistic.model : config?.model;
-  const effectiveWorkspace: string = (optimistic && topic?.key === optimistic.key ? optimistic.workspace : undefined) ?? config?.workspace ?? workspace;
+  const effectiveBase: SwitchSel | null = optimistic && topic?.key === optimistic.key ? optimistic.sel : base;
+  const effectiveModelKey: string | undefined = effectiveBase?.model ?? config?.model;
+  const effectiveWorkspace: string = effectiveBase?.workspace ?? config?.workspace ?? workspace;
   const model: LaunchModel | undefined = all && effectiveModelKey ? all.models.find((m: LaunchModel) => m.key === effectiveModelKey) : undefined;
   const label: string = [
     effectiveWorkspace ? `工作区 ${effectiveWorkspace}` : '',
@@ -120,38 +117,40 @@ export const ConfigBar: React.FC<{
     // 和 harness_title 拼在一起会出现「Codex · Gemini 4 Neon」这种换了却看不出来的混搭
     model ? `${model.harness_title} · ${model.label}` : engineText(topic),
   ].filter(Boolean).join(' · ');
-  if (!all || !data || !config || !base) return <span className="t3 cfg-ro" style={{ fontSize: 12 }}>{label}</span>;
+  if (!all || !data || !config || !base || !effectiveBase) return <span className="t3 cfg-ro" style={{ fontSize: 12 }}>{label}</span>;
 
-  const cur: SwitchSel = sel ?? base;
-  const changed: string[] = changedFields(base, cur);
-  const blocked: string = switchBlock(all, base, cur, busy, lead);
-  const box: PanelBox = {
-    data,
-    sel: cur,
-    edit: (f) => setSel(f(data, cur)),
-    setRedaction: (v: 'on' | 'off') => setSel({ ...cur, redaction: v }),
-    ...(lead ? { fixedPlace: true } : {}),
-  };
-  const toggle = (): void => {
-    if (!open) {
+  const cur: SwitchSel = sel ?? effectiveBase;
+  const blocked: string = switchBlock(all, effectiveBase, cur, busy, lead);
+
+  const applyInstant = (nextSel: SwitchSel, closeAfter: boolean): void => {
+    if (!topic) return;
+    const nextChanged: string[] = changedFields(effectiveBase, nextSel);
+    if (!nextChanged.length) {
       setSel(null);
       setPhase('idle');
       setMessage('');
+      return;
     }
-    setOpen(!open);
-  };
-  const confirm = (): void => {
-    if (!topic || blocked || !changed.length || phase === 'sending') return;
-    const payload: SwitchPayload = { ...cur };
+    const nextBlocked: string = switchBlock(all, effectiveBase, nextSel, busy, lead);
+    if (nextBlocked) {
+      setSel(nextSel);
+      setPhase('idle');
+      setMessage('');
+      return;
+    }
+    const payload: SwitchPayload = { ...nextSel };
     const topicKey = topic.key;
     const nextModelLabel = all.models.find((m: LaunchModel) => m.key === payload.model)?.label ?? payload.model;
-    // 乐观秒切：前端已完成本地合法性校验，立即收起面板并更新底栏配置显示；后台静默确认，仅在失败时回滚提示
-    setOptimistic({ key: topicKey, model: payload.model, workspace: payload.workspace });
+    const what = nextChanged.includes('model')
+      ? `已切换至 ${nextModelLabel}`
+      : `已更新${nextChanged.map((k: string) => FIELD_WORD[k] ?? k).join('、')}`;
+    // 乐观秒切：点选即生效，后台静默发 switch，仅在服务端拒绝时回滚提示
+    setOptimistic({ key: topicKey, sel: nextSel });
+    setSel(null);
     setPhase('idle');
     setMessage('');
-    setSel(null);
-    setOpen(false);
-    toast.message(`已切换至 ${nextModelLabel}`);
+    if (closeAfter) setOpen(false);
+    toast.message(what);
     void (async (): Promise<void> => {
       const r: OpResult = await sendOp({ op_id: newOpId(), kind: 'switch', topic_key: topicKey, payload: { ...payload } });
       if (r.phase !== 'done') {
@@ -165,38 +164,47 @@ export const ConfigBar: React.FC<{
       void qc.invalidateQueries({ queryKey: turnsKey(topicKey) });
     })();
   };
+
+  const box: PanelBox = {
+    data,
+    sel: cur,
+    edit: (f) => {
+      const next = f(data, cur);
+      const prevM = all.models.find((x: LaunchModel) => x.key === cur.model);
+      const nextM = all.models.find((x: LaunchModel) => x.key === next.model);
+      // 在同一 Harness 和供应商下直接点了模型：立刻切换并收起弹窗；切 Harness/供应商/预算等时保持展开方便继续调
+      const pickedModelDirectly = next.model !== cur.model && !!prevM && !!nextM && prevM.harness === nextM.harness && prevM.provider === nextM.provider;
+      applyInstant(next, pickedModelDirectly);
+    },
+    setRedaction: (v: 'on' | 'off') => applyInstant({ ...cur, redaction: v }, false),
+    ...(lead ? { fixedPlace: true } : {}),
+  };
+  const toggle = (): void => {
+    if (!open) {
+      setSel(null);
+      setPhase('idle');
+      setMessage('');
+    }
+    setOpen(!open);
+  };
   const foot = (
     <div className="cfg-foot">
       <div className="cfg-note">
         {phase === 'failed' ? (
           <span className="bad" role="alert">{message}</span>
-        ) : phase === 'sending' ? (
-          <span>正在换…</span>
         ) : busy && stopping ? (
-          <span className="warn">正在停止当前任务，停止完成后即可确认更换…</span>
+          <span className="warn">正在停止当前任务，停止完成后点选即可切换…</span>
         ) : blocked ? (
           <span className={busy ? 'warn' : 'bad'}>{blocked}</span>
-        ) : changed.length ? (
-          <span>改了{changed.map((k: string) => FIELD_WORD[k] ?? k).join('、')}：{lead ? leadNext(changed) : '从下一句话起按新配置做（模型、工作区变了会开新会话，带上最近几轮）'}</span>
         ) : (
-          <span>{lead ? '这是负责人现在的配置，改哪项点哪项' : '这是话题现在的配置，改哪项点哪项'}</span>
+          <span>{lead ? '点击模型或预算即刻生效（下一轮按新配置执行）' : '点击模型或配置项即刻生效（下一轮按新配置执行）'}</span>
         )}
       </div>
       {busy && onStop ? (
-        <button type="button" className="btn sm" onClick={stopping ? undefined : onStop} disabled={stopping || phase === 'sending'}>
+        <button type="button" className="btn sm" onClick={stopping ? undefined : onStop} disabled={stopping}>
           {stopping ? '停止中…' : '先停止当前任务'}
         </button>
       ) : null}
-      <button type="button" className="btn sm" onClick={() => setOpen(false)} disabled={phase === 'sending'}>取消</button>
-      <button
-        type="button"
-        className="btn sm pri"
-        onClick={confirm}
-        disabled={!!blocked || !changed.length || phase === 'sending'}
-        data-testid="switch-confirm"
-      >
-        确认更换
-      </button>
     </div>
   );
   return (

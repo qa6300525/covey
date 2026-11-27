@@ -228,7 +228,7 @@ def device_binding(env, workspace, value, harness, title):
     return binding, device
 
 
-def plan_start(env, args, settings, *, ask=False):
+def plan_start(env, args, settings, *, ask=False, probe=None):
     """What topic_start opens: the Harness, model and budget as ``resolve`` finds them; the settings' workspace
     (a workspace there is always the one), else the call's; the settings' run mode and redaction, the call's
     ``redaction`` (true or false) in place of the latter. A str saying why not. ``ask`` (topic_start's): a topic that
@@ -241,7 +241,9 @@ def plan_start(env, args, settings, *, ask=False):
     click on the launch card then). It never redacts: a topic that would is refused as above, in a device's words. With
     多设备 off, a workspace written ``alias:path`` is refused (DEVICE_SWITCH_OFF), never resolved as a path here."""
     defaults = settings.topic_defaults
-    found = resolve(env.topics, env.state_dir, env.chat(), defaults, args)
+    if probe is None:
+        probe = bool(ask) and getattr(env, "profile", "") != "test-bot"
+    found = resolve(env.topics, env.state_dir, env.chat(), defaults, args, probe=bool(probe))
     if isinstance(found, str):
         return found
     app, base = found["app"], found["base"]
@@ -370,7 +372,8 @@ def _open(env, request, path, record, chat, prompt, args):
     fb = plan.get("fallback_from")
     if isinstance(fb, dict) and fb.get("model"):
         why_fb = model_health.error_label(fb.get("error", ""))
-        text += f"。默认模型 {fb.get('harness') or plan['harness']}:{fb['model']} {why_fb}冷却中，已自动改用 {plan['harness']}:{plan['model']}"
+        how_fb = "实测不可用" if fb.get("probed") else "冷却中"
+        text += f"。原定模型 {fb.get('harness') or plan['harness']}:{fb['model']} {why_fb}（{how_fb}），已自动改用 {plan['harness']}:{plan['model']}"
     return done(path, record, reply(True, text, topic_id=record["topic_id"], label=label, root_message_id=root,
                                      started=bool(plan["start"])))
 
