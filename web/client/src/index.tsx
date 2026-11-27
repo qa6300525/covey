@@ -11,6 +11,26 @@ import './index.css';
 import { createPortal } from 'react-dom';
 import { Toaster } from '@client/src/components/ui/sonner';
 
+// 防御 Chrome 翻译或第三方浏览器插件外部改写 DOM 节点导致 React 抛出 NotFoundError (insertBefore / removeChild) 整页白屏（React #11538）
+if (typeof Node === 'function' && Node.prototype) {
+  const origRemoveChild = Node.prototype.removeChild;
+  Node.prototype.removeChild = function <T extends Node>(child: T): T {
+    if (child && child.parentNode !== this) {
+      if (console) console.warn('[covey] skipped removeChild on detached node');
+      return child;
+    }
+    return origRemoveChild.call(this, child) as T;
+  };
+  const origInsertBefore = Node.prototype.insertBefore;
+  Node.prototype.insertBefore = function <T extends Node>(newNode: T, referenceNode: Node | null): T {
+    if (referenceNode && referenceNode.parentNode !== this) {
+      if (console) console.warn('[covey] fallback insertBefore on detached referenceNode');
+      return this.appendChild(newNode);
+    }
+    return origInsertBefore.call(this, newNode, referenceNode) as T;
+  };
+}
+
 const CLIENT_BASE_PATH = process.env.CLIENT_BASE_PATH || '/';
 
 const MainApp = () => {

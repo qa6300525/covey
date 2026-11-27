@@ -470,11 +470,11 @@ export const Conversation: React.FC<{
                         const hits = groupCouncils.get(gi);
                         if (!hits || !hits.length) return undefined;
                         return (
-                          <>
+                          <div className="mc-inline-slot">
                             {hits.map((c: CouncilView) => (
                               <CouncilCard key={c.id} council={c} topicKey={topicKey} />
                             ))}
-                          </>
+                          </div>
                         );
                       })()}
                       hl={hl}
