@@ -55,8 +55,26 @@ export function outputBits(t: TurnView): string[] {
   return out;
 }
 
-/** 回答下面两行（像 Codex，和飞书答案卡一样）：输入（用的什么配置）、输出（用了多久、多少 token），各占一行、两个字左对齐；
- *  复制正文放在最后一行的末尾（T645：放在最前面时把“输入”挤到右边，和下一行的“输出”错开了） */
+/** 紧凑单行摘要：只提炼最关键的模型/思考档位 + 用时/用量/缓存，完整输入输出放悬停提示（不丢字段，少占一行高度） */
+function compactMetaBits(turn: TurnView): { bits: string[]; tip: string } {
+  const inBits: string[] = inputBits(turn.ran_with);
+  const outBits: string[] = outputBits(turn);
+  const r = turn.ran_with;
+  const conciseIn: string[] = [];
+  if (r) {
+    const m: string = r.actual_model || r.model || r.harness || '';
+    if (m) conciseIn.push(r.effort ? `${m} (${r.effort})` : m);
+    else if (r.effort) conciseIn.push(`思考 ${r.effort}`);
+  }
+  const bits: string[] = [...conciseIn, ...outBits];
+  const tipParts: string[] = [];
+  if (inBits.length) tipParts.push(`输入：${inBits.join(' · ')}`);
+  if (outBits.length) tipParts.push(`输出：${outBits.join(' · ')}`);
+  return { bits, tip: tipParts.join('\n') || '这一轮的配置与用量' };
+}
+
+/** 回答底栏（高密度单行版）：模型与用时/token 合为紧凑单行（悬停看完整输入输出明细），复制按钮紧随其后；
+ *  有代码改动或完成标准时才额外展开对应行。 */
 export const AnswerFoot: React.FC<{
   turn: TurnView;
   /** 复制什么（默认是回答正文）；停住那一轮正文是停下时的原话、不画，复制的是原因和技术详情 */
@@ -64,12 +82,14 @@ export const AnswerFoot: React.FC<{
 }> = ({ turn, copy: what }) => {
   const [done, setDone] = useState<boolean>(false);
   const [open, setOpen] = useState<boolean>(false);
-  const rows: { label: string; tip: string; bits: string[] }[] = [
-    { label: '输入', tip: '这一轮用的配置', bits: inputBits(turn.ran_with) },
-    { label: '输出', tip: '这一轮的用时和用量', bits: outputBits(turn) },
-    // v34：和飞书答案卡一样，改了代码的一轮再加一行“改动 提交号 ｜ 部署到哪 ｜ 已自检”
-    { label: '改动', tip: turn.delivery?.verified ? `自检：${turn.delivery.verified}` : '这一轮的提交和部署', bits: deliveryBits(turn.delivery) },
-  ].filter((r) => r.bits.length > 0);
+  const meta = compactMetaBits(turn);
+  const deliv: string[] = deliveryBits(turn.delivery);
+  const rows: { key: string; label?: string; tip: string; bits: string[] }[] = [
+    ...(meta.bits.length ? [{ key: 'meta', tip: meta.tip, bits: meta.bits }] : []),
+    ...(deliv.length
+      ? [{ key: 'deliv', label: '改动', tip: turn.delivery?.verified ? `自检：${turn.delivery.verified}` : '这一轮的提交和部署', bits: deliv }]
+      : []),
+  ];
   // v34：完成标准一行：几条满足，点开是每一条和它的依据
   const crit = criteriaSummary(turn.criteria);
   const copy = (): void => {
@@ -91,10 +111,10 @@ export const AnswerFoot: React.FC<{
   return (
     <div className="afoot">
       {rows.map((r, i: number) => (
-        <div className="afoot-row" key={r.label}>
-          <b>{r.label}</b>
+        <div className="afoot-row" key={r.key} title={r.tip}>
+          {r.label ? <b>{r.label}</b> : null}
           <span className="afoot-bits">
-            {r.bits.map((x: string, j: number) => <span key={j} title={r.tip}>{x}</span>)}
+            {r.bits.map((x: string, j: number) => <span key={j}>{x}</span>)}
             {i === rows.length - 1 ? button : null}
           </span>
         </div>

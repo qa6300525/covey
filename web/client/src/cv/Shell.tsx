@@ -482,9 +482,9 @@ export const SyncDot: React.FC<{ at: string | null | undefined }> = ({ at }) => 
   return <i className="sync" title={at ? `最后同步 ${at}` : '还没同步'} style={fresh ? undefined : { background: 'var(--stop)', animation: 'none' }} />;
 };
 
-const SIDE_MIN = 210;
+const SIDE_MIN = 196;
 const SIDE_MAX = 480;
-const SIDE_DEF = 264;
+const SIDE_DEF = 240;
 const clampSide = (w: number): number => Math.max(SIDE_MIN, Math.min(SIDE_MAX, Math.round(w)));
 
 const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }) => {

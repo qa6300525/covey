@@ -346,8 +346,8 @@ export const Composer: React.FC<{
     const chrome: number = (shell ? shell.offsetHeight - el.offsetHeight : 60) + 34;
     // 不在对话区里（新话题页）：从编辑区顶上到窗口底，留出下面的按钮栏和提示行
     const below: number = shell ? shell.getBoundingClientRect().bottom - el.getBoundingClientRect().bottom + 34 : 60;
-    const limit: number = conv ? space - chrome - (big ? 24 : 120) : Math.max(120, vh - el.getBoundingClientRect().top - below - 16);
-    const fit = (want: number): number => Math.max(48, Math.min(want, limit));
+    const limit: number = conv ? space - chrome - (big ? 24 : 96) : Math.max(96, vh - el.getBoundingClientRect().top - below - 16);
+    const fit = (want: number): number => Math.max(26, Math.min(want, limit));
     if (big) {
       el.style.height = `${fit(Math.round(space * 0.85))}px`;
       el.style.overflowY = 'auto';
@@ -727,6 +727,7 @@ export const Composer: React.FC<{
           {config ?? <span className="t3" style={{ fontSize: 12 }}>{extra}</span>}
           {config && extra ? <span className="t3 cp-extra" style={{ fontSize: 12 }}>{extra}</span> : null}
           <span className="sp" />
+          <span className="cp-kbhint" title={`${SEND_KEY} 发送 · ${NEWLINE_KEY} 换行`}>{hint ?? `${SEND_KEY} 发送`}</span>
           {modeToggle}
           {tools}
           {onStop || stopping ? (
@@ -746,7 +747,6 @@ export const Composer: React.FC<{
         </div>
         {drag ? <div className="cp-drop">松开就加进附件</div> : null}
       </div>
-      <div className="hint">{hint ?? `${SEND_KEY} 发送 · ${NEWLINE_KEY} 换行`}</div>
     </>
   );
 };

@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { Archive, ArchiveRestore, Pencil, Share2 } from 'lucide-react';
+import { Archive, ArchiveRestore, PanelRight, Pencil, Share2 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { SnapshotTopic, TurnView } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
@@ -8,6 +8,7 @@ import { useArchiveTopic, useRenameTopic, useSnapshot, useTurns } from '@client/
 import { errorText, shortTime } from '@client/src/lib/workbench-format';
 import { Conversation } from './Conversation';
 import { Head } from './Shell';
+import { setTopicRail, useUi } from './store';
 import { MarqueeTitle } from './MarqueeTitle';
 import { Pill } from './ui';
 import { engineText, harnessName, isRunning, isWaiting, toneOf, toneWord, type ToneKey } from './lib';
@@ -17,7 +18,14 @@ import { TopicBadge } from './RoleAvatar';
 import { lastAgent, listTone, stopPressing } from './topicText';
 
 /** 页头：T 号、标题、状态和轮次；右边一行小字（Harness · 模型 · 工作区 · 几号起）。token 总数这类挪进每轮的“过程” */
-export const TopicHead: React.FC<{ t: SnapshotTopic | undefined; workspace: string; failed: boolean }> = ({ t, workspace, failed }) => {
+export const TopicHead: React.FC<{
+  t: SnapshotTopic | undefined;
+  workspace: string;
+  failed: boolean;
+  railOpen?: boolean;
+  railActive?: boolean;
+  onToggleRail?: () => void;
+}> = ({ t, workspace, failed, railOpen, railActive, onToggleRail }) => {
   const nav = useNavigate();
   const desktop: boolean = useIsDesktop();
   const archiveMut = useArchiveTopic();
@@ -142,6 +150,19 @@ export const TopicHead: React.FC<{ t: SnapshotTopic | undefined; workspace: stri
                 <Share2 /> 在全图里看
               </a>
             ) : null}
+            {onToggleRail ? (
+              <button
+                type="button"
+                className={`ib${railOpen ? ' on' : ''}`}
+                aria-pressed={!!railOpen}
+                aria-label={railOpen ? '收起进度栏' : '展开进度栏'}
+                title={railOpen ? '收起右侧进度与记忆栏' : '展开右侧进度与记忆栏'}
+                onClick={onToggleRail}
+              >
+                <PanelRight />
+                {!railOpen && railActive ? <i className="ib-dot" /> : null}
+              </button>
+            ) : null}
           </span>
         ) : (
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -157,6 +178,7 @@ export const TopicHead: React.FC<{ t: SnapshotTopic | undefined; workspace: stri
 const TopicPage: React.FC = () => {
   const { key = '' } = useParams();
   const desktop: boolean = useIsDesktop();
+  const ui = useUi();
   const { data: snap } = useSnapshot();
   const { data } = useTurns(key);
   const t: SnapshotTopic | undefined = snap?.topics.find((x: SnapshotTopic) => x.key === key);
@@ -169,16 +191,36 @@ const TopicPage: React.FC = () => {
   const placeholder: string = running
     ? desktop ? `补充一句，${hn}${/[A-Za-z0-9]$/u.test(hn) ? ' ' : ''}会在这一轮里看到` : '补充一句…'
     : desktop ? `说点什么，会作为新一轮发给 ${hn}` : '说点什么…';
-  // 往下滚时总览收成一行；点开、或滚回顶上时展开
-  const [compact, setCompact] = useState<boolean>(false);
-  useEffect(() => setCompact(false), [key]);
+  // 没有待答问题或报错停住时默认单行紧凑条，点开才展开完整总览；有阻塞时自动展开提醒
+  const hasOpenQuestion: boolean = !!data?.question && data.question.state === 'open';
+  const needsAttention: boolean = (failed && (!t || stopPressing(t))) || hasOpenQuestion || (!!t && isWaiting(t));
+  const [ovState, setOvState] = useState<'auto' | 'open' | 'closed'>('auto');
+  useEffect(() => setOvState('auto'), [key]);
+  const compact: boolean = ovState === 'open' ? false : ovState === 'closed' ? true : !needsAttention;
+  const hasRailInfo: boolean = (t?.progress?.plan_total ?? 0) > 0
+    || turns.some((x: TurnView) => (x.plan?.length ?? 0) > 0)
+    || (data?.memory?.length ?? 0) > 0;
+  const railOpen: boolean = ui.topicRail === '1' ? true : ui.topicRail === '0' ? false : hasRailInfo;
   return (
     <div className="a-topic">
       <div className="a-center">
-        <TopicHead t={t} workspace={workspace} failed={failed} />
+        <TopicHead
+          t={t}
+          workspace={workspace}
+          failed={failed}
+          railOpen={railOpen}
+          railActive={hasRailInfo}
+          onToggleRail={() => setTopicRail(!railOpen)}
+        />
         {desktop ? (
           <div className="a-ovwrap">
-            <TopicOverview key={key} topicKey={key} compact={compact} onExpand={() => setCompact(false)} />
+            <TopicOverview
+              key={key}
+              topicKey={key}
+              compact={compact}
+              onExpand={() => setOvState('open')}
+              onCollapse={() => setOvState('closed')}
+            />
           </div>
         ) : null}
         <Conversation
@@ -186,7 +228,7 @@ const TopicPage: React.FC = () => {
           topicKey={key}
           mode="topic"
           placeholder={placeholder}
-          onUserScroll={desktop ? setCompact : undefined}
+          onUserScroll={desktop ? (down: boolean) => { if (down) setOvState('closed'); } : undefined}
           lead={
             desktop ? undefined : (
               <>
@@ -198,7 +240,7 @@ const TopicPage: React.FC = () => {
           foot={<SubagentCards key={`sa-${key}`} subagents={t?.subagents} parentRunning={running} />}
         />
       </div>
-      {desktop ? <ProgressRail topicKey={key} /> : null}
+      {desktop && railOpen ? <ProgressRail topicKey={key} /> : null}
     </div>
   );
 };

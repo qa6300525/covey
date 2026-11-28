@@ -1,6 +1,6 @@
 import React from 'react';
 import { Link, Navigate, useLocation, useParams } from 'react-router-dom';
-import { Play } from 'lucide-react';
+import { PanelRight, Play } from 'lucide-react';
 import type { SnapshotProject, SnapshotTopic } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { newOpId, useReport, useSnapshot } from '@client/src/hooks/use-workbench';
@@ -11,6 +11,7 @@ import ProjectRail from './ProjectRail';
 import ProjectReport from './ProjectReport';
 import { ToneBar } from './ProjectsPage';
 import { Head } from './Shell';
+import { setProjectRail, useUi } from './store';
 import { DurValue, Pill, Tile, useTick } from './ui';
 import { haltWords, isHalted, leadOf, metrics, ownTopics, projectNote, projectPill, toneCounts, type ProjectMetrics } from './projectData';
 import { TopicBadge } from './RoleAvatar';
@@ -101,6 +102,29 @@ const MetricLine: React.FC<{ m: ProjectMetrics; topics: SnapshotTopic[] }> = ({ 
   );
 };
 
+/** 电脑：紧凑单行指标带（把原 100px 五块大磁贴浓缩为 30px 一行，完整大磁贴保留在「报告」标签页） */
+const MetricBar: React.FC<{ m: ProjectMetrics; topics: SnapshotTopic[] }> = ({ m, topics }) => {
+  const now: number = useTick(30000);
+  const tones: ToneKey[] = topics.map(listTone);
+  const waiting: number = topics.filter(isWaiting).length;
+  return (
+    <div className="pm-bar">
+      <ToneBar tones={tones} />
+      <span className="pl-counts">
+        <b>{topics.length}</b> 个话题
+        {toneCounts(tones).map(([k, n]) => <span key={k} className={`pl-n tone-${k}`}> · {n} {STATES[k].word}</span>)}
+      </span>
+      {m.startedAt ? <span className="pm-kv">开张 <DurValue sec={Math.max(60, now - m.startedAt)} /></span> : null}
+      {m.work ? <span className="pm-kv">合计 <DurValue sec={m.work} /></span> : null}
+      {!waiting && m.avgWait !== null ? <span className="pm-kv">均回 <DurValue sec={m.avgWait} /></span> : null}
+      <span className="pm-right">
+        {m.tokens ? <span className="pm-tok short">{fmtTok(m.tokens)} tok</span> : null}
+        {m.cachePct !== null ? <span className="pm-kv">缓存 {m.cachePct}%</span> : null}
+      </span>
+    </div>
+  );
+};
+
 /** 护栏停住的专项（T647 P0-3，docs/ui.md 2.2）：头部下面一条红色“停住了 · 原因”和「继续」。继续发 reopen，
  * 同飞书停住卡上的继续（Covey 把专项改回在做、唤醒次数重新数，token 用完的从现在重新算），回执原地写 */
 const HaltBar: React.FC<{ p: SnapshotProject }> = ({ p }) => {
@@ -149,6 +173,7 @@ const ProjectPage: React.FC = () => {
   const { key = '' } = useParams();
   const loc = useLocation();
   const desktop: boolean = useIsDesktop();
+  const ui = useUi();
   const { data: snap } = useSnapshot();
   const { data: rep } = useReport(key);
   const p: SnapshotProject | undefined = snap?.projects.find((x: SnapshotProject) => x.key === key);
@@ -159,8 +184,9 @@ const ProjectPage: React.FC = () => {
   const base: string = `/projects/${encodeURIComponent(key)}`;
   const topics: SnapshotTopic[] = ownTopics(snap, p);
   const lead: SnapshotTopic | undefined = leadOf(snap, p);
-  // 电脑上右栏常驻，“记忆与文件”只是对话；没有负责人那一路时也没有右栏
+  // 电脑上右栏可一键收起，“记忆与文件”只是对话；没有负责人那一路时也没有右栏
   const view: View = asked === 'rail' && (desktop || !lead) ? 'chat' : asked;
+  const railOpen: boolean = ui.projectRail;
   const m: ProjectMetrics = metrics(rep, p, topics);
   // 专项的胶囊：话题里最急的那件（话题按列表的颜色读，和专项一览、侧栏一致）；都不急时是专项自己的状态，灰色
   const { tone: pillTone, text: pillText } = projectPill(p, topics.map(listTone), lead);
@@ -178,18 +204,30 @@ const ProjectPage: React.FC = () => {
         right={
           desktop ? (
             <>
-              {p.counts.running ? <span className="t2" style={{ fontSize: 12 }}>{p.counts.running} 在做</span> : null}
+              {!isHalted(p) ? <ProjectOps key={p.key} p={p} /> : null}
               {started ? <span className="tag t">{started}</span> : null}
-              <span style={{ width: 12 }} />
               <ProjectTabs base={base} view={view} />
+              {view === 'chat' && lead ? (
+                <button
+                  type="button"
+                  className={`ib${railOpen ? ' on' : ''}`}
+                  aria-pressed={railOpen}
+                  aria-label={railOpen ? '收起右栏' : '展开右栏'}
+                  title={railOpen ? '收起右栏（此刻、记忆与文件）' : `展开右栏${p.counts.running ? `（${p.counts.running} 在做）` : '（此刻、记忆与文件）'}`}
+                  onClick={() => setProjectRail(!railOpen)}
+                >
+                  <PanelRight />
+                  {!railOpen && p.counts.running ? <i className="ib-dot" /> : null}
+                </button>
+              ) : null}
             </>
           ) : undefined
         }
       />
-      {isHalted(p) ? <HaltBar key={p.key} p={p} /> : <ProjectOps key={p.key} p={p} wrap />}
+      {isHalted(p) ? <HaltBar key={p.key} p={p} /> : !desktop ? <ProjectOps key={p.key} p={p} wrap /> : null}
       {desktop ? null : <ProjectTabs base={base} view={view} mobile rail={!!lead} />}
-      {view === 'chat' && !lead && !desktop ? null : view === 'report' || view === 'rail' ? null : desktop ? <MetricStrip m={m} topics={topics} /> : <MetricLine m={m} topics={topics} />}
-      <div style={{ display: 'flex', flex: 1, minHeight: 0, marginTop: view === 'report' || view === 'rail' ? 0 : desktop ? 10 : 4 }}>
+      {view === 'chat' && !lead && !desktop ? null : view === 'report' || view === 'rail' ? null : desktop ? <MetricBar m={m} topics={topics} /> : <MetricLine m={m} topics={topics} />}
+      <div style={{ display: 'flex', flex: 1, minHeight: 0, marginTop: desktop || view === 'report' || view === 'rail' ? 0 : 4 }}>
         {view === 'graph' ? (
           <ProjectGraph p={p} topics={topics} lead={lead} m={m} />
         ) : view === 'report' ? (
@@ -198,7 +236,6 @@ const ProjectPage: React.FC = () => {
           <ProjectRail p={p} topics={topics} mobile />
         ) : lead ? (
           <>
-            {/* 手机上输入框旁还有加号、停止和发送，长占位折成两行把输入框撑高：只留前半句 */}
             <Conversation
               key={lead.key}
               topicKey={lead.key}
@@ -206,16 +243,13 @@ const ProjectPage: React.FC = () => {
               who="负责人"
               room={{ lead: { key: lead.key, project: p.key } }}
               head={
-                desktop ? (
-                  <p className="t3 rm-lead-note">大厅里和这位负责人有关的部分；在这里说的话交给它，和在 <Link to="/butler">大厅</Link> 里 @ 它一样。</p>
-                ) : (
-                  // 手机上这句常驻在对话上面，两行太占地方：只留一行
+                desktop ? undefined : (
                   <p className="t3 rm-lead-note">这里说的话交给负责人，和在 <Link to="/butler">大厅</Link> 里 @ 它一样</p>
                 )
               }
-              placeholder={desktop ? '对负责人说一句，它会协调这个专项' : '对负责人说一句'}
+              placeholder={desktop ? '对负责人说一句，它会协调这个专项（同在大厅里 @ 它）' : '对负责人说一句'}
             />
-            {desktop ? <ProjectRail p={p} topics={topics} /> : null}
+            {desktop && railOpen ? <ProjectRail p={p} topics={topics} /> : null}
           </>
         ) : (
           <Fallback topics={topics} sel={selTopic} desktop={desktop} />

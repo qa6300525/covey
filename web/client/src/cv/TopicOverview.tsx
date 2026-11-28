@@ -1,6 +1,6 @@
 import React from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { AlertTriangle, Check, ChevronDown, Clock, Loader2 } from 'lucide-react';
+import { AlertTriangle, Check, ChevronDown, ChevronUp, Clock, Loader2 } from 'lucide-react';
 import type { PlanItem, SnapshotProject, SnapshotTopic, StepView, TopicProgress, TurnFailure, TurnView } from '@shared/api.interface';
 import { useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
 import { DismissButton, RecoverActions, useBoardOn } from './RecoverBits';
@@ -80,7 +80,13 @@ export const SegBar: React.FC<{ done: number; total: number; state: SegState; cl
 
 /** 话题页顶上的总览：目标、现在到哪、最新结论、等你的事（拿不到的那行不画）。
  * compact：主人往下滚时收成一行（状态 + 现在到哪），点开再展开 */
-export const TopicOverview: React.FC<{ topicKey: string; mobile?: boolean; compact?: boolean; onExpand?: () => void }> = ({ topicKey, mobile, compact, onExpand }) => {
+export const TopicOverview: React.FC<{ topicKey: string; mobile?: boolean; compact?: boolean; onExpand?: () => void; onCollapse?: () => void }> = ({
+  topicKey,
+  mobile,
+  compact,
+  onExpand,
+  onCollapse,
+}) => {
   const v: ProgressView = useProgressView(topicKey);
   const { data } = useTurns(topicKey);
   const nav = useNavigate();
@@ -225,7 +231,15 @@ export const TopicOverview: React.FC<{ topicKey: string; mobile?: boolean; compa
     <section className={`a-ov ov2${mobile ? ' m' : ''}`} aria-label="话题总览">
       {!mobile ? <p className="ov2-goal" title={goal}><span>目标</span>{goal}</p> : null}
       <div className="ov2-band">
-        <div className="ov2-l1">{label}</div>
+        <div className="ov2-l1">
+          <span>{label}</span>
+          {!mobile && onCollapse ? (
+            <button type="button" className="ov2-fold" onClick={onCollapse} title="收起总览为单行">
+              <span>收起</span>
+              <ChevronUp />
+            </button>
+          ) : null}
+        </div>
         <h2 className="ov2-head">{head}</h2>
         {rest ? <p className="ov2-rest">{rest}</p> : null}
         {question ? (

@@ -244,15 +244,15 @@ const AgentTurnInner: React.FC<{
         <span>{hhmm(turn.ended_at || turn.started_at)}</span>
         {live && turn.ran_with?.actual_model ? <span className="t3">{turn.ran_with.actual_model}</span> : null}
         {live ? <Pill tone="running" /> : turn.failure?.auto_retry?.state === 'pending' ? <Pill tone="running" text="自动重试" /> : null}
+        {chip ? (
+          <button type="button" className="fold fold-in" onClick={() => setOpen(!open)} aria-expanded={open} style={{ border: 0, cursor: 'pointer' }}>
+            {open ? <ChevronDown /> : <ChevronRight />}
+            {st ? <>工具 {st.tools}{st.thinks ? ` · 思考 ${st.thinks}` : ''}</> : '过程'}
+            {elapsed ? ` · ${fmtDur(elapsed)}` : ''}
+          </button>
+        ) : null}
         {onQuote && !live ? <QuoteButton onClick={onQuote} /> : null}
       </div>
-      {chip ? (
-        <button type="button" className="fold" onClick={() => setOpen(!open)} aria-expanded={open} style={{ border: 0, cursor: 'pointer' }}>
-          {open ? <ChevronDown /> : <ChevronRight />}
-          {st ? <>工具 {st.tools}{st.thinks ? ` · 思考 ${st.thinks}` : ''}</> : '过程'}
-          {elapsed ? ` · ${fmtDur(elapsed)}` : ''}
-        </button>
-      ) : null}
       {showFall ? (
         <div className="wfc">
           <div className="wh">

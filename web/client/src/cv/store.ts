@@ -8,6 +8,10 @@ export interface UiState {
   palette: PaletteKey;
   badgeStyle: BadgeStyle;
   collapsed: boolean;
+  /** 专项页右栏显隐（默认展开，可一键收起） */
+  projectRail: boolean;
+  /** 话题页右栏显隐偏好：'' 为智能按需（有步骤或记忆自动展开，空态自动收起），'1'/'0' 为手动指定 */
+  topicRail: '' | '1' | '0';
   menu: boolean;
   /** 手机底部标签打开抽屉时滚到哪一段：专项或话题 */
   focus: '' | 'projects' | 'topics';
@@ -24,12 +28,19 @@ function initialBadgeStyle(): BadgeStyle {
   return isBadgeStyle(saved) ? saved : 'soft';
 }
 
+function initialTopicRail(): '' | '1' | '0' {
+  const saved: string = pref('rail.topic', '');
+  return saved === '1' || saved === '0' ? saved : '';
+}
+
 const initPal: PaletteKey = initialPalette();
 let state: UiState = {
   palette: initPal,
   light: paletteMeta(initPal).light,
   badgeStyle: initialBadgeStyle(),
   collapsed: pref('collapsed', '0') === '1',
+  projectRail: pref('rail.project', '1') !== '0',
+  topicRail: initialTopicRail(),
   menu: false,
   focus: '',
 };
@@ -62,6 +73,15 @@ export const setLight = (v: boolean): void => {
 export const setCollapsed = (v: boolean): void => {
   setPref('collapsed', v ? '1' : '0');
   set({ collapsed: v });
+};
+export const setProjectRail = (v: boolean): void => {
+  setPref('rail.project', v ? '1' : '0');
+  set({ projectRail: v });
+};
+export const setTopicRail = (v: boolean): void => {
+  const next: '1' | '0' = v ? '1' : '0';
+  setPref('rail.topic', next);
+  set({ topicRail: next });
 };
 export const setMenu = (v: boolean, focus: UiState['focus'] = ''): void => set({ menu: v, focus });
 
