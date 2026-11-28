@@ -166,8 +166,30 @@ def process_identity(pid: int):
         return None
 
 
+def owned_state(identity) -> bool | None:
+    """Tri-state ownership check: True when confirmed live and matching ``identity``, False when confirmed gone,
+    zombie, another user's or a recycled PID, and None when ``ps`` transiently timed out while the kernel confirms
+    a same-user process with ``pid`` still exists."""
+    if not isinstance(identity, dict):
+        return False
+    raw_pid = identity.get("pid")
+    if not isinstance(raw_pid, int) or isinstance(raw_pid, bool) or raw_pid <= 0:
+        return False
+    current = process_identity(raw_pid)
+    if current is not None:
+        return current == identity
+    if not os.path.isdir("/proc"):
+        try:
+            os.kill(raw_pid, 0)
+        except OSError:
+            return False
+        if procfs.is_zombie_or_gone(raw_pid) is None:
+            return None
+    return False
+
+
 def is_owned(identity):
-    return bool(identity and process_identity(int(identity["pid"])) == identity)
+    return owned_state(identity) is True
 
 
 def paths_in_use(root: Path) -> set[Path]:
@@ -261,10 +283,19 @@ def terminate_owned(identity, timeout=15):
         raise RuntimeError("service no longer owns its process group")
     os.killpg(pid, signal.SIGTERM)
     deadline = time.monotonic() + timeout
-    while is_owned(identity) and time.monotonic() < deadline:
+    while owned_state(identity) is not False and time.monotonic() < deadline:
         time.sleep(0.1)
-    if is_owned(identity):
-        os.killpg(pid, signal.SIGKILL)
+    state = owned_state(identity)
+    if state is True or (state is None and _owns_pgroup(pid)):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pid, signal.SIGKILL)
+
+
+def _owns_pgroup(pid: int) -> bool:
+    try:
+        return os.getpgid(pid) == pid
+    except OSError:
+        return False
 
 
 def cleanup_group(identity):
@@ -274,10 +305,7 @@ def cleanup_group(identity):
     pid = identity["pid"]
     if not os.path.isdir("/proc"):
         try:
-            out = subprocess.check_output(
-                ["ps", "-u", str(os.getuid()), "-o", "pid=,pgid=,lstart="],
-                env={**os.environ, "LC_ALL": "C"}, text=True, stderr=subprocess.DEVNULL, timeout=5,
-            )
+            out = procfs.run_ps(["ps", "-u", str(os.getuid()), "-o", "pid=,pgid=,lstart="], timeout=5)
             min_start = int(identity["start_ticks"])
             for line in out.splitlines():
                 parts = line.split()

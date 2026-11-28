@@ -14,7 +14,7 @@ import signal
 import subprocess
 import time
 
-from covey.core.process import descendant, is_owned, process_identity
+from covey.core.process import descendant, is_owned, owned_state, process_identity
 from covey.core.logs import rotate_live
 from covey.feishu.events import SUBSCRIPTIONS
 from covey.feishu.transport import lark_argv, run_cli
@@ -103,7 +103,7 @@ def stop_bus(identity):
         return
     os.kill(identity['pid'], signal.SIGTERM)
     until = time.monotonic() + 5
-    while is_owned(identity) and time.monotonic() < until:
+    while owned_state(identity) is not False and time.monotonic() < until:
         time.sleep(.1)
     if is_owned(identity):
         # This is the verified shared bus daemon, never an individual consumer.

@@ -28,8 +28,9 @@ from covey.core.file_lock import file_lock
 from covey.service import memguard, web_selfhost
 from covey.service.boot import serve
 from covey.service.down_notice import DownNotice, enabled as notice_enabled
-from covey.core.process import (cleanup_group, instance_lock, is_owned, log_to, process_identity, query,
+from covey.core.process import (cleanup_group, instance_lock, is_owned, log_to, owned_state, process_identity, query,
                                          service_key, terminate_owned)
+from covey.core import procfs
 from covey.core.state import read_json, write_durable_json as save
 from covey.core.logs import LOG_BYTES, LOG_KEEP, rotate_live
 from covey.core.task_processes import TASK_DIR_ENV
@@ -236,7 +237,7 @@ class Manager:
         try:
             status = read_json(status_path(self.root, manifest["id"]), {})
             status = status if isinstance(status, dict) else {}
-            self.notices.check(manifest, status, failed, alive=is_owned(status.get("process")))
+            self.notices.check(manifest, status, failed, alive=owned_state(status.get("process")) is not False)
         except Exception as exc:  # noqa: BLE001 - never the services' problem
             self.notices.once(manifest["id"], f"notice check failed: {type(exc).__name__}: {exc}")
 
@@ -247,10 +248,16 @@ class Manager:
         identity = status.get("process")
         child = self.children.get(key)
         child_rc = child.poll() if child is not None else None  # reap exits, including during explicit stop
-        alive = is_owned(identity)
-        if not alive and child is not None and child_rc is None and isinstance(identity, dict) and child.pid == identity.get("pid"):
-            # Direct un-reaped child handle is kernel-proven alive even if macOS ps timed out under load.
-            alive = True
+        state = owned_state(identity)
+        alive = state is True
+        if not alive and isinstance(identity, dict):
+            if child is not None and child_rc is None and child.pid == identity.get("pid"):
+                # Direct un-reaped child handle is kernel-proven alive even if macOS ps timed out under load.
+                alive = True
+            elif state is None:
+                # Adopted across a Manager restart (`child is None`), and ps timed out while kernel says pid lives:
+                # never treat indeterminate probe timeout as dead (health_timeout still replaces a truly hung service).
+                alive = True
         if alive and (manifest["desired_state"] != "running" or status.get("generation") != manifest["generation"]):
             say(f"service {key[:8]} pid={identity['pid']}: "
                 + ("stopping" if manifest["desired_state"] != "running"
@@ -326,6 +333,11 @@ class Manager:
         except (OSError, ValueError):
             previous_pid = 0
         prev_identity = process_identity(previous_pid) if previous_pid else None
+        if prev_identity is None and previous_pid > 0 and procfs.is_zombie_or_gone(previous_pid) is None:
+            health = query("state-" + key, timeout=1.0)
+            cand = health.get("process") if isinstance(health, dict) else None
+            if isinstance(cand, dict) and cand.get("pid") == previous_pid:
+                prev_identity = cand
         if prev_identity:
             child = self.children.get(key)
             own_live_child = child is not None and child.pid == previous_pid and child.poll() is None
@@ -356,8 +368,25 @@ class Manager:
         finally:
             os.close(fd)
         self.children[key] = child
-        identity = process_identity(child.pid)
+        identity = None
+        for attempt in range(3):
+            identity = process_identity(child.pid)
+            if identity is not None or child.poll() is not None:
+                break
+            if attempt < 2:
+                time.sleep(0.05)
         if identity is None:
+            if child.poll() is None:
+                # Never leave an unrecorded live Bridge behind holding bridge.pid when ps failed to read its identity.
+                with contextlib.suppress(OSError):
+                    os.killpg(child.pid, signal.SIGTERM)
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(OSError):
+                        os.killpg(child.pid, signal.SIGKILL)
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        child.wait(timeout=2)
             # The child may exit immediately. Keep a retry deadline even then.
             failures, delay = self._backoff(status)
             say(f"service {key[:8]} pid={child.pid} exited at once (failure {failures}); "

@@ -134,25 +134,81 @@ def status(code_dir):
     return json_of(["python3", "-B", "bin/covey_service.py", "status", "--state-dir", str(S)], code_dir, "status")
 
 
+def _pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.path.isdir("/proc"):
+        return os.path.exists(f"/proc/{pid}")
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _pid_cmdline(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return []
+    if os.path.isdir("/proc"):
+        try:
+            return [a.decode(errors="replace") for a in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if a]
+        except OSError:
+            return []
+    try:
+        out = subprocess.check_output(["ps", "-ww", "-o", "args=", "-p", str(pid)], text=True,
+                                      stderr=subprocess.DEVNULL, timeout=5).strip()
+        return out.split() if out else []
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
 def runners():
     """pid -> job number of live task runners whose --run-dir is under this bot's runs/."""
     found = {}
-    for proc in glob.glob("/proc/[0-9]*/cmdline"):
-        try:
-            argv = Path(proc).read_bytes().split(b"\0")
-        except OSError:
+    if os.path.isdir("/proc"):
+        for proc in glob.glob("/proc/[0-9]*/cmdline"):
+            try:
+                argv = Path(proc).read_bytes().split(b"\0")
+            except OSError:
+                continue
+            argv = [a.decode(errors="replace") for a in argv]
+            if not any(a.endswith("/covey_runner.py") for a in argv) or "--run-dir" not in argv:
+                continue
+            run_dir = Path(argv[argv.index("--run-dir") + 1])
+            if run_dir.parent != S / "runs":
+                continue
+            try:
+                job = json.loads((run_dir / "runner.json").read_text()).get("job_id")
+            except (OSError, ValueError):
+                job = None
+            found[int(proc.split("/")[2])] = job
+        return found
+    try:
+        out = subprocess.check_output(["ps", "-axww", "-o", "uid=,pid=,args="], text=True,
+                                      stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return found
+    uid = os.getuid()
+    for line in out.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit() or int(parts[0]) != uid:
             continue
-        argv = [a.decode(errors="replace") for a in argv]
+        argv = parts[2].split()
         if not any(a.endswith("/covey_runner.py") for a in argv) or "--run-dir" not in argv:
             continue
-        run_dir = Path(argv[argv.index("--run-dir") + 1])
+        idx = argv.index("--run-dir")
+        if idx + 1 >= len(argv):
+            continue
+        run_dir = Path(argv[idx + 1])
         if run_dir.parent != S / "runs":
             continue
         try:
             job = json.loads((run_dir / "runner.json").read_text()).get("job_id")
         except (OSError, ValueError):
             job = None
-        found[int(proc.split("/")[2])] = job
+        found[int(parts[1])] = job
     return found
 
 
@@ -422,23 +478,20 @@ while started and time.time() < deadline:
     _, after = log_after_start(release_id)
     text = "\n".join(after or [])
     pending = {pid: job for pid, job in live_runners.items()
-               if f"adopted task runner job=#{job} pid={pid}" not in text and os.path.exists(f"/proc/{pid}")}
+               if f"adopted task runner job=#{job} pid={pid}" not in text and _pid_alive(pid)}
     if not pending:
         break
     time.sleep(3)
 text = "\n".join(after or [])
 post["adopted"] = sorted(int(m) for m in re.findall(r"adopted task runner job=#(\d+)", text))
 post["not_adopted_alive"] = {str(pid): job for pid, job in pending.items()}
-post["ended_meanwhile"] = sorted(job for pid, job in live_runners.items() if not os.path.exists(f"/proc/{pid}"))
+post["ended_meanwhile"] = sorted(job for pid, job in live_runners.items() if not _pid_alive(pid))
 now = status(release)
 st = now.get("status") or {}
 pid = (st.get("process") or {}).get("pid")
-try:
-    cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-except (OSError, TypeError):
-    cmdline = []
+cmdline = _pid_cmdline(pid)
 post.update(generation=st.get("generation"), pid=pid, health=(st.get("health") or {}).get("status"),
-            cmdline_release=any(a.decode().startswith(str(release) + "/") for a in cmdline))
+            cmdline_release=any(a.startswith(str(release) + "/") for a in cmdline))
 workers = (st.get("health") or {}).get("workers") or {}
 post["workers_proxy"] = workers.get("proxy") if "proxy" in workers else "absent"
 # The transport watchdog's first look, seconds after the start, can find the event bus still connecting: the doctor

@@ -913,6 +913,22 @@ class BridgeSideTests(UnifiedCase):
         settled = upsert_job_record(ctx.state_dir, "task-7", status="done", execution_status="done", final_text="ok")
         self.assertEqual(settled["status"], "done")
 
+    def test_bridge_shutdown_race_never_interrupts_live_runner_without_exit_json(self):
+        # Regression for 2026-11-28 15:07:16: if alive(directory) transiently returns False right as shutdown is set
+        # (and exit.json was not written), watch_until_exit must return False so finish_detached never marks it interrupted.
+        app, ctx, directory, stub = self.running_job(status="running")
+        job = runner_spawn.load_job(json.loads((directory / rd.HANDOFF).read_text())["job"])
+        job.detached_run_dir = directory
+        self.app.runtime.shutdown.set()
+        try:
+            with mock.patch.object(detached, "alive", return_value=False):
+                self.assertFalse(detached.watch_until_exit(self.app, app, job, ctx, directory, release=True))
+            # Even if finish_detached were entered directly during shutdown, a live runner without exit.json stays running.
+            detached.finish_detached(self.app, app, job, ctx, directory)
+            self.assertEqual(find_job_record(ctx.state_dir, "task-7")["status"], "running")
+        finally:
+            self.app.runtime.shutdown.clear()
+
     def test_a_restart_settles_only_the_answered_questions_their_follow_up_moved_on_from(self):
         # Each answered question was locked and read twice at every start, 12 ms each on NAS for 1400 of them: one already
         # as its follow-up says is left alone, one whose follow-up went on is settled as before.

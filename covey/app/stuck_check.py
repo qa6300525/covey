@@ -48,13 +48,15 @@ SYSTEM = (
 
 
 def _ticks(pid):
-    """utime + stime of ``pid`` in clock ticks (fields 14 and 15 of /proc/<pid>/stat), None when it is gone."""
-    try:
-        raw = (Path("/proc") / str(pid) / "stat").read_text()
-        fields = raw[raw.rindex(")") + 1:].split()
-        return int(fields[11]) + int(fields[12])
-    except (OSError, ValueError, IndexError):
-        return None
+    """Cumulative CPU time of ``pid`` (ticks on /proc, milliseconds on Darwin), None when gone."""
+    if os.path.isdir("/proc"):
+        try:
+            raw = (Path("/proc") / str(pid) / "stat").read_text()
+            fields = raw[raw.rindex(")") + 1:].split()
+            return int(fields[11]) + int(fields[12])
+        except (OSError, ValueError, IndexError):
+            return None
+    return procfs.cpu_time_ms(pid)
 
 
 def descendants(root):

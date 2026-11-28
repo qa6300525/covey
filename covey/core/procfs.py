@@ -17,9 +17,10 @@ _REAL_POPEN = subprocess.Popen
 
 
 def _exec_ps(cmd: list[str], timeout: float = 5) -> str:
-    """Run ``ps`` via the real ``Popen`` captured at import so unit tests mocking ``subprocess.Popen`` do not break."""
+    """Run ``ps`` in its own session via the real ``Popen`` captured at import: immune to process-group SIGTERM
+    during Bridge/Manager rollovers and to unit tests mocking ``subprocess.Popen``."""
     with _REAL_POPEN(cmd, env=_C_ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                     stderr=subprocess.DEVNULL, text=True) as proc:
+                     stderr=subprocess.DEVNULL, text=True, start_new_session=True) as proc:
         try:
             out, _ = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -29,6 +30,9 @@ def _exec_ps(cmd: list[str], timeout: float = 5) -> str:
         if proc.returncode != 0:
             raise subprocess.CalledProcessError(proc.returncode, cmd, output=out)
         return out
+
+
+run_ps = _exec_ps
 
 
 @dataclass(frozen=True)
@@ -213,6 +217,35 @@ def all_ppids() -> dict[int, int]:
             if row is not None:
                 parents[int(entry.name)] = row.ppid
     return parents
+
+
+def cpu_time_ms(pid) -> int | None:
+    """Cumulative CPU time (user + sys) of ``pid`` in milliseconds, or None when gone or unreadable."""
+    if _HAS_PROC:
+        try:
+            raw = (Path("/proc") / str(pid) / "stat").read_text()
+            fields = raw[raw.rindex(")") + 1:].split()
+            hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+            return (int(fields[11]) + int(fields[12])) * 1000 // max(1, hz)
+        except (OSError, ValueError, IndexError):
+            return None
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return None
+    out = _run_darwin_ps(["ps", "-ww", "-o", "cputime=", "-p", str(pid_int)], pid_int)
+    if not out:
+        return None
+    try:
+        days_part, _, clock_part = out.rpartition("-")
+        days = int(days_part) if days_part else 0
+        pieces = clock_part.split(":")
+        secs = float(pieces[-1])
+        mins = int(pieces[-2]) if len(pieces) >= 2 else 0
+        hours = int(pieces[-3]) if len(pieces) >= 3 else 0
+        return int((((days * 24 + hours) * 60 + mins) * 60 + secs) * 1000)
+    except (ValueError, IndexError):
+        return None
 
 
 def boot_id() -> str:

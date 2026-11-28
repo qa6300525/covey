@@ -578,6 +578,25 @@ class ServiceTests(unittest.TestCase):
                 install_main()
         self.assertEqual(chosen, [self.manager_root.resolve(), (self.root / 'explicit').resolve()])
 
+    def test_adopted_service_survives_indeterminate_owned_state_after_manager_restart(self):
+        from covey.core import process as core_process
+        manifest = self.register()
+        self.manager.reconcile(manifest)
+        first = self.status()['process']
+        # Simulate a restarted Manager (empty self.children) hitting a transient ps timeout (owned_state -> None).
+        successor = Manager(self.manager_root, base_delay=0)
+        with mock.patch('covey.service.manager.owned_state', return_value=None):
+            successor.reconcile(manifest)
+        after = self.status()
+        self.assertEqual((after['status'], after['process']), ('running', first))
+        self.assertTrue(is_owned(first))
+        # Also test core_process.owned_state returning None on Darwin when ps times out while pid still exists.
+        with mock.patch.object(core_process.os.path, 'isdir', lambda p: False if p == '/proc' else os.path.isdir(p)), \
+                mock.patch.object(core_process, 'process_identity', return_value=None), \
+                mock.patch.object(core_process.procfs, 'is_zombie_or_gone', return_value=None):
+            self.assertIsNone(core_process.owned_state(first))
+            self.assertFalse(core_process.is_owned(first))
+
 
 if __name__ == '__main__':
     unittest.main()

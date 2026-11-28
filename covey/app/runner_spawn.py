@@ -94,7 +94,16 @@ def load_job(data: dict):
 
 
 def register_runner(directory: Path, pid: int, release: Path, job_id, key: str, harness: str) -> None:
-    identity = process_identity(pid) or {"pid": pid}
+    identity = None
+    if isinstance(pid, int) and pid > 0:
+        from covey.core import procfs
+        for attempt in range(3):
+            identity = process_identity(pid)
+            if identity is not None or procfs.is_zombie_or_gone(pid) is True:
+                break
+            if attempt < 2:
+                time.sleep(0.05)
+    identity = identity or {"pid": pid}
     write_json(Path(directory) / RUNNER, {
         **identity, "release": str(release), "started_at": time.time(), "job_id": job_id,
         "key": key, "harness": harness})

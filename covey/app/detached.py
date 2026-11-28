@@ -152,6 +152,8 @@ def watch_until_exit(gateway, app, job, ctx, directory: Path, *, release=False) 
             return False  # The topic's next task starts while this runner uploads.
         if gateway.runtime.shutdown.wait(0.5):
             return False
+    if gateway.runtime.shutdown.is_set() and not (Path(directory) / EXIT).exists():
+        return False
     serve_requests(gateway, app, job, ctx, directory)
     return True
 
@@ -264,6 +266,9 @@ def finish_detached(gateway, app, job, ctx, directory: Path) -> None:
     try:
         record = find_job_record(ctx.state_dir, job.message_id)
         outcome = read_exit(directory)
+        if gateway.runtime.shutdown.is_set() and not outcome and alive(directory):
+            app.runtime.log(f"bridge shutting down; leaving live task runner job=#{job.job_id} for next bridge")
+            return
         app.runtime.log(f"task runner ended job=#{job.job_id} status={(record or {}).get('status')} exit={outcome.get('status', 'none')}")
         if record and record.get("status") in RUNNING:
             start_failed = unstarted(record, directory)
