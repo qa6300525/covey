@@ -488,6 +488,14 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
         for name in set(self.harnesses) - set(names):
             del self.harnesses[name]
             del self.apps[name]
+        if isinstance(config, dict) and 'enabled_harnesses' in config:
+            reordered_harnesses = {name: self.harnesses[name] for name in names if name in self.harnesses}
+            reordered_apps = {name: self.apps[name] for name in names if name in self.apps}
+            self.harnesses.clear()
+            self.harnesses.update(reordered_harnesses)
+            self.apps.clear()
+            self.apps.update(reordered_apps)
+            self.topics.explicit_order = True
         self.topics.default = names[0]
         return self.harnesses[self.topics.default].context
 

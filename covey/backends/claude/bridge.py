@@ -185,7 +185,9 @@ class ClaudeBackend(BackendRuntime):
         if "/" not in model:
             return False
         try:
-            return model not in self.model_catalog(ctx)
+            catalog = self.model_catalog(ctx)
+            bare = model.split("[", 1)[0]
+            return model not in catalog and bare not in catalog and f"{bare}[1m]" not in catalog
         except (RuntimeError, OSError, ValueError):
             return False
 

@@ -46,6 +46,29 @@ GPT56_SOL = {'': 'gpt56_sol', 'high': 'gpt56_sol_reasoning_high', 'xhigh': 'gpt5
              'max': 'gpt56_sol_reasoning_max'}
 
 
+class ClaudeCatalogAlignmentTests(unittest.TestCase):
+    def test_routed_claude_catalog_aligns_names_and_drops_duplicate_tier_aliases(self):
+        from types import SimpleNamespace
+        from covey.app.launch_models import available_models, claude_names, first_models
+        routed = {
+            'default': {'display_name': 'Default (recommended)', 'levels': ['high'], 'default': ''},
+            'opus': {'display_name': 'Opus 5.5', 'levels': ['high'], 'default': ''},
+            'sonnet': {'display_name': 'Opus 5.5', 'levels': ['high'], 'default': ''},
+            'haiku': {'display_name': 'Opus 5.5', 'levels': ['high'], 'default': ''},
+            'codex/gpt-6.2-sol': {'display_name': 'GPT-6.2-Sol · Codex', 'levels': ['high'], 'default': ''},
+            'claude-share/claude-opus-5-5': {'display_name': 'Claude Opus 5.5 · Claude Share (experimental)', 'levels': ['high'], 'default': ''},
+            'auto/claude-opus-5-5': {'display_name': 'Claude Opus 5.5 · routing group', 'levels': ['high'], 'default': ''},
+            'maso-cowork/gemini-4-argon[1m]': {'display_name': 'Gemini 4 Argon · MASO Cowork', 'levels': ['high'], 'default': ''},
+        }
+        cleaned = claude_names(routed)
+        self.assertFalse({'default', 'opus', 'sonnet', 'haiku'} & set(cleaned))
+        self.assertEqual(cleaned['claude-share/claude-opus-5-5']['display_name'], 'Claude Opus 5.5 · Claude Share (experimental)')
+        self.assertEqual(cleaned['auto/claude-opus-5-5']['display_name'], 'Claude Opus 5.5 · routing group')
+        self.assertEqual(cleaned['codex/gpt-6.2-sol']['display_name'], 'GPT-6.2 Sol · Codex')
+        ordered = first_models(cleaned, ['auto/claude-opus-5-5', 'maso-cowork/gemini-4-argon'])
+        self.assertEqual(list(ordered)[:2], ['auto/claude-opus-5-5', 'maso-cowork/gemini-4-argon[1m]'])
+
+
 class ModelOrderTests(UnifiedCase):
     """Every model select: a block per Harness in MENU_ORDER (Claude first), each in its catalog's order,
     after the preselected model and the ones the chat chose lately (RecentUseTests)."""

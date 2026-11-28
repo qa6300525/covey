@@ -74,3 +74,24 @@ test('负责人换不了的情况', () => {
   assert.equal(S.switchBlock(L, base, { ...base, model: 'pi:gpt' }, false), '');
   assert.equal(S.switchBlock(L, base, { ...base, model: 'pi:gpt' }, false, false), '');
 });
+
+import { modelFamily, sortModels } from '../client/src/cv/modelSort.ts';
+
+test('modelFamily 剥离 claude: 路由前缀后与 codex/agy 一致分组排序', () => {
+  assert.equal(modelFamily('claude:claude-share/claude-opus-5-5', 'Claude Opus 5.5 · Claude Share (experimental)').label, 'Claude');
+  assert.equal(modelFamily('claude:codex/gpt-6.2-sol', 'GPT-6.2 Sol · Codex').label, 'GPT');
+  assert.equal(modelFamily('claude:maso-cowork/gemini-4-argon[1m]', 'Gemini 4 Argon · MASO Cowork').label, 'Gemini');
+  assert.equal(modelFamily('claude:llmgw-sso/ali-deepseek-v4.1-flash[1m]', 'ali-deepseek-v4.1-flash · LLMGW SSO').label, 'DeepSeek');
+  assert.equal(modelFamily('claude:maso-cowork/seed-stable', 'seed-stable · MASO Cowork').label, 'Seed');
+  assert.equal(modelFamily('claude:maso-cowork/ada-qwen-27b-superfast', 'ada-qwen-27b-superfast · MASO Cowork').label, 'Qwen');
+  assert.equal(modelFamily('claude:auto/auto', 'Auto · routing group').label, '自动路由');
+
+  const items = [
+    { key: 'claude:auto/auto', label: 'Auto · routing group' },
+    { key: 'claude:codex/gpt-6.2-sol', label: 'GPT-6.2 Sol · Codex' },
+    { key: 'claude:auto/claude-opus-5-5', label: 'Claude Opus 5.5 · routing group' },
+    { key: 'claude:maso-cowork/gemini-4-argon[1m]', label: 'Gemini 4 Argon · MASO Cowork' },
+  ];
+  const sorted = sortModels(items, (x) => x.key, (x) => x.label, () => undefined);
+  assert.deepEqual(sorted.map((x) => x.family.label), ['Claude', 'GPT', 'Gemini', '自动路由']);
+});

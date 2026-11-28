@@ -669,6 +669,36 @@ class ClaudeAlignmentTests(unittest.TestCase):
         keep_gateway_models(ctx, newer, now=5000)
         self.assertEqual(keep_gateway_models(ctx, aliases, now=6000), newer)
 
+    def test_merge_picker_settings_enriches_channel_labels_and_missing_models(self):
+        from covey.backends.claude.models import merge_picker_settings
+        cfg_dir = self.root / "claude-cfg"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "settings.json").write_text(json.dumps({
+            "modelPicker": {
+                "options": [
+                    {"model": "auto/claude-opus-5-5[1m]", "label": "Claude Opus 5.5 · routing group", "description": "via magpie"},
+                    {"model": "claude-share/claude-opus-5-5[1m]", "label": "Claude Opus 5.5 · Claude Share (experimental)"},
+                    {"model": "claude-share/claude-fable-5-2[1m]", "label": "Claude Fable 5.2 · Claude Share (experimental)"},
+                ]
+            },
+            "env": {
+                "CLAUDE_CODE_MODEL_CAPABILITIES": "claude-share/claude-fable-5-2=effort,xhigh_effort,max_effort",
+            },
+        }))
+        raw_catalog = {
+            "default": {"slug": "default", "display_name": "Default (recommended)", "supported_reasoning_levels": [], "default_reasoning_level": ""},
+            "claude-share/claude-opus-5-5": {"slug": "claude-share/claude-opus-5-5", "display_name": "Claude Share Opus 5.5",
+                                             "supported_reasoning_levels": [{"effort": "high"}], "default_reasoning_level": ""},
+            "auto/claude-opus-5-5": {"slug": "auto/claude-opus-5-5", "display_name": "Claude Opus 5.5",
+                                     "supported_reasoning_levels": [{"effort": "high"}], "default_reasoning_level": ""},
+        }
+        merged = merge_picker_settings(raw_catalog, {"CLAUDE_CONFIG_DIR": str(cfg_dir)})
+        self.assertEqual(merged["auto/claude-opus-5-5"]["display_name"], "Claude Opus 5.5 · routing group")
+        self.assertEqual(merged["claude-share/claude-opus-5-5"]["display_name"], "Claude Opus 5.5 · Claude Share (experimental)")
+        self.assertEqual(merged["claude-share/claude-fable-5-2"]["display_name"], "Claude Fable 5.2 · Claude Share (experimental)")
+        self.assertEqual([r["effort"] for r in merged["claude-share/claude-fable-5-2"]["supported_reasoning_levels"]],
+                         ["low", "medium", "high", "xhigh", "max", "ultracode"])
+
     def test_a_topic_on_a_removed_gateways_model_is_told_so_before_claude_code_starts(self):
         # A "<gateway>/<model>" id not on the account's menu must not reach the account's Claude Code; one the
         # account's gateway lists (claude/claude-opus-5, e8c34ee) runs.

@@ -44,11 +44,31 @@ def codex_names(models):
     return rows
 
 
+CLAUDE_TIER_ALIASES = frozenset({'default', 'opus', 'sonnet', 'haiku', 'fable'})
+
+
 def claude_names(models):
-    """Claude Code names a gateway's models "Claude Opus 5"; they read "Opus 5" like its own entries
-    (Claude · Opus 5 next to Claude · Opus 5.5, not Claude · Claude Opus 5)."""
-    return {model: {**row, 'display_name': str(row.get('display_name') or model).removeprefix('Claude ')}
-            for model, row in models.items()}
+    """Format Claude Code's catalog entries:
+    - When multi-route ``modelPicker`` entries (``Model · Route``) are present, hide duplicate built-in tier aliases
+      (``default``, ``opus``, ``sonnet``, ``haiku``, ``fable``) and keep full model + route names aligned with Codex/AGY
+      (normalizing bare hyphenated model prefixes like ``GPT-6.2-Sol · Codex`` → ``GPT-6.2 Sol · Codex``).
+    - For plain single-gateway catalogs without ``·`` route labels, keep ``Claude Opus 5`` → ``Opus 5`` while never
+      truncating compound brand names such as ``Claude Share ...`` or ``Claude Code ...``."""
+    has_routed = any(' · ' in str(row.get('display_name') or '') for row in models.values())
+    rows = {}
+    for model, row in models.items():
+        if has_routed and model in CLAUDE_TIER_ALIASES:
+            continue
+        name = str(row.get('display_name') or model)
+        bare = re.sub(r'\[[^\]]*\]$', '', model.rsplit('/', 1)[-1])
+        if ' · ' in name:
+            head, sep, tail = name.partition(' · ')
+            rows[model] = {**row, 'display_name': readable_name(bare, head) + sep + tail}
+        elif not has_routed and name.startswith('Claude ') and not name.startswith(('Claude Share ', 'Claude Code ')):
+            rows[model] = {**row, 'display_name': name.removeprefix('Claude ')}
+        else:
+            rows[model] = {**row, 'display_name': readable_name(bare, name)}
+    return rows
 
 
 def catalog_changed(choice, live):
@@ -78,13 +98,15 @@ def harness_rank(name):
 
 def first_models(models, first):
     """``models`` with those ``first`` names (harnesses.json's ``models_first`` for the Harness) first, in that
-    order, the rest as they were. A name is an entry's model id or one of its presets."""
+    order, the rest as they were. A name is an entry's model id (with or without ``[1m]``) or one of its presets."""
     if not first:
         return models
     def rank(item):
         model, row = item
-        names = {model, *(row.get('presets') or {}).values()}
-        return next((i for i, name in enumerate(first) if name in names), len(first))
+        bare = re.sub(r'\[[^\]]*\]$', '', model)
+        names = {model, bare, *(row.get('presets') or {}).values()}
+        return next((i for i, name in enumerate(first) if name in names or re.sub(r'\[[^\]]*\]$', '', name) in names),
+                    len(first))
     return dict(sorted(models.items(), key=rank))
 
 
@@ -163,11 +185,11 @@ def refresh_catalog(app, ctx):
 
 
 def available_models(topics, ctx):
-    """Launchable models by route key in a fixed order: a block per Harness in MENU_ORDER, each in its
-    catalog's order but the Harness's ``models_first`` (harnesses.json) ahead. The launch and 换配置 cards list
-    them by the chat's recent use first (app/model_usage.ranked); models nobody chose lately keep this order."""
+    """Launchable models by route key in a fixed order: in ``enabled_harnesses`` order when explicitly configured in
+    harnesses.json, else MENU_ORDER, each in its catalog's order with ``models_first`` ahead."""
     result = {}
-    for name in sorted(topics.apps, key=harness_rank):
+    order = list(topics.apps) if getattr(topics, 'explicit_order', False) else sorted(topics.apps, key=harness_rank)
+    for name in order:
         app = topics.apps[name]
         # A Harness with work modes offers them with each model, its default first.
         modes = {'work_modes': list(app.backend.work_modes)} if getattr(app.backend, 'work_modes', ()) else {}
@@ -230,7 +252,10 @@ def shown_model(state_dir, harness, model):
     for key in (model, bare):
         row = rows.get(key)
         if isinstance(row, dict) and row.get('display_name'):
-            return gateway_free(str(row['display_name']).removeprefix('Claude '))
+            disp = gateway_free(str(row['display_name']))
+            if ' · ' not in disp and disp.startswith('Claude ') and not disp.startswith(('Claude Share ', 'Claude Code ')):
+                disp = disp.removeprefix('Claude ')
+            return disp
     family = re.fullmatch(r"claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?", bare)
     if family:
         return f"{family[1].capitalize()} {family[2]}" + (f".{family[3]}" if family[3] else "")

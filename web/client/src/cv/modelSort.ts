@@ -17,11 +17,18 @@ const FAMILIES: Array<{ rank: number; label: string; test: (s: string) => boolea
   { rank: 8, label: '自动路由', test: (s) => /\bauto\b|auto-max|routing/.test(s) },
 ];
 
-/** 按模型标识/名称识别所属模型类型（先匹配具体模型家族，再匹配自动路由） */
+/** 按模型标识/名称识别所属模型类型（先剥离 `<harness>:` 路由前缀与渠道后缀，先匹配具体模型家族，再匹配自动路由） */
 export function modelFamily(key: string, label = ''): ModelFamily {
-  const s = `${key} ${label}`.toLowerCase();
+  const withoutHarness = key.includes(':') ? key.slice(key.indexOf(':') + 1) : key;
+  const bareSlug = withoutHarness.split('/').pop() ?? withoutHarness;
+  const primaryLabel = label.split('·')[0] ?? label;
+  const primary = `${bareSlug} ${primaryLabel}`.toLowerCase();
   for (const f of FAMILIES) {
-    if (f.test(s)) return { rank: f.rank, label: f.label };
+    if (f.test(primary)) return { rank: f.rank, label: f.label };
+  }
+  const full = `${withoutHarness} ${label}`.toLowerCase();
+  for (const f of FAMILIES) {
+    if (f.test(full)) return { rank: f.rank, label: f.label };
   }
   return { rank: 9, label: '其他' };
 }
