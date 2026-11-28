@@ -94,6 +94,19 @@
 .cv .md-pre-copy:hover{background:var(--hover);color:var(--t1)}
 .cv .md-pre-copy.ok{color:var(--done)}
 .cv .md-pre-copy svg{width:12px;height:12px}
+/* 代码高亮配色（highlight.js 的类名），深浅两套 */
+.cv{--hl-kw:#ff7b72;--hl-str:#a5d6ff;--hl-num:#79c0ff;--hl-fn:#d2a8ff;--hl-type:#ffa657;--hl-com:#8b949e;--hl-attr:#7ee787;--hl-add:#7ee787;--hl-add-bg:rgba(46, 160, 67, 0.15);--hl-del:#ffa198;--hl-del-bg:rgba(248, 81, 73, 0.15)}
+.cv.light{--hl-kw:#cf222e;--hl-str:#0a3069;--hl-num:#0550ae;--hl-fn:#8250df;--hl-type:#953800;--hl-com:#6e7781;--hl-attr:#116329;--hl-add:#116329;--hl-add-bg:#dafbe1;--hl-del:#82071e;--hl-del-bg:#ffebe9}
+.cv .hljs :is(.hljs-keyword,.hljs-doctag,.hljs-template-tag,.hljs-template-variable,.hljs-variable.language_,.hljs-meta .hljs-keyword){color:var(--hl-kw)}
+.cv .hljs :is(.hljs-string,.hljs-regexp,.hljs-meta .hljs-string){color:var(--hl-str)}
+.cv .hljs :is(.hljs-number,.hljs-literal,.hljs-attr,.hljs-attribute,.hljs-variable,.hljs-property,.hljs-operator,.hljs-selector-attr,.hljs-selector-class,.hljs-selector-id,.hljs-meta){color:var(--hl-num)}
+.cv .hljs :is(.hljs-title,.hljs-title.function_,.hljs-section){color:var(--hl-fn)}
+.cv .hljs :is(.hljs-type,.hljs-built_in,.hljs-title.class_,.hljs-params,.hljs-symbol,.hljs-bullet){color:var(--hl-type)}
+.cv .hljs :is(.hljs-comment,.hljs-quote,.hljs-code){color:var(--hl-com);font-style:italic}
+.cv .hljs :is(.hljs-name,.hljs-selector-tag,.hljs-selector-pseudo){color:var(--hl-attr)}
+.cv .hljs .hljs-section{font-weight:600}
+.cv .hljs .hljs-addition{color:var(--hl-add);background:var(--hl-add-bg)}
+.cv .hljs .hljs-deletion{color:var(--hl-del);background:var(--hl-del-bg)}
 .cv .a-side .a-tp.a-tp-edit{padding-right:4px;background:var(--s1);box-shadow:0 0 0 1px color-mix(in srgb, var(--a1) 50%, var(--line2))}
 .cv .a-tp-inp{flex:1;min-width:0;height:22px;padding:0 5px;border:0;border-radius:5px;background:transparent;color:var(--t1);font:500 13px/22px var(--font);outline:0}
 .cv .a-hd-title{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:100%}

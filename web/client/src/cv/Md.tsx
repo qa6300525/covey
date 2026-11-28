@@ -6,6 +6,7 @@ import { Markdown } from '@/components/ui/markdown';
 import type { SnapshotTopic } from '@shared/api.interface';
 import { useTopicByNumber } from '@client/src/hooks/use-workbench';
 import { openFilePreview, parseLocalHref, parseLocalTextPath, type FileTarget } from './filePreview';
+import { useHighlight } from './highlight';
 import { MdTable } from './MdTable';
 
 /** 代码块一键复制 + 语言标签（Codex 风格） */
@@ -38,6 +39,14 @@ const MdPre: React.FC<React.HTMLAttributes<HTMLPreElement>> = ({ children, ...re
       <pre ref={preRef} {...rest}>{children}</pre>
     </div>
   );
+};
+
+/** 带语言标注的代码块按语言着色；认不出的语言照原样显示 */
+const HlCode: React.FC<{ className: string; code: string }> = ({ className, code }) => {
+  const lang: string = className.match(/language-([\w+-]+)/u)?.[1].toLowerCase() ?? '';
+  const html: string | null = useHighlight(code, lang);
+  if (html === null) return <code className={className}>{code}</code>;
+  return <code className={`${className} hljs`} dangerouslySetInnerHTML={{ __html: html }} />;
 };
 
 interface MdNode {
@@ -145,6 +154,7 @@ const MdInner: React.FC<{ body: string; dim?: boolean; said?: boolean }> = ({ bo
           code: ({ className, children, ...rest }: React.HTMLAttributes<HTMLElement>) => {
             const raw: string = typeof children === 'string' ? children : Array.isArray(children) && children.every((c) => typeof c === 'string') ? children.join('') : '';
             const isBlock: boolean = !!className && /language-/u.test(className);
+            if (isBlock && raw) return <HlCode className={className as string} code={raw} />;
             const target: FileTarget | null = !isBlock && raw ? parseLocalTextPath(raw) : null;
             if (target) {
               return (

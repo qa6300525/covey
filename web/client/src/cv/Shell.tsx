@@ -1227,7 +1227,9 @@ function useMobileNativeShell(desktop: boolean, palette: UiState['palette'], lig
       }, 120);
     };
     const vv: VisualViewport | null = window.visualViewport;
+    // iOS 弹出键盘后会再把可视区往下平移（只发 scroll、不发 resize），不跟着更新的话整页框停在原处，输入框被顶到屏幕最上面
     vv?.addEventListener('resize', sync);
+    vv?.addEventListener('scroll', sync);
     window.addEventListener('resize', sync);
     document.addEventListener('focusin', onFocusIn);
     document.addEventListener('focusout', onFocusOut);
@@ -1235,6 +1237,7 @@ function useMobileNativeShell(desktop: boolean, palette: UiState['palette'], lig
     return () => {
       window.clearTimeout(blurTimer);
       vv?.removeEventListener('resize', sync);
+      vv?.removeEventListener('scroll', sync);
       window.removeEventListener('resize', sync);
       document.removeEventListener('focusin', onFocusIn);
       document.removeEventListener('focusout', onFocusOut);

@@ -8,6 +8,7 @@ import { errorText } from '@client/src/lib/workbench-format';
 import { Md } from './Md';
 import { MarqueeTitle } from './MarqueeTitle';
 import { closeFilePreview, openFilePreview, subscribeFilePreview, type FileTarget } from './filePreview';
+import { splitHighlightedLines, useHighlight } from './highlight';
 
 interface CacheEntry {
   at: number;
@@ -124,6 +125,11 @@ export const FilePreviewDrawer: React.FC = () => {
     });
   }, [target, data, mdSource]);
 
+  const hlHtml: string | null = useHighlight(
+    data?.kind === 'text' ? data.content ?? '' : '',
+    data?.kind === 'text' ? data.ext.replace(/^\./u, '').toLowerCase() : '',
+  );
+
   if (!target) return null;
 
   const displayName: string = data?.name || target.label || target.path.split('/').pop() || target.path;
@@ -167,6 +173,7 @@ export const FilePreviewDrawer: React.FC = () => {
   };
 
   const lines: string[] = data?.kind === 'text' && data.content !== undefined ? data.content.split('\n') : [];
+  const hlLines: string[] | null = hlHtml === null ? null : splitHighlightedLines(hlHtml);
 
   return (
     <div className="fp-backdrop" role="dialog" aria-modal="true" aria-label={`预览 ${displayName}`} onClick={closeFilePreview}>
@@ -294,7 +301,11 @@ export const FilePreviewDrawer: React.FC = () => {
                       return (
                         <div key={n} data-fline={n} className={`fp-line${hl ? ' hl' : ''}`}>
                           <span className="fp-ln">{n}</span>
-                          <span className="fp-tx">{line || ' '}</span>
+                          {hlLines ? (
+                            <span className="fp-tx hljs" dangerouslySetInnerHTML={{ __html: hlLines[idx] || ' ' }} />
+                          ) : (
+                            <span className="fp-tx">{line || ' '}</span>
+                          )}
                         </div>
                       );
                     })}
