@@ -88,10 +88,10 @@ export const ConfigBar: React.FC<{
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [live, asked, topic?.key, loc.key]);
-  // 点面板外面、按 Esc 收起
+  // 点面板外面、按 Esc 收起（pointerdown 兼顾移动端触屏点击收起）
   useEffect(() => {
     if (!open) return undefined;
-    const away = (e: MouseEvent): void => {
+    const away = (e: PointerEvent): void => {
       const target = e.target as Element | null;
       if (target?.closest?.('[data-cv-picker-pop]')) return;
       if (wrap.current && !wrap.current.contains(target as Node)) setOpen(false);
@@ -99,10 +99,10 @@ export const ConfigBar: React.FC<{
     const esc = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') setOpen(false);
     };
-    document.addEventListener('mousedown', away);
+    document.addEventListener('pointerdown', away);
     document.addEventListener('keydown', esc);
     return () => {
-      document.removeEventListener('mousedown', away);
+      document.removeEventListener('pointerdown', away);
       document.removeEventListener('keydown', esc);
     };
   }, [open]);

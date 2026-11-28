@@ -20,16 +20,16 @@ function useAway(open: boolean, close: () => void): React.RefObject<HTMLSpanElem
   const box = useRef<HTMLSpanElement>(null);
   useEffect(() => {
     if (!open) return undefined;
-    const away = (e: MouseEvent): void => {
+    const away = (e: PointerEvent): void => {
       if (!box.current?.contains(e.target as Node)) close();
     };
     const esc = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') close();
     };
-    document.addEventListener('mousedown', away);
+    document.addEventListener('pointerdown', away);
     document.addEventListener('keydown', esc);
     return () => {
-      document.removeEventListener('mousedown', away);
+      document.removeEventListener('pointerdown', away);
       document.removeEventListener('keydown', esc);
     };
   }, [open, close]);

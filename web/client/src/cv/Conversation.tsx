@@ -223,8 +223,6 @@ export const Conversation: React.FC<{
   useEffect(() => {
     setMobileLimit(MOBILE_INIT_GROUPS);
   }, [topicKey]);
-  const hiddenGroups: number = !desktop && groups.length > mobileLimit ? groups.length - mobileLimit : 0;
-  const visibleGroups: Group[] = hiddenGroups > 0 ? groups.slice(hiddenGroups) : groups;
   const marks: Mark[] = useMemo(() => (desktop && loaded ? chatMarks(groups) : []), [desktop, loaded, groups]);
   const lastAgentSeq: number | null = [...groups].reverse().find((g: Group) => g.agent && g.agent.role !== 'event')?.agent?.seq ?? null;
   const topicWho: string = harnessName(topic?.harness ?? '') || 'Covey';
@@ -312,6 +310,7 @@ export const Conversation: React.FC<{
     toLatest,
     followOnSend,
     jumpToSeq,
+    wantSeq,
     unfollowAndSync,
   } = useScrollFollow({
     topicKey,
@@ -322,6 +321,12 @@ export const Conversation: React.FC<{
     onUserScroll,
     onScrollSideEffect: () => clearSelRef.current(),
   });
+  const jumpGroup = useMemo(() => desktop || wantSeq === null ? -1 : groups.findIndex(
+    (g) => g.agent?.seq === wantSeq || g.owner.some((o) => o.seq === wantSeq),
+  ), [desktop, groups, wantSeq]);
+  const historyStart = desktop ? 0 : Math.max(0, groups.length - mobileLimit);
+  const hiddenGroups = jumpGroup < 0 ? historyStart : Math.min(jumpGroup, historyStart);
+  const visibleGroups = hiddenGroups ? groups.slice(hiddenGroups) : groups;
   const prevPendingCount = useRef<number>(pending.length);
   const prevFormLocked = useRef<boolean>(form.locked);
   useLayoutEffect(() => {
@@ -488,7 +493,7 @@ export const Conversation: React.FC<{
                 <button
                   type="button"
                   className="btn sm"
-                  onClick={() => setMobileLimit((n: number) => n + MOBILE_MORE_STEP)}
+                  onClick={() => setMobileLimit(groups.length - hiddenGroups + MOBILE_MORE_STEP)}
                 >
                   展开更早对话（还有 {hiddenGroups} 轮）
                 </button>

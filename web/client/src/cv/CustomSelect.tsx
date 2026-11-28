@@ -157,10 +157,10 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
     }
     const curIdx = filtered.findIndex((o) => o.value === value);
     setActiveIdx(curIdx >= 0 ? curIdx : 0);
-    if (searchable && options.length >= 7) {
+    if (searchable && options.length >= 7 && typeof window.matchMedia === 'function' && !window.matchMedia('(pointer: coarse)').matches) {
       window.requestAnimationFrame(() => searchRef.current?.focus());
     }
-    const onDown = (e: MouseEvent): void => {
+    const onDown = (e: PointerEvent): void => {
       const target = e.target as Node | null;
       if (!target) return;
       if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) return;
@@ -173,10 +173,10 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
         triggerRef.current?.focus();
       }
     };
-    document.addEventListener('mousedown', onDown);
+    document.addEventListener('pointerdown', onDown);
     document.addEventListener('keydown', onKey);
     return () => {
-      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('pointerdown', onDown);
       document.removeEventListener('keydown', onKey);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps

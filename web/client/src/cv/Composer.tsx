@@ -547,7 +547,6 @@ export const Composer: React.FC<{
       placeholder={placeholder}
       aria-label={placeholder}
       className={big ? 'big' : undefined}
-      onInput={syncHeight}
       onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => {
         change(e.target.value);
         const composing: boolean = !!(e.nativeEvent as InputEvent).isComposing;

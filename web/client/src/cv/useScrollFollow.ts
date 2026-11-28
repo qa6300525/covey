@@ -199,6 +199,7 @@ export function useScrollFollow({
     toLatest,
     followOnSend,
     jumpToSeq,
+    wantSeq,
     unfollowAndSync,
   };
 }

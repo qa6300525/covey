@@ -587,8 +587,7 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean; open?: boolean }> = (
     setPref('ws.__idle__', idleOpen ? '0' : '1');
     setIdleOpen(!idleOpen);
   };
-  const [dragX, setDragX] = useState<number>(0);
-  const touchRef = React.useRef<{ x: number; y: number; active: boolean; locked: boolean }>({ x: 0, y: 0, active: false, locked: false });
+  const touchRef = React.useRef<{ x: number; y: number; t0: number; active: boolean; locked: boolean }>({ x: 0, y: 0, t0: 0, active: false, locked: false });
   useEffect(() => {
     if (drawer && open && ui.focus) document.getElementById(`side-${ui.focus}`)?.scrollIntoView({ block: 'start' });
   }, [drawer, open, ui.focus]);
@@ -682,10 +681,10 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean; open?: boolean }> = (
   const go = (e: React.MouseEvent): void => {
     if (drawer && e.target instanceof Element && e.target.closest('a')) setMenu(false);
   };
-  // 手机抽屉左滑关闭手势
+  // 手机抽屉左滑关闭手势：拖够 72px 或快速轻扫都收起
   const onDrawerTouchStart = (e: React.TouchEvent<HTMLElement>): void => {
     if (!drawer || e.touches.length !== 1) return;
-    touchRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, active: true, locked: false };
+    touchRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, t0: performance.now(), active: true, locked: false };
   };
   const onDrawerTouchMove = (e: React.TouchEvent<HTMLElement>): void => {
     const st = touchRef.current;
@@ -699,19 +698,26 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean; open?: boolean }> = (
       }
       if (dx < -10 && Math.abs(dx) > Math.abs(dy)) st.locked = true;
     }
-    if (st.locked) setDragX(Math.min(0, dx));
+    // 跟手位移直接写到 DOM：走 state 的话每次 touchmove 都要把整个侧栏的分组排序重算一遍
+    if (st.locked) {
+      e.currentTarget.classList.add('dragging');
+      e.currentTarget.style.transform = `translate3d(${Math.min(0, dx)}px, 0, 0)`;
+    }
   };
-  const onDrawerTouchEnd = (): void => {
+  const onDrawerTouchEnd = (e: React.TouchEvent<HTMLElement>): void => {
     const st = touchRef.current;
     if (!drawer) return;
-    const shouldClose: boolean = st.locked && dragX < -72;
-    touchRef.current = { x: 0, y: 0, active: false, locked: false };
-    setDragX(0);
+    const dx: number = e.type === 'touchend' ? e.changedTouches[0].clientX - st.x : 0;
+    const vx: number = dx / Math.max(1, performance.now() - st.t0);
+    const shouldClose: boolean = st.locked && (dx < -72 || (dx < -24 && vx < -0.4));
+    touchRef.current = { x: 0, y: 0, t0: 0, active: false, locked: false };
+    e.currentTarget.classList.remove('dragging');
+    e.currentTarget.style.removeProperty('transform');
     if (shouldClose) setMenu(false);
   };
   return (
     <aside
-      className={`side a-side${mini ? ' mini' : ''}${drawer ? ` drawer-side${open ? ' open' : ''}` : ''}${resizing ? ' resizing' : ''}${dragX < 0 ? ' dragging' : ''}`}
+      className={`side a-side${mini ? ' mini' : ''}${drawer ? ` drawer-side${open ? ' open' : ''}` : ''}${resizing ? ' resizing' : ''}`}
       aria-hidden={drawer && !open ? true : undefined}
       onClick={go}
       onTouchStart={drawer ? onDrawerTouchStart : undefined}
@@ -721,7 +727,6 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean; open?: boolean }> = (
       style={{
         '--tw': logoChars,
         ...(mini || drawer ? {} : { width: sideW }),
-        ...(dragX < 0 ? { transform: `translate3d(${dragX}px, 0, 0)` } : {}),
       } as React.CSSProperties}
     >
       <div className="brand">
@@ -1093,16 +1098,16 @@ const QuickThemePicker: React.FC = () => {
   const wrapRef = React.useRef<HTMLSpanElement>(null);
   useEffect(() => {
     if (!open) return undefined;
-    const onDown = (e: MouseEvent): void => {
+    const onDown = (e: PointerEvent): void => {
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
     };
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') setOpen(false);
     };
-    document.addEventListener('mousedown', onDown);
+    document.addEventListener('pointerdown', onDown);
     document.addEventListener('keydown', onKey);
     return () => {
-      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('pointerdown', onDown);
       document.removeEventListener('keydown', onKey);
     };
   }, [open]);
@@ -1193,16 +1198,24 @@ function useMobileNativeShell(desktop: boolean, palette: UiState['palette'], lig
     if (desktop) {
       setKbOpen(false);
       document.documentElement.style.removeProperty('--vvh');
+      document.documentElement.style.removeProperty('--vvt');
       return undefined;
     }
     let maxH: number = window.visualViewport?.height ?? window.innerHeight;
+    let lastOrient: boolean = window.innerWidth > window.innerHeight;
     let focusOn = false;
     let blurTimer = 0;
 
     const sync = (): void => {
       const vv: VisualViewport | null = window.visualViewport;
       const curH: number = vv ? vv.height : window.innerHeight;
-      if (curH > maxH) maxH = curH;
+      const orient: boolean = window.innerWidth > window.innerHeight;
+      if (orient !== lastOrient) {
+        lastOrient = orient;
+        maxH = curH;
+      } else if (curH > maxH) {
+        maxH = curH;
+      }
       const shrunk: boolean = maxH - curH > 130;
       setKbOpen(shrunk || focusOn);
       if (vv && shrunk) {
@@ -1242,6 +1255,7 @@ function useMobileNativeShell(desktop: boolean, palette: UiState['palette'], lig
       document.removeEventListener('focusin', onFocusIn);
       document.removeEventListener('focusout', onFocusOut);
       document.documentElement.style.removeProperty('--vvh');
+      document.documentElement.style.removeProperty('--vvt');
     };
   }, [desktop]);
 
