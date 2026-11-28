@@ -1,16 +1,6 @@
 import { useSyncExternalStore } from 'react';
 
-/** 每个对话在页面里的小状态：滚动位置、草稿、刚发出还没回来的话。切换对话不丢；草稿另存进 localStorage。 */
-
-export interface ScrollState {
-  top: number;
-  bottom: boolean;
-}
-const scrolls = new Map<string, ScrollState>();
-export const getScroll = (key: string): ScrollState | undefined => scrolls.get(key);
-export const setScroll = (key: string, s: ScrollState): void => {
-  scrolls.set(key, s);
-};
+/** 每个对话在页面里的小状态：草稿、刚发出还没回来的话。切换对话不丢；草稿另存进 localStorage。 */
 
 /** 草稿（T616）：内存里一份，另存进 localStorage，切换对话、刷新页面、关了再开都在；发出去或清空就删 */
 const DRAFT_PREFIX = 'covey.draft.';

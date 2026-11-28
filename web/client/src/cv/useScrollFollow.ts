@@ -1,13 +1,10 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import type { TurnView } from '@shared/api.interface';
-import { getScroll, setScroll } from '@client/src/lib/conv-store';
 import * as F from './scrollFollow';
 
 export interface UseScrollFollowParams {
   topicKey: string;
-  mode: 'topic' | 'chat';
-  desktop: boolean;
   loaded: boolean;
   hasFatalError: boolean;
   signal: string;
@@ -19,8 +16,6 @@ export interface UseScrollFollowParams {
 /** 对话流滚动跟随、尺寸变化贴底、URL/刻度跳转与「回到最新」状态管理 */
 export function useScrollFollow({
   topicKey,
-  mode,
-  desktop,
   loaded,
   hasFatalError,
   signal,
@@ -58,21 +53,13 @@ export function useScrollFollow({
     syncLatest();
   };
 
+  // 进入对话总是停在最新一轮（链接带 turn/seq 的另由下面的跳转处理）
   useLayoutEffect(() => {
     const el: HTMLDivElement | null = box.current;
     if (!el || !loaded || restored.current) return;
     restored.current = true;
-    const s = getScroll(topicKey);
-    if (s && !s.bottom) {
-      el.scrollTop = s.top;
-      fs.current = F.start(false, el.scrollTop);
-    } else if (mode === 'topic' && !desktop) {
-      el.scrollTop = 0;
-      fs.current = F.start(el.scrollHeight - el.clientHeight < F.NEAR_BOTTOM, 0);
-    } else {
-      el.scrollTop = el.scrollHeight;
-      fs.current = F.start(true, el.scrollTop);
-    }
+    el.scrollTop = el.scrollHeight;
+    fs.current = F.start(true, el.scrollTop);
     if (el.scrollTop > 0) fs.current = { ...fs.current, ownTop: el.scrollTop, lastTop: el.scrollTop };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loaded, topicKey]);
@@ -173,8 +160,6 @@ export function useScrollFollow({
     if (!el) return;
     onScrollSideEffect?.();
     apply(F.scrolled(fs.current, metrics(el), Date.now() - userAt.current < 800));
-    const bottom: boolean = F.distance(metrics(el)) < F.NEAR_BOTTOM;
-    setScroll(topicKey, { top: el.scrollTop, bottom });
   };
   const toLatest = (): void => {
     const el: HTMLDivElement | null = box.current;
@@ -191,16 +176,12 @@ export function useScrollFollow({
     fs.current = F.sent(fs.current);
     setLatest(false);
     pull();
-    const el: HTMLDivElement | null = box.current;
-    if (el) setScroll(topicKey, { top: el.scrollTop, bottom: true });
     window.requestAnimationFrame(() => {
       pull();
       syncLatest();
-      const cur: HTMLDivElement | null = box.current;
-      if (cur) setScroll(topicKey, { top: cur.scrollTop, bottom: true });
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [topicKey]);
+  }, []);
   const jumpToSeq = (seq: number): void => {
     setJump((j) => ({ seq, id: (j?.id ?? 0) + 1, at: location.key }));
   };

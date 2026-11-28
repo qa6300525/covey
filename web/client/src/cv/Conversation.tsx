@@ -315,8 +315,6 @@ export const Conversation: React.FC<{
     unfollowAndSync,
   } = useScrollFollow({
     topicKey,
-    mode,
-    desktop,
     loaded,
     hasFatalError: isError && !data,
     signal,
