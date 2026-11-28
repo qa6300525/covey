@@ -414,6 +414,26 @@ class BatchTest(Loop):
         with mock.patch.dict(os.environ, {turn_source.SWITCH: "0"}):
             self.assertEqual(project_loop.batch_seconds(), 0.0)
 
+    def test_sibling_running_coalesces_routine_done_until_siblings_finish_or_fail(self):
+        sibling = "c" * 32
+        projects.add_member(self.state, PID, THREAD)
+        projects.add_member(self.state, PID, sibling)
+        write_job(self.state, "k-sib", topic_id=sibling, chat_id=CHAT, job_id=2, status="running", message_id="om_sib")
+        project_lead.add_receipt(self.state, PID, "thread_end", "T41 的任务 #1 做完", thread=THREAD, at=NOW, outcome="done")
+        # Past normal 20 s window, sibling still running -> held during SIBLING_BATCH_SECONDS (120 s)
+        self.loop.tick(NOW + 30)
+        self.assertEqual(self.queued, [])
+        # Sibling finishes -> wakes right away (20 s already passed)
+        write_job(self.state, "k-sib", topic_id=sibling, chat_id=CHAT, job_id=2, status="done", message_id="om_sib")
+        self.loop.tick(NOW + 35)
+        self.assertEqual(len(self.queued), 1)
+        # Failure receipt bypasses sibling hold even while sibling is running
+        self.reset()
+        write_job(self.state, "k-sib", topic_id=sibling, chat_id=CHAT, job_id=3, status="running", message_id="om_sib2")
+        project_lead.add_receipt(self.state, PID, "thread_end", "T41 的任务 #4 失败", thread=THREAD, at=NOW + 100, outcome="failed")
+        self.loop.tick(NOW + 125)
+        self.assertEqual(len(self.queued), 1)
+
 
 class RetellTest(Case):
     """L2: one result, told once, with consults in the inbox."""

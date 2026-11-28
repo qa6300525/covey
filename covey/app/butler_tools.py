@@ -18,7 +18,10 @@ tools (project_*) are app/project_tools.py's, run by the same loop for the lead'
 """
 from __future__ import annotations
 
+import os
 import re
+import select
+import socket
 import time
 from pathlib import Path
 
@@ -73,7 +76,80 @@ class ButlerTools:
 
     def run(self, ctx):
         self.recover()
-        every(self.env.runtime, TICK, self.tick, isolate="main tools")
+        server = self._open_wake_socket()
+        if server is None:
+            every(self.env.runtime, TICK, self.tick, isolate="main tools")
+            return
+        try:
+            pending_waiters: list[socket.socket] = []
+            while not self.env.runtime.shutdown.is_set():
+                try:
+                    self.tick()
+                except Exception as exc:  # noqa: BLE001 - isolate main tools loop
+                    self.env.runtime.log(f"main tools failed: {type(exc).__name__}: {exc}"[:300])
+                finally:
+                    for conn in pending_waiters:
+                        try:
+                            conn.sendall(b"1")
+                        except OSError:
+                            pass
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                    pending_waiters = []
+                if self.env.runtime.shutdown.is_set():
+                    break
+                try:
+                    readable, _, _ = select.select([server], [], [], TICK)
+                except OSError:
+                    readable = []
+                if readable:
+                    while True:
+                        try:
+                            conn, _ = server.accept()
+                            conn.setblocking(False)
+                            try:
+                                conn.recv(128)
+                            except OSError:
+                                pass
+                            pending_waiters.append(conn)
+                        except (BlockingIOError, OSError):
+                            break
+                else:
+                    self.env.runtime.shutdown.wait(0)
+            for conn in pending_waiters:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+        finally:
+            try:
+                server.close()
+            except OSError:
+                pass
+            if self.env.state_dir:
+                try:
+                    butler_requests.sock_path(self.env.state_dir).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _open_wake_socket(self):
+        if not self.env.state_dir:
+            return None
+        spath = butler_requests.sock_path(self.env.state_dir)
+        if not butler_requests.can_bind_socket(spath):
+            return None
+        try:
+            spath.unlink(missing_ok=True)
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.setblocking(False)
+            srv.bind(str(spath))
+            os.chmod(spath, 0o600)
+            srv.listen(32)
+            return srv
+        except OSError:
+            return None
 
     def recover(self):
         """Requests a previous process claimed and never answered: answered UNCERTAIN, not run again."""

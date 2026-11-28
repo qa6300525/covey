@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from covey.core.diff import capture_job_diff_snapshot
-from covey.core.harness import JobCancelled, backend_capabilities, normalize_run_result
+from covey.core.harness import CONSULT, LEAD, LOOK, READ, TOOL_LIMIT, JobCancelled, backend_capabilities, normalize_run_result
 from covey.core.saved_results import reruns_after_withdrawal, observe_verified_reply
 from covey.app import devices as device_turns
 from covey.core.jobs import (DEVICE_LOST_STATUS, RECALLED, SIGTERM_STATUS, context_for_job, job_key, quick_held,
@@ -30,7 +30,7 @@ from covey.core.status_line import STARTING
 from covey.cards.review import stopped_sentence
 from covey.core.state import write_json
 from covey.core.logs import append_private_text
-from covey.core.butler import worded
+from covey.core.butler import traits, worded
 from covey.app import auto_retry, butler_reactions, butler_relay, butler_reply, butler_tracks, policy_retry, project_lead, track_digest
 from covey.app.turn_delivery import TurnDelivery, outgoing_markdown, show_outcome
 from covey.app.turn_images import TurnImages
@@ -289,8 +289,15 @@ def _run_turn(job, ctx, *, harness, runtime, cards, sessions, runs, record_job_s
         activity.start()
         timing.mark("monitor")
         # After the monitor starts: 执行中 does not wait for git (0.2-0.35 s, S34); the backend does.
-        # A device's directory is not on this machine: git here would answer "no changes" (also skips finalize_job_diff).
-        snapshot = None if getattr(ctx, "device", "") else capture_job_diff_snapshot(ctx.workdir)
+        # Skip git baseline scan for remote devices, butler/project-lead dispatch turns, and read-only consult/diagnose turns.
+        skip_diff = (
+            bool(getattr(ctx, "device", ""))
+            or traits(getattr(job, "topic_id", "") or ctx.topic_id, getattr(job, "chat_id", "")).own_turn
+            or getattr(ctx, "options", {}).get(TOOL_LIMIT) in (CONSULT, LEAD, LOOK, READ)
+            or bool(getattr(job, "read_only", False))
+            or bool(turn_source.behavior(job).read_only)
+        )
+        snapshot = None if skip_diff else capture_job_diff_snapshot(ctx.workdir)
         timing.mark("snapshot")
         result = _generate_reply(ctx, job, session_id, progress, runs=runs, record_job_state=record_job_state)
         if job.interrupted and not finished_before(result):

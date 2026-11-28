@@ -32,10 +32,12 @@ there is no thread and no request.
 Rule 1 (AGENTS.md): no lock is held across a request; records are read, not locked."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 from covey.app import web_images
 from covey.app.web_collect import Collector, Shared
@@ -96,6 +98,9 @@ class WebSync:
         self.tidy_stamps, self.tidy_lock, self.tidy_failed = None, threading.Lock(), 0  # The 整理专项 item (push_tidy).
         self.asks_failed, self.asks_tried, self.asks_full = 0, None, False  # The 要你处理 item (push_asks): failures in a row, the rev tried last, a pass began.
         self.ledger = None
+        self._in_flight_ops: set[str] = set()
+        self._in_flight_lock = threading.Lock()
+        self._slow_inbox_pool: ThreadPoolExecutor | None = None
         self.down = {}  # thread name -> failures in a row.
         self.images_wait, self.images_down = 0.0, 0  # push_images: no sending before this time; failures in a row.
 
@@ -109,7 +114,8 @@ class WebSync:
         return (("web-push", lambda ctx: self.run_push()),
                 ("web-pass", lambda ctx: self.loop("pass", self.pass_once, lambda: PASS_PAUSE, self.start_over_pass,
                                                    lambda: self.passer.moved, where=lambda: self.passer.doing)),
-                ("web-inbox", lambda ctx: self.loop("inbox", self.inbox_once, lambda: self.client.known("poll_seconds", web_sync.POLL_SECONDS),
+                ("web-inbox", lambda ctx: self.loop("inbox", lambda: self.inbox_once(async_slow=True),
+                                                    lambda: self.client.known("poll_seconds", web_sync.POLL_SECONDS),
                                                     again=True)))
 
     def run_push(self) -> None:
@@ -588,7 +594,48 @@ class WebSync:
         except Exception as exc:  # noqa: BLE001 - next pass still reconciles
             self.runtime.log(f"web prune rewound turns failed topic={topic_key[:12]}: {type(exc).__name__}")
 
-    def inbox_once(self) -> int:
+    SLOW_INBOX_KINDS = frozenset({"settings", "tidy", "tidy_decide"})
+
+    def _run_slow_inbox_op(self, ledger, row: dict, op_id: str, seq: int, kind_name: str) -> None:
+        """Execute a potentially slow settings/tidy operation off the main inbox lane so fast user clicks never stall."""
+        try:
+            ran = time.monotonic()
+            state, message = self.ops.run(row)
+            ledger.finish(op_id, state, message)
+            run_ms = (time.monotonic() - ran) * 1000
+            if row.get("topic_key"):
+                self.collector.touch(row["topic_key"])
+            self.wake.set()
+            began = time.monotonic()
+            chat = self.runtime.access.owner_chat()
+            if kind_name == "settings":
+                self.settings_due = True
+                if chat:
+                    self.push_settings(chat, time.time())
+            elif kind_name in ("tidy", "tidy_decide"):
+                self.tidy_stamps = None
+                if chat:
+                    self.push_tidy(time.time())
+            pushed = time.monotonic()
+            saved = ledger.get(op_id) or {"state": state, "message": str(message)[:500]}
+            self.client.request("POST", "/sync/ack", {"results": [{
+                "seq": seq,
+                "op_id": op_id,
+                "state": saved["state"],
+                "message": saved["message"],
+            }]})
+            ledger.acked([op_id])
+            self.runtime.log(
+                f"web op {kind_name} seq={seq} run={run_ms:.0f}ms "
+                f"push={(pushed - began) * 1000:.0f}ms ack={(time.monotonic() - pushed) * 1000:.0f}ms async=1"
+            )
+        except Exception as exc:  # noqa: BLE001 - isolate background slow op; next poll acks saved result if finished
+            self.runtime.log(f"web slow op {kind_name} seq={seq} failed: {type(exc).__name__}: {self.why(exc)}")
+        finally:
+            with self._in_flight_lock:
+                self._in_flight_ops.discard(op_id)
+
+    def inbox_once(self, *, async_slow: bool = False) -> int:
         """Fetch, do and acknowledge the page's operations; how many were new."""
         if not self.env.state_dir:
             return 0
@@ -629,6 +676,15 @@ class WebSync:
             if known is None:
                 fresh += 1
                 ledger.take(op_id, seq)
+                if async_slow and kind_name in self.SLOW_INBOX_KINDS:
+                    flush()
+                    with self._in_flight_lock:
+                        self._in_flight_ops.add(op_id)
+                        if self._slow_inbox_pool is None:
+                            self._slow_inbox_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="web-inbox-slow")
+                        pool = self._slow_inbox_pool
+                    pool.submit(self._run_slow_inbox_op, ledger, dict(row), op_id, seq, kind_name)
+                    continue
                 ran = time.monotonic()
                 state, message = self.ops.run(row)
                 if kind_name == "file_preview" and state == "done":
@@ -657,6 +713,10 @@ class WebSync:
                 if kind_name == "tidy_decide":
                     self.tidy_stamps, wanted = None, True  # Pushed below, before the ack, as the settings are.
             elif known.get("state") == "received":
+                with self._in_flight_lock:
+                    still_running = op_id in self._in_flight_ops
+                if still_running:
+                    continue
                 ledger.finish(op_id, "failed", "这条执行到一半没有结果（Covey 重启或卡住了），结果不确定，没有重发")
             saved = ledger.get(op_id)
             results.append({

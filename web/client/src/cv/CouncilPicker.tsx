@@ -173,7 +173,7 @@ export const CouncilTrigger: React.FC<{
                   ? '选好后在下方输入问题回车即发'
                   : '勾选受邀模型，主模型最后统一汇总'}
             </span>
-            <button type="button" className="btn sm pri" onClick={() => setOpen(false)}>完成</button>
+            <button type="button" className="btn sm pri" onClick={() => setOpen(false)}>选好了</button>
           </div>
         </div>
       ) : null}

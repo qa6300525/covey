@@ -87,6 +87,8 @@ CHOICE_CHECKLIST = ("目标检查表里没满足的条目标 dropped，gap 写�
 BATCH_ENV = "COVEY_PROJECT_BATCH_SECONDS"  # 协作 on: how long ordinary receipts are gathered before they wake the lead.
 BATCH_SECONDS = 20
 BATCH_STRETCH = 4  # The oldest receipt of a batch waits at most this many windows, however many keep coming.
+SIBLING_BATCH_SECONDS = 120  # While sibling member topics still execute, routine done receipts coalesce longer.
+SIBLING_MAX_WAIT = 240  # Upper bound for holding routine done receipts while siblings execute.
 
 
 def wakes_of(record) -> dict:
@@ -615,7 +617,7 @@ def after_runner(log, state_dir, job) -> None:
             label = topic_label(Path(state_dir), topic) or topic[:8]
             text = f"{label} 的任务 #{record.get('job_id')} {RESULTS.get(status, status)}" + (f"：{cut(said, 160)}" if said else "")
             project_lead.add_receipt(state_dir, found.id, "thread_end", text, thread=topic,
-                                     relayed=relayed_to_owner(state_dir, key))
+                                     relayed=relayed_to_owner(state_dir, key), outcome=status)
         if first and found.role == projects.MEMBER:
             project_context.turn_to_library(state_dir, found.id, topic, record, log)  # COVEY_PROJECT_MEMORY=1: its artifacts and delivery.
     except KeyError:
@@ -731,8 +733,8 @@ class ProjectLoop:
         pending = unread(state, pid)
         if pending:
             due = autowake_due(pending)
-            if due and settling(pending, now):
-                return  # 协作 on: more ordinary receipts may come in a moment (members ending together): one turn reads them all.
+            if due and (settling(pending, now) or sibling_running_hold(state, record, pending, now)):
+                return  # 协作 on: gather ordinary receipts, and coalesce intermediate done receipts while siblings still run.
             if due and not open_turns(state, [lead]):
                 guard = _lead_failure_guard(state, record, now)
                 if guard == "pause":
@@ -888,6 +890,34 @@ def settling(pending, now) -> bool:
         return False
     times = [float(item.get("at") or 0) for item in pending if item.get("kind") not in collab.RECEIPT_WAKES]
     return bool(times) and now - max(times) < window and now - min(times) < window * BATCH_STRETCH
+
+
+def _routine_done_receipt(item) -> bool:
+    """Whether ``item`` is a normal completed member ``thread_end`` (not failed, cancelled, owner word, question or start)."""
+    if item.get("kind") != "thread_end":
+        return False
+    outcome = str(item.get("outcome") or "")
+    if outcome:
+        return outcome == "done"
+    txt = str(item.get("text") or "")
+    return not any(bad in txt for bad in ("失败", "出错", "已取消", "已停止"))
+
+
+def sibling_running_hold(state_dir, record, pending, now) -> bool:
+    """Event-graded lead wake: while other member topics of the project are still actively executing, hold purely routine
+    intermediate ``done`` receipts up to SIBLING_BATCH_SECONDS (max SIBLING_MAX_WAIT) so the lead does not wake after every
+    single sub-turn just to say it is still waiting on siblings. Releases immediately when all member topics finish, or when
+    any failure/cancellation, question, owner message or gap arrives."""
+    if batch_seconds() <= 0 or any(urgent(item) for item in pending):
+        return False
+    active_items = [item for item in pending if item.get("kind") not in collab.RECEIPT_WAKES]
+    if not active_items or not all(_routine_done_receipt(item) for item in active_items):
+        return False
+    members = [topic for topic in record.get("threads") or () if isinstance(topic, str)]
+    if not members or not running_turns(state_dir, members):
+        return False
+    times = [float(item.get("at") or 0) for item in active_items]
+    return bool(times) and (now - max(times) < SIBLING_BATCH_SECONDS) and (now - min(times) < SIBLING_MAX_WAIT)
 
 
 def autowake_due(pending) -> bool:

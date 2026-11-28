@@ -155,6 +155,7 @@ def make_council(
         "updated_at": ts,
         "ended_at": None,
         "synth_job_id": "",
+        "brief": "",
         "error": "",
         "participants": [
             {
@@ -213,6 +214,7 @@ def web_view(record: dict[str, Any], *, synth_job: dict[str, Any] | None = None)
         "updated_at": record.get("updated_at"),
         "ended_at": ended_at,
         "synth_job_id": str(record.get("synth_job_id") or ""),
+        "brief": str(record.get("brief") or "")[:6000],
         "error": str(record.get("error") or "")[:240],
         "participants": [
             {

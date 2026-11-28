@@ -203,8 +203,8 @@ interface SideProject {
 
 /** 组里先列要紧的（等你、停住、在做），再补最近的，凑到 SHOW_IN_GROUP 个；其余收成“其余 N 个话题” */
 const SHOW_IN_GROUP = 3;
-/** 工作区分组里默认先展开的会话条数 */
-const WS_SHOW = 10;
+/** 工作区分组里默认先展开的活跃会话条数（超过 QUIET_DAYS 天未动且无未看结果的闲置会话默认收起） */
+const WS_SHOW = 6;
 
 interface SideWorkspace {
   name: string;
@@ -217,12 +217,13 @@ interface SideWorkspace {
 
 const WorkspaceGroup: React.FC<{
   x: SideWorkspace;
+  now: number;
   defaultOpen: boolean;
   stoppedKeys: ReadonlySet<string>;
   launchOn: boolean;
   onArchive: (t: SnapshotTopic, archived: boolean) => void;
   onRename: (t: SnapshotTopic, title: string) => void;
-}> = ({ x, defaultOpen, stoppedKeys, launchOn, onArchive, onRename }) => {
+}> = ({ x, now, defaultOpen, stoppedKeys, launchOn, onArchive, onRename }) => {
   const loc = useLocation();
   const activeTopic: SnapshotTopic | undefined = x.topics.find((t: SnapshotTopic) => loc.pathname === `/topics/${encodeURIComponent(t.key)}`);
   const attention: boolean = x.waiting > 0 || x.stopped > 0 || x.running > 0;
@@ -236,10 +237,17 @@ const WorkspaceGroup: React.FC<{
     if (here && !open) setOpen(true);
   }
   const hot = (t: SnapshotTopic): boolean => isWaiting(t) || isRunning(t) || stoppedKeys.has(t.key);
-  const ordered: SnapshotTopic[] = [...x.topics.filter(hot), ...x.topics.filter((t: SnapshotTopic) => !hot(t))];
-  const n: number = Math.max(WS_SHOW, x.topics.filter(hot).length);
+  const idle = (t: SnapshotTopic): boolean => !hot(t) && !t.unseen && now - t.updated_at > QUIET_DAYS * 86400;
+  const activeList: SnapshotTopic[] = x.topics.filter((t: SnapshotTopic) => !idle(t));
+  const idleList: SnapshotTopic[] = x.topics.filter(idle);
+  const ordered: SnapshotTopic[] = [...x.topics.filter(hot), ...activeList.filter((t: SnapshotTopic) => !hot(t)), ...idleList];
+  const n: number = activeList.length
+    ? Math.min(activeList.length, Math.max(WS_SHOW, x.topics.filter(hot).length))
+    : Math.min(ordered.length, 3);
   let list: SnapshotTopic[] = all ? ordered : ordered.slice(0, n);
   if (activeTopic && !list.includes(activeTopic)) list = [...list, activeTopic];
+  const hiddenCount: number = Math.max(0, ordered.length - list.length);
+  const allHiddenIdle: boolean = hiddenCount > 0 && ordered.filter((t: SnapshotTopic) => !list.includes(t)).every(idle);
   const cnt: React.ReactNode = x.waiting || x.stopped
     ? <em className="a-cnt wait" title={`${x.waiting} 等你 · ${x.stopped} 停住了`}>{x.waiting + x.stopped}</em>
     : x.running ? <em className="a-cnt run" title={`${x.running} 在做`}>{x.running}</em>
@@ -275,10 +283,10 @@ const WorkspaceGroup: React.FC<{
           {list.map((t: SnapshotTopic) => (
             <TopicRow key={t.key} t={t} active={t === activeTopic} stopped={stoppedKeys.has(t.key)} onArchive={onArchive} onRename={onRename} />
           ))}
-          {ordered.length > list.length || all ? (
+          {hiddenCount > 0 || all ? (
             <button type="button" className="a-more" onClick={() => setAll(!all)}>
               <LogoSpace />
-              {all ? '收起' : `其余 ${ordered.length - list.length} 个会话`}
+              {all ? '收起' : allHiddenIdle ? `闲置会话 · ${hiddenCount}` : `其余 ${hiddenCount} 个会话`}
             </button>
           ) : null}
         </div>
@@ -531,6 +539,8 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }
   const [emptyWsOpen, setEmptyWsOpen] = useState<boolean>(() => pref('ws.__empty__', '0') === '1');
   const [archOpen, setArchOpen] = useState<boolean>(() => pref('ws.__archived__', '0') === '1');
   const [archWas, setArchWas] = useState<string>('');
+  const [idleOpen, setIdleOpen] = useState<boolean>(() => pref('ws.__idle__', '0') === '1');
+  const [idleWas, setIdleWas] = useState<string>('');
   const archiveMut = useArchiveTopic();
   const renameMut = useRenameTopic();
   const handleRename = (t: SnapshotTopic, title: string): void => {
@@ -572,6 +582,10 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }
     setPref('ws.__archived__', archOpen ? '0' : '1');
     setArchOpen(!archOpen);
   };
+  const toggleIdle = (): void => {
+    setPref('ws.__idle__', idleOpen ? '0' : '1');
+    setIdleOpen(!idleOpen);
+  };
   useEffect(() => {
     if (drawer && ui.focus) document.getElementById(`side-${ui.focus}`)?.scrollIntoView({ block: 'start' });
   }, [drawer, ui.focus]);
@@ -610,8 +624,17 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }
   const looseHot: SnapshotTopic[] = activeLoose.filter(hot);
   const numbered: SnapshotTopic[] = [...looseHot, ...activeLoose.filter((t: SnapshotTopic) => !hot(t) && !!t.number)];
   const unnumbered: SnapshotTopic[] = activeLoose.filter((t: SnapshotTopic) => !hot(t) && !t.number);
+  const isIdleTopic = (t: SnapshotTopic): boolean => !hot(t) && !t.unseen && now - t.updated_at > QUIET_DAYS * 86400;
+  const freshNumbered: SnapshotTopic[] = numbered.filter((t: SnapshotTopic) => !isIdleTopic(t));
+  const recentNumbered: SnapshotTopic[] = freshNumbered.length ? freshNumbered : numbered.slice(0, 5);
+  const idleNumbered: SnapshotTopic[] = numbered.filter((t: SnapshotTopic) => !recentNumbered.includes(t));
   const shownN: number = Math.max(shown, looseHot.length);
   const isOn = (t: SnapshotTopic): boolean => loc.pathname === `/topics/${encodeURIComponent(t.key)}`;
+  const idleHere: string = idleNumbered.find(isOn)?.key ?? '';
+  if (idleHere !== idleWas) {
+    setIdleWas(idleHere);
+    if (idleHere && !idleOpen) setIdleOpen(true);
+  }
   const archHere: string = archivedTopics.find(isOn)?.key ?? '';
   if (archHere !== archWas) {
     setArchWas(archHere);
@@ -746,7 +769,7 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }
               {topicMode === 'ws' ? (
                 <>
                   {wsGroups.map((x: SideWorkspace, idx: number) => (
-                    <WorkspaceGroup key={x.name} x={x} defaultOpen={idx < 5} stoppedKeys={stoppedKeys} launchOn={launchOn} onArchive={handleArchive} onRename={handleRename} />
+                    <WorkspaceGroup key={x.name} x={x} now={now} defaultOpen={idx < 5} stoppedKeys={stoppedKeys} launchOn={launchOn} onArchive={handleArchive} onRename={handleRename} />
                   ))}
                   {configuredWs.length ? (
                     <section className={`a-archive a-ws-empty${emptyWsOpen ? ' open' : ''}`} aria-label="其他工作区">
@@ -780,11 +803,27 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }
                 </>
               ) : (
                 <>
-                  {numbered.slice(0, shownN).map((t: SnapshotTopic) => (
+                  {recentNumbered.slice(0, shownN).map((t: SnapshotTopic) => (
                     <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} onArchive={handleArchive} onRename={handleRename} />
                   ))}
-                  {numbered.length > shownN ? (
-                    <LoadMore root={scroller} at={shownN} left={numbered.length - shownN} onMore={() => setShown(shownN + LOOSE_PAGE)} />
+                  {recentNumbered.length > shownN ? (
+                    <LoadMore root={scroller} at={shownN} left={recentNumbered.length - shownN} onMore={() => setShown(shownN + LOOSE_PAGE)} />
+                  ) : null}
+                  {idleNumbered.length ? (
+                    <section className={`a-archive a-tp-idle${idleOpen ? ' open' : ''}`} aria-label="闲置会话">
+                      <button type="button" className="a-archive-toggle" aria-expanded={idleOpen} onClick={toggleIdle}>
+                        <span>闲置会话</span>
+                        <span className="a-archive-count">{idleNumbered.length}</span>
+                        <ChevronRight aria-hidden="true" />
+                      </button>
+                      {idleOpen ? (
+                        <div className="a-archive-list">
+                          {idleNumbered.map((t: SnapshotTopic) => (
+                            <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} onArchive={handleArchive} onRename={handleRename} />
+                          ))}
+                        </div>
+                      ) : null}
+                    </section>
                   ) : null}
                 </>
               )}

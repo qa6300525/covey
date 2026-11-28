@@ -1052,6 +1052,30 @@ class InboxTest(WebCase):
         topic = next(item for item in self.web.items("topic") if item["key"] == TOPIC)["data"]
         self.assertEqual(topic["tone"], "cancelled")
 
+    def test_stopped_turn_without_history_keeps_saved_trace_steps(self):
+        """A cancelled/interrupted turn that ended before writing an assistant history row still includes its saved trace steps."""
+        from covey.core.trace_store import save_trace
+
+        self.topic(status="cancelled", lines=(("user", "跑 val100 补跑"),))
+        key = f"k-{TOPIC[:4]}"
+        write_job(self.state, key, status="cancelled", status_message="用户停止了任务",
+                  timings={"backend_started": T0 - 90, "execution_finished": T0 - 5})
+        save_trace(self.state, key, {
+            "started_at": T0 - 90,
+            "ended_at": T0 - 5,
+            "step_order": ["s1", "s2"],
+            "steps": {
+                "s1": {"title": "执行命令", "detail": "ssh 143187 ls", "started": T0 - 80, "ended": T0 - 70, "status": "done"},
+                "s2": {"title": "执行命令", "detail": "run_v2_side.py --retry-errors", "started": T0 - 65, "ended": T0 - 5, "status": "stopped"},
+            },
+        })
+        self.sync.push_once(T0)
+        turns = [item["data"] for item in self.web.items("turn") if item["data"]["topic_key"] == TOPIC]
+        self.assertEqual(turns[-1]["status"], "stopped")
+        self.assertEqual([step["id"] for step in turns[-1].get("steps", [])], ["s1", "s2"])
+        self.assertEqual(turns[-1]["steps"][0]["status"], "done")
+        self.assertEqual(turns[-1]["steps"][1]["status"], "failed")
+
     def test_reopen_unfolds_a_folded_project_and_refuses_the_rest(self):
         projects.update(self.state, PID, lambda record: record.update(state="paused", state_reason="idle", idle={"at": T0, "days": 7}))
         self.web.op("reopen", 1, "op-11", project=PID)
@@ -2636,3 +2660,34 @@ class RoomTest(WebCase):
         self.assertEqual(self.turn(TOPIC, 2)["relayed_at"], int(T0 + 5))
         self.assertNotIn("relayed_at", self.turn(TOPIC, 1))
         self.assertNotIn("relayed_at", self.turn(BUTLER, 2))
+
+    def test_async_slow_inbox_does_not_block_fast_ops(self):
+        import threading
+        self.topic()
+        gate = threading.Event()
+        entered = threading.Event()
+        orig_run = self.sync.ops.run
+
+        def slow_settings_run(row):
+            if row.get("kind") == "settings":
+                entered.set()
+                gate.wait(timeout=3.0)
+                return "done", "已保存"
+            return orig_run(row)
+
+        self.sync.ops.run = slow_settings_run
+        self.web.op("settings", 1, "op-slow-1", section="launch", key="effort", value="high")
+        self.web.op("seen", 2, "op-fast-2", TOPIC)
+        self.assertEqual(self.sync.inbox_once(async_slow=True), 2)
+        self.assertTrue(entered.wait(timeout=1.0))
+        # Fast op (seq=2) is already acked before slow op (seq=1) finishes!
+        self.assertIn("op-fast-2", [a["op_id"] for a in self.web.acks])
+        self.assertNotIn("op-slow-1", [a["op_id"] for a in self.web.acks])
+        # A follow-up inbox_once while slow op is still in flight skips seq=1 without marking it failed
+        self.assertEqual(self.sync.inbox_once(async_slow=True), 0)
+        gate.set()
+        if self.sync._slow_inbox_pool is not None:
+            self.sync._slow_inbox_pool.shutdown(wait=True)
+        by_id = {a["op_id"]: a["state"] for a in self.web.acks}
+        self.assertEqual(by_id.get("op-slow-1"), "done")
+        self.assertEqual(by_id.get("op-fast-2"), "done")

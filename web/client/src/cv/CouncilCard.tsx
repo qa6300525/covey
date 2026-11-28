@@ -45,6 +45,7 @@ export const CouncilCard: React.FC<{
   const [round, setRound] = useState<number>(() => (council.current_round >= 2 ? 2 : 1));
   const [activeKey, setActiveKey] = useState<string>(() => council.participants[0]?.key ?? '');
   const [compare, setCompare] = useState<boolean>(false);
+  const [showBrief, setShowBrief] = useState<boolean>(false);
   const [stopping, setStopping] = useState<boolean>(false);
 
   // 自动折叠：从进行中变为已完成时，若用户没手动固定，自动收起为紧凑摘要条
@@ -101,18 +102,27 @@ export const CouncilCard: React.FC<{
 
   const statusText: string =
     council.status === 'running'
-      ? council.stage === 'round_2'
-        ? '第 2 轮交叉互评中'
-        : '第 1 轮独立评审中'
+      ? council.stage === 'briefing'
+        ? '主模型正在收集话题与代码背景'
+        : council.stage === 'round_2'
+          ? '第 2 轮交叉互评中'
+          : '第 1 轮独立评审中'
       : council.status === 'synthesizing'
         ? '主模型正在汇总定稿'
         : council.status === 'done'
-          ? '多模型讨论已完成'
+          ? '多模型讨论做完了'
           : council.status === 'stopped'
             ? '多模型讨论已停止'
             : '多模型讨论未能完成';
 
-  const r1StepClass = council.stage === 'round_1' ? 'active' : 'done';
+  const hasBriefStage: boolean = council.stage === 'briefing' || !!council.brief;
+  const briefStepClass: string = council.stage === 'briefing' ? 'active' : council.brief ? 'done' : '';
+  const r1StepClass: string =
+    council.stage === 'briefing'
+      ? ''
+      : council.stage === 'round_1'
+        ? 'active'
+        : 'done';
   const r2StepClass =
     council.stage === 'round_2'
       ? 'active'
@@ -189,8 +199,17 @@ export const CouncilCard: React.FC<{
       {open ? (
         <>
           <div className="mc-stepper">
+            {hasBriefStage ? (
+              <>
+                <span className={`mc-step ${briefStepClass}`}>
+                  {briefStepClass === 'done' ? <CheckCircle2 /> : <Loader2 className="mc-spin" />}
+                  ⓪ 背景收集
+                </span>
+                <span className="mc-arrow">→</span>
+              </>
+            ) : null}
             <span className={`mc-step ${r1StepClass}`}>
-              {r1StepClass === 'done' ? <CheckCircle2 /> : <Loader2 className="mc-spin" />}
+              {r1StepClass === 'done' ? <CheckCircle2 /> : r1StepClass === 'active' ? <Loader2 className="mc-spin" /> : null}
               ① 独立评审 {r1Done}/{totalP}
             </span>
             {council.rounds >= 2 ? (
@@ -220,6 +239,7 @@ export const CouncilCard: React.FC<{
                   className={`mc-tab st-${entry.status}${!compare && activeEntry?.key === entry.key ? ' on' : ''}`}
                   onClick={() => {
                     setCompare(false);
+                    setShowBrief(false);
                     setActiveKey(entry.key);
                   }}
                 >
@@ -236,10 +256,24 @@ export const CouncilCard: React.FC<{
               ))}
             </div>
             <div className="mc-controls">
+              {council.brief ? (
+                <button
+                  type="button"
+                  className={`mc-pill-btn${showBrief ? ' on' : ''}`}
+                  style={showBrief ? { borderColor: 'var(--a1)', color: 'var(--a1)' } : undefined}
+                  onClick={() => {
+                    setShowBrief(!showBrief);
+                    if (!showBrief) setCompare(false);
+                  }}
+                  title="查看分发给各受邀模型的背景事实包"
+                >
+                  背景事实包
+                </button>
+              ) : null}
               {council.rounds >= 2 ? (
                 <div className="mc-seg" role="group" aria-label="轮次切换">
-                  <button type="button" className={round === 1 ? 'on' : undefined} onClick={() => setRound(1)}>第 1 轮</button>
-                  <button type="button" className={round === 2 ? 'on' : undefined} onClick={() => setRound(2)}>第 2 轮</button>
+                  <button type="button" className={round === 1 ? 'on' : undefined} onClick={() => { setShowBrief(false); setRound(1); }}>第 1 轮</button>
+                  <button type="button" className={round === 2 ? 'on' : undefined} onClick={() => { setShowBrief(false); setRound(2); }}>第 2 轮</button>
                 </div>
               ) : null}
               {desktop && roundEntries.length >= 2 ? (
@@ -247,7 +281,11 @@ export const CouncilCard: React.FC<{
                   type="button"
                   className={`mc-pill-btn${compare ? ' on' : ''}`}
                   style={compare ? { borderColor: 'var(--a1)', color: 'var(--a1)' } : undefined}
-                  onClick={() => setCompare(!compare)}
+                  onClick={() => {
+                    const next = !compare;
+                    setCompare(next);
+                    if (next) setShowBrief(false);
+                  }}
                   title="并排对比各模型同一轮的观点"
                 >
                   <Columns2 style={{ width: 12, height: 12 }} />
@@ -259,6 +297,22 @@ export const CouncilCard: React.FC<{
 
           {council.error ? (
             <div className="mc-body"><div className="mc-err">{council.error}</div></div>
+          ) : council.stage === 'briefing' ? (
+            <div className="mc-body">
+              <div className="mc-empty">
+                <Loader2 className="mc-spin" style={{ width: 14, height: 14, color: 'var(--a1)' }} />
+                <span>主模型正在只读检索工作区关键代码与话题产物，生成统一的评审背景事实包…</span>
+              </div>
+              {council.brief ? <Md body={council.brief} dim={false} /> : null}
+            </div>
+          ) : showBrief && council.brief ? (
+            <div className="mc-body">
+              <div className="mc-entry-hd">
+                <b>评审背景事实包</b>
+                <span>· 已同步提供给所有受邀模型</span>
+              </div>
+              <Md body={council.brief} dim={false} />
+            </div>
           ) : compare && desktop && roundEntries.length >= 2 ? (
             <div className="mc-compare">
               {roundEntries.map((entry: CouncilEntry) => (

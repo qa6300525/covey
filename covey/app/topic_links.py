@@ -158,16 +158,20 @@ def topic_thread_link(state_dir, topic_id, *, at=(), profile=None, fetch=None) -
     the thread itself ("thread"); with no thread of the root to be read, the root's place in the chat ("chat");
     ("", "") when neither can be read. Never raises."""
     try:
-        if fetch is None:
-            from covey.feishu.message_read import fetch_message_detail as fetch
         topic = read_object(Path(state_dir) / "topics" / str(topic_id) / "topic.json")
         chat = str(topic.get("chat_id") or "")
         if not chat:
             return "", ""
-        root = _where(state_dir, topic_id, str(topic.get("root_id") or ""), profile, fetch)
+        root_id = str(topic.get("root_id") or "")
+        at_ids = [str(message or "") for message in at if str(message or "").startswith("om_")]
+        if not root_id.startswith("om_") and not at_ids:
+            return "", ""
+        if fetch is None:
+            from covey.feishu.message_read import fetch_message_detail as fetch
+        root = _where(state_dir, topic_id, root_id, profile, fetch)
         thread = root.get("thread_id")
-        for message in at:
-            where = _where(state_dir, topic_id, str(message or ""), profile, fetch)
+        for message in at_ids:
+            where = _where(state_dir, topic_id, message, profile, fetch)
             if where.get("thread_id") and where.get("thread_position") and where["thread_id"] == (thread or where["thread_id"]):
                 return thread_link(chat, where["thread_id"], where["thread_position"]), "thread_at"
         if thread:

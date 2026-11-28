@@ -938,6 +938,7 @@ class Collector:
             ended = {"topic_key": topic, "seq": total + 1, "role": "agent", "body": web_sync.clip(latest.get("status_message") or ""),
                      "status": "stopped" if latest.get("status") == "cancelled" else "failed", "job_id": str(latest.get("job_id") or ""),
                      "started_at": board_read.started_at(latest), "ended_at": at, "artifacts": []}
+            ended.update(self.ended_extras(state, latest))
             fail = web_turns.failure_of(latest)
             if fail:  # A stop the owner did not make (官方拒绝, a guard) did not succeed either (data contract v10).
                 ended["failure"], ended["status"] = fail, "failed"

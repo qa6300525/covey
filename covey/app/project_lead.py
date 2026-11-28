@@ -230,14 +230,15 @@ def inbox_dir(state_dir, project_id) -> Path:
     return projects.folder(state_dir) / project_id / "inbox"
 
 
-def add_receipt(state_dir, project_id, kind, text, thread="", at=None, relayed=False) -> dict:
+def add_receipt(state_dir, project_id, kind, text, thread="", at=None, relayed=False, outcome="") -> dict:
     """One receipt in the inbox (what a member's turn did, a question held, what the owner said in a member topic): a file of
     its own, named in the order they came, so writers never share one. ``relayed``: the member turn's result went to the
-    owner already (app/project_loop.py after_runner), kept only when true."""
+    owner already (app/project_loop.py after_runner), kept only when true. ``outcome``: optional terminal status of ``thread_end``."""
     stamp = now_of(at)
     item = {"id": f"{int(stamp * 1000):013d}-{secrets.token_hex(2)}", "kind": str(kind)[:20], "thread": str(thread or ""),
             "text": " ".join(str(text or "").split())[:500], "at": stamp, "taken_by": "",
-            **({"relayed": True} if relayed else {})}
+            **({"relayed": True} if relayed else {}),
+            **({"outcome": str(outcome)[:20]} if outcome else {})}
     write_json(inbox_dir(state_dir, project_id) / (item["id"] + ".json"), item, ensure_ascii=False, indent=1)
     return item
 

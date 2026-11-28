@@ -39,7 +39,7 @@ PID = "a1b2c3d4e5f6"
 LEAD = projects.lead_topic_id(CHAT, PID)
 ON = {projects.ENV: "1"}
 NOW = 1_800_000_000.0
-LEAD_NAMES = ["topics_list", "topics_search", "topic_read", "workspaces_list",
+LEAD_NAMES = ["topics_list", "topics_search", "topic_read", "workspaces_list", "models_health",
               "project_topic_start", "project_topic_send", "project_topic_stop", "project_note", "project_goal", "project_remember",
               "project_style", "project_finish"]
 

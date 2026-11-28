@@ -145,6 +145,66 @@ class ModelCouncilTest(unittest.TestCase):
             self.assertEqual(saved["status"], "stopped")
             self.assertTrue(all(e["status"] == "skipped" for e in saved["entries"]))
 
+    def test_stage0_explorer_injects_context_brief_into_rounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            workdir = root / "repo"
+            workdir.mkdir(parents=True, exist_ok=True)
+            topic_id = "topic_stage0_001"
+            tdir = state / "topics" / topic_id
+            tdir.mkdir(parents=True, exist_ok=True)
+            (tdir / "topic.json").write_text(
+                '{"topic_id": "topic_stage0_001", "workspace_name": "URM", "workdir": "' + str(workdir) + '", "harness_id": "agy", "model": "gemini-4-carbon"}',
+                encoding="utf-8",
+            )
+            (tdir / "history.jsonl").write_text('{"role": "user", "content": "先看 sync 模块"}\n', encoding="utf-8")
+
+            class FakeSubmission:
+                def event_context(self, _ctx, _evt):
+                    return SimpleNamespace(topic_id=topic_id, history_path=tdir / "history.jsonl")
+
+                def enqueue_chat_job(self, where, text, chat, msg_id, *, prompt_content="", sender_id=""):
+                    return SimpleNamespace(job_id=9002)
+
+            app = SimpleNamespace(
+                spec=SimpleNamespace(name="agy"),
+                submission=FakeSubmission(),
+                harness=SimpleNamespace(context=SimpleNamespace(model="gemini-4-carbon")),
+            )
+            env = SimpleNamespace(
+                state_dir=state,
+                runtime=SimpleNamespace(owner_open_id="ou_1", jobs=SimpleNamespace(topic_jobs=lambda tid, chat: []), log=lambda msg: None),
+                topics=SimpleNamespace(apps={"agy": app, "codex": app}, default="agy"),
+            )
+            seen_prompts: list[tuple[str, str]] = []
+
+            def fake_ask(_env, _state, harness, model, system, prompt, *, workdir=None, timeout=180):
+                seen_prompts.append((system, prompt))
+                if "Stage 0" in system:
+                    return True, "关键事实：`web_sync.py` 使用 `Ledger.after()` 控制幂等游标。", ""
+                return True, f"{model} 评审通过", ""
+
+            rec = core_mc.make_council(
+                council_id="mc-stage0",
+                topic_id=topic_id,
+                message_id="web-stage0",
+                prompt="评审 inbox 快慢分离方案",
+                participants=[{"key": "codex:gpt-6-astra", "harness": "codex", "harness_title": "Codex", "model": "gpt-6-astra", "label": "GPT-6 Astra"}],
+                rounds=1,
+            )
+            core_mc.save_council(state, topic_id, rec)
+            with patch.object(app_mc, "ask_council_model", side_effect=fake_ask):
+                app_mc._run_council_bg(env, app, state, "oc_chat", topic_id, "同步优化", workdir, "ou_1", rec, app_mc.threading.Event(), None)
+
+            self.assertEqual(len(seen_prompts), 2)
+            self.assertIn("Stage 0", seen_prompts[0][0])
+            self.assertIn("Ledger.after()", seen_prompts[1][1])
+            saved = core_mc.load_council(state, topic_id, "mc-stage0")
+            assert saved is not None
+            self.assertIn("Ledger.after()", saved.get("brief", ""))
+            self.assertIn("Ledger.after()", core_mc.web_view(saved).get("brief", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

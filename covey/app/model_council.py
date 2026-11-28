@@ -20,21 +20,25 @@ from covey.app import model_probe
 from covey.backends.agy import bridge as agy_bridge, judge as agy_judge
 from covey.backends.codex import judge as codex_judge
 from covey.backends.gateway import connection as gateway_conn
-from covey.core import agy_home, gateways, model_council as store_mc, model_health
+from covey.core import agy_home, gateways, model_council as store_mc, model_health, project_memory, projects
 from covey.core.attachments import message_words
+from covey.core.checkpoint import checkpoint_delivery, checkpoint_steps, read_checkpoint
 from covey.core.harness import AskFailed
 from covey.core.history_storage import append_history, history_lines
+from covey.core.jobs import job_key, topic_job_records
 from covey.core.menu_choice import harness_of
 from covey.core.one_shot import run_lines
 from covey.core.process_env import child_process_env
-from covey.core.state import ensure_private_dir
-from covey.core.statuses import RUNNING
-from covey.core.topics import remember_topic_message
+from covey.core.state import ensure_private_dir, read_object
+from covey.core.statuses import ENDED, RUNNING
+from covey.core.topics import load_topic, remember_topic_message
 
 MODEL_TIMEOUT = 180
 GATEWAY_TIMEOUT = 120
+STAGE0_TIMEOUT = 75
 HISTORY_TURNS = 12
 HISTORY_CHARS = 22000
+BRIEF_CHARS = 5500
 ENTRY_PROMPT_CHARS = 5000
 
 _LOCK = threading.Lock()
@@ -285,15 +289,129 @@ def ask_council_model(
     return ok, text, code
 
 
-def _round1_prompts(topic_title: str, history_excerpt: str, user_prompt: str, angle: str) -> tuple[str, str]:
+def _local_topic_facts(state: Path, topic_id: str) -> str:
+    """Extract deterministic topic metadata, project memory, and recent job deliverables/diffs missing from history.jsonl."""
+    tdata = read_object(state / "topics" / str(topic_id) / "topic.json")
+    lines: list[str] = []
+    ws_name = str(tdata.get("workspace_name") or "").strip()
+    wdir = str(tdata.get("workdir") or "").strip()
+    if ws_name or wdir:
+        lines.append(f"- 工作区：{ws_name or '默认'}" + (f"（`{wdir}`）" if wdir else ""))
+    place = projects.topic_project(state, topic_id)
+    if place is not None:
+        prec = projects.read_record(state, place.id)
+        if prec:
+            pname = str(prec.get("name") or "").strip()
+            pgoal = str(prec.get("goal") or "").strip()
+            if pname:
+                lines.append(f"- 所属专项：{pname}" + (f" — 目标：{pgoal[:300]}" if pgoal else ""))
+            mems = [m for m in project_memory.entries(state, place.id) if not m.get("voided")]
+            if mems:
+                mem_lines = [f"  - {str(m.get('text') or '').strip()[:200]}" for m in mems[-6:] if str(m.get("text") or "").strip()]
+                if mem_lines:
+                    lines.append("- 专项共享记忆：\n" + "\n".join(mem_lines))
+    ended_jobs = [r for r in topic_job_records(state, topic_id) if r.get("status") in ENDED]
+    ended_jobs.sort(key=lambda r: int(r.get("job_id") or 0))
+    recent_facts: list[str] = []
+    for rec in ended_jobs[-4:]:
+        jid = rec.get("job_id")
+        mid = str(rec.get("message_id") or "")
+        cp_path = state / "checkpoints" / (job_key(mid, jid) + ".json")
+        cp = read_checkpoint(cp_path) if cp_path.is_file() else {}
+        deliv = checkpoint_delivery(cp) if cp else {}
+        steps = checkpoint_steps(cp) if cp else []
+        diff_json = str(rec.get("diff_json_path") or "")
+        changed_files: list[str] = []
+        if diff_json and Path(diff_json).is_file():
+            dobj = read_object(Path(diff_json))
+            for fitem in (dobj.get("files") or ())[:8]:
+                if isinstance(fitem, dict) and fitem.get("path"):
+                    changed_files.append(str(fitem["path"]))
+        bits: list[str] = []
+        if deliv.get("summary"):
+            bits.append(f"交付摘要：{str(deliv['summary'])[:220]}")
+        if deliv.get("commit"):
+            bits.append(f"提交：{str(deliv['commit'])[:40]}")
+        if changed_files:
+            bits.append("改动文件：" + ", ".join(f"`{p}`" for p in changed_files))
+        elif steps:
+            done_steps = [str(s.get("title") or "") for s in steps if isinstance(s, dict) and s.get("status") == "done"]
+            if done_steps:
+                bits.append("完成步骤：" + "；".join(done_steps[:4]))
+        if bits:
+            recent_facts.append(f"  - 任务 #{jid}：" + " ｜ ".join(bits))
+    if recent_facts:
+        lines.append("- 近期轮次产物与代码变更记录：\n" + "\n".join(recent_facts))
+    return "\n".join(lines).strip()
+
+
+def _run_stage0_explorer(
+    env,
+    app,
+    state: Path,
+    topic_id: str,
+    topic_title: str,
+    local_facts: str,
+    history_excerpt: str,
+    user_prompt: str,
+    workdir: Path | None,
+    stop_event: threading.Event,
+) -> str:
+    """Stage 0: ask the topic's bound local CLI model (read-only) to gather workspace/codebase facts before council Round 1."""
+    if stop_event.is_set() or workdir is None or not workdir.is_dir():
+        return local_facts
+    tdata = read_object(state / "topics" / str(topic_id) / "topic.json")
+    harness = str(tdata.get("harness_id") or getattr(getattr(app, "spec", None), "name", "") or "").strip().lower()
+    ctx = getattr(getattr(app, "harness", None), "context", None)
+    model = str(tdata.get("model") or getattr(ctx, "model", "") or "").strip()
+    if harness not in ("codex", "agy", "claude") or not model:
+        return local_facts
+    if harness in ("codex", "pi") and gateways.for_model(harness, model) is not None:
+        # Pure HTTP gateway has no local file tools; deterministic local facts already cover topic state.
+        return local_facts
+    sys_prompt = (
+        "你是本话题的主模型背景收集助手（Stage 0：评审前事实备料，严格只读）。"
+        "主人即将邀请多个外部模型评审下面的问题，但受邀模型看不到你此前调用工具读过的本地源码与配置。"
+        "请你快速只读检索或查看与问题直接相关的关键源码/配置文件（最多做 2–4 次精准只读查看，不要发散），"
+        "输出一份客观紧凑的《评审背景事实包》（控制在 600–1500 字）：\n"
+        "1. 相关核心模块路径、函数/数据结构与当前实现机制；\n"
+        "2. 关键配置项、运行状态或约束边界；\n"
+        "3. 最核心的简短代码摘录（如有必要）。\n"
+        "注意：只陈述客观代码与系统事实，不要替受邀模型下评审结论。"
+    )
+    usr_parts = [f"# 当前话题：{topic_title or '未命名话题'}"]
+    if local_facts:
+        usr_parts.append(f"## 已知话题与产物元数据\n{local_facts}")
+    if history_excerpt:
+        usr_parts.append(f"## 近期对话摘录\n{history_excerpt[:6000]}")
+    usr_parts.append(f"## 即将发起多模型讨论的问题\n{user_prompt}")
+    ok, explored, _ = ask_council_model(
+        env, state, harness, model, sys_prompt, "\n\n".join(usr_parts), workdir=workdir, timeout=STAGE0_TIMEOUT
+    )
+    if ok and explored.strip():
+        if local_facts:
+            return f"{local_facts}\n\n{explored.strip()}"[:BRIEF_CHARS]
+        return explored.strip()[:BRIEF_CHARS]
+    return local_facts
+
+
+def _round1_prompts(
+    topic_title: str,
+    history_excerpt: str,
+    user_prompt: str,
+    angle: str,
+    context_brief: str = "",
+) -> tuple[str, str]:
     angle_guide = _ANGLE_INSTRUCTIONS.get(angle, _ANGLE_INSTRUCTIONS["balanced"])
     system = (
         "你正受邀参与一个多模型方案评审讨论（第 1 轮：独立评审）。"
-        "你是只读评审者，请直接基于给出的上下文与问题给出高质量、结构化、务实的中文评审意见。"
+        "你是只读评审者，请直接基于给出的背景事实包、对话上下文与问题给出高质量、结构化、务实的中文评审意见。"
         f"\n{angle_guide}\n"
         "输出要求：使用清晰的 Markdown 小标题或要点（建议 300–900 字），直击重点，避免空话。"
     )
     parts = [f"# 当前话题：{topic_title or '未命名话题'}"]
+    if context_brief:
+        parts.append(f"## 主模型整理的工作区与背景事实包\n{context_brief[:BRIEF_CHARS]}")
     if history_excerpt:
         parts.append(f"## 话题已有上下文\n{history_excerpt}")
     parts.append(f"## 本次请你评审/讨论的问题\n{user_prompt}")
@@ -307,16 +425,19 @@ def _round2_prompts(
     my_label: str,
     my_r1: str,
     others_r1: list[tuple[str, str]],
+    context_brief: str = "",
 ) -> tuple[str, str]:
     system = (
         "你正参与多模型方案评审讨论的第 2 轮（交叉互评与收敛）。"
         "你已经看过自己的第 1 轮观点以及其他模型的第 1 轮观点。"
         "请聚焦：\n"
         "1. **认同与吸收**：其他模型指出了哪些你有价值但漏掉的点；\n"
-        "2. **分歧与反驳**：如果你不同意其他模型的某项判断，说明理由；如果你修正了自己第 1 轮的看法，也请明确说明；\n"
+        "2. **分歧与反驳**：如果你不同意其他模型的某项判断，结合背景事实说明理由；如果你修正了自己第 1 轮的看法，也请明确说明；\n"
         "3. **收敛建议**：给出你最终推荐的方案要点（控制在 250–700 字，避免重复第 1 轮已经说过的背景）。"
     )
     parts = [f"# 当前话题：{topic_title or '未命名话题'}"]
+    if context_brief:
+        parts.append(f"## 主模型整理的工作区与背景事实包\n{context_brief[:3500]}")
     if history_excerpt:
         parts.append(f"## 话题已有上下文（摘要）\n{history_excerpt[:8000]}")
     parts.append(f"## 用户原问题\n{user_prompt}")
@@ -442,8 +563,38 @@ def _run_council_bg(
         angle = str(record.get("angle") or "balanced")
         participants = list(record.get("participants") or ())
 
+        # Stage 0: gather deterministic topic/project facts + optional read-only main-model codebase brief
+        local_facts = _local_topic_facts(state, topic_id)
+        context_brief = local_facts
+        if workdir is not None and workdir.is_dir() and not stop_event.is_set():
+            with rec_lock:
+                record["stage"] = "briefing"
+                if local_facts:
+                    record["brief"] = local_facts
+                for p in participants:
+                    _update_entry(record, 1, str(p["key"]), status="pending", started_at=None)
+                store_mc.save_council(state, topic_id, record)
+            _notify_sync(on_update)
+            context_brief = _run_stage0_explorer(
+                env, app, state, topic_id, topic_title, local_facts, history_excerpt, user_prompt, workdir, stop_event
+            )
+            now_r1 = time.time()
+            with rec_lock:
+                record["brief"] = context_brief
+                if not stop_event.is_set():
+                    record["stage"] = "round_1"
+                    for p in participants:
+                        _update_entry(record, 1, str(p["key"]), status="running", started_at=now_r1)
+                store_mc.save_council(state, topic_id, record)
+            _notify_sync(on_update)
+        elif local_facts:
+            with rec_lock:
+                record["brief"] = local_facts
+                store_mc.save_council(state, topic_id, record)
+            _notify_sync(on_update)
+
         # Round 1: independent review in parallel
-        sys1, usr1 = _round1_prompts(topic_title, history_excerpt, user_prompt, angle)
+        sys1, usr1 = _round1_prompts(topic_title, history_excerpt, user_prompt, angle, context_brief)
         r1_tasks = [(p, sys1, usr1) for p in participants]
         r1_ok = _run_round(env, state, topic_id, record, rec_lock, stop_event, 1, r1_tasks, workdir, on_update)
 
@@ -483,7 +634,7 @@ def _run_council_bg(
                     if k not in r1_ok:
                         continue
                     others = [(str(o["label"]), r1_ok[str(o["key"])]) for o in participants if str(o["key"]) != k and str(o["key"]) in r1_ok]
-                    sys2, usr2 = _round2_prompts(topic_title, history_excerpt, user_prompt, str(p["label"]), r1_ok[k], others)
+                    sys2, usr2 = _round2_prompts(topic_title, history_excerpt, user_prompt, str(p["label"]), r1_ok[k], others, context_brief)
                     r2_tasks.append((p, sys2, usr2))
                 _run_round(env, state, topic_id, record, rec_lock, stop_event, 2, r2_tasks, workdir, on_update)
             else:

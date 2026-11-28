@@ -537,5 +537,30 @@ class QuestionAnswerTest(QuestionFixture, unittest.TestCase):
         self.assertEqual(json.loads(self.path.read_text())["status"], "pending")
 
 
+class UnixSocketWakeTest(unittest.TestCase):
+    def test_socket_roundtrip_executes_without_sleep_delay(self):
+        import tempfile
+        with tempfile.TemporaryDirectory(dir="/tmp") as raw:
+            state = Path(raw)
+            butler_job(state, key="main-fast", status="running")
+            env = make_env(state)
+            loop = ButlerTools(env, {"topics_list": lambda e, r: reply(True, "ok-fast", count=0)})
+            t = threading.Thread(target=loop.run, args=(None,), daemon=True)
+            t.start()
+            try:
+                deadline = time.monotonic() + 2.0
+                while not butler_requests.sock_path(state).exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                t0 = time.monotonic()
+                ans = butler_requests.submit(state, "topics_list", {}, job_key="main-fast")
+                dt = time.monotonic() - t0
+                self.assertTrue(ans["ok"])
+                self.assertEqual(ans["text"], "ok-fast")
+                self.assertLess(dt, 0.20)
+            finally:
+                env.runtime.shutdown.set()
+                t.join(timeout=2.0)
+
+
 if __name__ == "__main__":
     unittest.main()

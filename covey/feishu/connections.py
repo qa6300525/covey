@@ -79,12 +79,18 @@ def bus_sample(profile, owner_pid):
     allowed = set(SUBSCRIPTIONS)
     exclusive = bool(consumers) and all(c.get('event_key') in allowed and descendant(c.get('pid'), owner_pid)
                                       for c in consumers)
-    proc = subprocess.run(['ss', '-Htinp'], capture_output=True, text=True, timeout=8, check=False)
+    app_id = app.get('app_id', '')
+    try:
+        proc = subprocess.run(['ss', '-Htinp'], capture_output=True, text=True, timeout=8, check=False)
+    except FileNotFoundError:
+        if re.fullmatch(r'cli_[a-zA-Z0-9]+', app_id):
+            rotate_live(Path.home() / '.lark-cli' / 'events' / app_id / 'bus.log')
+        return {'status': 'receiving', 'tcp_receive_age_seconds': None, 'process': identity, 'exclusive': exclusive,
+                'scope': 'event bus verified; TCP receive age unavailable without ss'}
     if proc.returncode:
         raise ValueError('TCP diagnostics unavailable')
     age = tcp_receive_age(proc.stdout, identity['pid'])
     # App ID comes from this explicit profile's local status response.
-    app_id = app.get('app_id', '')
     if re.fullmatch(r'cli_[a-zA-Z0-9]+', app_id):
         rotate_live(Path.home() / '.lark-cli' / 'events' / app_id / 'bus.log')
     return {'status': 'receiving' if age is not None and age < 600 else 'stalled',
@@ -148,4 +154,5 @@ def watch(runtime, ctx):
             sample = {'status': 'unknown', 'scope': 'TCP diagnostics unavailable; no restart inferred'}
             failures = 0
         runtime.connection_health = {**sample, 'checked_at': time.time()}
-        runtime.shutdown.wait(30)
+        wait_s = 120 if failures == 0 and sample.get('status') == 'receiving' and sample.get('tcp_receive_age_seconds') is None else 30
+        runtime.shutdown.wait(wait_s)

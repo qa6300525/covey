@@ -1,5 +1,5 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import type {
   ArchiveTopicResponse,
   RenameTopicResponse,
@@ -148,21 +148,30 @@ export function prefetchTurns(qc: QueryClient, key: string): void {
   void qc.prefetchQuery({ queryKey: turnsKey(key), queryFn: () => fetchMerged(qc, key), staleTime: 5000, gcTime: KEEP_MS });
 }
 
-/** 快照一到就把要紧的话题先取好（等你、在做、没看过的、最近的几个），点进去时已在缓存里 */
+const WARMUP_MAX = 8;
+
+/** 快照到达时仅对高优先级且 updated_at 有推进的前 WARMUP_MAX 个话题做增量预取，避免排序抖动引发预拉风暴 */
 export function useWarmup(): void {
   const qc: QueryClient = useQueryClient();
   const { data } = useSnapshot();
-  const keys: string = useMemo(() => {
+  const warmedAt = useRef<Map<string, number>>(new Map());
+  const candidates = useMemo(() => {
     const ts: SnapshotTopic[] = [...(data?.topics ?? [])].sort((a: SnapshotTopic, b: SnapshotTopic) => b.updated_at - a.updated_at);
     const hot: SnapshotTopic[] = ts.filter((t: SnapshotTopic) => t.state === '等你' || t.state === '在做' || t.unseen || t.kind === 'butler');
-    const rest: SnapshotTopic[] = ts.filter((t: SnapshotTopic) => !hot.includes(t)).slice(0, 8);
-    return [...hot, ...rest].slice(0, 24).map((t: SnapshotTopic) => t.key).join(',');
+    const rest: SnapshotTopic[] = ts.filter((t: SnapshotTopic) => !hot.includes(t)).slice(0, 4);
+    return [...hot, ...rest].slice(0, WARMUP_MAX).map((t: SnapshotTopic) => ({ key: t.key, updatedAt: t.updated_at }));
   }, [data]);
   useEffect(() => {
-    const list: string[] = keys.split(',').filter(Boolean);
-    const timers: number[] = list.map((k: string, i: number) => window.setTimeout(() => prefetchTurns(qc, k), 150 * i));
+    const due = candidates.filter((item) => item.key && warmedAt.current.get(item.key) !== item.updatedAt);
+    if (!due.length) return undefined;
+    const timers: number[] = due.map((item, i: number) =>
+      window.setTimeout(() => {
+        warmedAt.current.set(item.key, item.updatedAt);
+        prefetchTurns(qc, item.key);
+      }, 180 * i),
+    );
     return () => timers.forEach((t: number) => window.clearTimeout(t));
-  }, [keys, qc]);
+  }, [candidates, qc]);
 }
 
 export const useSubagent = (threadId: string) =>

@@ -564,12 +564,13 @@ export interface CouncilView {
   rounds: number;
   angle: CouncilAngle | string;
   status: 'running' | 'synthesizing' | 'done' | 'stopped' | 'failed';
-  stage: 'round_1' | 'round_2' | 'synthesizing' | 'done' | 'stopped' | 'failed';
+  stage: 'briefing' | 'round_1' | 'round_2' | 'synthesizing' | 'done' | 'stopped' | 'failed';
   current_round: number;
   created_at: number | null;
   updated_at: number | null;
   ended_at: number | null;
   synth_job_id: string;
+  brief?: string;
   error: string;
   participants: CouncilParticipant[];
   entries: CouncilEntry[];
