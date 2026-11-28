@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { useNavigate } from 'react-router-dom';
 import { ArrowDown, Paperclip } from 'lucide-react';
 import { toast } from 'sonner';
-import type { CollabView, CouncilView, OutboxView, QueuedInputView, SayFile, SnapshotTopic, TurnView } from '@shared/api.interface';
+import type { CollabView, CouncilView, OutboxView, QueuedInputView, SayFile, SnapshotTopic, SubagentCard, TurnView } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { newOpId, postOutboxQuiet, useRoomTurns, useSendOutbox, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
 import { getDraft, markSeenSent, removePending, usePending, type Pending } from '@client/src/lib/conv-store';
@@ -26,6 +26,7 @@ import { buildRoom, onlyLead, speaker, type RoomTurn } from './room';
 import { ProjectEvent, QuestionRow, RelayTurn, RoleAvatar, RouteWho, SelectionQuote } from './RoomBits';
 import { CollabBlock, CollabReceipt } from './CollabBits';
 import { CouncilCard } from './CouncilCard';
+import { SubagentCards } from './SubagentCards';
 import { QueuedTray } from './QueuedTray';
 import { groupTurns, receiptOf, roomCollabs, topicRows, type Group } from './collab';
 import { useCollaboratorRoute } from './useCollaboratorRoute';
@@ -38,6 +39,10 @@ const NO_COLLABS: CollabView[] = [];
 /** 手机端首屏只先渲染最近若干轮，避免切入大厅或长话题时同步解析上百条 Markdown 卡顿 */
 const MOBILE_INIT_GROUPS = 14;
 const MOBILE_MORE_STEP = 25;
+
+/** 一轮开始的时刻（秒）：会议和子 Agent 按它挂到对应的轮次 */
+const groupTime = (g: Group): number =>
+  g.owner[0]?.started_at ?? g.agent?.started_at ?? g.agent?.ended_at ?? 0;
 
 /** 刚发出的一句话：状态按 outbox 行走（发送中 → 已发出，等 Covey → 已执行 / 没办成：原因，opWords.ts），没办成的可以关掉 */
 const PendingBubble: React.FC<{ p: Pending; row: OutboxView | undefined; onClose: () => void }> = ({ p, row, onClose }) => {
@@ -100,8 +105,6 @@ export const Conversation: React.FC<{
   head?: React.ReactNode;
   /** 滚动区最上面的内容（手机话题页的总览） */
   lead?: React.ReactNode;
-  /** 对话流最下面的附加区（例如默认收起的子 Agent 列表，点开再展开） */
-  foot?: React.ReactNode;
   /** 输入框下面那行小字；不给就是上下文 */
   extra?: React.ReactNode;
   /** 话题页：输入框下沿的配置栏（换配置，v20） */
@@ -112,7 +115,7 @@ export const Conversation: React.FC<{
   launch?: LaunchBox | null;
   /** 大厅（T624）：管家、负责人和发到私聊的话题结论一条时间线；给 lead 时只看和这位负责人有关的部分，说的话都交给它 */
   room?: { lead?: { key: string; project: string } };
-}> = ({ topicKey, mode, who = '', placeholder, butler = false, head, lead, foot, extra, config, onUserScroll, launch, room }) => {
+}> = ({ topicKey, mode, who = '', placeholder, butler = false, head, lead, extra, config, onUserScroll, launch, room }) => {
   const desktop: boolean = useIsDesktop();
   const { data: snap } = useSnapshot();
   const tq = useTurns(topicKey);
@@ -240,8 +243,6 @@ export const Conversation: React.FC<{
       if (list) list.push(c);
       else byGroup.set(idx, [c]);
     };
-    const groupTime = (g: Group): number =>
-      g.owner[0]?.started_at ?? g.agent?.started_at ?? g.agent?.ended_at ?? 0;
     for (const c of councils) {
       let target = -1;
       if (c.message_id) {
@@ -274,8 +275,28 @@ export const Conversation: React.FC<{
     }
     return { groupCouncils: byGroup, unmatchedCouncils: tail };
   }, [mode, councils, groups]);
+  // 子 Agent 挂在派出它的那一轮（开始时刻之前最近的一轮）下面，跟着对话往上走；对不上轮次的仍放在对话最下面
+  const subagents: SubagentCard[] = useMemo(() => topic?.subagents ?? [], [topic?.subagents]);
+  const { groupSubagents, unmatchedSubagents } = useMemo(() => {
+    const byGroup = new Map<number, SubagentCard[]>();
+    const tail: SubagentCard[] = [];
+    if (mode !== 'topic') return { groupSubagents: byGroup, unmatchedSubagents: tail };
+    for (const s of subagents) {
+      let target = -1;
+      for (let i = groups.length - 1; s.started_at && i >= 0; i -= 1) {
+        const t = groupTime(groups[i]);
+        if (t && t <= s.started_at) {
+          target = i;
+          break;
+        }
+      }
+      if (target < 0) tail.push(s);
+      else byGroup.set(target, [...(byGroup.get(target) ?? []), s]);
+    }
+    return { groupSubagents: byGroup, unmatchedSubagents: tail };
+  }, [mode, subagents, groups]);
   const councilSignal: string = councils.map((c: CouncilView) => `${c.id}:${c.status}:${c.updated_at ?? 0}`).join(',');
-  const subagentSignal: string = (topic?.subagents ?? []).map((s) => `${s.thread_id}:${s.status}:${s.step_count}:${s.conclusion.length}`).join(',');
+  const subagentSignal: string = subagents.map((s) => `${s.thread_id}:${s.status}:${s.step_count}:${s.conclusion.length}`).join(',');
   const clearSelRef = useRef<() => void>(() => {});
   const signal = `${turns.length}:${turns[turns.length - 1]?.body.length ?? 0}:${turns[turns.length - 1]?.steps?.length ?? 0}:${pending.length}:${outbox[0]?.seq ?? 0}:${question?.token ?? ''}:${question?.state ?? ''}:${running}:${councilSignal}:${subagentSignal}`;
   const {
@@ -514,6 +535,18 @@ export const Conversation: React.FC<{
                           </div>
                         );
                       })()}
+                      after={(() => {
+                        const hits = groupSubagents.get(gi);
+                        if (!hits) return undefined;
+                        return (
+                          <SubagentCards
+                            key={`sa-${g.owner[0]?.key ?? g.agent?.key ?? gi}`}
+                            topicKey={topicKey}
+                            subagents={hits}
+                            parentRunning={running && gi === groups.length - 1}
+                          />
+                        );
+                      })()}
                       hl={hl}
                       who={topicWho}
                       avatar={topicAvatar}
@@ -594,7 +627,9 @@ export const Conversation: React.FC<{
             {mode !== 'topic' && !asking && !running && !butler && !turns[turns.length - 1]?.failure && ((!!topic && toneOf(topic) === 'stopped') || turns[turns.length - 1]?.status === 'failed') ? (
               <p className="t3" role="note" style={{ fontSize: 12, textAlign: 'center', margin: '10px 0' }}>这一轮没有做完。在下面写一句话，会开始下一轮。</p>
             ) : null}
-            {foot}
+            {unmatchedSubagents.length ? (
+              <SubagentCards key="sa-tail" topicKey={topicKey} subagents={unmatchedSubagents} parentRunning={running} />
+            ) : null}
             {question ? (
               <div id="a-question">
                 <QuestionPanel key={question.token} form={form} text={butler ? '' : text} onWrite={() => input.current?.focus()} butler={butler} />

@@ -13,7 +13,6 @@ import { MarqueeTitle } from './MarqueeTitle';
 import { Pill } from './ui';
 import { engineText, harnessName, isRunning, isWaiting, toneOf, toneWord, type ToneKey } from './lib';
 import { MobileProgress, ProgressRail, TopicOverview } from './TopicOverview';
-import { SubagentCards } from './SubagentCards';
 import { TopicBadge } from './RoleAvatar';
 import { lastAgent, listTone, stopPressing } from './topicText';
 
@@ -238,7 +237,6 @@ const TopicPage: React.FC = () => {
               </>
             )
           }
-          foot={<SubagentCards key={`sa-${key}`} topicKey={key} subagents={t?.subagents} parentRunning={running} />}
         />
       </div>
       {desktop && railOpen ? <ProgressRail topicKey={key} /> : null}
