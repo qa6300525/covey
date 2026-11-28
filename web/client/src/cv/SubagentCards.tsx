@@ -1,26 +1,94 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Bot, Check, ChevronDown, ChevronRight, Copy, ExternalLink, FileCode2, Square, Terminal } from 'lucide-react';
 import type { SubagentCard } from '@shared/api.interface';
 import { newOpId } from '@client/src/hooks/use-workbench';
 import { shortTime } from '@client/src/lib/workbench-format';
+import { openFilePreview, parseLocalTextPath, type FileTarget } from './filePreview';
 import { Md } from './Md';
 import { fmtTok } from './lib';
 import { sendAndWait } from './sendOp';
 import { useTick } from './ui';
 import './subagents.css';
 
+// 状态词照 docs/ui.md 第 3 节：在做、做完、停住了（没做成）、已停止（被停掉的）
 const STATUS_META: Record<SubagentCard['status'], { label: string; cls: string }> = {
   preparing: { label: '准备中', cls: 'st-run' },
-  running: { label: '运行中', cls: 'st-run' },
+  running: { label: '在做', cls: 'st-run' },
   waiting: { label: '等待中', cls: 'st-wait' },
   completed: { label: '做完', cls: 'st-done' },
-  failed: { label: '出错', cls: 'st-fail' },
-  interrupted: { label: '被中断', cls: 'st-stop' },
+  failed: { label: '停住了', cls: 'st-fail' },
+  interrupted: { label: '已停止', cls: 'st-stop' },
 };
 
 export const isSubagentActive = (s: SubagentCard['status']): boolean =>
   s === 'preparing' || s === 'running' || s === 'waiting';
+
+/** 没做成：停住了或被停掉了 */
+const isSubagentOff = (s: SubagentCard['status']): boolean => s === 'failed' || s === 'interrupted';
+
+/** 结论收起时的高度（约 6 行）；比它高不了多少的不折 */
+const CONC_CLAMP = 132;
+
+/** 结论：完整渲染后按高度折叠（按字数切 Markdown 会切在代码块、表格中间，后面整段画错） */
+const Conclusion: React.FC<{ body: string }> = ({ body }) => {
+  const ref = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState<boolean>(false);
+  const [tall, setTall] = useState<boolean>(false);
+  useLayoutEffect(() => {
+    const el: HTMLDivElement | null = ref.current;
+    if (!el) return undefined;
+    const measure = (): void => setTall(el.scrollHeight > CONC_CLAMP + 28);
+    measure();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    // 代码高亮、图片载入后高度会变：盯着里面那层
+    const ro = new ResizeObserver(measure);
+    if (el.firstElementChild) ro.observe(el.firstElementChild);
+    return () => ro.disconnect();
+  }, [body]);
+  return (
+    <div className="sa-conc">
+      <div className="sa-conc-h">
+        <span>结论</span>
+        {tall ? (
+          <button type="button" className="sa-morebtn" onClick={() => setOpen(!open)} aria-expanded={open}>
+            {open ? '收起' : '展开全文'}
+          </button>
+        ) : null}
+      </div>
+      <div ref={ref} className={`sa-conc-body${tall && !open ? ' clamp' : ''}`} style={tall && !open ? { maxHeight: CONC_CLAMP } : undefined}>
+        <Md body={body} dim={false} />
+      </div>
+    </div>
+  );
+};
+
+/** 涉及的产物：本机路径点开预览（和正文里的路径一样），网址新标签打开，其余只显示 */
+const ArtifactChip: React.FC<{ art: string }> = ({ art }) => {
+  const local: FileTarget | null = parseLocalTextPath(art);
+  if (local) {
+    return (
+      <button type="button" className="sa-art go" title={`点击预览：${local.path}`} onClick={() => openFilePreview(local)}>
+        <FileCode2 aria-hidden="true" />
+        <span>{art}</span>
+      </button>
+    );
+  }
+  if (/^https?:\/\//iu.test(art)) {
+    return (
+      <a className="sa-art go" href={art} target="_blank" rel="noreferrer" title={art}>
+        <FileCode2 aria-hidden="true" />
+        <span>{art}</span>
+      </a>
+    );
+  }
+  return (
+    <span className="sa-art" title={art}>
+      <FileCode2 aria-hidden="true" />
+      <span>{art}</span>
+    </span>
+  );
+};
 
 export const subagentStatusMeta = (s: SubagentCard['status']): { label: string; cls: string } =>
   STATUS_META[s] ?? { label: s, cls: 'st-stop' };
@@ -48,7 +116,6 @@ const SubagentItem: React.FC<{
   now: number;
   parentName?: string;
 }> = ({ card, topicKey, parentRunning, now, parentName }) => {
-  const [fullConclusion, setFullConclusion] = useState<boolean>(false);
   const [stopping, setStopping] = useState<boolean>(false);
   const active: boolean = isSubagentActive(card.status);
   const canStopInvited: boolean = active && !!topicKey && card.thread_id.startsWith('at-');
@@ -56,10 +123,6 @@ const SubagentItem: React.FC<{
   const idleMin: number = active && card.last_activity_at && now > card.last_activity_at
     ? Math.floor((now - card.last_activity_at) / 60)
     : 0;
-  const longConclusion: boolean = card.conclusion.length > 260;
-  const shownConclusion: string = fullConclusion || !longConclusion
-    ? card.conclusion
-    : `${card.conclusion.slice(0, 260)}…`;
   const onStopSubagent = async (): Promise<void> => {
     if (!topicKey || stopping) return;
     setStopping(true);
@@ -122,29 +185,10 @@ const SubagentItem: React.FC<{
           ))}
         </div>
       ) : null}
-      {card.conclusion ? (
-        <div className="sa-conc">
-          <div className="sa-conc-h">
-            <span>结论</span>
-            {longConclusion ? (
-              <button type="button" className="sa-morebtn" onClick={() => setFullConclusion(!fullConclusion)}>
-                {fullConclusion ? '收起' : '展开全文'}
-              </button>
-            ) : null}
-          </div>
-          <div className="sa-conc-body">
-            <Md body={shownConclusion} dim={false} />
-          </div>
-        </div>
-      ) : null}
+      {card.conclusion ? <Conclusion body={card.conclusion} /> : null}
       {card.artifacts.length ? (
         <div className="sa-arts">
-          {card.artifacts.map((art: string) => (
-            <span key={art} className="sa-art" title={art}>
-              <FileCode2 aria-hidden="true" />
-              <span>{art}</span>
-            </span>
-          ))}
+          {card.artifacts.map((art: string) => <ArtifactChip key={art} art={art} />)}
         </div>
       ) : null}
       <div className="sa-foot">
@@ -164,6 +208,10 @@ export const SubagentCards: React.FC<{
 }> = ({ topicKey, subagents, parentRunning, compact = false }) => {
   const list: SubagentCard[] = subagents ?? [];
   const activeCount: number = list.filter((c) => isSubagentActive(c.status)).length;
+  const doneCount: number = list.filter((c) => c.status === 'completed').length;
+  const failedCount: number = list.filter((c) => c.status === 'failed').length;
+  const stoppedCount: number = list.filter((c) => c.status === 'interrupted').length;
+  const offCount: number = failedCount + stoppedCount;
   const [open, setOpen] = useState<boolean>(() => activeCount > 0);
   const userToggled = useRef<boolean>(false);
   const prevActive = useRef<number>(activeCount);
@@ -174,13 +222,15 @@ export const SubagentCards: React.FC<{
     prevActive.current = activeCount;
     if (prev === 0 && activeCount > 0) {
       setOpen(true);
-    } else if (prev > 0 && activeCount === 0 && !userToggled.current) {
+    } else if (prev > 0 && activeCount === 0 && !userToggled.current && offCount === 0) {
+      // 都做完了才自动收起；有没做成的留着展开，别让它悄悄被收起来
       setOpen(false);
     }
-  }, [activeCount]);
+  }, [activeCount, offCount]);
   if (!list.length) return null;
   const nameById = new Map<string, string>(list.map((c) => [c.thread_id, c.name]));
-  const visible: SubagentCard[] = showAll ? list : list.slice(0, Math.max(2, activeCount));
+  // 默认先列两个；在做的和没做成的都列出来
+  const visible: SubagentCard[] = showAll ? list : list.filter((c, i) => i < 2 || isSubagentActive(c.status) || isSubagentOff(c.status));
   const hiddenCount: number = list.length - visible.length;
   return (
     <section className={`sa-wrap${compact ? ' is-compact' : ''}`} aria-label="子 Agent 列表">
@@ -197,7 +247,11 @@ export const SubagentCards: React.FC<{
         <Bot className="sa-ic" aria-hidden="true" />
         <b>子 Agent</b>
         <span className="sa-cnt">{list.length}</span>
-        {activeCount ? <span className="sa-pill st-run">{activeCount} 运行中</span> : null}
+        {/* 收起时也看得出成败：几个在做、几个做完、几个没做成 */}
+        {activeCount ? <span className="sa-pill st-run">{activeCount} 在做</span> : null}
+        {doneCount ? <span className="sa-pill st-done">{doneCount} 做完</span> : null}
+        {failedCount ? <span className="sa-pill st-fail">{failedCount} 停住了</span> : null}
+        {stoppedCount ? <span className="sa-pill st-stop">{stoppedCount} 已停止</span> : null}
         <span className="sa-preview">
           {!open ? list.slice(0, 3).map((c) => c.name).join('、') : ''}
         </span>

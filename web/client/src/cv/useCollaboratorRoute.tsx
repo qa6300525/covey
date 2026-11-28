@@ -298,17 +298,17 @@ export function useCollaboratorRoute({
       const body: string = quoted(value, quote).trim();
       const id: string = newOpId();
       const shown = files.map((f: SayFile) => ({ name: f.name, mime: f.mime }));
-      addPending(topicKey, { id, text: body, at: Date.now(), baseSeq: maxSeq, phase: 'sending', ...(shown.length ? { files: shown } : {}) });
+      const modelPayload: Record<string, unknown> = { text: body, ...(files.length ? { files } : {}), models: modelsInMsg };
+      addPending(topicKey, {
+        id, text: body, at: Date.now(), baseSeq: maxSeq, phase: 'sending', ...(shown.length ? { files: shown } : {}),
+        retry: { kind: 'say', topic_key: topicKey, payload: modelPayload }, draft: raw,
+      });
       send.mutate(
         {
           op_id: id,
           kind: 'say',
           topic_key: topicKey,
-          payload: {
-            text: body,
-            ...(files.length ? { files } : {}),
-            models: modelsInMsg,
-          },
+          payload: modelPayload,
         },
         {
           onSuccess: () => patchPending(topicKey, id, { phase: 'sent' }),
@@ -337,7 +337,10 @@ export function useCollaboratorRoute({
     if (!target || (!body && !files.length)) return false;
     const id: string = newOpId();
     const shown = files.map((f: SayFile) => ({ name: f.name, mime: f.mime }));
-    addPending(topicKey, { id, text: body, at: Date.now(), baseSeq: maxSeq, phase: 'sending', ...(shown.length ? { files: shown } : {}) });
+    addPending(topicKey, {
+      id, text: body, at: Date.now(), baseSeq: maxSeq, phase: 'sending', ...(shown.length ? { files: shown } : {}),
+      retry: { kind: 'say', topic_key: target, payload }, draft: raw,
+    });
     send.mutate(
       { op_id: id, kind: 'say', topic_key: target, payload },
       { onSuccess: () => patchPending(topicKey, id, { phase: 'sent' }), onError: (e: Error) => patchPending(topicKey, id, { phase: 'failed', error: errorText(e) }) },

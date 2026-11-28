@@ -91,3 +91,36 @@ test('交给谁：@ 优先，其次引用的那条，都没有是管家；引用
   assert.equal(R.withQuote('只说话', null), '只说话');
   assert.ok(R.quoteText('字'.repeat(400)).endsWith('…'));
 });
+
+test('没变的行保持原对象：重排出来内容一样的换回上一次的，整条没变还是上一次的数组；变了的那一行才是新的', () => {
+  const turns = [turn(B, 1, 'owner', 200), turn(B, 2, 'agent', 201, { handed: [{ key: L, kind: 'lead', number: 0, title: '夜航改版', project_key: 'p1', how: 'send' }] }), turn(L, 2, 'agent', 210)];
+  const a = R.buildRoom({ turns, outbox: [], snap, butler: B });
+  // 快照刷新了一次（话题的更新时间变了），轮次没变：每一行都是原来的对象，数组也是原来的
+  const snap2 = { ...snap, topics: snap.topics.map((t) => ({ ...t, updated_at: t.updated_at + 1 })) };
+  const b = R.keepRows(a, R.buildRoom({ turns, outbox: [], snap: snap2, butler: B }));
+  assert.equal(b, a);
+  // 管家那条回答长了：只有它是新对象；它前面你说的那句（去向没变）和别的行还是原来的
+  const turns3 = turns.map((t) => (t.key === `${B}:2` ? { ...t, body: '改过了' } : t));
+  const c = R.keepRows(a, R.buildRoom({ turns: turns3, outbox: [], snap, butler: B }));
+  assert.notEqual(c, a);
+  const at = (rows, key) => rows.find((r) => r.key === key);
+  assert.notEqual(at(c, `${B}:2`), at(a, `${B}:2`));
+  assert.equal(at(c, `${B}:2`).body, '改过了');
+  assert.equal(at(c, `${B}:1`), at(a, `${B}:1`));
+  assert.equal(at(c, `${L}:2`), at(a, `${L}:2`));
+  // 多了一行：前面的行不动，后面被挤着重新编号的是新对象
+  const d = R.keepRows(a, R.buildRoom({ turns: [...turns, turn(L, 3, 'agent', 211)], outbox: [], snap, butler: B }));
+  assert.equal(d.length, a.length + 1);
+  assert.equal(at(d, `${B}:1`), at(a, `${B}:1`));
+  assert.equal(R.keepRows([], a), a);
+});
+
+test('名字的指纹：状态、更新时间变了不算；改名、换头像、加话题才变', () => {
+  const base = R.namesSig(snap);
+  assert.equal(R.namesSig(undefined), '');
+  assert.equal(R.namesSig({ ...snap, topics: snap.topics.map((t) => ({ ...t, state: '在做', updated_at: 999 })) }), base);
+  assert.equal(R.namesSig({ ...snap, projects: snap.projects.map((p) => ({ ...p, status: '停住', updated_at: 999 })) }), base);
+  assert.notEqual(R.namesSig({ ...snap, topics: snap.topics.map((t) => (t.key === T ? { ...t, title: '密度（改）' } : t)) }), base);
+  assert.notEqual(R.namesSig({ ...snap, projects: snap.projects.map((p) => (p.key === 'p1' ? { ...p, avatar: 'G-2' } : p)) }), base);
+  assert.notEqual(R.namesSig({ ...snap, topics: [...snap.topics, { key: 'new', number: 14, title: '新的', kind: 'topic', project_key: null, state: '在做', unseen: false, updated_at: 1 }] }), base);
+});

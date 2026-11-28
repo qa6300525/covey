@@ -215,6 +215,13 @@
 .cv .um-edit-ta{width:100%;min-height:54px;max-height:320px;padding:2px 4px;border:0;background:transparent;color:var(--t1);font:14px/1.65 var(--font);resize:none;outline:0}
 .cv .um-edit-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;padding-top:8px;border-top:1px solid var(--line);flex-wrap:wrap}
 .cv .um-edit-note{font-size:11.5px;color:var(--t3)}
+.cv .um-edit-note.warn{color:var(--fail);font-weight:500}
+.cv .btn.pri.um-confirm{background:var(--fail);color:#fff}
+.cv .um-acts{flex-basis:100%;display:flex;align-items:center;justify-content:flex-end;gap:6px;margin-top:4px}
+.cv .um-acts .btn.sm svg{width:12px;height:12px}
+.cv .um-x{width:26px;height:26px;display:grid;place-items:center;border:0;border-radius:6px;background:none;color:var(--t3);cursor:pointer}
+.cv .um-x:hover{background:var(--hover);color:var(--t1)}
+.cv .um-x svg{width:14px;height:14px}
 .cv .um-edit-acts{display:flex;align-items:center;gap:6px;margin-left:auto}
 .cv .um-edit-acts .btn.sm svg{width:12px;height:12px}
 @keyframes fp-fade{from{opacity:0}to{opacity:1}}

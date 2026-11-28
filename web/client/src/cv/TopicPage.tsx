@@ -12,7 +12,7 @@ import { setTopicRail, useUi } from './store';
 import { MarqueeTitle } from './MarqueeTitle';
 import { Pill } from './ui';
 import { engineText, harnessName, isRunning, isWaiting, toneOf, toneWord, type ToneKey } from './lib';
-import { MobileProgress, ProgressRail, TopicOverview } from './TopicOverview';
+import { MobileStatus, ProgressRail, TopicOverview } from './TopicOverview';
 import { TopicBadge } from './RoleAvatar';
 import { lastAgent, listTone, stopPressing } from './topicText';
 
@@ -222,21 +222,15 @@ const TopicPage: React.FC = () => {
               onCollapse={() => setOvState('closed')}
             />
           </div>
-        ) : null}
+        ) : (
+          <MobileStatus key={key} topicKey={key} />
+        )}
         <Conversation
           key={key}
           topicKey={key}
           mode="topic"
           placeholder={placeholder}
           onUserScroll={desktop ? (down: boolean) => { if (down) setOvState('closed'); } : undefined}
-          lead={
-            desktop ? undefined : (
-              <>
-                <TopicOverview topicKey={key} mobile />
-                <MobileProgress topicKey={key} />
-              </>
-            )
-          }
         />
       </div>
       {desktop && railOpen ? <ProgressRail topicKey={key} /> : null}

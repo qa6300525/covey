@@ -8,6 +8,7 @@ import { QuoteButton } from './RoomBits';
 import { ProcessTimeline } from './ProcessTimeline';
 import { Waterfall } from './Waterfall';
 import { Pill, useTick } from './ui';
+import { isTouchOnly } from './composerText';
 import { ctxLimitOk, fmtDur, fmtTok, fmtWindow, hhmm, turnStats } from './lib';
 import { isAnswerBody, saidLabel, shownText } from './topicText';
 import { Notes, StartedChips } from './turnBits';
@@ -56,6 +57,8 @@ const OwnerBubbleInner: React.FC<{
   const [raw, setRaw] = useState<boolean>(false);
   const [editing, setEditing] = useState<boolean>(false);
   const [draft, setDraft] = useState<string>('');
+  /** 后面还有轮次时要点两下：第一下只是亮出“会舍去后面 N 条”，再点才真的重跑 */
+  const [armed, setArmed] = useState<boolean>(false);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   const answer: boolean = isAnswer(o);
   const qa: TurnAnswer[] | null = answer ? (o.answers?.length ? o.answers : answers ?? null) : null;
@@ -76,11 +79,17 @@ const OwnerBubbleInner: React.FC<{
 
   const beginEdit = (): void => {
     setDraft(editableText);
+    setArmed(false);
     setEditing(true);
   };
   const submitEdit = (): void => {
     const clean: string = draft.trim();
     if (!clean) return;
+    if (afterCount > 0 && !armed) {
+      setArmed(true);
+      return;
+    }
+    setArmed(false);
     setEditing(false);
     onEditResend?.(o.seq, clean);
   };
@@ -99,6 +108,7 @@ const OwnerBubbleInner: React.FC<{
           aria-label="编辑历史消息并重发"
           onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => {
             setDraft(e.target.value);
+            setArmed(false);
             syncTa(e.currentTarget);
           }}
           onKeyDown={(e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -121,20 +131,21 @@ const OwnerBubbleInner: React.FC<{
               });
               return;
             }
-            if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
+            // 手机（纯触屏）上回车只换行，要点按钮才提交：回车直接重跑太容易误触
+            if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !isTouchOnly()) {
               e.preventDefault();
               submitEdit();
             }
           }}
         />
         <div className="um-edit-foot">
-          <span className="um-edit-note">
+          <span className={`um-edit-note${armed ? ' warn' : ''}`} role={armed ? 'alert' : undefined}>
             {afterCount > 0 ? `将舍去此条之后的 ${afterCount} 条轨迹并按新内容重跑（不回滚已改文件）` : '将按新内容重新执行本轮'}
           </span>
           <div className="um-edit-acts">
             <button type="button" className="btn sm" onClick={() => setEditing(false)}>取消</button>
-            <button type="button" className="btn sm pri" disabled={!draft.trim()} onClick={submitEdit}>
-              <RotateCcw /> 修改并重跑
+            <button type="button" className={`btn sm pri${armed ? ' um-confirm' : ''}`} disabled={!draft.trim()} onClick={submitEdit}>
+              <RotateCcw /> {armed ? `确认舍去后面 ${afterCount} 条并重跑` : '修改并重跑'}
             </button>
           </div>
         </div>
@@ -144,7 +155,7 @@ const OwnerBubbleInner: React.FC<{
 
   return (
     <div className={`um${o.images?.length ? ' has-img' : ''}${qa ? ' has-qa' : ''}${queued ? ' um-queued' : ''}`} data-seq={o.seq} style={hl ? { boxShadow: JUMP_RING } : undefined}>
-      <div className="um-tx" onDoubleClick={canEdit ? beginEdit : undefined} title={canEdit ? '双击或点下方「编辑」可修改此条并舍去后续轨迹重跑' : undefined}>
+      <div className="um-tx">
         {label ? (
           <span className="a-who">
             {label}

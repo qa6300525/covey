@@ -1,11 +1,11 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ArrowDown, Paperclip } from 'lucide-react';
+import { ArrowDown, Paperclip, RotateCw, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { CollabView, CouncilView, OutboxView, QueuedInputView, SayFile, SnapshotTopic, SubagentCard, TurnView } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { newOpId, postOutboxQuiet, useRoomTurns, useSendOutbox, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
-import { getDraft, markSeenSent, removePending, usePending, type Pending } from '@client/src/lib/conv-store';
+import { addPending, getDraft, markSeenSent, patchPending, removePending, setDraft, usePending, type Pending } from '@client/src/lib/conv-store';
 import { ageMs, errorText } from '@client/src/lib/workbench-format';
 import type { LaunchBox } from './launch';
 import { Composer, type ComposerHandle } from './Composer';
@@ -16,19 +16,20 @@ import { ctxLimitOk, fmtWindow, harnessName, hhmm, isRunning, isWaiting, pref, s
 import { FailBox, stopWords } from './Timeline';
 import { opLine, opWords } from './opWords';
 import { Hx } from './ui';
-import { AgentTurn, ChatRound, OwnerBubble } from './chatTurn';
+import { ChatRound } from './chatTurn';
 import { saidLabel, shownText, stopPressing } from './topicText';
 import { JumpRail } from './JumpRail';
 import { oneLine, type Mark } from './jumpMarks';
 import { withoutImageLine } from './TurnImages';
 import './images.css';
-import { buildRoom, onlyLead, speaker, type RoomTurn } from './room';
-import { ProjectEvent, QuestionRow, RelayTurn, RoleAvatar, RouteWho, SelectionQuote } from './RoomBits';
+import { buildRoom, keepRows, namesSig, onlyLead, type RoomTurn } from './room';
+import { ProjectEvent, QuestionRow, SelectionQuote } from './RoomBits';
+import { RoomRound } from './RoomRound';
 import { CollabBlock, CollabReceipt } from './CollabBits';
 import { CouncilCard } from './CouncilCard';
 import { SubagentCards } from './SubagentCards';
 import { QueuedTray } from './QueuedTray';
-import { groupTurns, receiptOf, roomCollabs, topicRows, type Group } from './collab';
+import { groupTurns, receiptOf, roomCollabs, topicRows, type Group, type QuoteRef } from './collab';
 import { useCollaboratorRoute } from './useCollaboratorRoute';
 import { useEditResend } from './useEditResend';
 import { useScrollFollow } from './useScrollFollow';
@@ -36,6 +37,7 @@ import { useStopController } from './useStopController';
 
 /** 没有协作时用同一个空数组（免得每次重算对话的分组） */
 const NO_COLLABS: CollabView[] = [];
+const NO_ROWS: RoomTurn[] = [];
 /** 手机端首屏只先渲染最近若干轮，避免切入大厅或长话题时同步解析上百条 Markdown 卡顿 */
 const MOBILE_INIT_GROUPS = 14;
 const MOBILE_MORE_STEP = 25;
@@ -44,8 +46,9 @@ const MOBILE_MORE_STEP = 25;
 const groupTime = (g: Group): number =>
   g.owner[0]?.started_at ?? g.agent?.started_at ?? g.agent?.ended_at ?? 0;
 
-/** 刚发出的一句话：状态按 outbox 行走（发送中 → 已发出，等 Covey → 已执行 / 没办成：原因，opWords.ts），没办成的可以关掉 */
-const PendingBubble: React.FC<{ p: Pending; row: OutboxView | undefined; onClose: () => void }> = ({ p, row, onClose }) => {
+/** 刚发出的一句话：状态按 outbox 行走（发送中 → 已发出，等 Covey → 已执行 / 没办成：原因，opWords.ts）。
+ * 没发出去、没办成的：能照原样重发，能把字放回输入框接着改，也能关掉 */
+const PendingBubble: React.FC<{ p: Pending; row: OutboxView | undefined; onClose: () => void; onRetry?: () => void; onPutBack?: () => void }> = ({ p, row, onClose, onRetry, onPutBack }) => {
   const failed: boolean = p.phase === 'failed' || row?.state === 'failed';
   const text: string = p.phase === 'failed'
     ? opWords('unsent', p.error)
@@ -67,10 +70,14 @@ const PendingBubble: React.FC<{ p: Pending; row: OutboxView | undefined; onClose
       </div>
       <span className="tm" role={failed ? 'alert' : undefined} style={failed ? { color: 'var(--fail)' } : undefined}>
         {text}
-        {failed ? (
-          <button type="button" aria-label="关闭" onClick={onClose} style={{ marginLeft: 6, background: 'none', border: 0, cursor: 'pointer', color: 'inherit' }}>×</button>
-        ) : null}
       </span>
+      {failed ? (
+        <span className="um-acts">
+          {onRetry ? <button type="button" className="btn sm" onClick={onRetry}><RotateCw /> 重发</button> : null}
+          {onPutBack ? <button type="button" className="btn sm" onClick={onPutBack}>放回输入框</button> : null}
+          <button type="button" className="um-x" aria-label="关闭" title="关闭" onClick={onClose}><X /></button>
+        </span>
+      ) : null}
     </div>
   );
 };
@@ -103,8 +110,6 @@ export const Conversation: React.FC<{
   placeholder: string;
   butler?: boolean;
   head?: React.ReactNode;
-  /** 滚动区最上面的内容（手机话题页的总览） */
-  lead?: React.ReactNode;
   /** 输入框下面那行小字；不给就是上下文 */
   extra?: React.ReactNode;
   /** 话题页：输入框下沿的配置栏（换配置，v20） */
@@ -115,17 +120,31 @@ export const Conversation: React.FC<{
   launch?: LaunchBox | null;
   /** 大厅（T624）：管家、负责人和发到私聊的话题结论一条时间线；给 lead 时只看和这位负责人有关的部分，说的话都交给它 */
   room?: { lead?: { key: string; project: string } };
-}> = ({ topicKey, mode, who = '', placeholder, butler = false, head, lead, extra, config, onUserScroll, launch, room }) => {
+}> = ({ topicKey, mode, who = '', placeholder, butler = false, head, extra, config, onUserScroll, launch, room }) => {
   const desktop: boolean = useIsDesktop();
   const { data: snap } = useSnapshot();
   const tq = useTurns(topicKey);
   const rq = useRoomTurns(!!room);
+  const inRoom: boolean = !!room;
+  const leadKey: string = room?.lead?.key ?? '';
+  const leadProject: string = room?.lead?.project ?? '';
+  // 时间线每次都是重排出来的新对象：内容没变的行换回上一次的那个（keepRows），整条没变就还是上一次的数组，
+  // 快照每秒刷新时下面的分组和每一轮都不用重画
+  const keptRoom = useRef<RoomTurn[]>(NO_ROWS);
   const roomTurns: RoomTurn[] = useMemo(() => {
-    if (!room || !rq.data) return [];
+    if (!inRoom || !rq.data) return NO_ROWS;
     const butlerId: string | null = rq.data.butler_key ?? snap?.butler_key ?? null;
     const all: RoomTurn[] = roomCollabs(buildRoom({ turns: rq.data.turns, outbox: rq.data.outbox, snap, butler: butlerId }), rq.data.collabs ?? NO_COLLABS, snap, butlerId);
-    return room.lead ? onlyLead(all, room.lead.key, room.lead.project, snap, rq.data.butler_key ?? null) : all;
-  }, [room, rq.data, snap]);
+    const next: RoomTurn[] = leadKey ? onlyLead(all, leadKey, leadProject, snap, rq.data.butler_key ?? null) : all;
+    keptRoom.current = keepRows(keptRoom.current, next);
+    return keptRoom.current;
+  }, [inRoom, leadKey, leadProject, rq.data, snap]);
+  // 名字、头像、去向用的快照：只在这些变了时才换（状态、进度每秒在变，不跟）
+  const sig: string = useMemo(() => namesSig(snap), [snap]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const names = useMemo(() => snap, [sig]);
+  const topicByKey = useMemo(() => new Map<string, SnapshotTopic>((snap?.topics ?? []).map((t: SnapshotTopic) => [t.key, t])), [snap]);
+  const nameByKey = useMemo(() => new Map<string, SnapshotTopic>((names?.topics ?? []).map((t: SnapshotTopic) => [t.key, t])), [names]);
   const collabs: CollabView[] = (room ? rq.data?.collabs : tq.data?.collabs) ?? NO_COLLABS;
   const collabMap = useMemo(() => new Map<string, CollabView>(collabs.map((c: CollabView) => [c.key, c])), [collabs]);
   const butlerKey: string | null = rq.data?.butler_key ?? snap?.butler_key ?? null;
@@ -144,10 +163,14 @@ export const Conversation: React.FC<{
     setLiveModeState(m);
   };
   const sendQueue = useSendOutbox();
+  /** 重发失败的那句用的（和排队那一路分开，各自的结果互不覆盖） */
+  const resend = useSendOutbox();
   const [optQueue, setOptQueue] = useState<QueuedInputView[]>([]);
   useEffect(() => {
     setOptQueue([]);
   }, [topicKey]);
+  /** 这个话题现在最大的 seq（下面算出来后写进来）：排队没发出去时补一个气泡要用 */
+  const maxSeqRef = useRef<number>(0);
   const onQueueEnqueue = useCallback(
     (rawText: string, files: SayFile[]): void => {
       const trimmed = rawText.trim();
@@ -157,17 +180,18 @@ export const Conversation: React.FC<{
       const nowSec = Date.now() / 1000;
       const preview = trimmed || files.map((f) => `[附件] ${f.name}`).join(' ');
       setOptQueue((prev) => [...prev, { id: itemId, text: preview, created_at: nowSec, updated_at: nowSec }]);
+      const payload: Record<string, unknown> = { text: trimmed, ...(files.length ? { files } : {}), queue: true };
       sendQueue.mutate(
-        {
-          op_id: opId,
-          kind: 'say',
-          topic_key: topicKey,
-          payload: { text: trimmed, ...(files.length ? { files } : {}), queue: true },
-        },
+        { op_id: opId, kind: 'say', topic_key: topicKey, payload },
         {
           onError: (e: Error) => {
+            // 没进队列：从队列栏拿掉，在对话里留一个“没发出去”的气泡，能重发、能把字放回输入框（以前只弹一句提示，字就丢了）
             setOptQueue((prev) => prev.filter((q) => q.id !== itemId));
-            toast.error(opWords('unsent', errorText(e)));
+            const shown = files.map((f: SayFile) => ({ name: f.name, mime: f.mime }));
+            addPending(topicKey, {
+              id: opId, text: trimmed, at: Date.now(), baseSeq: maxSeqRef.current, phase: 'failed', error: errorText(e), ...(shown.length ? { files: shown } : {}),
+              retry: { kind: 'say', topic_key: topicKey, payload }, draft: rawText,
+            });
           },
         },
       );
@@ -188,6 +212,7 @@ export const Conversation: React.FC<{
   const turns: TurnView[] = useMemo(() => (isPlaceholderData ? [] : (data?.turns ?? [])), [data, isPlaceholderData]);
   const outbox: OutboxView[] = data?.outbox ?? [];
   const maxSeq: number = turns.length ? turns[turns.length - 1].seq : 0;
+  maxSeqRef.current = maxSeq;
   const running: boolean = turns.some((t: TurnView) => t.status === 'running') || (!!topic && isRunning(topic));
   const question = data?.question ?? null;
   const loaded: boolean = !isPlaceholderData;
@@ -217,7 +242,13 @@ export const Conversation: React.FC<{
     if (gone.length) removePending(topicKey, gone);
   }, [pending, turns, outbox, loaded, topicKey, room]);
 
-  const rows: TurnView[] = useMemo(() => (room ? turns : topicRows(turns, collabs, topicKey)), [room, turns, collabs, topicKey]);
+  const keptRows = useRef<RoomTurn[]>(NO_ROWS);
+  const rows: TurnView[] = useMemo(() => {
+    if (inRoom) return turns;
+    // 话题页同理：有一轮在跑时轮次每 0.6 秒刷新一次，没变的轮次保持原来的对象
+    keptRows.current = keepRows(keptRows.current, topicRows(turns, collabs, topicKey));
+    return keptRows.current;
+  }, [inRoom, turns, collabs, topicKey]);
   const groups: Group[] = useMemo(() => groupTurns(rows), [rows]);
   const [mobileLimit, setMobileLimit] = useState<number>(MOBILE_INIT_GROUPS);
   useEffect(() => {
@@ -310,7 +341,7 @@ export const Conversation: React.FC<{
     toLatest,
     followOnSend,
     jumpToSeq,
-    wantSeq,
+    revealSeq,
     unfollowAndSync,
   } = useScrollFollow({
     topicKey,
@@ -321,9 +352,9 @@ export const Conversation: React.FC<{
     onUserScroll,
     onScrollSideEffect: () => clearSelRef.current(),
   });
-  const jumpGroup = useMemo(() => desktop || wantSeq === null ? -1 : groups.findIndex(
-    (g) => g.agent?.seq === wantSeq || g.owner.some((o) => o.seq === wantSeq),
-  ), [desktop, groups, wantSeq]);
+  const jumpGroup = useMemo(() => desktop || revealSeq === null ? -1 : groups.findIndex(
+    (g) => g.agent?.seq === revealSeq || g.owner.some((o) => o.seq === revealSeq),
+  ), [desktop, groups, revealSeq]);
   const historyStart = desktop ? 0 : Math.max(0, groups.length - mobileLimit);
   const hiddenGroups = jumpGroup < 0 ? historyStart : Math.min(jumpGroup, historyStart);
   const visibleGroups = hiddenGroups ? groups.slice(hiddenGroups) : groups;
@@ -387,12 +418,12 @@ export const Conversation: React.FC<{
     void handleEditResend(seq, nextText);
   }, [handleEditResend]);
 
-  const turnTopic = (key: string): SnapshotTopic | undefined => snap?.topics.find((x: SnapshotTopic) => x.key === key);
+  const turnTopic = (key: string): SnapshotTopic | undefined => topicByKey.get(key);
   const roomLast: Map<string, string> = useMemo(() => {
     const m = new Map<string, string>();
-    if (room) for (const t of roomTurns) if (t.role !== 'owner' && t.role !== 'event' && !t.synth && t.topic_key) m.set(t.topic_key, t.key);
+    if (inRoom) for (const t of roomTurns) if (t.role !== 'owner' && t.role !== 'event' && !t.synth && t.topic_key) m.set(t.topic_key, t.key);
     return m;
-  }, [room, roomTurns]);
+  }, [inRoom, roomTurns]);
   const busyTopic = (key: string): boolean => {
     const t: SnapshotTopic | undefined = turnTopic(key);
     return !!t && (isRunning(t) || isWaiting(t));
@@ -407,11 +438,50 @@ export const Conversation: React.FC<{
       : undefined;
 
   const nav = useNavigate();
-  const leadSwitch = (key: string): (() => void) | undefined => {
+  const leadSwitch = (key: string): string | undefined => {
     const t: SnapshotTopic | undefined = turnTopic(key);
     if (room?.lead || t?.kind !== 'lead' || !t.project_key) return undefined;
-    const to: string = `/projects/${encodeURIComponent(t.project_key)}?switch=1`;
-    return () => { void nav(to); };
+    return `/projects/${encodeURIComponent(t.project_key)}?switch=1`;
+  };
+  const goSwitch = useCallback((to: string): void => { void nav(to); }, [nav]);
+  // 引用：每次重画都是新函数，包一层不变的再往下传（不然每一轮都跟着重画）
+  const quoteOfRef = useRef(quoteOf);
+  quoteOfRef.current = quoteOf;
+  const quoteRow = useCallback((t: RoomTurn): void => quoteOfRef.current(t), []);
+  const putQuoteRef = useRef(putQuote);
+  putQuoteRef.current = putQuote;
+  const quotePut = useCallback((q: QuoteRef): void => putQuoteRef.current(q), []);
+
+  /** 没发出去或没办成的那句，照原样再发一次。
+   * 请求本身没成功的（没发出去）用原来的发件号：它其实到了服务器的话会回“已经发过了”，不会变成两句；
+   * Covey 回了没办成的，那一条已经有结果，换一个新号发 */
+  const retryPending = (p: Pending, row: OutboxView | undefined): void => {
+    if (!p.retry) return;
+    const renew: boolean = row?.state === 'failed';
+    const id: string = renew ? newOpId() : p.id;
+    if (renew) {
+      removePending(topicKey, [p.id]);
+      addPending(topicKey, { ...p, id, at: Date.now(), baseSeq: maxSeq, phase: 'sending', error: undefined });
+    } else {
+      patchPending(topicKey, id, { phase: 'sending', error: undefined, at: Date.now() });
+    }
+    resend.mutateAsync({ op_id: id, ...p.retry })
+      .then(() => patchPending(topicKey, id, { phase: 'sent' }))
+      .catch((e: unknown) => {
+        const already: boolean = (e as { response?: { status?: number } })?.response?.status === 409;
+        patchPending(topicKey, id, already ? { phase: 'sent' } : { phase: 'failed', error: errorText(e) });
+      });
+    followOnSend();
+  };
+  /** 把那句的字放回输入框（已有草稿就接在后面），气泡拿掉；附件放不回去，说一声 */
+  const putBackPending = (p: Pending): void => {
+    const back: string = p.draft ?? p.text;
+    const next: string = text.trim() ? `${text.replace(/\s+$/u, '')}\n\n${back}` : back;
+    setDraft(topicKey, next);
+    onText(next);
+    removePending(topicKey, [p.id]);
+    if (p.files?.length) toast.message('文字放回输入框了，附件要重新添加');
+    window.requestAnimationFrame(() => input.current?.focus());
   };
 
   if (isError && !data) {
@@ -487,7 +557,6 @@ export const Conversation: React.FC<{
           <div className="col">
             {!loaded && !turns.length ? <p className="t3" style={{ textAlign: 'center', padding: 24 }}>载入对话…</p> : null}
             {loaded && !turns.length && !pending.length ? <p className="t3" style={{ textAlign: 'center', padding: 24 }}>还没有对话。</p> : null}
-            {lead}
             {hiddenGroups > 0 ? (
               <div style={{ display: 'flex', justifyContent: 'center', margin: '6px 0 12px' }}>
                 <button
@@ -503,16 +572,16 @@ export const Conversation: React.FC<{
               const gi: number = hiddenGroups + idx;
               const rt = g.agent as RoomTurn | null;
               if (rt?.synth === 'collab') {
-                return <CollabBlock key={rt.key} c={collabMap.get(rt.ref ?? '')} seq={rt.seq} snap={snap} butler={butlerKey} focus={focusCollab === rt.ref} onQuote={putQuote} />;
+                return <CollabBlock key={rt.key} c={collabMap.get(rt.ref ?? '')} seq={rt.seq} snap={names} butler={butlerKey} focus={focusCollab === rt.ref} onQuote={quotePut} />;
               }
               if (rt?.synth === 'receipt') {
                 const c: CollabView | undefined = collabMap.get(rt.ref ?? '');
                 return (
-                  <CollabReceipt key={rt.key} r={receiptOf(rt, c, topicKey, snap, butlerKey)} rows={rt.rows ?? []} c={c} snap={snap} butler={butlerKey} onReply={() => replyCollab(rt, c)} />
+                  <CollabReceipt key={rt.key} r={receiptOf(rt, c, topicKey, names, butlerKey)} rows={rt.rows ?? []} c={c} snap={names} butler={butlerKey} onReply={() => replyCollab(rt, c)} />
                 );
               }
               if (room && rt?.synth === 'project') return <ProjectEvent key={rt.key} t={rt} />;
-              if (room && rt?.synth === 'question') return <QuestionRow key={rt.key} t={rt} topic={turnTopic(rt.topic_key)} butler={rt.topic_key === butlerKey} />;
+              if (room && rt?.synth === 'question') return <QuestionRow key={rt.key} t={rt} topic={nameByKey.get(rt.topic_key)} butler={rt.topic_key === butlerKey} />;
               if (g.agent && g.agent.role === 'event') {
                 return (
                   <div className="mem" key={g.agent.key} data-seq={g.agent.seq} style={{ justifyContent: 'center', margin: '8px 0' }}>
@@ -568,36 +637,19 @@ export const Conversation: React.FC<{
                       onEditResend={canEditResend ? onEditTurn : undefined}
                       maxSeq={maxSeq}
                     />
-                  ) : room && rt && g.agent && speaker(rt, snap, butlerKey).kind === 'topic' ? (
-                    <RelayTurn t={rt} topic={turnTopic(rt.topic_key)} hl={hl === rt.seq} onQuote={() => quoteOf(rt)} />
                   ) : room ? (
-                    <>
-                      {g.owner.map((o: TurnView) => (
-                        <OwnerBubble key={o.key} o={o} answers={g.agent?.answers} hl={hl === o.seq} route={(o as RoomTurn).route ? <RouteWho t={o as RoomTurn} snap={snap} butler={butlerKey} /> : undefined} />
-                      ))}
-                      {g.agent && rt ? (
-                        <AgentTurn
-                          turn={g.agent}
-                          hl={hl === g.agent.seq}
-                          who={speaker(rt, snap, butlerKey).name}
-                          avatar={<RoleAvatar who={speaker(rt, snap, butlerKey)} />}
-                          onQuote={() => quoteOf(rt)}
-                          roomKey={rt.key}
-                          hideBody={stopWords(g.agent)}
-                          fail={g.agent.status === 'failed' && g.agent.failure ? (
-                            <FailBox
-                              failure={g.agent.failure}
-                              turn={{ key: g.agent.key, job_id: g.agent.job_id }}
-                              topicKey={rt.topic_key}
-                              actionable={roomLast.get(rt.topic_key) === rt.key && !busyTopic(rt.topic_key)}
-                              pressing={false}
-                              canSwitch={false}
-                              onSwitch={leadSwitch(rt.topic_key)}
-                            />
-                          ) : undefined}
-                        />
-                      ) : null}
-                    </>
+                    <RoomRound
+                      owner={g.owner}
+                      agent={rt}
+                      hl={hl}
+                      names={names}
+                      butlerKey={butlerKey}
+                      topic={rt ? nameByKey.get(rt.topic_key) : undefined}
+                      actionable={!!rt && rt.status === 'failed' && roomLast.get(rt.topic_key) === rt.key && !busyTopic(rt.topic_key)}
+                      onQuote={quoteRow}
+                      switchTo={rt && rt.status === 'failed' ? leadSwitch(rt.topic_key) : undefined}
+                      onSwitch={goSwitch}
+                    />
                   ) : (
                     <ChatRound owner={g.owner} agent={g.agent} hl={hl} who={who} />
                   )}
@@ -607,9 +659,19 @@ export const Conversation: React.FC<{
             {unmatchedCouncils.map((c: CouncilView) => (
               <CouncilCard key={c.id} council={c} topicKey={topicKey} />
             ))}
-            {pending.map((p: Pending) => (
-              <PendingBubble key={p.id} p={p} row={outbox.find((o: OutboxView) => o.op_id === p.id)} onClose={() => removePending(topicKey, [p.id])} />
-            ))}
+            {pending.map((p: Pending) => {
+              const row: OutboxView | undefined = outbox.find((o: OutboxView) => o.op_id === p.id);
+              return (
+                <PendingBubble
+                  key={p.id}
+                  p={p}
+                  row={row}
+                  onClose={() => removePending(topicKey, [p.id])}
+                  onRetry={p.retry ? () => retryPending(p, row) : undefined}
+                  onPutBack={p.retry ? () => putBackPending(p) : undefined}
+                />
+              );
+            })}
             {recentOps.map((o: OutboxView) => (
               <div className="mem" key={o.op_id} role={o.state === 'failed' ? 'alert' : undefined} style={{ justifyContent: 'center', color: o.state === 'failed' ? 'var(--fail)' : undefined }}>
                 <span>{opLine(o)}</span>

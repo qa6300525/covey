@@ -10,8 +10,23 @@ function loadHljs(): Promise<HLJSApi> {
   return loading;
 }
 
+/** 高亮结果按「语言 + 代码」记着：同一段代码重画、切回这个话题时不再算一遍。太长的不记（文件预览的整份文件） */
+const CACHE_MAX = 300;
+const CACHE_CODE_MAX = 20000;
+const cache = new Map<string, string | null>();
+
 function render(api: HLJSApi, code: string, lang: string): string | null {
-  return api.getLanguage(lang) ? api.highlight(code, { language: lang, ignoreIllegals: true }).value : null;
+  const key: string = `${lang}\u0000${code}`;
+  if (cache.has(key)) return cache.get(key) ?? null;
+  const html: string | null = api.getLanguage(lang) ? api.highlight(code, { language: lang, ignoreIllegals: true }).value : null;
+  if (code.length <= CACHE_CODE_MAX) {
+    if (cache.size >= CACHE_MAX) {
+      const oldest: string | undefined = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(key, html);
+  }
+  return html;
 }
 
 /** 返回高亮后的 HTML（已转义）；语言不认识或还没加载完时返回 null，调用方照常显示原文 */

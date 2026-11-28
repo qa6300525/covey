@@ -5,6 +5,7 @@ import type { SubagentToolCall, SubagentTurnView } from '@shared/api.interface';
 import { useSubagent } from '@client/src/hooks/use-workbench';
 import { shortTime } from '@client/src/lib/workbench-format';
 import { Head } from './Shell';
+import { useBack } from './navBack';
 import { Md } from './Md';
 import { fmtTok, hhmm } from './lib';
 import { useTick } from './ui';
@@ -56,7 +57,7 @@ const TurnBlock: React.FC<{ turn: SubagentTurnView }> = ({ turn }) => {
         <span className="avc"><Bot style={{ width: 13, height: 13 }} /></span>
         <b>子 Agent</b>
         <span>{hhmm(turn.ended_at || turn.started_at)}</span>
-        {turn.status === 'running' ? <span className="sa-pill st-run">运行中</span> : null}
+        {turn.status === 'running' ? <span className="sa-pill st-run">在做</span> : null}
       </div>
       {turn.thinking.length ? (
         <div className="sad-fold">
@@ -98,6 +99,9 @@ const TurnBlock: React.FC<{ turn: SubagentTurnView }> = ({ turn }) => {
 const SubagentPage: React.FC = () => {
   const { tid = '' } = useParams();
   const { data, isLoading, isError, error } = useSubagent(tid);
+  // “返回 T84”：就是从它的话题点进来的，真的后退（话题还停在刚才看的那张子 Agent 卡）；从别处来的才跳过去
+  const parentUrl: string = data?.parent ? `/topics/${encodeURIComponent(data.parent.key)}` : '/';
+  const backToParent = useBack(parentUrl, parentUrl);
   const [copiedKey, setCopiedKey] = useState<string>('');
   const active: boolean = !!data && isSubagentActive(data.card.status);
   const now: number = useTick(active ? 15000 : 60000);
@@ -139,9 +143,9 @@ const SubagentPage: React.FC = () => {
             {card.model_name ? <span>{card.model_name}</span> : null}
             {card.tokens.total ? <span>{fmtTok(card.tokens.total)} tok</span> : null}
             {parent ? (
-              <Link to={backUrl} className="btn sm">
+              <a role="button" className="btn sm" onClick={backToParent}>
                 <ArrowLeft style={{ width: 13, height: 13 }} /> 返回 {parent.number ? `T${parent.number}` : '父话题'}
-              </Link>
+              </a>
             ) : null}
           </span>
         }

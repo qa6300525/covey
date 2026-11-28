@@ -58,6 +58,45 @@ export function useTopicByNumber(): Map<number, SnapshotTopic> {
   }, [data]);
 }
 
+let numbersFrom: SnapshotTopic[] | undefined;
+let numbersSig = '';
+let numbersMap: ReadonlyMap<number, string> = new Map<number, string>();
+const NO_NUMBERS: ReadonlyMap<number, string> = new Map<number, string>();
+
+/** 编号 → 话题 key 的表。同一份快照只算一次；编号和 key 都没变时还是原来那张表（同一个对象） */
+export function topicNumbers(snap: SnapshotResponse): ReadonlyMap<number, string> {
+  if (snap.topics === numbersFrom) return numbersMap;
+  numbersFrom = snap.topics;
+  const pairs: [number, string][] = [];
+  let sig = '';
+  for (const t of snap.topics) {
+    if (t.number === null || t.kind !== 'topic') continue;
+    pairs.push([t.number, t.key]);
+    sig += `${t.number}:${t.key}|`;
+  }
+  if (sig !== numbersSig) {
+    numbersSig = sig;
+    numbersMap = new Map<number, string>(pairs);
+  }
+  return numbersMap;
+}
+
+/**
+ * 编号 → 话题 key（正文里 T12 链到它）。只在话题增减、改号时才换一张表：
+ * 每个 Markdown 块都订阅它，跟着整份快照走的话，有任务在跑时每秒都要把对话里所有 Markdown 重新解析一遍。
+ * 自己不取数（enabled: false），快照由 useSnapshot 那一路刷新。
+ */
+export function useTopicKeyByNumber(): ReadonlyMap<number, string> {
+  const { data } = useQuery<SnapshotResponse, Error, ReadonlyMap<number, string>>({
+    queryKey: SNAPSHOT_KEY,
+    queryFn: fetchSnapshot,
+    select: topicNumbers,
+    enabled: false,
+    gcTime: KEEP_MS,
+  });
+  return data ?? NO_NUMBERS;
+}
+
 /** 增量取数的起点：最大 seq；最近几轮里还有在跑/等回答的，从它前一轮开始，好让它的最终正文覆盖旧的 */
 export function afterOf(prev: TurnsResponse | undefined): number | null {
   if (!prev || !prev.turns.length) return null;

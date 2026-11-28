@@ -1,7 +1,39 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { useLocation } from 'react-router-dom';
+import { useLocation, useNavigationType } from 'react-router-dom';
 import type { TurnView } from '@shared/api.interface';
 import * as F from './scrollFollow';
+
+/** 离开一个对话时它滚到了哪：最上面那条看得见的消息（seq）和它离滚动区顶边多远。贴着底（在跟随）的不记，回来照样到最新 */
+interface ScrollMark {
+  topic: string;
+  seq: number;
+  offset: number;
+}
+/** 按历史记录的那一条（location.key）记：后退回到同一条才找得到；新点进来的是新的一条，到最新 */
+const marks = new Map<string, ScrollMark>();
+const MARKS_MAX = 60;
+
+function saveMark(key: string, mark: ScrollMark | null): void {
+  marks.delete(key);
+  if (!mark) return;
+  if (marks.size >= MARKS_MAX) {
+    const oldest: string | undefined = marks.keys().next().value;
+    if (oldest !== undefined) marks.delete(oldest);
+  }
+  marks.set(key, mark);
+}
+
+/** 滚动区里最上面那条看得见的消息 */
+function topVisible(el: HTMLElement): { seq: number; offset: number } | null {
+  const top: number = el.getBoundingClientRect().top;
+  for (const node of el.querySelectorAll<HTMLElement>('[data-seq]')) {
+    const seq: number = Number(node.dataset.seq);
+    if (!Number.isFinite(seq) || seq <= 0) continue;
+    const r: DOMRect = node.getBoundingClientRect();
+    if (r.bottom > top + 1) return { seq, offset: r.top - top };
+  }
+  return null;
+}
 
 export interface UseScrollFollowParams {
   topicKey: string;
@@ -24,6 +56,7 @@ export function useScrollFollow({
   onScrollSideEffect,
 }: UseScrollFollowParams) {
   const location = useLocation();
+  const navType = useNavigationType();
   const box = useRef<HTMLDivElement>(null);
   const fs = useRef<F.Follow>(F.start(true));
   const [latest, setLatest] = useState<boolean>(false);
@@ -53,16 +86,57 @@ export function useScrollFollow({
     syncLatest();
   };
 
-  // 进入对话总是停在最新一轮（链接带 turn/seq 的另由下面的跳转处理）
+  // 后退回来的（POP）：找这一条历史上次离开时记的位置；新点进来的没有
+  const [back] = useState<ScrollMark | null>(() => {
+    const m: ScrollMark | undefined = navType === 'POP' ? marks.get(location.key) : undefined;
+    return m && m.topic === topicKey ? m : null;
+  });
+  /** 回到了记着的位置（这时链接里带的 turn/seq 不再跳一遍） */
+  const cameBack = useRef<boolean>(false);
+  /** 要回去的那条消息还没画出来（手机上只先画最近十几轮）：先让对话把它展开 */
+  const [restoreSeq, setRestoreSeq] = useState<number | null>(null);
+
+  // 进入对话停在最新一轮；后退回来的回到离开时的位置（链接带 turn/seq 的另由下面的跳转处理）
   useLayoutEffect(() => {
     const el: HTMLDivElement | null = box.current;
     if (!el || !loaded || restored.current) return;
+    if (back) {
+      const target: Element | null = el.querySelector(`[data-seq="${back.seq}"]`);
+      if (!target && restoreSeq === null) {
+        setRestoreSeq(back.seq);
+        return;
+      }
+      if (target) {
+        restored.current = true;
+        cameBack.current = true;
+        el.scrollTop += target.getBoundingClientRect().top - el.getBoundingClientRect().top - back.offset;
+        fs.current = F.restored(el.scrollTop, metrics(el));
+        syncLatest();
+        return;
+      }
+    }
     restored.current = true;
     el.scrollTop = el.scrollHeight;
     fs.current = F.start(true, el.scrollTop);
     if (el.scrollTop > 0) fs.current = { ...fs.current, ownTop: el.scrollTop, lastTop: el.scrollTop };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loaded, topicKey]);
+  }, [loaded, topicKey, restoreSeq]);
+
+  // 记下滚到了哪：滚动停下来时记一次，离开这一页时再记一次。记在当时那一条历史上
+  const locKey = useRef<string>(location.key);
+  locKey.current = location.key;
+  const markTimer = useRef<number>(0);
+  const remember = (): void => {
+    const el: HTMLDivElement | null = box.current;
+    if (!el || !restored.current) return;
+    const at = fs.current.follow ? null : topVisible(el);
+    saveMark(locKey.current, at ? { topic: topicKey, ...at } : null);
+  };
+  useLayoutEffect(() => () => {
+    window.clearTimeout(markTimer.current);
+    remember();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useLayoutEffect(() => {
     pull();
@@ -103,6 +177,11 @@ export function useScrollFollow({
     if (wantSeq === null || !loaded) return;
     const id = `${location.key}:${wantSeq}:${jumpNow ? jump?.id : ''}`;
     if (doneFor.current === id) return;
+    // 后退回来、已经回到离开时的位置：链接里带的 turn/seq 是上次跳过的，不再跳一遍（点刻度的照常）
+    if (cameBack.current && !jumpNow && !doneFor.current) {
+      doneFor.current = id;
+      return;
+    }
     const el: Element | null | undefined = box.current?.querySelector(`[data-seq="${wantSeq}"]`);
     if (!el) return;
     doneFor.current = id;
@@ -160,6 +239,8 @@ export function useScrollFollow({
     if (!el) return;
     onScrollSideEffect?.();
     apply(F.scrolled(fs.current, metrics(el), Date.now() - userAt.current < 800));
+    window.clearTimeout(markTimer.current);
+    markTimer.current = window.setTimeout(remember, 200);
   };
   const toLatest = (): void => {
     const el: HTMLDivElement | null = box.current;
@@ -199,7 +280,8 @@ export function useScrollFollow({
     toLatest,
     followOnSend,
     jumpToSeq,
-    wantSeq,
+    /** 要让对话画出来的那一条：链接或刻度指着的，或后退回来要回去的 */
+    revealSeq: wantSeq ?? restoreSeq,
     unfollowAndSync,
   };
 }

@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import type { OutboxRequest } from '@shared/api.interface';
 
 /** 每个对话在页面里的小状态：草稿、刚发出还没回来的话。切换对话不丢；草稿另存进 localStorage。 */
 
@@ -49,6 +50,10 @@ export interface Pending {
   error?: string;
   /** v20：带的附件（只用来在气泡里列名字） */
   files?: { name: string; mime: string }[];
+  /** 发出去的原样（种类、交给谁、payload）：没发出去或没办成时照它重发。只在内存里，刷新页面就没了 */
+  retry?: Omit<OutboxRequest, 'op_id'>;
+  /** 输入框里的原文（带 @ 胶囊的记号）：放回输入框用；没有就用 text */
+  draft?: string;
 }
 
 const EMPTY: Pending[] = [];

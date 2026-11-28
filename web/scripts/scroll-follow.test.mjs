@@ -215,3 +215,21 @@ test('键盘方向', () => {
   assert.equal(F.keyDir(' '), 'down');
   assert.equal(F.keyDir('a'), null);
 });
+
+test('后退回到离开时的位置：离底部远不跟随（刷新不把你拉走、给「回到最新」），离底部近照常跟随', () => {
+  // 回到中间：程序设的 scrollTop 认成自己的，不当成你在滚
+  const mid = { top: 1200, height: 3000, client: 500 };
+  let s = F.restored(mid.top, mid);
+  assert.equal(s.follow, false);
+  assert.equal(s.ownTop, 1200);
+  assert.ok(F.showLatest(s, mid));
+  const step = F.scrolled(s, mid, false);
+  assert.equal(step.cause, 'own');
+  assert.equal(step.overview, null);
+  assert.equal(step.s.follow, false);
+  // 回到底部附近：接着跟随
+  const low = { top: 2460, height: 3000, client: 500 };
+  s = F.restored(low.top, low);
+  assert.equal(s.follow, true);
+  assert.equal(F.showLatest(s, low), false);
+});

@@ -462,11 +462,224 @@ body {
   }
 }
 
+/* ---------- 7. 话题页：顶栏下固定的状态行，点开是底部弹层（总览、步骤、记忆） ---------- */
+.cv.m .a-ovwrap.a-mstat {
+  padding: 6px 10px 0;
+}
+
+.cv.m .a-mstat .a-ovmini {
+  min-height: 40px;
+  padding: 6px 12px;
+  gap: 8px;
+}
+
+.cv.m .a-mstat .a-ovmini:active {
+  background: var(--hover);
+}
+
+.cv.m .m-sheet-wrap {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+.cv.m .m-sheet-scrim {
+  position: absolute;
+  inset: 0;
+  background: rgb(10 12 18 / 46%);
+  animation: m-sheet-fade 0.18s var(--ease) both;
+}
+
+.cv.m .m-sheet {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  max-height: 82%;
+  border-top: 1px solid var(--line2);
+  border-radius: 20px 20px 0 0;
+  background: var(--s1);
+  box-shadow: 0 -16px 48px rgb(0 0 0 / 32%);
+  animation: m-sheet-rise 0.24s var(--ease) both;
+  transition: transform 0.18s var(--ease);
+}
+
+.cv.m .m-sheet-hd {
+  position: relative;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 18px 12px 8px 18px;
+  font-size: 15px;
+  touch-action: none;
+}
+
+.cv.m .m-sheet-hd::before {
+  content: "";
+  position: absolute;
+  top: 7px;
+  left: 50%;
+  width: 38px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--line2);
+  transform: translateX(-50%);
+}
+
+.cv.m .m-sheet-x {
+  width: 40px;
+  height: 40px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--t2);
+}
+
+.cv.m .m-sheet-x:active {
+  background: var(--hover);
+}
+
+.cv.m .m-sheet-x svg {
+  width: 18px;
+  height: 18px;
+}
+
+.cv.m .m-sheet-bd {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  padding: 2px 14px calc(18px + env(safe-area-inset-bottom));
+}
+
+/* 弹层里的进度栏：不要电脑右栏的宽度、边线和自己的滚动 */
+.cv.m .m-sheet-bd .a-rail {
+  width: auto;
+  margin-top: 16px;
+  padding: 0 4px;
+  border-left: 0;
+  background: none;
+  overflow: visible;
+}
+
+@keyframes m-sheet-rise {
+  from {
+    transform: translate3d(0, 100%, 0);
+  }
+
+  to {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes m-sheet-fade {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+/* ---------- 8. 输入框一行三样：加号（点开是小菜单）、输入框、发送或停止 ---------- */
+.cv.m .mcomp .pl-wrap {
+  position: relative;
+  flex: none;
+  display: flex;
+}
+
+.cv.m .mcomp .pl.on {
+  color: var(--a1);
+}
+
+.cv.m .mcomp .pl-menu {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 10px);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 212px;
+  padding: 6px;
+  border: 1px solid var(--line2);
+  border-radius: 14px;
+  background: var(--s3);
+  box-shadow: 0 10px 28px rgb(0 0 0 / 30%);
+}
+
+.cv.m .mcomp .pl-menu button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: var(--t1);
+  font-size: 15px;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.cv.m .mcomp .pl-menu button:active {
+  background: var(--hover);
+}
+
+.cv.m .mcomp .pl-menu button:disabled {
+  opacity: 0.4;
+}
+
+.cv.m .mcomp .pl-menu svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  color: var(--t2);
+}
+
+/* 停止：和发送同一个位置、同样大小，红色，一眼分得出 */
+.cv.m .mcomp .send.mstop,
+.cv.m.light .mcomp .send.mstop {
+  background: color-mix(in srgb, var(--fail) 14%, var(--s1));
+  color: var(--fail);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fail) 45%, transparent);
+}
+
+.cv.m .mcomp .send.mstop svg {
+  width: 13px;
+  height: 13px;
+  fill: currentColor;
+}
+
+.cv.m .mcomp .send.mstop:disabled {
+  opacity: 0.6;
+}
+
+.cv.m .um-acts .btn.sm {
+  min-height: 34px;
+}
+
+.cv.m .um-x {
+  width: 34px;
+  height: 34px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .cv.m .scrim,
   .cv.m .side.drawer-side,
   .cv.m .fp-drawer,
-  .cv.m .mcfg .cfg-pop {
+  .cv.m .mcfg .cfg-pop,
+  .cv.m .m-sheet,
+  .cv.m .m-sheet-scrim {
     animation: none !important;
   }
 }

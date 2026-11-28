@@ -737,7 +737,6 @@ a.rtl-nm:hover span:last-child{color:var(--accent-t)}
 .cv .a-secn{font:400 11.5px var(--mono);color:var(--t3);margin-left:6px}
 .cv.m .a-scroll{padding:10px 12px 72px}
 .cv.m .a-ov{margin-top:2px}
-.cv .a-seg.a-mprog{margin:10px 2px 0}
 .cv.m .a-qa thead,.cv.m .a-qa td.ar{display:none}
 .cv.m .a-qa tr{display:block;border-top:1px solid var(--line);padding:4px 0}
 .cv.m .a-qa td{display:block;border:0;padding:1px 8px;width:auto}

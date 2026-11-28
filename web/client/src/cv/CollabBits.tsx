@@ -93,7 +93,7 @@ const AskRow: React.FC<{
 };
 
 /** ▾ 协作往返：谁汇总、谁协助、每次咨询和澄清（谁问谁、状态、问的话、答复、证据和出处）；开着、有排队或在跑的咨询时能停 */
-export const CollabBlock: React.FC<{
+const CollabBlockInner: React.FC<{
   c: CollabView | undefined;
   seq: number;
   snap: SnapshotResponse | undefined;
@@ -152,6 +152,9 @@ export const CollabBlock: React.FC<{
     </div>
   );
 };
+
+/** 协作条目、名字都没变就不重画（大厅里每秒刷新的快照不带着它动） */
+export const CollabBlock = React.memo(CollabBlockInner);
 
 const PHASE_WORD: Record<Receipt['phase'], string> = { done: '已协助', live: '正在协助', off: '没接手' };
 

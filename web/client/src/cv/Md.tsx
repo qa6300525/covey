@@ -1,10 +1,9 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { Check, Copy, FileText } from 'lucide-react';
-import { defaultUrlTransform } from 'react-markdown';
+import { defaultUrlTransform, type Components } from 'react-markdown';
 import { Link } from 'react-router-dom';
 import { Markdown } from '@/components/ui/markdown';
-import type { SnapshotTopic } from '@shared/api.interface';
-import { useTopicByNumber } from '@client/src/hooks/use-workbench';
+import { useTopicKeyByNumber } from '@client/src/hooks/use-workbench';
 import { openFilePreview, parseLocalHref, parseLocalTextPath, type FileTarget } from './filePreview';
 import { useHighlight } from './highlight';
 import { MdTable } from './MdTable';
@@ -61,7 +60,7 @@ const LOCAL_PATH = /(?:\/Users\/|\/tmp\/|\/private\/tmp\/)[^\s"'`<>()[\]{}，。
 const SCHEME = 'covey-topic:';
 
 /** 把正文里的 T12 和裸本地路径（/Users/...）变成可点击链接（代码块不转） */
-function linkify(node: MdNode, byNumber: Map<number, SnapshotTopic>): void {
+function linkify(node: MdNode, byNumber: ReadonlyMap<number, string>): void {
   if (!node.children || SKIP.includes(node.type)) return;
   const out: MdNode[] = [];
   for (const child of node.children) {
@@ -73,9 +72,9 @@ function linkify(node: MdNode, byNumber: Map<number, SnapshotTopic>): void {
     const text: string = child.value;
     const hits: { index: number; len: number; url: string; label: string }[] = [];
     for (const m of text.matchAll(T_NUMBER)) {
-      const t: SnapshotTopic | undefined = byNumber.get(Number(m[1]));
-      if (!t || m.index === undefined) continue;
-      hits.push({ index: m.index, len: m[0].length, url: `${SCHEME}${encodeURIComponent(t.key)}`, label: m[0] });
+      const key: string | undefined = byNumber.get(Number(m[1]));
+      if (!key || m.index === undefined) continue;
+      hits.push({ index: m.index, len: m[0].length, url: `${SCHEME}${encodeURIComponent(key)}`, label: m[0] });
     }
     for (const m of text.matchAll(LOCAL_PATH)) {
       if (m.index === undefined) continue;
@@ -118,88 +117,92 @@ function softBreaks(node: MdNode): void {
   node.children = out;
 }
 
+/** 放行自己的话题链接和本地路径，别的照默认规则 */
+const urlTransform = (url: string): string => {
+  if (
+    url.startsWith(SCHEME) ||
+    /^file:\/\//iu.test(url) ||
+    url.startsWith('/Users/') ||
+    url.startsWith('/tmp/') ||
+    url.startsWith('/private/tmp/') ||
+    url.startsWith('~/')
+  ) {
+    return url;
+  }
+  return defaultUrlTransform(url);
+};
+
+/** 行内代码和代码块：代码块按语言着色；像本机路径的行内代码点开预览 */
+const MdCode: React.FC<React.HTMLAttributes<HTMLElement> & { node?: unknown }> = ({ className, children, node: _node, ...rest }) => {
+  const raw: string = typeof children === 'string' ? children : Array.isArray(children) && children.every((c) => typeof c === 'string') ? children.join('') : '';
+  const isBlock: boolean = !!className && /language-/u.test(className);
+  if (isBlock && raw) return <HlCode className={className as string} code={raw} />;
+  const target: FileTarget | null = !isBlock && raw ? parseLocalTextPath(raw) : null;
+  if (target) {
+    return (
+      <button
+        type="button"
+        className="md-code-file"
+        title={`点击预览：${target.path}`}
+        onClick={() => openFilePreview(target)}
+      >
+        <FileText />
+        <span>{raw}</span>
+      </button>
+    );
+  }
+  return <code className={className} {...rest}>{children}</code>;
+};
+
+/** 链接：话题（T12）走站内路由，本地路径点开预览，其余新标签打开 */
+const MdLink: React.FC<{ href?: string; children?: React.ReactNode }> = ({ href, children }) => {
+  if (href?.startsWith(SCHEME)) {
+    const key: string = decodeURIComponent(href.slice(SCHEME.length));
+    // 真实的路由地址：能新标签打开、能复制链接；普通点击由路由接管
+    return <Link to={`/topics/${encodeURIComponent(key)}`}>{children}</Link>;
+  }
+  const local: FileTarget | null = parseLocalHref(href);
+  if (local) {
+    const label: string = typeof children === 'string' ? children : '';
+    return (
+      <button
+        type="button"
+        className="md-file-link"
+        title={`点击预览：${local.path}${local.lineStart ? ` (L${local.lineStart})` : ''}`}
+        onClick={() => openFilePreview({ ...local, label: label || undefined })}
+      >
+        <FileText />
+        <span>{children}</span>
+      </button>
+    );
+  }
+  return (
+    <a href={href} target="_blank" rel="noreferrer">
+      {children}
+    </a>
+  );
+};
+
+// 组件都写在外面、只有一份：写在渲染函数里的话每次重画都是新组件，表格、代码块会被卸载重建
+// （打开的放大弹层没了、高亮重算、正在选的字被清掉）
+const COMPONENTS: Components = { table: MdTable, pre: MdPre, code: MdCode, a: MdLink };
+
 /** said：你说的话（气泡、时间线里你说的那行、输入框的预览），换行照写的保留，字号和留白收紧 */
 const MdInner: React.FC<{ body: string; dim?: boolean; said?: boolean }> = ({ body, dim, said }) => {
-  const byNumber = useTopicByNumber();
-  const plugin = useMemo(
-    () => () => (tree: MdNode) => {
-      linkify(tree, byNumber);
-      if (said) softBreaks(tree);
-    },
+  // 只在话题的编号表变了时才变（不跟整份快照）：正文和它都没变，这一块就不重新解析
+  const byNumber = useTopicKeyByNumber();
+  const plugins = useMemo(
+    () => [
+      () => (tree: MdNode) => {
+        linkify(tree, byNumber);
+        if (said) softBreaks(tree);
+      },
+    ],
     [byNumber, said],
   );
   return (
     <div className={said ? 'mdans mdsaid' : 'mdans'} style={dim ? { opacity: 0.75 } : undefined}>
-      <Markdown
-        className="break-words"
-        remarkPlugins={[plugin]}
-        urlTransform={(url: string) => {
-          if (
-            url.startsWith(SCHEME) ||
-            /^file:\/\//iu.test(url) ||
-            url.startsWith('/Users/') ||
-            url.startsWith('/tmp/') ||
-            url.startsWith('/private/tmp/') ||
-            url.startsWith('~/')
-          ) {
-            return url;
-          }
-          return defaultUrlTransform(url);
-        }}
-        components={{
-          // 宽表格：横向滚动框、右缘渐隐、放大弹层。直接给组件本身：包一层箭头函数的话每次重绘都是新组件，
-          // 表格会被卸载重建，打开的放大弹层也跟着没了
-          table: MdTable,
-          pre: MdPre,
-          code: ({ className, children, ...rest }: React.HTMLAttributes<HTMLElement>) => {
-            const raw: string = typeof children === 'string' ? children : Array.isArray(children) && children.every((c) => typeof c === 'string') ? children.join('') : '';
-            const isBlock: boolean = !!className && /language-/u.test(className);
-            if (isBlock && raw) return <HlCode className={className as string} code={raw} />;
-            const target: FileTarget | null = !isBlock && raw ? parseLocalTextPath(raw) : null;
-            if (target) {
-              return (
-                <button
-                  type="button"
-                  className="md-code-file"
-                  title={`点击预览：${target.path}`}
-                  onClick={() => openFilePreview(target)}
-                >
-                  <FileText />
-                  <span>{raw}</span>
-                </button>
-              );
-            }
-            return <code className={className} {...rest}>{children}</code>;
-          },
-          a: ({ href, children }: { href?: string; children?: React.ReactNode }) => {
-            if (href?.startsWith(SCHEME)) {
-              const key: string = decodeURIComponent(href.slice(SCHEME.length));
-              // 真实的路由地址：能新标签打开、能复制链接；普通点击由路由接管
-              return <Link to={`/topics/${encodeURIComponent(key)}`}>{children}</Link>;
-            }
-            const local: FileTarget | null = parseLocalHref(href);
-            if (local) {
-              const label: string = typeof children === 'string' ? children : '';
-              return (
-                <button
-                  type="button"
-                  className="md-file-link"
-                  title={`点击预览：${local.path}${local.lineStart ? ` (L${local.lineStart})` : ''}`}
-                  onClick={() => openFilePreview({ ...local, label: label || undefined })}
-                >
-                  <FileText />
-                  <span>{children}</span>
-                </button>
-              );
-            }
-            return (
-              <a href={href} target="_blank" rel="noreferrer">
-                {children}
-              </a>
-            );
-          },
-        }}
-      >
+      <Markdown className="break-words" remarkPlugins={plugins} urlTransform={urlTransform} components={COMPONENTS}>
         {body}
       </Markdown>
     </div>

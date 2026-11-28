@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowUp, AtSign, Code2, ExternalLink, FileText, Maximize2, Minimize2, Plus, RotateCw, Square, X } from 'lucide-react';
+import { ArrowUp, AtSign, Code2, ExternalLink, FileText, Maximize2, Minimize2, Paperclip, Plus, RotateCw, Square, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { SayFile, SayPayload, SlashCommandItem } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
@@ -26,8 +26,11 @@ export function useSay(topicKey: string): (text: string, baseSeq: number, files?
     if (!value && !files.length) return;
     const id: string = newOpId();
     const shown = files.map((f: SayFile) => ({ name: f.name, mime: f.mime }));
-    addPending(topicKey, { id, text: value, at: Date.now(), baseSeq, phase: 'sending', ...(shown.length ? { files: shown } : {}) });
     const payload: SayPayload = { text: value, ...(files.length ? { files } : {}), ...(opts?.queue ? { queue: true } : {}) };
+    addPending(topicKey, {
+      id, text: value, at: Date.now(), baseSeq, phase: 'sending', ...(shown.length ? { files: shown } : {}),
+      retry: { kind: 'say', topic_key: topicKey, payload: { ...payload } }, draft: value,
+    });
     send.mutate(
       { op_id: id, kind: 'say', topic_key: topicKey, payload: { ...payload } },
       { onSuccess: () => patchPending(topicKey, id, { phase: 'sent' }), onError: (e: Error) => patchPending(topicKey, id, { phase: 'failed', error: errorText(e) }) },
@@ -242,6 +245,24 @@ export const Composer: React.FC<{
   };
   const [drag, setDrag] = useState<boolean>(false);
   const [viewing, setViewing] = useState<number | null>(null);
+  /** 手机：加号点开的小菜单（图片或文件、@ 模型） */
+  const [plusOpen, setPlusOpen] = useState<boolean>(false);
+  const plusRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!plusOpen) return undefined;
+    const onDown = (e: PointerEvent): void => {
+      if (plusRef.current && !plusRef.current.contains(e.target as Node)) setPlusOpen(false);
+    };
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setPlusOpen(false);
+    };
+    document.addEventListener('pointerdown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [plusOpen]);
   const localRef = useRef<HTMLTextAreaElement | null>(null);
   const rich = useRef<EditHandle | null>(null);
   /** 对话区（.conv）变高变矮时重算输入框的上限 */
@@ -690,6 +711,9 @@ export const Composer: React.FC<{
     </span>
   ) : null;
   if (!desktop) {
+    const canAt: boolean = !fresh && !!route?.onAtClick;
+    // 没字没附件、也没有可提交的回答时，这个位置才是停止
+    const showStop: boolean = (!!onStop || stopping) && !sendable && !text.trim() && att.items.length === 0;
     return (
       <>
         {box && !launchOnly ? <LaunchLine box={box} /> : null}
@@ -704,33 +728,68 @@ export const Composer: React.FC<{
         {chips ? <div className="mcatts">{chips}</div> : null}
         <div className={`mcomp${drag ? ' drag' : ''}`} {...dropProps}>
           {fileInput}
-          <button type="button" className="pl" onClick={() => pick.current?.click()} disabled={!!noFiles} aria-label="添加图片或文件" title={noFiles || '添加图片或文件'} style={{ border: 0 }}>
-            <Plus />
-          </button>
-          {!fresh && route?.onAtClick ? (
-            <button type="button" className="pl" onClick={route.onAtClick} aria-label="邀请模型作为子 Agent" title="邀请模型作为子 Agent（@）" style={{ border: 0, marginLeft: -4 }}>
-              <AtSign />
+          {/* 一行只留三样：加号、输入框、发送（或停止）。@ 收在加号里；任务在跑、还没打字时发送键的位置是停止，打了字变回发送 */}
+          <div className="pl-wrap" ref={plusRef}>
+            <button
+              type="button"
+              className={`pl${plusOpen ? ' on' : ''}`}
+              onClick={() => (canAt ? setPlusOpen(!plusOpen) : pick.current?.click())}
+              disabled={!canAt && !!noFiles}
+              aria-label={canAt ? '添加图片、文件，或邀请模型' : '添加图片或文件'}
+              aria-expanded={canAt ? plusOpen : undefined}
+              title={canAt ? '添加图片、文件，或邀请模型当子 Agent' : noFiles || '添加图片或文件'}
+              style={{ border: 0 }}
+            >
+              <Plus />
             </button>
-          ) : null}
+            {canAt && plusOpen ? (
+              <div className="pl-menu" role="menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!!noFiles}
+                  onClick={() => {
+                    setPlusOpen(false);
+                    pick.current?.click();
+                  }}
+                >
+                  <Paperclip /> 图片或文件
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="at-model-btn"
+                  onClick={() => {
+                    setPlusOpen(false);
+                    route?.onAtClick?.();
+                  }}
+                >
+                  <AtSign /> 邀请模型当子 Agent
+                </button>
+              </div>
+            ) : null}
+          </div>
           <div className="in" style={{ padding: '6px 14px', display: 'flex', alignItems: 'center' }}>
             {area}
           </div>
-          {onStop || stopping ? (
+          {showStop ? (
             <button
               type="button"
-              className={`stopb${stopping ? ' stopping' : ''}`}
+              className={`send mstop${stopping ? ' stopping' : ''}`}
               onClick={stopping ? undefined : onStop}
               disabled={stopping}
               aria-busy={stopping}
               aria-label={stopping ? '停止中' : '停止'}
-              style={{ height: 40, borderRadius: 20 }}
+              title={stopping ? '停止中…' : '停止这一轮（打字后这里变回发送）'}
+              style={{ border: 0 }}
             >
-              <Square /> {stopping ? '停止中…' : '停止'}
+              <Square />
             </button>
-          ) : null}
-          <button type="button" className="send" onClick={submit} disabled={!sendable} aria-label={sendLabel} title={route?.blocked || route?.title || sendLabel} style={{ border: 0 }}>
-            <ArrowUp />
-          </button>
+          ) : (
+            <button type="button" className="send" onClick={submit} disabled={!sendable} aria-label={sendLabel} title={route?.blocked || route?.title || sendLabel} style={{ border: 0 }}>
+              <ArrowUp />
+            </button>
+          )}
         </div>
       </>
     );

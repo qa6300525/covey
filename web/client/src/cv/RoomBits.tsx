@@ -248,24 +248,28 @@ export const RelayTurn: React.FC<{ t: RoomTurn; topic: SnapshotTopic | undefined
 };
 
 /** 一道等你回答的题：哪个话题在问、问的第一句，去答 */
-export const QuestionRow: React.FC<{ t: RoomTurn; topic: SnapshotTopic | undefined; butler: boolean }> = ({ t, topic, butler }) => (
-  <div className="rm-ask" data-seq={t.seq} data-room-key={t.key}>
-    {butler ? <RoleAvatar who={{ kind: 'butler' }} /> : <TopicBadge number={topic?.number} />}
-    {butler ? <b>管家</b> : topic?.number ? null : <b>话题</b>}
-    <span className="rm-wait">等你</span>
-    <span className="t2">问你：{t.body}</span>
-    <span className="t3 rm-tm">{hhmm(t.room_at)}</span>
-    {butler ? <span className="t3">去飞书答</span> : <Link className="rm-act" to={`/topics/${encodeURIComponent(t.topic_key)}`}>去答 ›</Link>}
-  </div>
-);
+export const QuestionRow = React.memo(function QuestionRow({ t, topic, butler }: { t: RoomTurn; topic: SnapshotTopic | undefined; butler: boolean }) {
+  return (
+    <div className="rm-ask" data-seq={t.seq} data-room-key={t.key}>
+      {butler ? <RoleAvatar who={{ kind: 'butler' }} /> : <TopicBadge number={topic?.number} />}
+      {butler ? <b>管家</b> : topic?.number ? null : <b>话题</b>}
+      <span className="rm-wait">等你</span>
+      <span className="t2">问你：{t.body}</span>
+      <span className="t3 rm-tm">{hhmm(t.room_at)}</span>
+      {butler ? <span className="t3">去飞书答</span> : <Link className="rm-act" to={`/topics/${encodeURIComponent(t.topic_key)}`}>去答 ›</Link>}
+    </div>
+  );
+});
 
 /** 专项建好、做完或降级：负责人加入、离开 */
-export const ProjectEvent: React.FC<{ t: RoomTurn }> = ({ t }) => (
-  <div className="rm-event" data-seq={t.seq}>
-    <span>{t.body}</span>
-    <span className="t3">{hhmm(t.room_at)}</span>
-  </div>
-);
+export const ProjectEvent = React.memo(function ProjectEvent({ t }: { t: RoomTurn }) {
+  return (
+    <div className="rm-event" data-seq={t.seq}>
+      <span>{t.body}</span>
+      <span className="t3">{hhmm(t.room_at)}</span>
+    </div>
+  );
+});
 
 /** 回答下面的“引用”（管家、负责人的回答） */
 export const QuoteButton: React.FC<{ onClick: () => void }> = ({ onClick }) => (

@@ -196,6 +196,49 @@ export function buildRoom({ turns, outbox, snap, butler }: Build): RoomTurn[] {
   return out.map((t: RoomTurn, i: number) => ({ ...t, seq: i + 1 }));
 }
 
+/** 两个值内容一样：同一个对象，或数组、普通对象逐项一样（行是原轮次的浅拷贝，里面的步骤、产物还是原来的对象，一比就中） */
+function sameValue(a: unknown, b: unknown, depth: number): boolean {
+  if (a === b) return true;
+  if (depth <= 0 || typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((x: unknown, i: number) => sameValue(x, b[i], depth - 1));
+  }
+  const ka: string[] = Object.keys(a);
+  if (ka.length !== Object.keys(b).length) return false;
+  return ka.every((k: string) => k in b && sameValue((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k], depth - 1));
+}
+
+/**
+ * 时间线每次都是重排出来的新对象：内容没变的行换回上一次的那个对象，整条都没变就还是上一次的数组。
+ * 这样快照、轮次刷新时，没变的消息不会被当成新的重画（React.memo 按对象认）。
+ */
+export function keepRows<T extends { key: string }>(prev: readonly T[], next: T[]): T[] {
+  if (!prev.length) return next;
+  const old = new Map<string, T>(prev.map((r: T) => [r.key, r]));
+  let same: boolean = prev.length === next.length;
+  const out: T[] = next.map((r: T, i: number) => {
+    const o: T | undefined = old.get(r.key);
+    const kept: T = o && sameValue(o, r, 4) ? o : r;
+    if (kept !== prev[i]) same = false;
+    return kept;
+  });
+  return same ? (prev as T[]) : out;
+}
+
+/**
+ * 画名字、头像、去向要用到的那部分快照的指纹：管家是谁，专项的负责人、名字、头像，话题的 T 号、标题、种类、所属专项。
+ * 它没变，这些就不用重画（状态、进度、更新时间每秒在变，不算在内）。
+ */
+export function namesSig(snap: SnapshotResponse | undefined): string {
+  if (!snap) return '';
+  const parts: string[] = [snap.butler_key ?? ''];
+  for (const p of snap.projects) parts.push(`${p.key}\u0001${p.lead_topic_key ?? ''}\u0001${p.title}\u0001${p.avatar ?? ''}`);
+  parts.push('\u0002');
+  for (const t of snap.topics) parts.push(`${t.key}\u0001${t.number ?? ''}\u0001${t.title}\u0001${t.kind}\u0001${t.project_key ?? ''}`);
+  return parts.join('\u0000');
+}
+
 /** 专项页（T624）：大厅里和这位负责人有关的那部分——它说的、你对它说的（直接说或经管家转来）、专项里话题发到私聊的结论和问题、专项的进出 */
 export function onlyLead(rows: RoomTurn[], lead: string, project: string, snap: SnapshotResponse | undefined, butler: string | null): RoomTurn[] {
   const mine = new Set<string>((snap?.topics ?? []).filter((t: SnapshotTopic) => t.project_key === project && t.kind === 'topic').map((t: SnapshotTopic) => t.key));

@@ -1,5 +1,5 @@
-import React from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { AlertTriangle, Check, ChevronDown, ChevronUp, Clock, Loader2 } from 'lucide-react';
 import type { PlanItem, SnapshotProject, SnapshotTopic, StepView, TopicProgress, TurnFailure, TurnView } from '@shared/api.interface';
 import { useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
@@ -8,6 +8,7 @@ import { DraftLines, LaterLine } from './V34Bits';
 import { Dot, useTick } from './ui';
 import { fmtDur, hhmm, isFinished, isRunning, isWaiting, shortWhen, toneOf, toneWord, type ToneKey } from './lib';
 import { TopicMemory } from './MemoryPanel';
+import { Sheet } from './Sheet';
 import {
   FALLBACK_FAILURE, ago, etaText, firstParagraph, firstSentence, groupRounds, isHelperTurn, lastAgent, lastDoneAgent, listTone, progressNote, splitTitle, stopPressing, type Round,
 } from './topicText';
@@ -79,13 +80,17 @@ export const SegBar: React.FC<{ done: number; total: number; state: SegState; cl
 };
 
 /** 话题页顶上的总览：目标、现在到哪、最新结论、等你的事（拿不到的那行不画）。
- * compact：主人往下滚时收成一行（状态 + 现在到哪），点开再展开 */
-export const TopicOverview: React.FC<{ topicKey: string; mobile?: boolean; compact?: boolean; onExpand?: () => void; onCollapse?: () => void }> = ({
+ * compact：主人往下滚时收成一行（状态 + 现在到哪），点开再展开。
+ * onAnswer：点了「去回答」之后（手机上总览在底部弹层里，要先把弹层收起来） */
+export const TopicOverview: React.FC<{
+  topicKey: string; mobile?: boolean; compact?: boolean; onExpand?: () => void; onCollapse?: () => void; onAnswer?: () => void;
+}> = ({
   topicKey,
   mobile,
   compact,
   onExpand,
   onCollapse,
+  onAnswer,
 }) => {
   const v: ProgressView = useProgressView(topicKey);
   const { data } = useTurns(topicKey);
@@ -94,6 +99,11 @@ export const TopicOverview: React.FC<{ topicKey: string; mobile?: boolean; compa
   const board: boolean = useBoardOn();
   const t: SnapshotTopic | undefined = v.topic;
   if (!t) return null;
+  const goAnswer = (): void => {
+    onAnswer?.();
+    // 弹层收起后再滚：先等这一帧画完
+    window.requestAnimationFrame(() => document.getElementById('a-question')?.scrollIntoView({ block: 'start', behavior: 'smooth' }));
+  };
   const p: TopicProgress | undefined = v.progress;
   // 目标用“本质”（对象 + 要达成的事，做完也不变）；旧要点的“现在的目标”常写成了状态（T542：“已全部上线…”）
   const goal: string = t.gist?.essence || t.gist?.goal || t.title;
@@ -164,7 +174,7 @@ export const TopicOverview: React.FC<{ topicKey: string; mobile?: boolean; compa
       || (v.live ? `在做第 ${lastRound?.n ?? t.round} 轮` : v.failed ? `第 ${lastRound?.n ?? t.round} 轮${pressing ? '停住了' : '已停止'}：${splitTitle((v.last?.failure ?? FALLBACK_FAILURE).title)[0]}` : question || isWaiting(t) ? '等你' : concl ? `最新结论：${concl}` : '');
     return (
       <section className="a-ov a-ovc" aria-label="话题总览（已收起）">
-        <button type="button" className="a-ovmini" onClick={onExpand} aria-expanded="false" title="展开总览">
+        <button type="button" className="a-ovmini" onClick={onExpand} aria-expanded="false" title={mobile ? '看总览和步骤' : '展开总览'}>
           <Dot tone={tn} />
           <span className="a-ol">{toneWord(tn)}</span>
           <span className="a-om">{line}</span>
@@ -182,7 +192,7 @@ export const TopicOverview: React.FC<{ topicKey: string; mobile?: boolean; compa
     wait = (
       <>
         <span>{question.questions.length} 件：{first}{question.questions.length > 1 ? ` 等 ${question.questions.length} 题` : ''}</span>
-        <button type="button" className="btn pri sm" onClick={() => document.getElementById('a-question')?.scrollIntoView({ block: 'start', behavior: 'smooth' })}>
+        <button type="button" className="btn pri sm" onClick={goAnswer}>
           去回答
         </button>
       </>
@@ -219,7 +229,7 @@ export const TopicOverview: React.FC<{ topicKey: string; mobile?: boolean; compa
     rest = r;
   } else if (concl && doneT) {
     label = (
-      <>最新结论{doneRound ? <> · <a className="a-lnk" role="link" onClick={() => nav(`?seq=${doneT.seq}`, { replace: true })}>第 {doneRound.n} 轮 ›</a></> : null}</>
+      <>最新结论{doneRound ? <> · <a className="a-lnk" role="link" onClick={() => { onAnswer?.(); void nav(`?seq=${doneT.seq}`, { replace: true }); }}>第 {doneRound.n} 轮 ›</a></> : null}</>
     );
     head = firstSentence(concl, 80);
     rest = head.endsWith('…') ? '' : concl.slice(head.length).trim();
@@ -244,7 +254,7 @@ export const TopicOverview: React.FC<{ topicKey: string; mobile?: boolean; compa
         {rest ? <p className="ov2-rest">{rest}</p> : null}
         {question ? (
           <div className="ov2-act">
-            <button type="button" className="btn pri sm" onClick={() => document.getElementById('a-question')?.scrollIntoView({ block: 'start', behavior: 'smooth' })}>去回答</button>
+            <button type="button" className="btn pri sm" onClick={goAnswer}>去回答</button>
           </div>
         ) : wait && v.failed ? <div className="ov2-act">{wait}</div> : null}
         {t.revisit || t.owner_send?.length ? (
@@ -265,16 +275,25 @@ export const TopicOverview: React.FC<{ topicKey: string; mobile?: boolean; compa
   );
 };
 
-/** 手机：右栏变成总览下面的一条分段线；话题有记忆时（v31）下面一块“这个话题的记忆” */
-export const MobileProgress: React.FC<{ topicKey: string }> = ({ topicKey }) => {
-  const v: ProgressView = useProgressView(topicKey);
-  const { data } = useTurns(topicKey);
-  const mem = data?.memory?.length ? <div className="a-mobmem"><TopicMemory topicKey={topicKey} items={data.memory} /></div> : null;
-  if (v.total <= 0) return mem;
+/** 手机：顶栏下固定的一行（状态、现在到哪、第几步），不跟着对话滚走；点开从底部弹出完整的总览、步骤清单和这个话题的记忆。
+ * 进话题总是停在最新一轮，总览放在对话最上面的话等于看不到 */
+export const MobileStatus: React.FC<{ topicKey: string }> = ({ topicKey }) => {
+  const [open, setOpen] = useState<boolean>(false);
+  const loc = useLocation();
+  const close = useCallback((): void => setOpen(false), []);
+  // 换了话题、点了弹层里的链接去了别的页：收起
+  useEffect(() => setOpen(false), [topicKey, loc.pathname]);
   return (
     <>
-      <SegBar done={v.done} total={v.total} state={segState(v)} className="a-mprog" />
-      {mem}
+      <div className="a-ovwrap a-mstat">
+        <TopicOverview topicKey={topicKey} mobile compact onExpand={() => setOpen(true)} />
+      </div>
+      {open ? (
+        <Sheet title="总览和进度" onClose={close}>
+          <TopicOverview topicKey={topicKey} mobile onAnswer={close} />
+          <ProgressRail topicKey={topicKey} />
+        </Sheet>
+      ) : null}
     </>
   );
 };

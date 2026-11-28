@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Link, Outlet, useLocation, useNavigate, useMatch } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { Archive, ArchiveRestore, ArrowLeft, Bot, ChevronDown, ChevronRight, FolderOpen, LayoutDashboard, ListTree, Menu, Palette, PanelLeft, Pencil, Plus, Search, Settings, Share2, Sparkles } from 'lucide-react';
@@ -15,6 +15,7 @@ import { RoleAvatar, TopicBadge } from './RoleAvatar';
 import { MarqueeTitle } from './MarqueeTitle';
 import { FilePreviewDrawer } from './FilePreviewDrawer';
 import { setBadgeStyle, setCollapsed, setMenu, setPalette, useUi, type UiState } from './store';
+import { notePath, useBack } from './navBack';
 import { BADGE_STYLES, PALETTES, paletteMeta } from './palettes';
 import { listTone } from './topicText';
 import { askNumbers, asks, askSum, haltWords, isHalted, stoppedSet, type Asks } from './projectData';
@@ -488,8 +489,8 @@ const SIDE_MAX = 480;
 const SIDE_DEF = 240;
 const clampSide = (w: number): number => Math.max(SIDE_MIN, Math.min(SIDE_MAX, Math.round(w)));
 
-const Sidebar: React.FC<{ mini: boolean; drawer?: boolean; open?: boolean }> = ({ mini, drawer, open = true }) => {
-  const { data } = useSnapshot();
+/** 侧栏本体。快照从外面给：手机抽屉关着时外面一直给同一份，这里整块不重画 */
+const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open = true }: { data: SnapshotResponse; mini: boolean; drawer?: boolean; open?: boolean }) {
   const ui = useUi();
   const loc = useLocation();
   const now: number = useTick(60000);
@@ -542,34 +543,35 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean; open?: boolean }> = (
   const [archWas, setArchWas] = useState<string>('');
   const [idleOpen, setIdleOpen] = useState<boolean>(() => pref('ws.__idle__', '0') === '1');
   const [idleWas, setIdleWas] = useState<string>('');
-  const archiveMut = useArchiveTopic();
-  const renameMut = useRenameTopic();
-  const handleRename = (t: SnapshotTopic, title: string): void => {
-    renameMut.mutate(
+  // 这两个回调要一直是同一个函数：话题行按入参判断要不要重画（TopicRow 的 React.memo），每次都给新函数就等于每行每次都重画
+  const { mutate: renameTopic } = useRenameTopic();
+  const { mutate: archiveTopic } = useArchiveTopic();
+  const handleRename = useCallback((t: SnapshotTopic, title: string): void => {
+    renameTopic(
       { key: t.key, title },
       {
         onSuccess: () => toast.message(`已重命名为「${title}」`),
         onError: (err: Error) => toast.error(errorText(err)),
       },
     );
-  };
-  const handleArchive = (t: SnapshotTopic, archived: boolean): void => {
+  }, [renameTopic]);
+  const handleArchive = useCallback((t: SnapshotTopic, archived: boolean): void => {
     const label: string = `${t.number ? `T${t.number} ` : ''}${t.title}`;
-    archiveMut.mutate(
+    archiveTopic(
       { key: t.key, archived },
       {
         onSuccess: () => {
           toast.message(archived ? `已归档「${label}」` : `已恢复「${label}」`, {
             action: {
               label: '撤销',
-              onClick: () => archiveMut.mutate({ key: t.key, archived: !archived }),
+              onClick: () => archiveTopic({ key: t.key, archived: !archived }),
             },
           });
         },
         onError: (err: Error) => toast.error(errorText(err)),
       },
     );
-  };
+  }, [archiveTopic]);
   const toggleTopicMode = (): void => {
     const next: 'ws' | 'time' = topicMode === 'ws' ? 'time' : 'ws';
     setPref('side.topicMode', next);
@@ -591,7 +593,6 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean; open?: boolean }> = (
   useEffect(() => {
     if (drawer && open && ui.focus) document.getElementById(`side-${ui.focus}`)?.scrollIntoView({ block: 'start' });
   }, [drawer, open, ui.focus]);
-  if (!data) return null;
   const topics: SnapshotTopic[] = data.topics.filter((t: SnapshotTopic) => t.kind === 'topic');
   // 话题头像一样宽（按最长的号码，至少 T 加三位）：一列标题对成一条线，T7 和 T645 不会让标题错开
   const logoChars: number = topics.reduce((most: number, t: SnapshotTopic) => Math.max(most, t.number ? String(t.number).length + 1 : 0), 4);
@@ -930,6 +931,17 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean; open?: boolean }> = (
       ) : null}
     </aside>
   );
+});
+
+/** 侧栏：电脑上常驻，跟着快照走；手机上是抽屉，关着时留着关上那一刻的快照（不跟着每秒的刷新重排分组），打开时换成最新的 */
+const Sidebar: React.FC<{ mini: boolean; drawer?: boolean; open?: boolean }> = ({ mini, drawer, open = true }) => {
+  const { data } = useSnapshot();
+  const [held, setHeld] = useState<SnapshotResponse | undefined>(data);
+  // 只有抽屉用得着留一份：开着时跟着换，关着时不动（还没有留过就先留下第一份）
+  if (drawer && (open || !held) && held !== data) setHeld(data);
+  const shown: SnapshotResponse | undefined = !drawer || open ? data : held ?? data;
+  if (!shown) return null;
+  return <SidebarBody data={shown} mini={mini} drawer={drawer} open={open} />;
 };
 
 /** 妙搭平台在右下角悬浮的“妙搭生成”（@lark-apaas/client-toolkit 的 Watermark，挂在 #root 下、不在 .cv 里）。
@@ -1034,7 +1046,7 @@ export const Head: React.FC<{
   expand?: boolean;
 }> = ({ title, docTitle, sub, badge, right, back, tags, expand }) => {
   const desktop: boolean = useIsDesktop();
-  const nav = useNavigate();
+  const goBack = useBack(back ?? '/');
   const [full, setFull] = useState<boolean>(false);
   useEffect(() => {
     const raw: string = (docTitle ?? (typeof title === 'string' ? title : '')).trim();
@@ -1063,7 +1075,7 @@ export const Head: React.FC<{
   return (
     <div className={`mtop${canExpand && full ? ' open' : ''}`}>
       {back ? (
-        <a className="ib" role="button" aria-label="返回" onClick={() => nav(back)}>
+        <a className="ib" role="button" aria-label="返回" onClick={goBack}>
           <ArrowLeft />
         </a>
       ) : (
@@ -1271,6 +1283,7 @@ const Shell: React.FC = () => {
   const [drawerReady, setDrawerReady] = useState<boolean>(false);
   useWarmup();
   useEffect(() => setMenu(false), [loc.pathname]);
+  useEffect(() => notePath(loc.pathname), [loc.pathname]);
   useEffect(() => {
     if (desktop) return undefined;
     if (ui.menu) {
