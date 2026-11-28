@@ -5,9 +5,10 @@ import { WorkbenchImagesService } from './workbench.images.service';
 import { WorkbenchQueryService } from './workbench.query.service';
 import { WorkbenchSyncService } from './workbench.sync.service';
 import { WorkbenchUploadsService } from './workbench.uploads.service';
+import { WorkbenchWakeService } from './workbench.wake.service';
 
 @Module({
   controllers: [WorkbenchController, WorkbenchOpenApiController],
-  providers: [WorkbenchQueryService, WorkbenchSyncService, WorkbenchImagesService, WorkbenchUploadsService],
+  providers: [WorkbenchQueryService, WorkbenchSyncService, WorkbenchImagesService, WorkbenchUploadsService, WorkbenchWakeService],
 })
 export class WorkbenchModule {}

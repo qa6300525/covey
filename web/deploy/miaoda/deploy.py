@@ -510,7 +510,7 @@ def step_config(ctx: Ctx) -> None:
     if not url:
         raise StepFailed("发布完成了，但没拿到线上地址，推不出 base_url：在妙搭后台看应用地址，按 web/README.md 手写 web.json。")
     # page_url：飞书卡片上「打开网页」按钮打开的地址（Covey core/web_sync.py 的 page_url）
-    cfg = {"base_url": url, "key_file": ctx.state["key_file"], "push_seconds": 1, "poll_seconds": 1, "page_url": online}
+    cfg = {"base_url": url, "key_file": ctx.state["key_file"], "push_seconds": 1, "poll_seconds": 0.2, "page_url": online}
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(cfg, ensure_ascii=False, indent=1) + "\n")
     ctx.state["web_config"] = str(path)

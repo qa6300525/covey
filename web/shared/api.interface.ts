@@ -437,6 +437,7 @@ export interface OutboxResponse {
   seq: number;
   op_id: string;
   state: string;
+  message?: string;
 }
 /** 按 op_id 读一条发件的结果（看板「整理」这种不属于话题的动作用） */
 export interface OutboxStatus {

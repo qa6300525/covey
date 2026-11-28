@@ -134,8 +134,8 @@
 .cv .fp-codewrap{display:flex;flex-direction:column;min-height:100%}
 .cv .fp-codebar{position:sticky;top:0;z-index:2;display:flex;align-items:center;justify-content:space-between;padding:6px 14px;background:var(--s2);border-bottom:1px solid var(--line);font-size:11.5px}
 .cv .fp-lines{padding:10px 0 24px;font:12.5px/1.65 var(--mono);color:var(--t1)}
-.cv .fp-line{display:flex;align-items:flex-start;padding:0 16px 0 0}
-.cv .fp-line.hl{background:color-mix(in srgb, var(--a1) 14%, transparent);box-shadow:inset 3px 0 0 var(--a1)}
+.cv .fp-line{display:flex;align-items:flex-start;padding:0 16px 0 0;content-visibility:auto;contain-intrinsic-size:auto 21px}
+.cv .fp-line.hl{content-visibility:visible;contain-intrinsic-size:none;background:color-mix(in srgb, var(--a1) 14%, transparent);box-shadow:inset 3px 0 0 var(--a1)}
 .cv .fp-ln{flex:none;width:52px;padding-right:14px;text-align:right;color:var(--t4);user-select:none;font-variant-numeric:tabular-nums}
 .cv .fp-tx{flex:1;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}
 .cv .fp-imgwrap{display:grid;place-items:center;padding:24px}

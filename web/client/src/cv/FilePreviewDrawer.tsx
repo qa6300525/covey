@@ -24,14 +24,21 @@ function fmtBytes(n: number): string {
 
 async function runBridgeOp(kind: 'file_preview' | 'file_open', payload: Record<string, unknown>, signal?: AbortSignal): Promise<OutboxStatus> {
   const opId: string = newOpId();
-  await postOutbox({ op_id: opId, kind, payload });
   const deadline: number = Date.now() + 15000;
+  const first = await postOutbox({ op_id: opId, kind, payload }, { waitMs: 8000, signal });
+  if (first.state === 'done' || first.state === 'failed') {
+    return { op_id: first.op_id, kind, state: first.state, message: first.message ?? '', created_at: '' };
+  }
   while (Date.now() < deadline) {
     if (signal?.aborted) throw new Error('aborted');
-    await new Promise((r) => window.setTimeout(r, 300));
-    if (signal?.aborted) throw new Error('aborted');
-    const st: OutboxStatus = await fetchOutboxStatus(opId);
+    const remain: number = Math.max(0, deadline - Date.now());
+    if (remain <= 0) break;
+    const t0: number = Date.now();
+    const st: OutboxStatus = await fetchOutboxStatus(opId, { waitMs: Math.min(3500, remain), signal });
     if (st.state === 'done' || st.state === 'failed') return st;
+    if (Date.now() - t0 < 120) {
+      await new Promise((r) => window.setTimeout(r, 150));
+    }
   }
   throw new Error('等待本机 Covey 响应超时，请确认本机 Covey Bridge 正在运行');
 }

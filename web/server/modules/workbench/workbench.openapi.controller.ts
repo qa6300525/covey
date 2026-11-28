@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Post, Query, Res } from '@nestjs/common';
+import type { Response } from 'express';
 import type {
   ImageHaveRequest,
   ImageHaveResponse,
@@ -53,10 +54,21 @@ export class WorkbenchOpenApiController {
   }
 
   @Get('inbox')
-  inbox(@Query('after') after?: string, @Query('limit') limit?: string): Promise<InboxResponse> {
+  inbox(
+    @Res({ passthrough: true }) res: Response,
+    @Query('after') after?: string,
+    @Query('limit') limit?: string,
+    @Query('wait_ms') waitMs?: string,
+  ): Promise<InboxResponse> {
     const a: number = Number(after ?? 0) || 0;
     const l: number = Math.min(Math.max(Number(limit ?? 100) || 100, 1), 500);
-    return this.svc.inbox(a, l);
+    const w: number = Number(waitMs ?? 0) || 0;
+    if (w <= 0) return this.svc.inbox(a, l);
+    const ctrl = new AbortController();
+    res.once('close', () => {
+      if (!res.writableEnded) ctrl.abort();
+    });
+    return this.svc.inbox(a, l, w, ctrl.signal);
   }
 
   @Post('ack')

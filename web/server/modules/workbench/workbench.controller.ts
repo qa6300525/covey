@@ -208,14 +208,36 @@ export class WorkbenchController {
   }
 
   @Get('outbox/:opId')
-  outboxStatus(@Req() req: Request, @Param('opId') opId: string): Promise<OutboxStatus> {
+  outboxStatus(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+    @Param('opId') opId: string,
+    @Query('wait_ms') waitMs?: string,
+  ): Promise<OutboxStatus> {
     mustBeOwner(req);
-    return this.svc.outboxStatus(opId);
+    const w: number = Number(waitMs ?? 0) || 0;
+    if (w <= 0) return this.svc.outboxStatus(opId);
+    const ctrl = new AbortController();
+    res.once('close', () => {
+      if (!res.writableEnded) ctrl.abort();
+    });
+    return this.svc.outboxStatus(opId, w, ctrl.signal);
   }
 
   @Post('outbox')
-  outbox(@Req() req: Request, @Body() body: OutboxRequest): Promise<OutboxResponse> {
+  outbox(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+    @Body() body: OutboxRequest,
+    @Query('wait_ms') waitMs?: string,
+  ): Promise<OutboxResponse> {
     mustBeOwner(req);
-    return this.svc.addOutbox(body);
+    const w: number = Number(waitMs ?? 0) || 0;
+    if (w <= 0) return this.svc.addOutbox(body);
+    const ctrl = new AbortController();
+    res.once('close', () => {
+      if (!res.writableEnded) ctrl.abort();
+    });
+    return this.svc.addOutbox(body, w, ctrl.signal);
   }
 }

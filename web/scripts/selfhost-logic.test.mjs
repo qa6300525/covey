@@ -154,3 +154,39 @@ test('外部库：DATABASE_URL 优先，没设时读连接串文件（文件没�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('WakeHub：发件长轮询与回执等待在同进程 0ms 唤醒，支持超时与取消', async () => {
+  const { WakeHub } = await import('../server/modules/workbench/workbench.wake.logic.ts');
+  const wake = new WakeHub();
+  const g0 = wake.generation();
+  assert.equal(g0, 0);
+
+  // 1) notifyInbox 立即唤醒 waitForInboxSince
+  const t0 = Date.now();
+  const waitInbox = wake.waitForInboxSince(g0, 3000);
+  setTimeout(() => wake.notifyInbox(), 15);
+  const g1 = await waitInbox;
+  assert.equal(g1, 1);
+  assert.ok(Date.now() - t0 < 500, 'inbox waiter woke immediately');
+
+  // 已落后于最新代次时立即返回，不会死循环或空等
+  const gFast = await wake.waitForInboxSince(g0, 3000);
+  assert.equal(gFast, 1);
+
+  // 2) notifyAck 立即唤醒 waitForAck 并缓存最近结果
+  const tAck = Date.now();
+  const waitAck = wake.waitForAck('op-fp-1', 3000);
+  setTimeout(() => wake.notifyAck('op-fp-1', { state: 'done', message: '{"kind":"text"}' }), 15);
+  const snap = await waitAck;
+  assert.deepEqual(snap, { state: 'done', message: '{"kind":"text"}' });
+  assert.ok(Date.now() - tAck < 500, 'ack waiter woke immediately');
+  assert.deepEqual(await wake.waitForAck('op-fp-1', 3000), { state: 'done', message: '{"kind":"text"}' });
+
+  // 3) AbortSignal 提前取消等待
+  const ctrl = new AbortController();
+  const tAbort = Date.now();
+  const waitAborted = wake.waitForAck('op-never', 5000, ctrl.signal);
+  setTimeout(() => ctrl.abort(), 15);
+  assert.equal(await waitAborted, null);
+  assert.ok(Date.now() - tAbort < 500, 'abort cancelled wait immediately');
+});

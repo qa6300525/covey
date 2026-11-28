@@ -1,4 +1,4 @@
-import { Injectable, Inject, BadRequestException, Logger } from '@nestjs/common';
+import { Injectable, Inject, BadRequestException, Logger, Optional } from '@nestjs/common';
 import { DRIZZLE_DATABASE, type PostgresJsDatabase } from '@lark-apaas/fullstack-nestjs-core';
 import { sql } from 'drizzle-orm';
 import {
@@ -12,6 +12,7 @@ import {
   type SyncUpsertResponse,
 } from '@shared/api.interface';
 import { arr, asRows, clipBody, missingTable, num, obj, str } from './workbench.util';
+import { WorkbenchWakeService } from './workbench.wake.service';
 
 const MAX_ITEMS = 500;
 const CHUNK = 25;
@@ -35,7 +36,10 @@ export class WorkbenchSyncService {
   /** 妙搭模式没有登录表，第一次发现后不再查 */
   private noLoginTable = false;
 
-  constructor(@Inject(DRIZZLE_DATABASE) private readonly db: PostgresJsDatabase) {}
+  constructor(
+    @Inject(DRIZZLE_DATABASE) private readonly db: PostgresJsDatabase,
+    @Optional() private readonly wake?: WorkbenchWakeService,
+  ) {}
 
   async upsert(body: SyncUpsertRequest): Promise<SyncUpsertResponse> {
     const items: SyncItem[] = arr<SyncItem>(body?.items);
@@ -194,12 +198,32 @@ export class WorkbenchSyncService {
     );
   }
 
-  async inbox(after: number, limit: number): Promise<InboxResponse> {
-    const res = await this.db.execute(
-      sql`select seq::int as seq, op_id, kind, topic_key, project_key, payload, _created_at as created_at
-        from outbox where state = 'new' and seq > ${after} order by seq asc limit ${limit}`,
-    );
-    return { items: asRows<OutboxRow>(res) };
+  async inbox(after: number, limit: number, waitMs = 0, signal?: AbortSignal): Promise<InboxResponse> {
+    const queryOnce = async (): Promise<OutboxRow[]> => {
+      const res = await this.db.execute(
+        sql`select seq::int as seq, op_id, kind, topic_key, project_key, payload, _created_at as created_at
+          from outbox where state = 'new' and seq > ${after} order by seq asc limit ${limit}`,
+      );
+      return asRows<OutboxRow>(res);
+    };
+    let seenGen: number = this.wake?.generation() ?? 0;
+    let items: OutboxRow[] = await queryOnce();
+    const clampedWait: number = Math.min(Math.max(Math.floor(waitMs) || 0, 0), 10000);
+    if (items.length > 0 || clampedWait <= 0) return { items };
+    const deadline: number = Date.now() + clampedWait;
+    while (Date.now() < deadline && !signal?.aborted) {
+      const slice: number = Math.min(400, deadline - Date.now());
+      if (slice <= 0) break;
+      if (this.wake) {
+        seenGen = await this.wake.waitForInboxSince(seenGen, slice, signal);
+      } else {
+        await new Promise((r) => setTimeout(r, slice));
+      }
+      if (signal?.aborted) break;
+      items = await queryOnce();
+      if (items.length > 0) break;
+    }
+    return { items };
   }
 
   async ack(body: SyncAckRequest): Promise<SyncAckResponse> {
@@ -208,11 +232,15 @@ export class WorkbenchSyncService {
       if (r?.state !== 'done' && r?.state !== 'failed') {
         throw new BadRequestException('state 只能是 done 或 failed');
       }
+      const opId: string = str(r.op_id);
+      const msg: string = str(r.message);
       const res = await this.db.execute(
-        sql`update outbox set state = ${r.state}, message = ${str(r.message)}, acked_at = now(), _updated_at = now()
-          where op_id = ${str(r.op_id)} and state = 'new' returning 1 as n`,
+        sql`update outbox set state = ${r.state}, message = ${msg}, acked_at = now(), _updated_at = now()
+          where op_id = ${opId} and state = 'new' returning 1 as n`,
       );
-      updated += asRows<{ n: number }>(res).length;
+      const changed: number = asRows<{ n: number }>(res).length;
+      if (changed > 0) this.wake?.notifyAck(opId, { state: r.state, message: msg });
+      updated += changed;
     }
     return { ok: true, updated };
   }

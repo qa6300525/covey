@@ -43,7 +43,7 @@ from covey.app import web_images
 from covey.app.web_collect import Collector, Shared
 from covey.app.web_ops import Ops
 from covey.app.web_push_client import Client, Stuck, WebError, Worker
-from covey.core import avatars, store, web_sync
+from covey.core import avatars, queued_inputs, store, web_sync
 from covey.core.state import read_object, write_json
 
 FULL_SECONDS = web_sync.FULL_SECONDS  # A full pass starts this long after the last one ended (its own thread reads it a slice a step).
@@ -64,6 +64,8 @@ BUSY_EVERY = 60  # A quick look given up for a busy store is logged the first ti
 MAX_LEFT = 3  # Left-behind steps still stuck: with this many no new thread is started until one of them ends, or LEFT_WAIT has passed.
 LEFT_WAIT = 300  # Seconds waited at MAX_LEFT; then the next step runs in a new thread anyway (an open stuck for good must not stop the push).
 IMAGES_WAIT = 300  # Seconds images are held back after the page did not take one (push_images).
+INBOX_WAIT_MS = 8000  # Long-poll window on /sync/inbox when idle so page actions wake in ~0 ms without busy polling.
+INBOX_QUEUE_WAIT_MS = 400  # Shorter wait when a topic has queued_inputs waiting to drain on job completion.
 
 
 class WebSync:
@@ -114,7 +116,7 @@ class WebSync:
         return (("web-push", lambda ctx: self.run_push()),
                 ("web-pass", lambda ctx: self.loop("pass", self.pass_once, lambda: PASS_PAUSE, self.start_over_pass,
                                                    lambda: self.passer.moved, where=lambda: self.passer.doing)),
-                ("web-inbox", lambda ctx: self.loop("inbox", lambda: self.inbox_once(async_slow=True),
+                ("web-inbox", lambda ctx: self.loop("inbox", lambda: self.inbox_once(async_slow=True, wait_ms=INBOX_WAIT_MS),
                                                     lambda: self.client.known("poll_seconds", web_sync.POLL_SECONDS),
                                                     again=True)))
 
@@ -595,6 +597,7 @@ class WebSync:
             self.runtime.log(f"web prune rewound turns failed topic={topic_key[:12]}: {type(exc).__name__}")
 
     SLOW_INBOX_KINDS = frozenset({"settings", "tidy", "tidy_decide", "quota_refresh"})
+    FAST_INBOX_KINDS = frozenset({"file_preview", "file_open"})
 
     def _run_slow_inbox_op(self, ledger, row: dict, op_id: str, seq: int, kind_name: str) -> None:
         """Execute a potentially slow settings/tidy operation off the main inbox lane so fast user clicks never stall."""
@@ -635,14 +638,20 @@ class WebSync:
             with self._in_flight_lock:
                 self._in_flight_ops.discard(op_id)
 
-    def inbox_once(self, *, async_slow: bool = False) -> int:
+    def inbox_once(self, *, async_slow: bool = False, wait_ms: int = 0) -> int:
         """Fetch, do and acknowledge the page's operations; how many were new."""
         if not self.env.state_dir:
             return 0
         if self.ledger is None:
             self.ledger = web_sync.Ledger(self.env.state_dir)
         ledger = self.ledger
-        data = self.client.request("GET", f"/sync/inbox?after={ledger.after()}&limit=100")
+        effective_wait = max(0, int(wait_ms or 0))
+        if effective_wait > INBOX_QUEUE_WAIT_MS and queued_inputs.topics_with_queue(self.env.state_dir):
+            effective_wait = INBOX_QUEUE_WAIT_MS
+        inbox_path = f"/sync/inbox?after={ledger.after()}&limit=100"
+        if effective_wait > 0:
+            inbox_path += f"&wait_ms={effective_wait}"
+        data = self.client.request("GET", inbox_path)
         results, fresh, wanted = [], 0, False
 
         def flush(timing=None) -> None:
@@ -665,7 +674,11 @@ class WebSync:
                                      f"ack={(time.monotonic() - pushed) * 1000:.0f}ms")
             results = []
 
-        for row in data.get("items") or ():
+        raw_items = list(data.get("items") or ())
+        if async_slow and len(raw_items) > 1:
+            raw_items.sort(key=lambda r: 0 if isinstance(r, dict) and str(r.get("kind") or "") in self.FAST_INBOX_KINDS else 1)
+
+        for row in raw_items:
             op_id, seq = str(row.get("op_id") or ""), row.get("seq")
             if not op_id or not isinstance(seq, int) or isinstance(seq, bool):
                 continue

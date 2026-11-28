@@ -2691,3 +2691,98 @@ class RoomTest(WebCase):
         by_id = {a["op_id"]: a["state"] for a in self.web.acks}
         self.assertEqual(by_id.get("op-slow-1"), "done")
         self.assertEqual(by_id.get("op-fast-2"), "done")
+
+    def test_inbox_long_poll_wait_ms_and_fast_file_preview_priority(self):
+        from covey.core import queued_inputs
+        target_file = self.state / "hello.txt"
+        target_file.write_text("line1\nline2\n")
+        order = []
+        orig_run = self.sync.ops.run
+
+        def track_run(row):
+            order.append(row.get("kind"))
+            return orig_run(row)
+
+        self.sync.ops.run = track_run
+        self.web.op("seen", 1, "op-seen-1", TOPIC)
+        self.web.op("file_preview", 2, "op-fp-2", path=str(target_file))
+        self.assertEqual(self.sync.inbox_once(async_slow=True, wait_ms=8000), 2)
+        inbox_paths = [p for cmd, p, _ in self.web.seen if cmd == "GET" and p.startswith("/sync/inbox")]
+        self.assertTrue(inbox_paths[-1].endswith("&wait_ms=8000"), inbox_paths[-1])
+        # file_preview runs and acks ahead of seen even when queued after it in the same batch!
+        self.assertEqual(order, ["file_preview", "seen"])
+        self.assertEqual([a["op_id"] for a in self.web.acks[:2]], ["op-fp-2", "op-seen-1"])
+        # When a topic has queued_inputs waiting to drain, wait_ms is shortened automatically
+        queued_inputs.enqueue_item(self.state, TOPIC, "q-1", "follow up")
+        self.sync.inbox_once(async_slow=True, wait_ms=8000)
+        inbox_paths = [p for cmd, p, _ in self.web.seen if cmd == "GET" and p.startswith("/sync/inbox")]
+        self.assertTrue(inbox_paths[-1].endswith(f"&wait_ms={app_web.INBOX_QUEUE_WAIT_MS}"), inbox_paths[-1])
+
+    def test_https_keepalive_reuses_warm_socket_and_recovers_stale_get(self):
+        import http.client
+        from covey.app import web_push_client
+
+        created = []
+
+        class FakeResp:
+            def __init__(self, status=200, body=b'{"ok":true}', will_close=False, conn_hdr="keep-alive"):
+                self.status = status
+                self._body = body
+                self.will_close = will_close
+                self._conn_hdr = conn_hdr
+
+            def read(self):
+                return self._body
+
+            def getheader(self, name, default=None):
+                return self._conn_hdr if name.lower() == "connection" else default
+
+        class FakeHTTPSConn:
+            def __init__(self, host, port, timeout=20, fail_second=False):
+                self.host, self.port, self.timeout = host, port, timeout
+                self.sock = object()
+                self.calls = []
+                self.closed = False
+                self.fail_second = fail_second
+
+            def request(self, method, target, body=None, headers=None):
+                self.calls.append((method, target, body, dict(headers or {})))
+                if self.fail_second and len(self.calls) == 2:
+                    raise http.client.RemoteDisconnected("peer closed idle socket")
+
+            def getresponse(self):
+                return FakeResp()
+
+            def close(self):
+                self.closed = True
+                self.sock = None
+
+        key_file = self.state / "ka-key.txt"
+        key_file.write_text(KEY + "\n")
+        ka_cfg = self.state / "ka-web.json"
+        write_json(ka_cfg, {"base_url": "https://example.feishuapp.com/openapi", "key_file": str(key_file)})
+
+        with (
+            mock.patch.dict(os.environ, {web_sync.CONFIG_ENV: str(ka_cfg)}),
+            mock.patch.object(web_push_client, "_uses_https_proxy", return_value=False),
+            mock.patch.object(web_push_client, "_socket_eof", return_value=False),
+        ):
+            client = web_push_client.Client()
+            def make_conn(host, port, timeout):
+                conn = FakeHTTPSConn(host, port, timeout, fail_second=(len(created) == 0))
+                created.append(conn)
+                return conn
+            client._https_connection = make_conn
+            # 1st call opens conn #0
+            self.assertEqual(client.request("POST", "/sync/ack", {"results": []}), {"ok": True})
+            self.assertEqual(len(created), 1)
+            # 2nd call (GET) hits RemoteDisconnected on reused conn #0 and seamlessly retries once on conn #1!
+            self.assertEqual(client.request("GET", "/sync/inbox?after=0&limit=100"), {"ok": True})
+            self.assertEqual(len(created), 2)
+            self.assertTrue(created[0].closed)
+            # 3rd call reuses warm conn #1 without creating conn #2!
+            self.assertEqual(client.request("POST", "/sync/upsert", {"items": [], "deleted": []}), {"ok": True})
+            self.assertEqual(len(created), 2)
+            self.assertEqual(len(created[1].calls), 2)
+            client.close()
+            self.assertTrue(created[1].closed)

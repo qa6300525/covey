@@ -1,4 +1,4 @@
-import { Injectable, Inject, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
+import { Injectable, Inject, NotFoundException, BadRequestException, ConflictException, Optional } from '@nestjs/common';
 import { DRIZZLE_DATABASE, type PostgresJsDatabase } from '@lark-apaas/fullstack-nestjs-core';
 import { sql } from 'drizzle-orm';
 import {
@@ -53,6 +53,7 @@ import {
   type SettingsAsks,
 } from '@shared/api.interface';
 import { usageFromSnapshot } from '@shared/usage';
+import { WorkbenchWakeService } from './workbench.wake.service';
 import { collabOf, turnCollabOf } from '@shared/collab';
 import { arr, asRows, missingTable, num, obj, oneLine, str, unescapeHtml } from './workbench.util';
 import {
@@ -371,7 +372,10 @@ function turnImages(v: unknown): TurnImage[] {
 
 @Injectable()
 export class WorkbenchQueryService {
-  constructor(@Inject(DRIZZLE_DATABASE) private readonly db: PostgresJsDatabase) {}
+  constructor(
+    @Inject(DRIZZLE_DATABASE) private readonly db: PostgresJsDatabase,
+    @Optional() private readonly wake?: WorkbenchWakeService,
+  ) {}
 
   private questionView(q: QuestionRow): QuestionView {
     const d: Record<string, unknown> = obj(q.data);
@@ -937,7 +941,7 @@ export class WorkbenchQueryService {
     );
   }
 
-  async addOutbox(req: OutboxRequest): Promise<OutboxResponse> {
+  async addOutbox(req: OutboxRequest, waitMs = 0, signal?: AbortSignal): Promise<OutboxResponse> {
     const opId: string = str(req?.op_id);
     if (!opId || opId.length > 64) throw new BadRequestException('op_id 不合法');
     if (!isOutboxKind(str(req?.kind))) throw new BadRequestException('kind 不合法');
@@ -962,17 +966,50 @@ export class WorkbenchQueryService {
     );
     const row = asRows<OutboxResponse>(res)[0];
     if (!row) throw new ConflictException('这个操作已经发过了');
-    return row;
+    this.wake?.notifyInbox();
+    const clampedWait: number = Math.min(Math.max(Math.floor(waitMs) || 0, 0), 10000);
+    if (clampedWait <= 0 || row.state !== 'new') return row;
+    const finished = await this.waitOutboxSettled(opId, clampedWait, signal);
+    return finished ? { seq: row.seq, op_id: row.op_id, state: finished.state, message: finished.message } : row;
   }
 
-  /** 一条发件的结果（不属于话题的动作，如看板的「整理」），页面按 op_id 轮询 */
-  async outboxStatus(opId: string): Promise<OutboxStatus> {
-    const row = asRows<OutboxStatus>(
-      await this.db.execute(sql`select op_id, kind, state, coalesce(message, '') as message, _created_at as created_at
-        from outbox where op_id = ${opId}`),
-    )[0];
+  /** 一条发件的结果（不属于话题的动作，如看板的「整理」或文件预览），页面按 op_id 查询或短挂起等待回执 */
+  async outboxStatus(opId: string, waitMs = 0, signal?: AbortSignal): Promise<OutboxStatus> {
+    const readRow = async (): Promise<OutboxStatus | undefined> =>
+      asRows<OutboxStatus>(
+        await this.db.execute(sql`select op_id, kind, state, coalesce(message, '') as message, _created_at as created_at
+          from outbox where op_id = ${opId}`),
+      )[0];
+    const row = await readRow();
     if (!row) throw new NotFoundException('没有这条发件');
-    return row;
+    const clampedWait: number = Math.min(Math.max(Math.floor(waitMs) || 0, 0), 10000);
+    if (clampedWait <= 0 || row.state !== 'new') return row;
+    const finished = await this.waitOutboxSettled(opId, clampedWait, signal);
+    return finished ? { ...row, state: finished.state, message: finished.message } : ((await readRow()) ?? row);
+  }
+
+  private async waitOutboxSettled(
+    opId: string,
+    waitMs: number,
+    signal?: AbortSignal,
+  ): Promise<{ state: string; message: string } | null> {
+    const deadline: number = Date.now() + waitMs;
+    while (Date.now() < deadline && !signal?.aborted) {
+      const slice: number = Math.min(250, deadline - Date.now());
+      if (slice <= 0) break;
+      if (this.wake) {
+        const mem = await this.wake.waitForAck(opId, slice, signal);
+        if (mem) return mem;
+      } else {
+        await new Promise((r) => setTimeout(r, slice));
+      }
+      if (signal?.aborted) break;
+      const cur = asRows<{ state: string; message: string }>(
+        await this.db.execute(sql`select state, coalesce(message, '') as message from outbox where op_id = ${opId}`),
+      )[0];
+      if (cur && cur.state !== 'new') return cur;
+    }
+    return null;
   }
 
   /** v15：本周用量快照（sync_state name='usage'）的 data；没有是 null */

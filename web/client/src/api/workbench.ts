@@ -66,9 +66,18 @@ export function isActionBurstWindow(windowMs = 15000): boolean {
   return Date.now() - lastUserActionAt < windowMs;
 }
 
-export async function postOutbox(body: OutboxRequest): Promise<OutboxResponse> {
+export async function postOutbox(
+  body: OutboxRequest,
+  opts?: { waitMs?: number; signal?: AbortSignal },
+): Promise<OutboxResponse> {
   if (body.kind !== 'seen') lastUserActionAt = Date.now();
-  const res = await axiosForBackend({ url: '/api/outbox', method: 'POST', data: body });
+  const res = await axiosForBackend({
+    url: '/api/outbox',
+    method: 'POST',
+    params: opts?.waitMs ? { wait_ms: opts.waitMs } : undefined,
+    data: body,
+    signal: opts?.signal,
+  });
   return res.data as OutboxResponse;
 }
 
@@ -110,8 +119,16 @@ export async function fetchLocate(q: { message_id?: string; question?: string })
   return res.data as LocateResponse;
 }
 
-export async function fetchOutboxStatus(opId: string): Promise<OutboxStatus> {
-  const res = await axiosForBackend({ url: `/api/outbox/${encodeURIComponent(opId)}`, method: 'GET' });
+export async function fetchOutboxStatus(
+  opId: string,
+  opts?: { waitMs?: number; signal?: AbortSignal },
+): Promise<OutboxStatus> {
+  const res = await axiosForBackend({
+    url: `/api/outbox/${encodeURIComponent(opId)}`,
+    method: 'GET',
+    params: opts?.waitMs ? { wait_ms: opts.waitMs } : undefined,
+    signal: opts?.signal,
+  });
   return res.data as OutboxStatus;
 }
 

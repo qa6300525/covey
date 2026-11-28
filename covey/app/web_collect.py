@@ -447,12 +447,17 @@ class Collector:
             return None
         from covey.core import project_proposals, topic_gist
 
-        files = [file_stamp(state / "topics" / topic / "history.jsonl"), file_stamp(topic_file(state, topic))]
+        files = [
+            file_stamp(state / "topics" / topic / "history.jsonl"),
+            file_stamp(topic_file(state, topic)),
+            file_stamp(state / "topics" / topic / "codex_session_id"),
+        ]
         if project_proposals.enabled():
             files.append(file_stamp(topic_gist.path(state, topic)))
         involved = sorted((cid, web_sync.rev(record)) for cid, record in self.collab_now.items()
                           if topic in parties(record)) if topic in self.collab_topics else []
         joined = sorted((pid, projects.joined_at(record, topic)) for pid, record in self.projects.items() if projects.joined_at(record, topic))
+        ended_entry = web_ended.entry(state, chat, topic)
         sub_stamp = [(r.get("thread_id"), r.get("status"), r.get("file_mtime_ns"), r.get("file_size"),
                       r.get("last_activity_at"), r.get("ended_at"))
                      for r in core_subagents.list_persisted(state, topic)]
@@ -461,7 +466,7 @@ class Collector:
         queue_stamp = [(q.get("id"), q.get("updated_at")) for q in core_queued.list_items(state, topic)]
         return web_sync.rev([records, questions, files, involved, joined, [self.room.relayed_at(record) for record in records],
                              self.board.get(topic, "") if self.board is not None else None, topic in self.unseen,
-                             self.later.get(topic), self.drafts.get(topic), self.look_rev, sub_stamp, council_stamp, queue_stamp])
+                             self.later.get(topic), self.drafts.get(topic), self.look_rev, ended_entry, sub_stamp, council_stamp, queue_stamp])
 
     def unchanged(self, topic, inputs, now, sent) -> bool:
         """Whether the pass leaves ``topic`` unbuilt: its ``inputs`` (not None) are those of its last build, that build is not due again
