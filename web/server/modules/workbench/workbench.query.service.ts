@@ -972,7 +972,12 @@ export class WorkbenchQueryService {
   /** v26：用量页：Covey 推的按天用量；没收到过、或 Covey 还不推按天的是 null */
   async usage(): Promise<UsageResponse | null> {
     const u: Record<string, unknown> | null = await this.usageSnapshot();
-    return u ? usageFromSnapshot(u) : null;
+    const usage = u ? usageFromSnapshot(u) : null;
+    if (usage && u?.resource_quota_enabled === true) {
+      const quota = await this.snapshotData('resource_quota');
+      usage.resourceQuota = (quota?.resources ?? []) as NonNullable<UsageResponse['resourceQuota']>;
+    }
+    return usage;
   }
 
   /** v7：设置快照；没收到过是 null */
@@ -1166,6 +1171,12 @@ export class WorkbenchQueryService {
     if (kind === 'dismiss' || kind === 'end') {
       if (!str(req.topic_key)) throw new BadRequestException(`${kind} 要 topic_key`);
       if (Object.keys(payload).length) throw new BadRequestException(`${kind} 的 payload 要是空的`);
+      return;
+    }
+    if (kind === 'quota_refresh') {
+      if (str(req.topic_key) || str(req.project_key) || Object.keys(payload).length) {
+        throw new BadRequestException('额度刷新不带话题、专项或参数');
+      }
       return;
     }
     if (kind === 'tidy') {

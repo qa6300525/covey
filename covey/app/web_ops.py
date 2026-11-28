@@ -84,6 +84,7 @@ from covey.app.answers import AnswerIncomplete, answer_fields, skip_all_fields, 
 from covey.app.binding import stale_job_card
 from covey.app.runtime import job_stage, supplement_target_of
 from covey.app.web_settings import WebSettings
+from covey.app import web_quota
 from covey.app.web_turns import STOP_AUTO_RETRY
 from covey.core import board_read, collab, collab_records, failure, look, project_memory, projects, queued_inputs, revisits, triage, turn_source, web_sync
 from covey.core.attachments import message_words
@@ -146,7 +147,8 @@ class Ops:
                        "file_preview": self.file_preview, "file_open": self.file_open,
                        "edit_resend": self.edit_resend, "end": self.end,
                        "council": self.council, "council_stop": self.council_stop,
-                       "queue_edit": self.queue_edit, "queue_remove": self.queue_remove, "queue_steer": self.queue_steer}.get(kind)
+                       "queue_edit": self.queue_edit, "queue_remove": self.queue_remove, "queue_steer": self.queue_steer,
+                       "quota_refresh": self.quota_refresh}.get(kind)
             if handler is None:
                 raise ValueError(f"不认识的操作：{kind[:20]}")
             chat = self.runtime.access.owner_chat()
@@ -159,6 +161,9 @@ class Ops:
         except Exception as exc:  # noqa: BLE001 - the page is told, the Bridge goes on
             self.runtime.log(f"web op {kind} failed: {type(exc).__name__}")
             return FAILED, f"执行出错：{type(exc).__name__}"
+
+    def quota_refresh(self, state, chat, row, payload):
+        return web_quota.refresh(self.fetch)
 
     def topic(self, state, chat, key):
         """(app, ctx) of the owner's topic ``key``; ValueError when it is not one (unknown, another chat's, retired, the butler's)."""

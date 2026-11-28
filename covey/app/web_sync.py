@@ -594,7 +594,7 @@ class WebSync:
         except Exception as exc:  # noqa: BLE001 - next pass still reconciles
             self.runtime.log(f"web prune rewound turns failed topic={topic_key[:12]}: {type(exc).__name__}")
 
-    SLOW_INBOX_KINDS = frozenset({"settings", "tidy", "tidy_decide"})
+    SLOW_INBOX_KINDS = frozenset({"settings", "tidy", "tidy_decide", "quota_refresh"})
 
     def _run_slow_inbox_op(self, ledger, row: dict, op_id: str, seq: int, kind_name: str) -> None:
         """Execute a potentially slow settings/tidy operation off the main inbox lane so fast user clicks never stall."""

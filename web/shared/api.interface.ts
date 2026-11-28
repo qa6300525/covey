@@ -7,7 +7,7 @@ export const TOPIC_STATES = ['等你', '在做', '做完', '已停止', '失败'
 export type TopicState = (typeof TOPIC_STATES)[number];
 
 /** memory_fix（v31）：三层记忆的纠正（改条件、只限当次、确认长期），见 MemoryFixPayload */
-export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'edit_resend', 'end', 'council', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer'] as const;
+export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'edit_resend', 'end', 'council', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh'] as const;
 export type OutboxKind = (typeof OUTBOX_KINDS)[number];
 export const isOutboxKind = (v: string): v is OutboxKind =>
   (OUTBOX_KINDS as readonly string[]).includes(v);
@@ -819,7 +819,17 @@ export interface UsageSpan extends UsageFigures {
   since: string;
   harnesses: UsageHarness[];
 }
+export interface ResourceQuota {
+  id: string;
+  name: string;
+  status: string;
+  updatedAt: number | null;
+  stale: boolean;
+  windows: { id: string; label: string; remainingPct: number | null; resetsAt: string | null }[];
+  balances: { label: string; remaining: number }[];
+}
 export interface UsageResponse {
+  resourceQuota?: ResourceQuota[];
   /** Covey 算这份数的时刻（秒） */
   at: number | null;
   /** 最近 90 天，旧的在前，最后一天是今天（还没过完）；没任务的天也在 */
@@ -1249,7 +1259,7 @@ export type SettingsWhat = (typeof SETTINGS_WHATS)[number];
 /** v15：proxy 的 op */
 export const PROXY_OPS = ['enable', 'disable', 'row', 'pause', 'resume', 'remove'] as const;
 /** 同步条目 type=settings 的 key；settings 是设置快照，usage 是本周用量（v15），tidy 是整理专项的建议（v16） */
-export const SETTINGS_KEYS = ['settings', 'usage', 'tidy', 'asks'] as const;
+export const SETTINGS_KEYS = ['settings', 'usage', 'tidy', 'asks', 'resource_quota'] as const;
 export const isSettingsKey = (v: string): boolean => (SETTINGS_KEYS as readonly string[]).includes(v);
 
 /** v16：整理专项的建议。kind 对应的标签词、按钮字由 Covey 给（tag、verb），headline、from 也是 Covey 拼好的 */

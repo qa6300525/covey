@@ -1,11 +1,12 @@
 import React, { useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import type { UsageDay, UsageHarness, UsageResponse } from '@shared/api.interface';
+import type { ResourceQuota, UsageDay, UsageHarness, UsageResponse } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { useUsage } from '@client/src/hooks/use-workbench';
+import { newOpId, useUsage } from '@client/src/hooks/use-workbench';
 import { Head } from './Shell';
 import { fmtTok, hhmm, pref, setPref } from './lib';
 import { UsageBars } from './UsageBars';
+import { useOutboxOp } from './sendOp';
 import { RANGES, cachePct, dayWords, mmdd, perDay, shownDays, spanOf, tokText, weekWord, weekdayOf, xTicks } from './usageData';
 
 const RANGE_KEY = 'usage.days';
@@ -119,10 +120,58 @@ const Body: React.FC<{ u: UsageResponse; n: number; desktop: boolean }> = ({ u, 
   );
 };
 
+const quotaDate = (date: Date): string => date.toLocaleString('zh-CN', {
+  month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
+});
+
+function QuotaPanel({ resources, reload }: { resources: ResourceQuota[]; reload: () => void }) {
+  const op = useOutboxOp();
+  const refresh = async () => {
+    const result = await op.run({ op_id: newOpId(), kind: 'quota_refresh', payload: {} });
+    if (result.phase === 'done') reload();
+  };
+  return (
+    <section className="us-quota" aria-labelledby="resource-quota-title">
+      <div className="us-quota-head">
+        <h2 id="resource-quota-title">资源额度</h2>
+        <button type="button" onClick={refresh} disabled={op.busy}>刷新额度</button>
+      </div>
+      <p className="us-note">账号额度包含 Covey 之外的使用。</p>
+      {op.line && <p className="us-note" role="status">{op.line}</p>}
+      {resources.length === 0 && <p className="us-note">点击「刷新额度」获取额度。</p>}
+      <div className="us-quota-grid">
+        {resources.map(resource => (
+          <article key={resource.id}>
+            <h3>{resource.name}</h3>
+            {resource.windows.map(window => (
+              <div key={window.id} className="us-quota-window">
+                <span>{window.label}</span>
+                <strong>{window.remainingPct === null ? '额度未知' : `剩余 ${window.remainingPct.toLocaleString('zh-CN', { maximumFractionDigits: 1 })}%`}</strong>
+                {window.resetsAt && <small>{quotaDate(new Date(window.resetsAt))} 重置</small>}
+              </div>
+            ))}
+            {resource.balances.map(balance => (
+              <div key={balance.label} className="us-quota-window">
+                <span>{balance.label}</span><strong>{balance.remaining.toLocaleString('zh-CN')}</strong>
+              </div>
+            ))}
+            {resource.status !== 'ok' && <p className="us-note">{
+              { expired: '鉴权已失效', rate_limited: '额度查询限流' }[resource.status] ?? '额度暂不可用'
+            }</p>}
+            {resource.updatedAt !== null && <p className="us-note">
+              {resource.stale ? '上次成功采集 ' : '采集于 '}{quotaDate(new Date(resource.updatedAt * 1000))}
+            </p>}
+          </article>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 /** 用量页：最近 7、30、90 天每天的 token、任务、话题、缓存命中，和各 Harness 的占比（docs/ui.md 5.4「专门去查」） */
 const UsagePage: React.FC = () => {
   const desktop: boolean = useIsDesktop();
-  const { data: u, isLoading } = useUsage();
+  const { data: u, isLoading, refetch } = useUsage();
   const [params, setParams] = useSearchParams();
   const n: number = rangeOf(params.get('days'));
   const choose = (days: number): void => {
@@ -136,6 +185,7 @@ const UsagePage: React.FC = () => {
       <Head title="用量" sub={desktop ? '每天用了多少 token、做了多少任务' : undefined} back="/" />
       <div className="scroll">
         <div className="us-col">
+          {u?.resourceQuota && <QuotaPanel resources={u.resourceQuota} reload={() => { void refetch(); }} />}
           <div className="us-ranges">
             <div className="us-seg" role="group" aria-label="看最近几天">
               {RANGES.map((r: number) => (
