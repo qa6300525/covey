@@ -655,6 +655,12 @@ class Installer:
             if proc.poll() is None:
                 proc.kill()
 
+    @staticmethod
+    def open_qr(path: Path) -> None:
+        if platform.system() == "Darwin":
+            with contextlib.suppress(OSError):
+                subprocess.Popen(["open", str(path)])
+
     def by_phone(self, title, link, after="做完这一步后这里会自动继续"):
         """One step for the phone: the title, the link, its QR on the terminal and as a PNG (named by the step)."""
         self.phone_step += 1
@@ -666,9 +672,8 @@ class Installer:
             path.write_bytes(qr.png(qr.matrix(link)))
             os.chmod(path, 0o600)
             self.say(f"    扫不了时打开图片：{path}")
-            if platform.system() == "Darwin":
-                with contextlib.suppress(OSError):
-                    subprocess.Popen(["open", str(path)])
+            if self.interactive:
+                self.open_qr(path)
         self.say(f"    {after}")
 
     def feishu_app(self):
