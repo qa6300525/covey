@@ -251,10 +251,23 @@ def parse_rollout(path: pathlib.Path) -> dict | None:
     }
 
 
+_SUBAGENT_UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
 def existing_topic_map() -> tuple[dict[str, pathlib.Path], set[str]]:
-    """Map native codex_session_id -> topic directory, plus retired prev_codex_session_ids to ignore."""
+    """Map native codex_session_id -> topic directory, plus retired/subagent session IDs to ignore."""
     mapping: dict[str, pathlib.Path] = {}
     ignored: set[str] = set()
+    subagents_dir = STATE_DIR / "subagents"
+    if subagents_dir.is_dir():
+        for spath in subagents_dir.glob("*.json"):
+            if spath.name.endswith(".turns.json"):
+                continue
+            srec = read_object(spath)
+            for field in ("thread_id", "rollout_path"):
+                raw_val = str(srec.get(field) or "")
+                for match in _SUBAGENT_UUID_RE.findall(raw_val):
+                    ignored.add(match.lower())
     topics_dir = STATE_DIR / "topics"
     if not topics_dir.is_dir():
         return mapping, ignored
@@ -473,7 +486,8 @@ def sync_once(*, force: bool = False, include_unmatched: bool = False, quiet: bo
             # Never import Covey's own freshly-spawned bridge sessions as duplicate codex_import topics;
             # wait for Covey to persist codex_session_id onto the real topic.
             first_u = (parsed["turns"][0].get("user_text") or "").lstrip()
-            if first_u.startswith("你是 Codex，通过飞书回复用户。"):
+            if first_u.startswith(("你是 Codex，通过飞书回复用户。", "你现在受邀作为本话题的**完整子 Agent**")):
+                file_cache[key] = {"stamp": [mtime_ns, size], "sid": sid, "skip": True}
                 continue
             try:
                 resolved_cwd = str(pathlib.Path(parsed["cwd"]).expanduser().resolve()) if parsed["cwd"] else ""

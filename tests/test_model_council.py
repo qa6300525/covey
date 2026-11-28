@@ -248,15 +248,22 @@ class ModelCouncilTest(unittest.TestCase):
                     return model, effort
 
                 def run(self, request):
+                    import uuid
+                    from covey.core.result import VerifiedRootReply
                     assert request.context.skip_permissions is True
                     assert request.context.workdir == workdir
+                    assert str(uuid.UUID(request.inputs.run_id)) == request.inputs.run_id
+                    # Verify VerifiedRootReply succeeds with this run_id (Codex/Agy/Claude invariant)
+                    VerifiedRootReply("codex", request.inputs.run_id, "01a222b9-5091-7370-844d-ccc58ab35139",
+                                      ("app-server", "t1"), ("m1",), "ok", 2)
                     ctrl = FakeControl()
                     request.observers.control(ctrl)
-                    request.emit("user_question", {"request_id": "q1"}, ctrl)
+                    request.emit("question", {"request_id": "q1"}, ctrl)
                     request.emit("progress_note", {"text": "先读取 covey/core/locks.py"})
-                    request.emit("step", {"id": "s1", "title": "读取文件", "detail": "covey/core/locks.py", "status": "running", "started": 1700000001})
-                    request.emit("step", {"id": "s1", "title": "读取文件", "detail": "covey/core/locks.py", "status": "done", "started": 1700000001})
+                    request.emit("tool", {"id": "s1", "name": "read", "detail": "covey/core/locks.py", "status": "running", "started_at": 1700000001})
+                    request.emit("tool", {"id": "s1", "name": "read", "detail": "covey/core/locks.py", "status": "done", "started_at": 1700000001})
                     request.emit("token_usage", {"input_tokens": 1200, "output_tokens": 300, "cache_read_tokens": 800})
+                    request.emit("turn_finished", {})
                     return RunResult("已定位并修复 `covey/core/locks.py` 的重入问题，单测全绿。", "sess-123", False)
 
             base_ctx = BridgeContext(
@@ -357,6 +364,7 @@ class ModelCouncilTest(unittest.TestCase):
             self.assertEqual(len(turns_map.get(sub_id) or []), 2)
             self.assertEqual(turns_map[sub_id][1]["tool_calls"][0]["name"], "读取文件")
             self.assertEqual(len(enqueued), 1)
+            self.assertTrue(enqueued[0]["msg_id"].startswith("web-"), enqueued[0]["msg_id"])
             self.assertIn("Claude Opus 5.5", enqueued[0]["text"])
             self.assertIn("covey/core/locks.py", enqueued[0]["text"])
             # Already marked reported_to_parent_at so prompt_block does not duplicate it

@@ -16,6 +16,7 @@ import time
 from typing import Any
 import urllib.error
 import urllib.request
+import uuid
 
 from covey.app import model_probe, project_loop
 from covey.app.runtime import supplement_target_of
@@ -32,6 +33,7 @@ from covey.core.menu_choice import harness_of
 from covey.core.one_shot import run_lines
 from covey.core.process import stop_group
 from covey.core.process_env import child_process_env
+from covey.core.protocol import STEP_TITLES
 from covey.core.state import ensure_private_dir, read_object
 from covey.core.statuses import ENDED, RUNNING
 from covey.core.steer import SteerRefused, SteerUncertain
@@ -687,7 +689,7 @@ def _run_council_bg(
             store_mc.save_council(state, topic_id, record)
         _notify_sync(on_update)
 
-        synth_msg_id = f"council-synth-{council_id}"
+        synth_msg_id = f"web-council-synth-{council_id}"
         remember_topic_message(state, topic_id, chat, synth_msg_id)
         where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": synth_msg_id})
         queued = app.submission.enqueue_chat_job(
@@ -1104,7 +1106,7 @@ def _run_one_invited_subagent(
 
     def on_event(kind: str, data: dict[str, Any], control: Any = None) -> None:
         now_ts = int(time.time())
-        if kind == "user_question":
+        if kind in ("question", "user_question"):
             req_id = data.get("request_id")
             ctrl = control or _SUBAGENT_CONTROLS.get(sub_id)
             if ctrl is not None and req_id is not None:
@@ -1116,67 +1118,71 @@ def _run_one_invited_subagent(
                 except Exception:  # noqa: BLE001
                     pass
             return
-        force_now = False
-        with state_lock:
-            record["last_activity_at"] = now_ts
-            agent_turn["ended_at"] = now_ts
-            if record["status"] == "preparing":
-                record["status"] = "running"
-                force_now = True
-            if kind == "step":
-                sid = str(data.get("id") or f"step-{len(steps_order) + 1}")
-                title = str(data.get("title") or data.get("name") or "tool")[:80]
-                detail = str(data.get("detail") or "").replace("\x00", "")[:240]
-                raw_st = str(data.get("status") or "running")
-                st = "failed" if raw_st in ("failed", "stopped", "errored") else ("done" if raw_st in ("done", "completed") else "running")
-                at_val = int(data.get("started") or now_ts)
-                step_obj = {"name": title, "detail": detail, "at": at_val, "status": st}
-                if sid not in steps_by_id:
-                    steps_order.append(sid)
-                    tc_obj = {
-                        "id": sid,
-                        "name": title,
-                        "detail": detail,
-                        "status": st,
-                        "at": at_val,
-                        "output": "",
-                        "error": st == "failed",
-                    }
-                    tc_by_id[sid] = tc_obj
-                    if len(agent_turn["tool_calls"]) < 60:
-                        agent_turn["tool_calls"].append(tc_obj)
+        try:
+            force_now = False
+            with state_lock:
+                record["last_activity_at"] = now_ts
+                agent_turn["ended_at"] = now_ts
+                if record["status"] == "preparing":
+                    record["status"] = "running"
                     force_now = True
-                else:
-                    tc_existing = tc_by_id.get(sid)
-                    if tc_existing is not None:
-                        if detail and not tc_existing["detail"]:
-                            tc_existing["detail"] = detail
-                        tc_existing["status"] = st
-                        tc_existing["error"] = st == "failed"
-                steps_by_id[sid] = step_obj
-                record["step_count"] = len(steps_order)
-                record["recent_steps"] = [dict(steps_by_id[k]) for k in steps_order[-3:]]
-            elif kind == "progress_note":
-                ntext = str(data.get("text") or "").replace("\x00", "").strip()
-                if ntext:
-                    th = agent_turn["thinking"]
-                    clipped = ntext[:1200]
-                    if not th or th[-1] != clipped:
-                        if len(th) >= 20:
-                            th.pop(0)
-                        th.append(clipped)
-            elif kind == "answer_snapshot":
-                atext = str(data.get("text") or "").replace("\x00", "").strip()
-                if atext:
-                    agent_turn["body"] = atext[:16000]
-            elif kind == "token_usage":
-                inp = int(data.get("input_tokens") or 0)
-                out = int(data.get("output_tokens") or 0)
-                cread = int(data.get("cache_read_tokens") or data.get("cached_input_tokens") or 0)
-                tot = int(data.get("total_tokens") or (inp + out))
-                if tot > 0 or out > 0:
-                    record["tokens"] = {"input": inp, "output": out, "cache_read": cread, "total": tot}
-        flush(force=force_now)
+                if kind in ("tool", "step"):
+                    sid = str(data.get("id") or f"step-{len(steps_order) + 1}")
+                    raw_name = str(data.get("title") or data.get("name") or "tool")[:80]
+                    title = STEP_TITLES.get(raw_name, raw_name)
+                    detail = str(data.get("detail") or "").replace("\x00", "")[:240]
+                    raw_st = str(data.get("status") or "running")
+                    st = "failed" if raw_st in ("failed", "stopped", "errored") else ("done" if raw_st in ("done", "completed") else "running")
+                    at_val = int(data.get("started_at") or data.get("started") or now_ts)
+                    step_obj = {"name": title, "detail": detail, "at": at_val, "status": st}
+                    if sid not in steps_by_id:
+                        steps_order.append(sid)
+                        tc_obj = {
+                            "id": sid,
+                            "name": title,
+                            "detail": detail,
+                            "status": st,
+                            "at": at_val,
+                            "output": "",
+                            "error": st == "failed",
+                        }
+                        tc_by_id[sid] = tc_obj
+                        if len(agent_turn["tool_calls"]) < 60:
+                            agent_turn["tool_calls"].append(tc_obj)
+                        force_now = True
+                    else:
+                        tc_existing = tc_by_id.get(sid)
+                        if tc_existing is not None:
+                            if detail and not tc_existing["detail"]:
+                                tc_existing["detail"] = detail
+                            tc_existing["status"] = st
+                            tc_existing["error"] = st == "failed"
+                    steps_by_id[sid] = step_obj
+                    record["step_count"] = len(steps_order)
+                    record["recent_steps"] = [dict(steps_by_id[k]) for k in steps_order[-3:]]
+                elif kind == "progress_note":
+                    ntext = str(data.get("text") or "").replace("\x00", "").strip()
+                    if ntext:
+                        th = agent_turn["thinking"]
+                        clipped = ntext[:1200]
+                        if not th or th[-1] != clipped:
+                            if len(th) >= 20:
+                                th.pop(0)
+                            th.append(clipped)
+                elif kind == "answer_snapshot":
+                    atext = str(data.get("text") or "").replace("\x00", "").strip()
+                    if atext:
+                        agent_turn["body"] = atext[:16000]
+                elif kind == "token_usage":
+                    inp = int(data.get("input_tokens") or 0)
+                    out = int(data.get("output_tokens") or 0)
+                    cread = int(data.get("cache_read_tokens") or data.get("cached_input_tokens") or 0)
+                    tot = int(data.get("total_tokens") or (inp + out))
+                    if tot > 0 or out > 0:
+                        record["tokens"] = {"input": inp, "output": out, "cache_read": cread, "total": tot}
+            flush(force=force_now)
+        except Exception:  # noqa: BLE001 - never let telemetry or non-progress events crash the backend turn
+            pass
 
     callbacks = RunCallbacks(
         event=on_event,
@@ -1184,6 +1190,7 @@ def _run_one_invited_subagent(
         control=on_control,
         process=on_process,
     )
+    run_uuid = str(uuid.uuid4())
     try:
         res = normalize_run_result(
             backend.run(
@@ -1193,7 +1200,7 @@ def _run_one_invited_subagent(
                     session_id=None,
                     on_progress=None,
                     callbacks=callbacks,
-                    inputs=RunInputs(cancel_event=stop_event, run_id=sub_id),
+                    inputs=RunInputs(cancel_event=stop_event, run_id=run_uuid),
                     instructions="",
                 )
             )
@@ -1212,7 +1219,28 @@ def _run_one_invited_subagent(
             if rp is not None:
                 record["rollout_path"] = str(rp)
 
+        parsed_rollout = None
+        if harness == "codex" and record.get("rollout_path") and Path(str(record["rollout_path"])).is_file():
+            try:
+                parsed_rollout = core_subagents.parse_rollout(record["rollout_path"])
+            except Exception:  # noqa: BLE001
+                parsed_rollout = None
+
         with state_lock:
+            streamed_body = str(agent_turn.get("body") or "").strip()
+            if parsed_rollout is not None:
+                p_turns = [t for t in (parsed_rollout.get("turns") or ()) if isinstance(t, dict) and t.get("role") == "agent"]
+                if p_turns:
+                    last_pt = p_turns[-1]
+                    if last_pt.get("tool_calls") and not agent_turn["tool_calls"]:
+                        agent_turn["tool_calls"] = list(last_pt["tool_calls"])[:60]
+                    if last_pt.get("thinking") and len(last_pt["thinking"]) > len(agent_turn["thinking"]):
+                        agent_turn["thinking"] = list(last_pt["thinking"])[-20:]
+                    if not streamed_body and str(last_pt.get("body") or "").strip():
+                        streamed_body = str(last_pt["body"]).strip()
+                if parsed_rollout.get("recent_steps") and not record.get("recent_steps"):
+                    record["recent_steps"] = list(parsed_rollout["recent_steps"])[-3:]
+                    record["step_count"] = int(parsed_rollout.get("step_count") or len(record["recent_steps"]))
             for tc in agent_turn["tool_calls"]:
                 if tc.get("status") == "running":
                     tc["status"] = "failed" if res.is_error else "done"
@@ -1224,18 +1252,19 @@ def _run_one_invited_subagent(
             agent_turn["ended_at"] = now_ts
             if stop_event.is_set():
                 record["status"] = "interrupted"
-                record["conclusion"] = (final_text or agent_turn["body"] or "已停止")[:3000]
+                record["conclusion"] = (streamed_body or "已停止")[:3000]
                 agent_turn["status"] = "stopped"
-                agent_turn["body"] = (final_text or agent_turn["body"] or "已停止")[:16000]
+                agent_turn["body"] = (streamed_body or "已停止")[:16000]
             elif res.is_error:
                 record["status"] = "failed"
                 detail = str(res.failure_detail or final_text or _human_error(fail_code)).strip()
                 record["conclusion"] = detail[:3000] or "子 Agent 执行失败"
                 agent_turn["status"] = "failed"
-                agent_turn["body"] = (final_text or record["conclusion"])[:16000]
+                combined = (streamed_body + "\n\n" + record["conclusion"]).strip() if streamed_body else record["conclusion"]
+                agent_turn["body"] = combined[:16000]
             else:
                 record["status"] = "completed"
-                body_done = final_text or str(agent_turn["body"] or "").strip() or "已完成任务"
+                body_done = final_text or streamed_body or "已完成任务"
                 record["conclusion"] = body_done[:3000]
                 record["artifacts"] = core_subagents.extract_artifacts(body_done)
                 agent_turn["status"] = "done"
@@ -1301,7 +1330,7 @@ def _run_subagents_batch_bg(
         peer_labels = [str(p["label"]) for p in participants]
         finished: list[dict[str, Any]] = []
 
-        with ThreadPoolExecutor(max_workers=min(3, max(1, len(participants)))) as pool:
+        with ThreadPoolExecutor(max_workers=min(MAX_INVITED_MODELS, max(1, len(participants)))) as pool:
             fut_map = {
                 pool.submit(
                     _run_one_invited_subagent,
@@ -1340,8 +1369,8 @@ def _run_subagents_batch_bg(
                 }
             finished = [ordered_results[i] for i in range(len(participants)) if i in ordered_results]
 
-        # If every subagent in this batch was explicitly stopped by the user, skip automatic main-model wakeup.
-        if finished and all(r.get("status") == "interrupted" for r in finished):
+        # Skip automatic main-model wakeup if no subagent produced a completed result (all stopped or failed).
+        if not finished or not any(r.get("status") == "completed" for r in finished):
             return
 
         now_ts = int(time.time())
@@ -1355,7 +1384,7 @@ def _run_subagents_batch_bg(
                 core_subagents.save_invited_subagent(state, existing, None)
 
         handoff_prompt = _subagent_handoff_prompt(user_prompt, finished)
-        handoff_msg_id = f"subagent-handoff-{batch_id}"
+        handoff_msg_id = f"web-subagent-handoff-{batch_id}"
         remember_topic_message(state, topic_id, chat, handoff_msg_id)
         where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": handoff_msg_id})
         if where.topic_id != topic_id:
