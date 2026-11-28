@@ -35,6 +35,9 @@ import { useStopController } from './useStopController';
 
 /** 没有协作时用同一个空数组（免得每次重算对话的分组） */
 const NO_COLLABS: CollabView[] = [];
+/** 手机端首屏只先渲染最近若干轮，避免切入大厅或长话题时同步解析上百条 Markdown 卡顿 */
+const MOBILE_INIT_GROUPS = 14;
+const MOBILE_MORE_STEP = 25;
 
 /** 刚发出的一句话：状态按 outbox 行走（发送中 → 已发出，等 Covey → 已执行 / 没办成：原因，opWords.ts），没办成的可以关掉 */
 const PendingBubble: React.FC<{ p: Pending; row: OutboxView | undefined; onClose: () => void }> = ({ p, row, onClose }) => {
@@ -213,6 +216,12 @@ export const Conversation: React.FC<{
 
   const rows: TurnView[] = useMemo(() => (room ? turns : topicRows(turns, collabs, topicKey)), [room, turns, collabs, topicKey]);
   const groups: Group[] = useMemo(() => groupTurns(rows), [rows]);
+  const [mobileLimit, setMobileLimit] = useState<number>(MOBILE_INIT_GROUPS);
+  useEffect(() => {
+    setMobileLimit(MOBILE_INIT_GROUPS);
+  }, [topicKey]);
+  const hiddenGroups: number = !desktop && groups.length > mobileLimit ? groups.length - mobileLimit : 0;
+  const visibleGroups: Group[] = hiddenGroups > 0 ? groups.slice(hiddenGroups) : groups;
   const marks: Mark[] = useMemo(() => (desktop && loaded ? chatMarks(groups) : []), [desktop, loaded, groups]);
   const lastAgentSeq: number | null = [...groups].reverse().find((g: Group) => g.agent && g.agent.role !== 'event')?.agent?.seq ?? null;
   const topicWho: string = harnessName(topic?.harness ?? '') || 'Covey';
@@ -455,7 +464,19 @@ export const Conversation: React.FC<{
             {!loaded && !turns.length ? <p className="t3" style={{ textAlign: 'center', padding: 24 }}>载入对话…</p> : null}
             {loaded && !turns.length && !pending.length ? <p className="t3" style={{ textAlign: 'center', padding: 24 }}>还没有对话。</p> : null}
             {lead}
-            {groups.map((g: Group, gi: number) => {
+            {hiddenGroups > 0 ? (
+              <div style={{ display: 'flex', justifyContent: 'center', margin: '6px 0 12px' }}>
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => setMobileLimit((n: number) => n + MOBILE_MORE_STEP)}
+                >
+                  展开更早对话（还有 {hiddenGroups} 轮）
+                </button>
+              </div>
+            ) : null}
+            {visibleGroups.map((g: Group, idx: number) => {
+              const gi: number = hiddenGroups + idx;
               const rt = g.agent as RoomTurn | null;
               if (rt?.synth === 'collab') {
                 return <CollabBlock key={rt.key} c={collabMap.get(rt.ref ?? '')} seq={rt.seq} snap={snap} butler={butlerKey} focus={focusCollab === rt.ref} onQuote={putQuote} />;

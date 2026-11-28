@@ -7,14 +7,14 @@ import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import type { SnapshotProject, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { prefetchTurns, useArchiveTopic, useRenameTopic, useSettings, useSnapshot, useWarmup } from '@client/src/hooks/use-workbench';
+import { prefetchRoom, prefetchTurns, useArchiveTopic, useRenameTopic, useSettings, useSnapshot, useWarmup } from '@client/src/hooks/use-workbench';
 import { ageMs, errorText } from '@client/src/lib/workbench-format';
 import { byRecent, isRunning, isWaiting, pref, setPref, toneOf, toneWord, topicNumberOf, type ToneKey } from './lib';
 import { Avatar, Dot, useTick } from './ui';
 import { RoleAvatar, TopicBadge } from './RoleAvatar';
 import { MarqueeTitle } from './MarqueeTitle';
 import { FilePreviewDrawer } from './FilePreviewDrawer';
-import { setBadgeStyle, setCollapsed, setMenu, setPalette, useUi } from './store';
+import { setBadgeStyle, setCollapsed, setMenu, setPalette, useUi, type UiState } from './store';
 import { BADGE_STYLES, PALETTES, paletteMeta } from './palettes';
 import { listTone } from './topicText';
 import { askNumbers, asks, askSum, haltWords, isHalted, stoppedSet, type Asks } from './projectData';
@@ -23,6 +23,7 @@ import './tags.css';
 import './unify.css';
 import './craft.css';
 import './themes.css';
+import './mobile-native.css';
 
 
 /** 侧栏话题行右下角画状态点的状态：要你处理、告诉你一声和在做的；做完、空闲、排队、已停止不画（灰点不带信息） */
@@ -487,7 +488,7 @@ const SIDE_MAX = 480;
 const SIDE_DEF = 240;
 const clampSide = (w: number): number => Math.max(SIDE_MIN, Math.min(SIDE_MAX, Math.round(w)));
 
-const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }) => {
+const Sidebar: React.FC<{ mini: boolean; drawer?: boolean; open?: boolean }> = ({ mini, drawer, open = true }) => {
   const { data } = useSnapshot();
   const ui = useUi();
   const loc = useLocation();
@@ -586,9 +587,11 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }
     setPref('ws.__idle__', idleOpen ? '0' : '1');
     setIdleOpen(!idleOpen);
   };
+  const [dragX, setDragX] = useState<number>(0);
+  const touchRef = React.useRef<{ x: number; y: number; active: boolean; locked: boolean }>({ x: 0, y: 0, active: false, locked: false });
   useEffect(() => {
-    if (drawer && ui.focus) document.getElementById(`side-${ui.focus}`)?.scrollIntoView({ block: 'start' });
-  }, [drawer, ui.focus]);
+    if (drawer && open && ui.focus) document.getElementById(`side-${ui.focus}`)?.scrollIntoView({ block: 'start' });
+  }, [drawer, open, ui.focus]);
   if (!data) return null;
   const topics: SnapshotTopic[] = data.topics.filter((t: SnapshotTopic) => t.kind === 'topic');
   // 话题头像一样宽（按最长的号码，至少 T 加三位）：一列标题对成一条线，T7 和 T645 不会让标题错开
@@ -679,11 +682,47 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }
   const go = (e: React.MouseEvent): void => {
     if (drawer && e.target instanceof Element && e.target.closest('a')) setMenu(false);
   };
+  // 手机抽屉左滑关闭手势
+  const onDrawerTouchStart = (e: React.TouchEvent<HTMLElement>): void => {
+    if (!drawer || e.touches.length !== 1) return;
+    touchRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, active: true, locked: false };
+  };
+  const onDrawerTouchMove = (e: React.TouchEvent<HTMLElement>): void => {
+    const st = touchRef.current;
+    if (!drawer || !st.active || e.touches.length !== 1) return;
+    const dx: number = e.touches[0].clientX - st.x;
+    const dy: number = e.touches[0].clientY - st.y;
+    if (!st.locked) {
+      if (Math.abs(dy) > Math.abs(dx) && Math.abs(dy) > 8) {
+        st.active = false;
+        return;
+      }
+      if (dx < -10 && Math.abs(dx) > Math.abs(dy)) st.locked = true;
+    }
+    if (st.locked) setDragX(Math.min(0, dx));
+  };
+  const onDrawerTouchEnd = (): void => {
+    const st = touchRef.current;
+    if (!drawer) return;
+    const shouldClose: boolean = st.locked && dragX < -72;
+    touchRef.current = { x: 0, y: 0, active: false, locked: false };
+    setDragX(0);
+    if (shouldClose) setMenu(false);
+  };
   return (
     <aside
-      className={`side a-side${mini ? ' mini' : ''}${drawer ? ' drawer-side' : ''}${resizing ? ' resizing' : ''}`}
+      className={`side a-side${mini ? ' mini' : ''}${drawer ? ` drawer-side${open ? ' open' : ''}` : ''}${resizing ? ' resizing' : ''}${dragX < 0 ? ' dragging' : ''}`}
+      aria-hidden={drawer && !open ? true : undefined}
       onClick={go}
-      style={{ '--tw': logoChars, ...(mini || drawer ? {} : { width: sideW }) } as React.CSSProperties}
+      onTouchStart={drawer ? onDrawerTouchStart : undefined}
+      onTouchMove={drawer ? onDrawerTouchMove : undefined}
+      onTouchEnd={drawer ? onDrawerTouchEnd : undefined}
+      onTouchCancel={drawer ? onDrawerTouchEnd : undefined}
+      style={{
+        '--tw': logoChars,
+        ...(mini || drawer ? {} : { width: sideW }),
+        ...(dragX < 0 ? { transform: `translate3d(${dragX}px, 0, 0)` } : {}),
+      } as React.CSSProperties}
     >
       <div className="brand">
         <div className="logo">C</div>
@@ -925,39 +964,55 @@ function usePlatformBadgeGap(): number {
   return gap;
 }
 
-/** 手机（<768px）底部标签栏：看板、大厅、专项、话题、设置。专项是专项一览页（/projects）；话题打开侧栏抽屉并滚到最近话题 */
+/** 手机（<768px）底部标签栏：话题（左侧，从左往右呼出抽屉）、看板、大厅、专项、设置。直接切换路由并配合后台预热实现「先切再加载」 */
 const TabBar: React.FC = () => {
   const gap: number = usePlatformBadgeGap();
+  const qc = useQueryClient();
   const loc = useLocation();
+  const nav = useNavigate();
   const ui = useUi();
   const { data } = useSnapshot();
   const now: number = useTick(60000);
   // 和看板、侧栏同一个数（projectData.ts asks）
   const act: number = data ? askSum(askNumbers(asks(data, now), data.asks)) : 0;
-  const on = (focus: 'topics'): boolean => ui.menu && ui.focus === focus;
+  const goTab = (to: string): void => {
+    if (ui.menu) setMenu(false);
+    if (loc.pathname === to) return;
+    nav(to);
+  };
+  const onTopics: boolean = (ui.menu && ui.focus === 'topics') || (loc.pathname.startsWith('/topics/') && !ui.menu);
   return (
     <nav className="nb-tabs" aria-label="主导航" style={gap ? { paddingRight: gap } : undefined}>
-      <Link to="/" className={loc.pathname === '/' && !ui.menu ? 'on' : ''}>
-        <LayoutDashboard />
-        <span>看板</span>
-        {act ? <em>{act}</em> : null}
-      </Link>
-      <Link to="/butler" className={loc.pathname === '/butler' && !ui.menu ? 'on' : ''}>
-        <Sparkles />
-        <span>大厅</span>
-      </Link>
-      <Link to="/projects" className={(loc.pathname === '/projects' || loc.pathname.startsWith('/projects/')) && !ui.menu ? 'on' : ''}>
-        <FolderOpen />
-        <span>专项</span>
-      </Link>
-      <button type="button" className={on('topics') || (loc.pathname.startsWith('/topics/') && !ui.menu) ? 'on' : ''} onClick={() => setMenu(true, 'topics')}>
+      <button
+        type="button"
+        className={onTopics ? 'on' : ''}
+        onClick={() => setMenu(!ui.menu, 'topics')}
+      >
         <ListTree />
         <span>话题</span>
       </button>
-      <Link to="/settings" className={loc.pathname.startsWith('/settings') && !ui.menu ? 'on' : ''}>
+      <button type="button" className={loc.pathname === '/' && !ui.menu ? 'on' : ''} onClick={() => goTab('/')}>
+        <LayoutDashboard />
+        <span>看板</span>
+        {act ? <em>{act}</em> : null}
+      </button>
+      <button
+        type="button"
+        className={loc.pathname === '/butler' && !ui.menu ? 'on' : ''}
+        onTouchStart={() => prefetchRoom(qc)}
+        onClick={() => goTab('/butler')}
+      >
+        <Sparkles />
+        <span>大厅</span>
+      </button>
+      <button type="button" className={(loc.pathname === '/projects' || loc.pathname.startsWith('/projects/')) && !ui.menu ? 'on' : ''} onClick={() => goTab('/projects')}>
+        <FolderOpen />
+        <span>专项</span>
+      </button>
+      <button type="button" className={loc.pathname.startsWith('/settings') && !ui.menu ? 'on' : ''} onClick={() => goTab('/settings')}>
         <Settings />
         <span>设置</span>
-      </Link>
+      </button>
     </nav>
   );
 };
@@ -965,16 +1020,24 @@ const TabBar: React.FC = () => {
 /** 页面头：电脑一行标题；手机是顶栏（汉堡或返回）。expand：手机上点标题区把副标题（专项的目标）展开成几行，再点收起 */
 export const Head: React.FC<{
   title: React.ReactNode;
+  docTitle?: string;
   sub?: React.ReactNode;
   badge?: React.ReactNode;
   right?: React.ReactNode;
   back?: string;
   tags?: React.ReactNode;
   expand?: boolean;
-}> = ({ title, sub, badge, right, back, tags, expand }) => {
+}> = ({ title, docTitle, sub, badge, right, back, tags, expand }) => {
   const desktop: boolean = useIsDesktop();
   const nav = useNavigate();
   const [full, setFull] = useState<boolean>(false);
+  useEffect(() => {
+    const raw: string = (docTitle ?? (typeof title === 'string' ? title : '')).trim();
+    document.title = raw && raw !== 'Covey' ? `${raw} · Covey` : 'Covey';
+    return () => {
+      document.title = 'Covey';
+    };
+  }, [title, docTitle]);
   if (desktop) {
     return (
       <div className="hd">
@@ -1094,15 +1157,114 @@ const QuickThemePicker: React.FC = () => {
   );
 };
 
+function isEditableEl(el: EventTarget | null): boolean {
+  if (!(el instanceof HTMLElement)) return false;
+  if (el.isContentEditable) return true;
+  const tag: string = el.tagName;
+  if (tag === 'TEXTAREA') return true;
+  if (tag === 'INPUT') {
+    const type: string = (el as HTMLInputElement).type;
+    return !['button', 'checkbox', 'radio', 'submit', 'reset', 'file', 'range', 'color'].includes(type);
+  }
+  return false;
+}
+
+/** 同步 Chrome/PWA theme-color、底色，并在移动端检测飞书容器与软键盘状态 */
+function useMobileNativeShell(desktop: boolean, palette: UiState['palette'], light: boolean): { inFeishu: boolean; kbOpen: boolean } {
+  const [inFeishu] = useState<boolean>(() => typeof navigator !== 'undefined' && /Lark|Feishu/i.test(navigator.userAgent));
+  const [kbOpen, setKbOpen] = useState<boolean>(false);
+
+  useEffect(() => {
+    const bg: string = paletteMeta(palette).swatches.bg;
+    document.documentElement.style.backgroundColor = bg;
+    document.body.style.backgroundColor = bg;
+    let themeMeta: HTMLMetaElement | null = document.querySelector('meta[name="theme-color"]');
+    if (!themeMeta) {
+      themeMeta = document.createElement('meta');
+      themeMeta.name = 'theme-color';
+      document.head.appendChild(themeMeta);
+    }
+    themeMeta.content = bg;
+    const statusMeta: HTMLMetaElement | null = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+    if (statusMeta) statusMeta.content = light ? 'default' : 'black-translucent';
+  }, [palette, light]);
+
+  useEffect(() => {
+    if (desktop) {
+      setKbOpen(false);
+      document.documentElement.style.removeProperty('--vvh');
+      return undefined;
+    }
+    let maxH: number = window.visualViewport?.height ?? window.innerHeight;
+    let focusOn = false;
+    let blurTimer = 0;
+
+    const sync = (): void => {
+      const vv: VisualViewport | null = window.visualViewport;
+      const curH: number = vv ? vv.height : window.innerHeight;
+      if (curH > maxH) maxH = curH;
+      const shrunk: boolean = maxH - curH > 130;
+      setKbOpen(shrunk || focusOn);
+      if (vv && shrunk) {
+        document.documentElement.style.setProperty('--vvh', `${Math.round(curH)}px`);
+        document.documentElement.style.setProperty('--vvt', `${Math.max(0, Math.round(vv.offsetTop))}px`);
+      } else {
+        document.documentElement.style.removeProperty('--vvh');
+        document.documentElement.style.removeProperty('--vvt');
+      }
+    };
+    const onFocusIn = (e: FocusEvent): void => {
+      if (!isEditableEl(e.target)) return;
+      window.clearTimeout(blurTimer);
+      focusOn = true;
+      sync();
+    };
+    const onFocusOut = (): void => {
+      window.clearTimeout(blurTimer);
+      blurTimer = window.setTimeout(() => {
+        focusOn = isEditableEl(document.activeElement);
+        sync();
+      }, 120);
+    };
+    const vv: VisualViewport | null = window.visualViewport;
+    vv?.addEventListener('resize', sync);
+    window.addEventListener('resize', sync);
+    document.addEventListener('focusin', onFocusIn);
+    document.addEventListener('focusout', onFocusOut);
+    sync();
+    return () => {
+      window.clearTimeout(blurTimer);
+      vv?.removeEventListener('resize', sync);
+      window.removeEventListener('resize', sync);
+      document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('focusout', onFocusOut);
+      document.documentElement.style.removeProperty('--vvh');
+    };
+  }, [desktop]);
+
+  return { inFeishu, kbOpen };
+}
+
 const Shell: React.FC = () => {
   const desktop: boolean = useIsDesktop();
   const ui = useUi();
+  const { inFeishu, kbOpen } = useMobileNativeShell(desktop, ui.palette, ui.light);
   const { isLoading, isError, error, refetch, data } = useSnapshot();
   const loc = useLocation();
+  const [drawerReady, setDrawerReady] = useState<boolean>(false);
   useWarmup();
   useEffect(() => setMenu(false), [loc.pathname]);
+  useEffect(() => {
+    if (desktop) return undefined;
+    if (ui.menu) {
+      setDrawerReady(true);
+      return undefined;
+    }
+    const id: number = window.setTimeout(() => setDrawerReady(true), 400);
+    return () => window.clearTimeout(id);
+  }, [desktop, ui.menu]);
   useMatch('/');
-  const cls: string = `cv${ui.light ? ' light' : ''} pal-${ui.palette} bmode-${ui.badgeStyle}${desktop ? '' : ' m'}`;
+  const cls: string = `cv${ui.light ? ' light' : ''} pal-${ui.palette} bmode-${ui.badgeStyle}${desktop ? '' : ' m'}${inFeishu ? ' in-feishu' : ''}${kbOpen ? ' kb-open' : ''}`;
   if (isLoading) {
     return (
       <div className={cls} data-testid="first-load">
@@ -1137,10 +1299,10 @@ const Shell: React.FC = () => {
         <main className="main">
           <Outlet />
         </main>
-        {!desktop && ui.menu ? (
+        {!desktop && (drawerReady || ui.menu) ? (
           <>
-            <div className="scrim" onClick={() => setMenu(false)} />
-            <Sidebar mini={false} drawer />
+            <div className={`scrim${ui.menu ? ' open' : ''}`} onClick={() => setMenu(false)} />
+            <Sidebar mini={false} drawer open={ui.menu} />
           </>
         ) : null}
         {desktop ? null : <TabBar />}

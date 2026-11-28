@@ -137,7 +137,26 @@ export function useRoomTurns(enabled = true) {
           d.outbox.some((o) => o.state === 'new'));
       return active || isActionBurstWindow() ? FAST_ROOM_MS : POLL_MS;
     },
-    staleTime: 500,
+    staleTime: 2000,
+    gcTime: KEEP_MS,
+    placeholderData: keepPreviousData,
+  });
+}
+
+/** 预取大厅对话（点「大厅」前或冷启动后静默拉取，先切再加载） */
+export function prefetchRoom(qc: QueryClient): void {
+  void qc.prefetchQuery({
+    queryKey: ROOM_KEY,
+    queryFn: async (): Promise<RoomResponse> => {
+      const prev: RoomResponse | undefined = qc.getQueryData<RoomResponse>(ROOM_KEY);
+      const res: RoomResponse = await fetchRoom(prev?.cursor ?? null);
+      if (!prev || prev.butler_key !== res.butler_key) return res;
+      const byKey = new Map<string, TurnView>(prev.turns.map((t: TurnView) => [t.key, t]));
+      for (const t of res.turns) byKey.set(t.key, t);
+      const collabs = prev.collabs || res.collabs ? mergeCollabs(prev.collabs, res.collabs) : undefined;
+      return { ...res, turns: [...byKey.values()], cursor: res.cursor ?? prev.cursor, ...(collabs?.length ? { collabs } : {}) };
+    },
+    staleTime: 5000,
     gcTime: KEEP_MS,
   });
 }
@@ -155,6 +174,23 @@ export function useWarmup(): void {
   const qc: QueryClient = useQueryClient();
   const { data } = useSnapshot();
   const warmedAt = useRef<Map<string, number>>(new Map());
+  const tabsWarmed = useRef<boolean>(false);
+  useEffect(() => {
+    if (!data || tabsWarmed.current) return undefined;
+    tabsWarmed.current = true;
+    const t1: number = window.setTimeout(() => {
+      if (data.butler_key) prefetchRoom(qc);
+      void qc.prefetchQuery({ queryKey: SETTINGS_KEY, queryFn: fetchSettings, staleTime: 10000, gcTime: KEEP_MS });
+    }, 300);
+    const t2: number = window.setTimeout(() => {
+      void qc.prefetchQuery({ queryKey: ['stats'], queryFn: fetchStats, staleTime: 10000, gcTime: KEEP_MS });
+      void qc.prefetchQuery({ queryKey: TIDY_KEY, queryFn: fetchTidy, staleTime: 5000, gcTime: KEEP_MS });
+    }, 700);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [data, qc]);
   const candidates = useMemo(() => {
     const ts: SnapshotTopic[] = [...(data?.topics ?? [])].sort((a: SnapshotTopic, b: SnapshotTopic) => b.updated_at - a.updated_at);
     const hot: SnapshotTopic[] = ts.filter((t: SnapshotTopic) => t.state === '等你' || t.state === '在做' || t.unseen || t.kind === 'butler');
@@ -274,11 +310,11 @@ export function postOutboxQuiet(body: OutboxRequest): void {
 }
 
 export const useStats = () =>
-  useQuery<StatsResponse>({ queryKey: ['stats'], queryFn: fetchStats, refetchInterval: 15000, staleTime: 10000, gcTime: KEEP_MS });
+  useQuery<StatsResponse>({ queryKey: ['stats'], queryFn: fetchStats, refetchInterval: 15000, staleTime: 10000, gcTime: KEEP_MS, placeholderData: keepPreviousData });
 
 /** v26：按天的用量。Covey 每分钟推一次，这里一分钟取一次 */
 export const useUsage = () =>
-  useQuery<UsageResponse | null>({ queryKey: ['usage'], queryFn: fetchUsage, refetchInterval: 60000, staleTime: 30000, gcTime: KEEP_MS });
+  useQuery<UsageResponse | null>({ queryKey: ['usage'], queryFn: fetchUsage, refetchInterval: 60000, staleTime: 30000, gcTime: KEEP_MS, placeholderData: keepPreviousData });
 
 export const useReport = (key: string) =>
   useQuery<ReportResponse>({
@@ -297,11 +333,12 @@ export const useSettings = () =>
     queryKey: SETTINGS_KEY,
     queryFn: fetchSettings,
     refetchInterval: 10000,
-    staleTime: 3000,
+    staleTime: 10000,
     gcTime: KEEP_MS,
+    placeholderData: keepPreviousData,
   });
 
 export const TIDY_KEY = ['tidy'] as const;
 /** v16 整理专项的建议：看板上每 10 秒拉一次；点完按钮另外隔 1.5 秒、4 秒各拉一次（见 Tidy.tsx） */
 export const useTidy = () =>
-  useQuery<TidyResponse>({ queryKey: TIDY_KEY, queryFn: fetchTidy, refetchInterval: 10000, staleTime: 3000, gcTime: KEEP_MS });
+  useQuery<TidyResponse>({ queryKey: TIDY_KEY, queryFn: fetchTidy, refetchInterval: 10000, staleTime: 5000, gcTime: KEEP_MS, placeholderData: keepPreviousData });

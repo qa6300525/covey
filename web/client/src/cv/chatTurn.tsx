@@ -225,15 +225,24 @@ const AgentTurnInner: React.FC<{
   topicKey?: string;
 }> = ({ turn, hl, who, avatar, fail, hideBody, onQuote, roomKey, topicKey }) => {
   const live: boolean = turn.status === 'running';
+  const stopped: boolean = turn.status === 'stopped';
   const now: number = useTick(live ? 1000 : 3600000);
-  const [open, setOpen] = useState<boolean>(false);
-  const [procView, setProcView] = useState<'flow' | 'gantt'>('flow');
   const st = turnStats(turn);
   const elapsed: number | null = live && turn.started_at ? now - turn.started_at : (st?.seconds ?? turn.seconds ?? null);
   const hasFigs: boolean = !!(turn.usage || turn.speed || turn.context);
   const hasSteps: boolean = !!turn.steps?.length || !!turn.live_events?.length;
   const hasRealTools: boolean = !!turn.steps?.some((s) => s.kind !== 'content' && s.kind !== 'reasoning');
-  const chip: boolean = !live && !!(st || hasFigs);
+  // 仿 Codex：执行中被取消/停止的轮次默认保留已执行的过程展开展示，不瞬间消失（仍可手动折叠）
+  const [open, setOpen] = useState<boolean>(() => stopped && hasSteps);
+  const prevLiveRef = useRef<boolean>(live);
+  useEffect(() => {
+    if (prevLiveRef.current && !live && stopped && hasSteps) {
+      setOpen(true);
+    }
+    prevLiveRef.current = live;
+  }, [live, stopped, hasSteps]);
+  const [procView, setProcView] = useState<'flow' | 'gantt'>('flow');
+  const chip: boolean = !live && !!(st || hasFigs || hasSteps);
   const showFall: boolean = (live && (hasSteps || (!!turn.body && !hideBody))) || (open && (hasSteps || hasFigs));
   const ring: React.CSSProperties = hl ? { boxShadow: JUMP_RING, borderRadius: 10 } : {};
   return (
@@ -257,7 +266,7 @@ const AgentTurnInner: React.FC<{
         <div className="wfc">
           <div className="wh">
             <b>过程</b>
-            <span className="t3">{live ? `本轮 ${fmtDur(elapsed)}` : ''}</span>
+            <span className="t3">{live ? `本轮 ${fmtDur(elapsed)}` : stopped ? `已停止${elapsed ? ` · ${fmtDur(elapsed)}` : ''}` : ''}</span>
             <span className="sp" />
             {st ? <span className="t3">工具 {st.tools}{st.thinks ? ` · 思考 ${st.thinks}` : ''}</span> : null}
             {hasRealTools ? (

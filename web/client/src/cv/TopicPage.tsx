@@ -136,10 +136,11 @@ export const TopicHead: React.FC<{
   return (
     <Head
       title={titleNode}
+      docTitle={t.number ? `T${t.number} ${t.title}` : t.title}
       sub={desktop ? undefined : stateText}
       back={desktop ? undefined : t.project_key ? `/projects/${encodeURIComponent(t.project_key)}` : '/'}
       tags={t.number && desktop ? <TopicBadge number={t.number} /> : undefined}
-      badge={<Pill tone={tn} text={desktop ? stateText : word} />}
+      badge={desktop ? <Pill tone={tn} text={stateText} /> : undefined}
       right={
         desktop ? (
           <span className="a-hmeta">

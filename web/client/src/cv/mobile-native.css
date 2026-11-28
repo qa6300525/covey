@@ -1,0 +1,472 @@
+/* ==========================================================================
+   Covey 移动端类原生体验精修层（飞书手机端 + Chrome / iOS 主屏幕 PWA）
+   仅增强触控反馈、安全区、轻毛玻璃导航、软键盘避让与 Bottom Sheet，不影响桌面端布局
+   ========================================================================== */
+
+html,
+body {
+  min-height: 100%;
+  overscroll-behavior: none;
+  -webkit-text-size-adjust: 100%;
+}
+
+.cv {
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
+}
+
+/* 关键修复：iOS Chrome 添加到主屏幕（Standalone PWA）下 100dvh 可能大于物理可视区。
+   用 position: fixed; inset: 0; height: auto 紧贴真实视口，彻底解决底部导航与输入框被裁切的问题。 */
+.cv.m {
+  position: fixed;
+  inset: 0;
+  height: auto;
+}
+
+.cv.m.kb-open {
+  top: var(--vvt, 0px);
+  bottom: auto;
+  height: var(--vvh, 100%);
+}
+
+.cv.m .app {
+  height: 100%;
+}
+
+/* 触控防误选与消除点击延迟 */
+.cv.m :is(
+  .mtop,
+  .nb-tabs,
+  .mseg,
+  .btn,
+  .a-nav,
+  .a-tp,
+  .a-grph,
+  .a-archive-toggle,
+  .a-more,
+  .chip,
+  .opt,
+  .fold,
+  .pl,
+  .send,
+  .stopb,
+  .to-latest
+) {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: manipulation;
+}
+
+/* 丝滑惯性滚动，阻断滚动穿透 */
+.cv.m :is(.scroll, .feed, .a-scroll, .nb-scroll, .fp-body) {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+}
+
+/* ---------- 1. 手机端轻毛玻璃顶栏 + 安全区 ---------- */
+.cv.m .mtop {
+  height: auto;
+  min-height: calc(48px + env(safe-area-inset-top));
+  padding: env(safe-area-inset-top) 8px 0;
+  gap: 6px;
+  background: var(--craft-hd-bg);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--line);
+  position: relative;
+  z-index: 10;
+}
+
+/* 飞书内置浏览器自带原生顶栏，收紧应用顶栏高度减少双顶栏压迫感 */
+.cv.m.in-feishu .mtop {
+  min-height: calc(44px + env(safe-area-inset-top));
+}
+
+.cv.m .mtop.open {
+  padding-top: calc(8px + env(safe-area-inset-top));
+  padding-bottom: 10px;
+}
+
+.cv.m .mtop .ib {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  color: var(--t1);
+  transition: transform 0.08s var(--ease), background 0.1s var(--ease);
+}
+
+.cv.m .mtop .ib:active {
+  transform: scale(0.92);
+  background: var(--hover);
+}
+
+.cv.m .mtop h1 {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+/* ---------- 2. 手机端侧栏抽屉（固定在左侧，从左往右平滑滑出 + 左滑关闭） ---------- */
+.cv.m .scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 49;
+  background: rgb(10 12 18 / 42%);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s var(--ease);
+}
+
+.cv.m .scrim.open {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* 关键修复：显式覆盖 craft.css 的 .cv .side { position: relative }，
+   确保抽屉脱离 flex 流固定在屏幕最左侧，从左往右滑出 */
+.cv.m .side.drawer-side {
+  position: fixed;
+  left: 0;
+  right: auto;
+  top: 0;
+  bottom: 0;
+  z-index: 50;
+  width: min(312px, 84vw);
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+  border-right: 1px solid var(--line2);
+  box-shadow: 16px 0 44px rgb(0 0 0 / 28%);
+  will-change: transform;
+  transform: translate3d(-100%, 0, 0);
+  visibility: hidden;
+  pointer-events: none;
+  transition: transform 0.24s var(--ease), visibility 0s linear 0.24s;
+}
+
+.cv.m .side.drawer-side.open {
+  transform: translate3d(0, 0, 0);
+  visibility: visible;
+  pointer-events: auto;
+  transition: transform 0.24s var(--ease), visibility 0s;
+}
+
+.cv.m .side.drawer-side.dragging {
+  transition: none;
+}
+
+.cv.m .drawer-side .a-tpwrap {
+  content-visibility: auto;
+  contain-intrinsic-size: 40px;
+}
+
+.cv.m .drawer-side .brand {
+  height: 46px;
+}
+
+.cv.m .drawer-side .search {
+  height: 38px;
+  border-radius: 10px;
+  font-size: 16px;
+}
+
+.cv.m .drawer-side .a-nav {
+  min-height: 40px;
+  font-size: 15px;
+  border-radius: 10px;
+}
+
+.cv.m .drawer-side .a-tp {
+  height: 40px;
+  line-height: 40px;
+  font-size: 14px;
+  border-radius: 10px;
+}
+
+.cv.m .drawer-side .a-grph {
+  min-height: 40px;
+}
+
+.cv.m .drawer-side .a-more,
+.cv.m .drawer-side .a-archive-toggle {
+  min-height: 38px;
+}
+
+.cv.m .drawer-side :is(.a-nav, .a-tp, .a-grph, .a-archive-toggle):active {
+  background: var(--hover);
+  transform: scale(0.985);
+}
+
+.cv.m .drawer-side .sidefoot {
+  height: 52px;
+}
+
+/* ---------- 3. 底部 TabBar：轻盈高帧率切换 + 紧凑贴底 ---------- */
+@media (max-width: 767px) {
+  .cv.m .nb-tabs {
+    height: auto;
+    min-height: 52px;
+    padding: 5px 4px 10px;
+    background: color-mix(in srgb, var(--s1) 96%, transparent);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border-top: 1px solid var(--line);
+    box-shadow: 0 -2px 14px -8px rgb(0 0 0 / 12%);
+    transition: transform 0.18s var(--ease), opacity 0.14s var(--ease);
+  }
+
+  /* iOS 主屏幕 PWA 下 bottom:0 上方常由系统额外留出底部安全区；
+     用同色 ::after 向下无缝延展覆盖底缝，同时收紧内边距让图标自然贴近底部 */
+  .cv.m .nb-tabs::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 100%;
+    height: 60px;
+    background: var(--s1);
+    pointer-events: none;
+  }
+
+  @media (display-mode: standalone) {
+    .cv.m .nb-tabs {
+      padding: 4px 4px 4px;
+    }
+
+    .cv.m .mcomp {
+      margin-bottom: 54px;
+    }
+  }
+
+  .cv.m .nb-tabs a,
+  .cv.m .nb-tabs button {
+    gap: 2px;
+    min-height: 44px;
+    padding: 2px 0;
+    border-radius: 10px;
+    font-size: 10.5px;
+    font-weight: 500;
+    transition: transform 0.08s var(--ease);
+  }
+
+  .cv.m .nb-tabs a:active,
+  .cv.m .nb-tabs button:active {
+    transform: scale(0.92);
+  }
+
+  .cv.m .nb-tabs svg {
+    width: 20px;
+    height: 20px;
+  }
+
+  .cv.m .nb-tabs .on {
+    color: var(--a1);
+    font-weight: 600;
+  }
+
+  .cv.m .nb-tabs em {
+    top: 3px;
+    left: calc(50% + 7px);
+    box-shadow: 0 0 0 2px var(--s1);
+  }
+
+  /* 软键盘弹出时平滑收起 TabBar，把视野还给对话与输入框 */
+  .cv.m.kb-open .nb-tabs {
+    transform: translate3d(0, 110%, 0);
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  /* ---------- 4. 移动端对话区、紧凑输入区与「回到最新」不挡正文 ---------- */
+  .cv.m .col {
+    padding: 0 14px;
+  }
+
+  .cv.m .a-ovwrap {
+    padding: 6px 12px 2px;
+  }
+
+  /* 「回到最新」挪到右下角小胶囊，不再盖住屏幕中央正文 */
+  .cv.m .to-latest {
+    left: auto;
+    right: 12px;
+    bottom: 10px;
+    transform: none;
+    height: 32px;
+    padding: 0 11px;
+    border-radius: 16px;
+    font-size: 12px;
+  }
+
+  .cv.m .to-latest:hover {
+    transform: none;
+  }
+
+  .cv.m .to-latest:active {
+    transform: scale(0.94);
+  }
+
+  /* 收紧输入区上方配置栏与排队切换条的纵向间距 */
+  .cv.m .mcfg {
+    margin: 2px 10px 2px;
+  }
+
+  .cv.m .mcqmode {
+    margin: 0 10px 4px;
+  }
+
+  /* 输入框底托：紧贴 TabBar 正上方，彻底避免留白或遮盖 */
+  .cv.m .mcomp {
+    margin: 0 0 60px;
+    padding: 6px 10px 8px;
+    gap: 6px;
+    background: color-mix(in srgb, var(--s1) 96%, transparent);
+    border-top: 1px solid var(--line);
+    transition: margin-bottom 0.18s var(--ease);
+  }
+
+  .cv.m.kb-open .mcomp {
+    margin-bottom: 0;
+    padding-bottom: 10px;
+  }
+
+  .cv.m .mcomp .in {
+    min-height: 40px;
+    border-radius: 20px;
+    background: var(--s2);
+    border: 1px solid var(--line2);
+    box-shadow: none;
+    font-size: 16px;
+    transition: border-color 0.14s var(--ease), background 0.14s var(--ease);
+  }
+
+  .cv.m .mcomp .in:focus-within {
+    background: var(--s1);
+    border-color: color-mix(in srgb, var(--a1) 55%, var(--line2));
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--a1) 12%, transparent);
+  }
+
+  /* 移动端可输入元素 ≥16px，避免 iOS WebView 聚焦自动放大页面 */
+  .cv.m .mcomp textarea,
+  .cv.m .mcomp .cp-rich,
+  .cv.m .qc .qa,
+  .cv.m .um-edit-ta,
+  .cv.m .search input {
+    font-size: 16px;
+    line-height: 1.45;
+  }
+
+  .cv.m .mcomp .pl,
+  .cv.m .mcomp .send {
+    width: 38px;
+    height: 38px;
+    transition: transform 0.08s var(--ease), opacity 0.12s var(--ease);
+  }
+
+  .cv.m .mcomp .pl:active:not(:disabled),
+  .cv.m .mcomp .send:active:not(:disabled) {
+    transform: scale(0.9);
+  }
+
+  /* 配置浮层改为圆角 Bottom Sheet 观感 */
+  .cv.m .mcfg .cfg-pop {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 65;
+    max-height: 78%;
+    border-radius: 20px 20px 0 0;
+    border-bottom: 0;
+    padding: 14px 16px calc(16px + env(safe-area-inset-bottom));
+    box-shadow: 0 -16px 48px rgb(0 0 0 / 32%);
+    animation: m-sheet-up 0.22s var(--ease) both;
+  }
+
+  /* ---------- 5. 文件预览抽屉：移动端改底部上滑 Bottom Sheet ---------- */
+  @keyframes m-sheet-up {
+    from {
+      transform: translate3d(0, 100%, 0);
+    }
+
+    to {
+      transform: translate3d(0, 0, 0);
+    }
+  }
+
+  .cv.m .fp-backdrop {
+    align-items: flex-end;
+    justify-content: stretch;
+    background: rgb(10 12 18 / 46%);
+  }
+
+  .cv.m .fp-drawer {
+    width: 100%;
+    height: 88%;
+    border-left: 0;
+    border-top: 1px solid var(--line2);
+    border-radius: 20px 20px 0 0;
+    box-shadow: 0 -16px 48px rgb(0 0 0 / 34%);
+    padding-bottom: env(safe-area-inset-bottom);
+    overflow: hidden;
+    animation: m-sheet-up 0.24s var(--ease) both;
+  }
+
+  .cv.m .fp-drawer::before {
+    content: "";
+    display: block;
+    width: 38px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--line2);
+    margin: 8px auto 2px;
+    flex: none;
+  }
+
+  .cv.m .fp-head {
+    padding: 8px 14px 10px;
+  }
+
+  .cv.m .fp-ib {
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+  }
+
+  /* ---------- 6. 列表与卡片触控反馈 ---------- */
+  .cv.m :is(.nb-act, .nb-trow, .nb-row, .opt, .a-sdirect) {
+    transition: transform 0.08s var(--ease), background 0.1s var(--ease);
+  }
+
+  .cv.m :is(.nb-act, .nb-trow, .nb-row, .opt, .a-sdirect):active {
+    transform: scale(0.985);
+    background: var(--hover);
+  }
+
+  .cv.m .opt {
+    min-height: 42px;
+    height: auto;
+    padding: 8px 12px;
+    border-radius: 10px;
+  }
+
+  .cv.m .mseg {
+    margin: 8px 12px 4px;
+    border-radius: 11px;
+  }
+
+  .cv.m .mseg a {
+    height: 32px;
+    border-radius: 8px;
+    font-weight: 500;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cv.m .scrim,
+  .cv.m .side.drawer-side,
+  .cv.m .fp-drawer,
+  .cv.m .mcfg .cfg-pop {
+    animation: none !important;
+  }
+}
