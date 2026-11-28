@@ -152,11 +152,14 @@ def process_identity(pid: int):
     """What tells this live process of this user apart from a later one given the same PID: its start time,
     as the string /proc shows (runner.json and wake.json compare it so), and the boot. None when the process
     has gone, is a zombie or is another user's."""
-    stat = procfs.stat(pid)
-    if stat is None or stat.state == "Z":
+    row = procfs.stat_with_uid(pid)
+    if row is None:
+        return None
+    uid, stat = row
+    if stat.state == "Z":
         return None
     try:
-        if procfs.pid_uid(pid) != os.getuid():
+        if uid != os.getuid():
             return None
         return {"pid": pid, "start_ticks": str(stat.start_ticks), "boot_id": procfs.boot_id()}
     except (OSError, ValueError):

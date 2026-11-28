@@ -422,5 +422,49 @@ class ButlerIncrementalAndRecoveryRolloverTests(unittest.TestCase):
         self.assertNotIn("future_leak.json", prompt_rewound)
 
 
+class ManagerTransientPsTimeoutTests(unittest.TestCase):
+    def test_transient_ps_timeout_does_not_orphan_live_child_into_unmanaged_pid_deadlock(self):
+        from covey.service.manager import Manager, read_json, register, service_key, status_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            state.mkdir()
+            mgr_root = root / "services"
+            mgr = Manager(mgr_root, base_delay=0, max_delay=0)
+            code = (
+                "import os, pathlib, time; "
+                f"pathlib.Path({str(state / 'bridge.pid')!r}).write_text(str(os.getpid())); "
+                "time.sleep(60)"
+            )
+            manifest = register(mgr_root, state, [sys.executable, "-B", "-c", code], workdir=root, profile="p1")
+            try:
+                mgr.reconcile(manifest)
+                time.sleep(0.25)
+                key = service_key(state)
+                child = mgr.children[key]
+                self.assertIsNone(child.poll())
+
+                # Simulate macOS ps timeout returning False in is_owned while child.poll() is still None
+                with mock.patch("covey.service.manager.is_owned", return_value=False):
+                    mgr.reconcile(manifest)
+                st = read_json(status_path(mgr_root, key), {})
+                self.assertEqual(st.get("status"), "running")
+                self.assertEqual(st.get("process", {}).get("pid"), child.pid)
+
+                # Even if status['process'] was cleared on disk, _start re-adopts its own live child cleanly
+                st["status"] = "backoff"
+                st["process"] = None
+                status_path(mgr_root, key).write_text(json.dumps(st))
+                mgr.reconcile(manifest)
+                st2 = read_json(status_path(mgr_root, key), {})
+                self.assertEqual(st2.get("status"), "running")
+                self.assertEqual(st2.get("process", {}).get("pid"), child.pid)
+            finally:
+                for ch in mgr.children.values():
+                    ch.terminate()
+                    ch.wait(timeout=5)
+
+
 if __name__ == "__main__":
     unittest.main()

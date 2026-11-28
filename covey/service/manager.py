@@ -246,9 +246,11 @@ class Manager:
         status = read_json(path, {})
         identity = status.get("process")
         child = self.children.get(key)
-        if child is not None:
-            child.poll()  # reap exits, including during explicit stop
+        child_rc = child.poll() if child is not None else None  # reap exits, including during explicit stop
         alive = is_owned(identity)
+        if not alive and child is not None and child_rc is None and isinstance(identity, dict) and child.pid == identity.get("pid"):
+            # Direct un-reaped child handle is kernel-proven alive even if macOS ps timed out under load.
+            alive = True
         if alive and (manifest["desired_state"] != "running" or status.get("generation") != manifest["generation"]):
             say(f"service {key[:8]} pid={identity['pid']}: "
                 + ("stopping" if manifest["desired_state"] != "running"
@@ -323,7 +325,23 @@ class Manager:
             previous_pid = int((state / "bridge.pid").read_text())
         except (OSError, ValueError):
             previous_pid = 0
-        if previous_pid and process_identity(previous_pid):
+        prev_identity = process_identity(previous_pid) if previous_pid else None
+        if prev_identity:
+            child = self.children.get(key)
+            own_live_child = child is not None and child.pid == previous_pid and child.poll() is None
+            health = query("state-" + key, timeout=1.0) if not own_live_child else None
+            if own_live_child or (isinstance(health, dict) and health.get("process") == prev_identity):
+                say(f"service {key[:8]} re-adopted live bridge pid={previous_pid} generation={manifest['generation']}")
+                save(path, {
+                    "status": "running",
+                    "process": prev_identity,
+                    "generation": manifest["generation"],
+                    "started_at": status.get("started_at") or now,
+                    "checked_at": now,
+                    "failures": 0,
+                    **({"health": health} if isinstance(health, dict) else {}),
+                })
+                return
             raise RuntimeError("state has a live unmanaged PID; stop/adopt its owner explicitly")
         log = Path(manifest["log"])
         log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

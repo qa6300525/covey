@@ -59,6 +59,17 @@ def _darwin_ps_row(pid):
         return None
 
 
+def stat_with_uid(pid) -> tuple[int, Stat] | None:
+    """``(uid, stat)`` of ``pid`` in a single lookup; None when gone or unreadable."""
+    if not _HAS_PROC:
+        return _darwin_ps_row(pid)
+    found = stat(pid)
+    if found is None:
+        return None
+    uid = pid_uid(pid)
+    return None if uid is None else (uid, found)
+
+
 def stat(pid) -> Stat | None:
     """``pid``'s stat; None when the process has gone or its stat cannot be read, decoded or parsed."""
     if not _HAS_PROC:
