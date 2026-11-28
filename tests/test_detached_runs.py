@@ -877,6 +877,42 @@ class BridgeSideTests(UnifiedCase):
             self.assertEqual(rd.live_keys(ctx.state_dir), {"task-7"})
             self.assertEqual(rd.live_dirs(ctx.state_dir), [directory])
 
+    def test_darwin_runner_alive_survives_transient_ps_timeout_and_adopt_heals_false_interrupt(self):
+        from covey.core import procfs
+        app, ctx, directory, stub = self.running_job(status="running")
+        with mock.patch.object(rd.os.path, "isdir", lambda p: False if p == "/proc" else os.path.isdir(p)):
+            rd._VERIFIED_RUNNERS.clear()
+            args_calls = []
+            real_args = procfs.pid_args
+            with mock.patch.object(procfs, "pid_args", side_effect=lambda pid: args_calls.append(pid) or real_args(pid)):
+                self.assertTrue(rd.runner_alive(directory))
+                self.assertTrue(rd.runner_alive(directory))
+                self.assertEqual(args_calls, [stub.process.pid])  # Cached argv verification once identity matches.
+            # Transient ps timeout (process_identity -> None, is_zombie_or_gone -> None) must not kill a verified runner.
+            with mock.patch.object(rd, "process_identity", return_value=None), \
+                    mock.patch.object(procfs, "is_zombie_or_gone", return_value=None):
+                self.assertTrue(rd.runner_alive(directory))
+            # Confirmed zombie/gone must immediately report False.
+            with mock.patch.object(rd, "process_identity", return_value=None), \
+                    mock.patch.object(procfs, "is_zombie_or_gone", return_value=True):
+                self.assertFalse(rd.runner_alive(directory))
+        # Prematurely interrupted record of a live runner is healed on adopt_runners, and can settle to done.
+        upsert_job_record(ctx.state_dir, "task-7", status="interrupted",
+                          status_message="task runner exited before this job reached a terminal state",
+                          interrupted_at="2026-11-28T07:07:16Z")
+        self.assertEqual(find_job_record(ctx.state_dir, "task-7")["status"], "interrupted")
+        adopted = detached.adopt_runners(self.app, self.ctx)
+        self.assertIn("task-7", adopted)
+        healed = find_job_record(ctx.state_dir, "task-7")
+        self.assertEqual((healed["status"], healed["execution_status"]), ("running", "running"))
+        self.assertNotIn("runner_alive_resumed", healed)
+        self.assertTrue(detached.end_path(ctx.state_dir, "task-7").exists())
+        # Even without adopt_runners, a falsely interrupted runner that finishes its turn can record done.
+        upsert_job_record(ctx.state_dir, "task-7", status="interrupted",
+                          status_message="task runner exited before this job reached a terminal state")
+        settled = upsert_job_record(ctx.state_dir, "task-7", status="done", execution_status="done", final_text="ok")
+        self.assertEqual(settled["status"], "done")
+
     def test_a_restart_settles_only_the_answered_questions_their_follow_up_moved_on_from(self):
         # Each answered question was locked and read twice at every start, 12 ms each on NAS for 1400 of them: one already
         # as its follow-up says is left alone, one whose follow-up went on is settled as before.

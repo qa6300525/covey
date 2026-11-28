@@ -13,6 +13,22 @@ _HAS_PROC = os.path.isdir("/proc")
 _BOOT_ID: str | None = None
 _PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
 _C_ENV = {**os.environ, "LC_ALL": "C"}
+_REAL_POPEN = subprocess.Popen
+
+
+def _exec_ps(cmd: list[str], timeout: float = 5) -> str:
+    """Run ``ps`` via the real ``Popen`` captured at import so unit tests mocking ``subprocess.Popen`` do not break."""
+    with _REAL_POPEN(cmd, env=_C_ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                     stderr=subprocess.DEVNULL, text=True) as proc:
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, cmd, output=out)
+        return out
 
 
 @dataclass(frozen=True)
@@ -28,15 +44,81 @@ class Stat:
     rss_pages: int
 
 
+def _pid_exists(pid_int: int) -> bool:
+    """Fast kernel check (signal 0) before spawning external ``ps`` on macOS."""
+    if pid_int <= 0:
+        return False
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _run_darwin_ps(cmd: list[str], pid_int: int) -> str | None:
+    """Run ``ps`` for ``pid_int``, retrying once if ``ps`` transiently times out or fails to fork while ``pid_int`` lives."""
+    for attempt, timeout in ((0, 5), (1, 8)):
+        if not _pid_exists(pid_int):
+            return None
+        try:
+            return _exec_ps(cmd, timeout=timeout).strip()
+        except (subprocess.TimeoutExpired, BlockingIOError):
+            if attempt == 0 and _pid_exists(pid_int):
+                time.sleep(0.05)
+                continue
+            return None
+        except (OSError, subprocess.SubprocessError):
+            return None
+    return None
+
+
+def is_zombie_or_gone(pid) -> bool | None:
+    """On non-/proc systems, True if ``pid`` is gone or a zombie, False if alive, None if ``ps`` transiently timed out."""
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return True
+    if not _pid_exists(pid_int):
+        return True
+    if _HAS_PROC:
+        found = stat(pid_int)
+        return True if found is None else found.state == "Z"
+    try:
+        out = _exec_ps(["ps", "-ww", "-o", "state=", "-p", str(pid_int)], timeout=5).strip()
+    except (subprocess.TimeoutExpired, OSError):
+        return None if _pid_exists(pid_int) else True
+    except subprocess.SubprocessError:
+        return True if not _pid_exists(pid_int) else None
+    if not out:
+        return True if not _pid_exists(pid_int) else None
+    return out[:1] == "Z"
+
+
+def user_argvs() -> list[str] | None:
+    """Command lines of live processes owned by ``os.getuid()`` on non-/proc systems, or None if unavailable."""
+    try:
+        out = _exec_ps(["ps", "-axww", "-o", "uid=,args="], timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    uid = os.getuid()
+    lines: list[str] = []
+    for raw in out.splitlines():
+        parts = raw.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit() and int(parts[0]) == uid:
+            lines.append(parts[1])
+    return lines
+
+
 def _darwin_ps_row(pid):
     try:
         pid_int = int(pid)
-        if pid_int <= 0:
+        if not _pid_exists(pid_int):
             return None
-        out = subprocess.check_output(
-            ["ps", "-ww", "-o", "uid=,state=,ppid=,pgid=,rss=,lstart=,comm=", "-p", str(pid_int)],
-            env=_C_ENV, text=True, stderr=subprocess.DEVNULL, timeout=5,
-        ).strip()
+        out = _run_darwin_ps(["ps", "-ww", "-o", "uid=,state=,ppid=,pgid=,rss=,lstart=,comm=", "-p", str(pid_int)], pid_int)
         if not out:
             return None
         parts = out.split(None, 10)
@@ -100,15 +182,12 @@ def pid_args(pid) -> str | None:
     if not _HAS_PROC:
         try:
             pid_int = int(pid)
-            if pid_int <= 0:
-                return None
-            out = subprocess.check_output(
-                ["ps", "-ww", "-o", "args=", "-p", str(pid_int)],
-                env=_C_ENV, text=True, stderr=subprocess.DEVNULL, timeout=5,
-            ).strip()
-            return out or None
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (TypeError, ValueError):
             return None
+        if not _pid_exists(pid_int):
+            return None
+        out = _run_darwin_ps(["ps", "-ww", "-o", "args=", "-p", str(pid_int)], pid_int)
+        return out or None
     try:
         return (Path("/proc") / str(pid) / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
     except OSError:
@@ -120,9 +199,7 @@ def all_ppids() -> dict[int, int]:
     parents: dict[int, int] = {}
     if not _HAS_PROC:
         try:
-            out = subprocess.check_output(
-                ["ps", "-axo", "pid=,ppid="], env=_C_ENV, text=True, stderr=subprocess.DEVNULL, timeout=5,
-            )
+            out = _exec_ps(["ps", "-axo", "pid=,ppid="], timeout=5)
             for line in out.splitlines():
                 parts = line.split()
                 if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
@@ -145,9 +222,7 @@ def boot_id() -> str:
     global _BOOT_ID
     if _BOOT_ID is None:
         try:
-            value = subprocess.check_output(
-                ["sysctl", "-n", "kern.bootsessionuuid"], env=_C_ENV, text=True, stderr=subprocess.DEVNULL, timeout=5,
-            ).strip()
+            value = _exec_ps(["sysctl", "-n", "kern.bootsessionuuid"], timeout=5).strip()
         except (OSError, subprocess.SubprocessError) as exc:
             raise OSError(f"kern.bootsessionuuid unavailable: {exc}") from None
         if not value:

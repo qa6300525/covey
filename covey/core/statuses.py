@@ -83,6 +83,12 @@ OPEN_FORMS = frozenset({'ready', MANAGING})
 def merge_job_record(current, fields):
     """Terminal execution state cannot be reverted by a late heartbeat."""
     result = {**current, **fields}
+    runner_resumed = (current.get('status') == 'interrupted' and fields.get('runner_alive_resumed') is True
+        and not current.get('final_text') and not current.get('policy_guard_finalized'))
+    result.pop('runner_alive_resumed', None)
+    runner_settled = (current.get('status') == 'interrupted' and not current.get('final_text')
+        and current.get('status_message') == 'task runner exited before this job reached a terminal state'
+        and fields.get('status') in {'done', 'waiting_user'} and fields.get('execution_status') == fields.get('status'))
     recovery = fields.get('status') == 'continued' and bool(fields.get('resumed_by'))
     saved_reply = bool(current.get('final_text')) or (
         current.get('checkpoint_question_deferred') is True and current.get('final_text') == '')
@@ -92,7 +98,8 @@ def merge_job_record(current, fields):
         and fields.get('status') == 'failed' and fields.get('question_delivery_ok') is False
         and current.get('checkpoint_question_deferred') is True and current.get('execution_status') == 'waiting_user')
     old, new = current.get('status'), fields.get('status', current.get('status'))
-    if old in JOB_TRANSITIONS and new != old and new not in JOB_TRANSITIONS[old] and not (recovery or delivery_repaired or deferred_delivery_failed):
+    if (old in JOB_TRANSITIONS and new != old and new not in JOB_TRANSITIONS[old]
+            and not (recovery or delivery_repaired or deferred_delivery_failed or runner_resumed or runner_settled)):
         result['status'] = current['status']
         result['status_message'] = current.get('status_message', '')
     if current.get('policy_guard_finalized') or fields.get('policy_guard_finalized'):

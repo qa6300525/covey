@@ -450,6 +450,16 @@ def adopt_runners(gateway, ctx) -> set:
         job.detached_run_dir = directory
         job.execution_started = True
         job.backend_control = remote_control(app, app.harness.context, directory)
+        if not (directory / DONE).exists() and not (directory / EXIT).exists():
+            if not end_path(ctx.state_dir, job.message_id).exists():
+                end_due(ctx.state_dir, job, gateway.runtime.log)
+            record = find_job_record(ctx.state_dir, job.message_id)
+            if (record and record.get("status") == "interrupted" and not record.get("final_text")
+                    and not record.get("cancel_requested_by") and not record.get("policy_guard_finalized")):
+                upsert_job_record(ctx.state_dir, job.message_id, status="running", execution_status="running",
+                                  status_message="正在执行", interrupted_at="", interrupted_by="",
+                                  runner_alive_resumed=True)
+                gateway.runtime.log(f"restored interrupted record for live runner job=#{job.job_id}")
         app.runtime.enqueue_reply_job(job, app.harness.name)
         kept.add(job.message_id)
         write_inbox(directory, {"kind": "bridge_restarted", "at": time.time()})

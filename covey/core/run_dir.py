@@ -58,26 +58,55 @@ def runner_info(directory: Path) -> dict | None:
         return None
 
 
+_VERIFIED_RUNNERS: set[tuple[int, str, str, str]] = set()
+
+
 def runner_alive(directory: Path) -> bool:
     """The task runner recorded in this run directory's runner.json is still the same live process."""
     try:
         info = json.loads((Path(directory) / RUNNER).read_text())
     except (OSError, ValueError):
         return False
-    if not isinstance(info, dict) or not isinstance(info.get("pid"), int):
+    pid = info.get("pid") if isinstance(info, dict) else None
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
-    identity = process_identity(info["pid"])
+    abs_dir = str(Path(directory).absolute())
+    if not os.path.isdir("/proc"):
+        cache_key = (pid, str(info.get("start_ticks") or ""), str(info.get("boot_id") or ""), abs_dir)
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            _VERIFIED_RUNNERS.discard(cache_key)
+            return False
+        identity = process_identity(pid)
+        if not identity:
+            if cache_key in _VERIFIED_RUNNERS:
+                from covey.core import procfs
+                if procfs.is_zombie_or_gone(pid) is None:
+                    return True
+                _VERIFIED_RUNNERS.discard(cache_key)
+            return False
+        if any(identity.get(k) != info.get(k) for k in ("start_ticks", "boot_id")):
+            _VERIFIED_RUNNERS.discard(cache_key)
+            return False
+        if cache_key in _VERIFIED_RUNNERS:
+            return True
+        from covey.core import procfs
+        args = procfs.pid_args(pid)
+        if not (args and abs_dir in args):
+            return False
+        if len(_VERIFIED_RUNNERS) >= 512:
+            _VERIFIED_RUNNERS.clear()
+        _VERIFIED_RUNNERS.add(cache_key)
+        return True
+    identity = process_identity(pid)
     if not identity or any(identity.get(k) != info.get(k) for k in ("start_ticks", "boot_id")):
         return False
-    if not os.path.isdir("/proc"):
-        from covey.core import procfs
-        args = procfs.pid_args(info["pid"])
-        return bool(args and str(Path(directory).absolute()) in args)
     try:
-        argv = Path(f"/proc/{info['pid']}/cmdline").read_bytes().split(b"\0")
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
     except OSError:
         return False
-    return str(Path(directory).absolute()).encode() in argv
+    return abs_dir.encode() in argv
 
 
 def argv_dirs(root: Path) -> set[str] | None:
@@ -89,6 +118,23 @@ def argv_dirs(root: Path) -> set[str] | None:
     prefix = str(Path(root).absolute()).encode() + b"/"
     try:
         pids = [name for name in os.listdir("/proc") if name.isdigit()]
+    except FileNotFoundError:
+        from covey.core import procfs
+        argvs = procfs.user_argvs()
+        if argvs is None:
+            return None
+        str_prefix = str(Path(root).absolute()) + "/"
+        names = set()
+        for line in argvs:
+            pos = 0
+            while (idx := line.find(str_prefix, pos)) != -1:
+                if idx == 0 or line[idx - 1].isspace() or line[idx - 1] in ("=", '"', "'"):
+                    rest = line[idx + len(str_prefix):]
+                    name = rest.split(None, 1)[0].rstrip("\"'") if rest and not rest[0].isspace() else ""
+                    if name and "/" not in name:
+                        names.add(name)
+                pos = idx + len(str_prefix)
+        return names
     except OSError:
         return None
     uid, names = os.getuid(), set()
