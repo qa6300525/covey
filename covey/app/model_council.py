@@ -5,7 +5,7 @@ or Claude plan mode). Progress is persisted per model to <state>/topics/<topic>/
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait as wait_futures, FIRST_COMPLETED
 import dataclasses
 import json
 from pathlib import Path
@@ -21,6 +21,7 @@ import uuid
 from covey.app import model_probe, project_loop
 from covey.app.runtime import supplement_target_of
 from covey.backends.agy import bridge as agy_bridge, judge as agy_judge
+from covey.backends.claude.sessions import ClaudeSessionStore
 from covey.backends.codex import judge as codex_judge
 from covey.backends.gateway import connection as gateway_conn
 from covey.core import agy_home, gateways, model_council as store_mc, model_health, project_memory, projects, queued_inputs, subagents as core_subagents
@@ -41,6 +42,17 @@ from covey.core.topics import load_topic, remember_topic_message
 
 MODEL_TIMEOUT = 180
 SUBAGENT_TIMEOUT = 900
+# Seconds before its time limit a running subagent is told, once, to stop and write its conclusion.
+WRAP_UP_LEAD = 120
+# After one subagent of a batch has ended, how long the batch waits for the others before it hands over what it has.
+HANDOFF_GRACE = 90
+KEPT_TOOL_CALLS = 60  # The newest tool calls a subagent's page keeps.
+TOUCHED_FILES_MAX = 25  # The files a handover names; the record keeps them all.
+EDIT_TITLES = frozenset({STEP_TITLES["edit"], STEP_TITLES["write"]})
+WRAP_UP_WORDS = (
+    "时间提醒：本次任务还剩约 {minutes} 分钟就会被强制结束。请现在停止新的改动，把手上这一处改完整，然后直接输出结论："
+    "改了哪些文件、验证到哪一步、还有什么没做完。"
+)
 MAX_INVITED_MODELS = 6
 GATEWAY_TIMEOUT = 120
 STAGE0_TIMEOUT = 75
@@ -876,6 +888,7 @@ def _subagent_prompt(
     history_excerpt: str,
     user_prompt: str,
     peer_labels: list[str],
+    time_limit: int = SUBAGENT_TIMEOUT,
 ) -> str:
     peer_note = ""
     if len(peer_labels) > 1:
@@ -885,14 +898,22 @@ def _subagent_prompt(
                 f"\n- 注意：主人本次同时 @ 了多个子 Agent（另含：{'、'.join(others)}）。"
                 "如需改动文件请保持最小精确改动，避免无关大面积格式化或破坏性操作。"
             )
+    limit_note = ""
+    if time_limit > 0:
+        limit_note = (
+            f"\n- 本次任务限时约 {max(1, time_limit // 60)} 分钟，到时会被强制结束，之后没有机会补充说明。"
+            "先做最要紧的部分，留出时间写结论；改到一半也要先写清已改的文件和没做完的部分。"
+        )
     wdir_str = str(workdir) if workdir is not None else "当前默认工作区"
     header = (
         f"你现在受邀作为本话题的**完整子 Agent**（`@{label}` · {harness_title}）在工作区 `{wdir_str}` 中直接干活。\n"
         "执行准则：\n"
-        "- 你拥有完整的文件读取、代码搜索、文件修改与终端命令执行能力，请直接针对主人的任务展开调查、编码或测试验证。\n"
+        "- 你可以读取文件、搜索代码、修改文件和执行终端命令（以本机 Harness 的权限设置为准），请直接针对主人的任务展开调查、编码或测试验证。\n"
         "- 当前处于后台非交互子 Agent 模式，**严禁调用提问工具向用户弹窗提问**；遇到细节分支请结合代码做最稳妥的工程判断并在结论中说明。\n"
-        "- 未经主人明确要求，不要执行 `git push`、`git reset --hard` 或删除未跟踪的重要数据。"
-        f"{peer_note}\n"
+        "- 未经主人明确要求，不要执行 `git push`、`git reset --hard` 或删除未跟踪的重要数据。\n"
+        "- 操作被本机的 hook 或权限规则拦截时：不要换写法绕过，也不要自己写授权；在结论里单列“被拦的操作”，"
+        "原样写出操作内容、拦截原因和它要求的授权码，由主模型找主人授权后代为执行。"
+        f"{peer_note}{limit_note}\n"
         "- 完成后请输出清晰结构化的中文结论：做了哪些排查/修改、涉及的文件路径与关键命令验证结果、剩余注意事项（供本话题主模型与主人直接衔接）。"
     )
     parts = [header, f"# 所属话题：{topic_title or '当前话题'}"]
@@ -904,7 +925,69 @@ def _subagent_prompt(
     return "\n\n".join(parts)
 
 
-def _subagent_handoff_prompt(user_prompt: str, results: list[dict[str, Any]]) -> str:
+def _edit_paths(detail: str) -> list[str]:
+    """The files an edit step's detail names (one path, or Codex's "a, b" of one patch)."""
+    found: list[str] = []
+    for part in str(detail or "").replace("\x00", "").replace("\n", ", ").split(", "):
+        path = part.strip()
+        if path and len(path) <= 400 and ("/" in path or "." in path) and path not in found:
+            found.append(path)
+    return found
+
+
+def _work_note(touched: list[str], recent_steps: list[dict[str, Any]], last_note: str) -> str:
+    """What the Bridge itself saw a subagent do, for one that ended without saying: the files its edit steps named, its
+    last steps and its last progress note. '' when it saw none of these."""
+    lines: list[str] = []
+    if touched:
+        shown = "、".join(f"`{p}`" for p in touched[:TOUCHED_FILES_MAX])
+        more = f" 等 {len(touched)} 个" if len(touched) > TOUCHED_FILES_MAX else ""
+        lines.append(f"结束前它的工具记录里改过这些文件（经终端命令改的不在内，可能停在一半）：{shown}{more}")
+    steps = [
+        f"{str(s.get('name') or '')} {str(s.get('detail') or '')[:80]}".strip() + ("（没成功）" if s.get("status") == "failed" else "")
+        for s in recent_steps or ()
+    ]
+    steps = [s for s in steps if s.replace("（没成功）", "")]
+    if steps:
+        lines.append("最后几步：" + "；".join(steps))
+    if last_note.strip():
+        lines.append("最后一条进度：" + last_note.strip()[:300])
+    return "\n".join(lines)
+
+
+def _said_with_note(said: str, note: str, limit: int = 3000) -> str:
+    """What a stopped subagent had written, cut so that what the Bridge saw it do (``note``) still fits under it."""
+    if not note:
+        return said[:limit]
+    return said[:max(200, limit - len(note) - 2)] + "\n\n" + note
+
+
+def _session_record(harness: str, workdir: Path | None, session_id: str) -> str:
+    """Where the Harness keeps this session's own record, or '' when it has none (yet)."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return ""
+    try:
+        if harness == "codex":
+            path = core_subagents.find_codex_rollout(sid)
+        elif harness == "claude" and workdir is not None:
+            path = ClaudeSessionStore().locate(workdir, sid)
+        else:
+            path = None
+    except Exception:  # noqa: BLE001 - a record that cannot be found is no record
+        path = None
+    return str(path) if path is not None else ""
+
+
+def _subagent_handoff_prompt(
+    user_prompt: str,
+    results: list[dict[str, Any]],
+    *,
+    still_running: list[str] | tuple[str, ...] = (),
+    later: bool = False,
+) -> str:
+    """The words that hand ``results`` to the topic's main model. ``still_running`` names the subagents of the same batch
+    that have not ended; ``later`` says an earlier part of the batch was handed over already."""
     blocks: list[str] = []
     for item in results:
         label = str(item.get("label") or "")
@@ -912,11 +995,16 @@ def _subagent_handoff_prompt(user_prompt: str, results: list[dict[str, Any]]) ->
         st = str(item.get("status") or "")
         conc = str(item.get("conclusion") or "").strip()
         arts = item.get("artifacts") or []
+        touched = [str(p) for p in (item.get("touched_files") or ()) if p]
         rpath = str(item.get("rollout_path") or "")
         st_word = {"completed": "已完成", "failed": "执行出错", "interrupted": "已中断"}.get(st, st)
         head = f"### 子 Agent `@{label}`（{htitle} · {st_word}）"
         body = conc[:6000] if conc else f"（未返回正文结论，状态：{st_word}）"
         meta_lines: list[str] = []
+        if touched and st == "completed":  # One that did not complete has them in its conclusion already.
+            more = f" 等 {len(touched)} 个" if len(touched) > TOUCHED_FILES_MAX else ""
+            meta_lines.append("工具记录里它改过的文件（经终端命令改的不在内）："
+                              + "、".join(f"`{p}`" for p in touched[:TOUCHED_FILES_MAX]) + more)
         if arts:
             meta_lines.append("涉及产物/文件：" + "、".join(f"`{a}`" for a in arts[:8]))
         if rpath:
@@ -924,12 +1012,24 @@ def _subagent_handoff_prompt(user_prompt: str, results: list[dict[str, Any]]) ->
         tail = ("\n\n" + "\n".join(meta_lines)) if meta_lines else ""
         blocks.append(f"{head}\n{body}{tail}")
     joined = "\n\n".join(blocks)
+    if still_running:
+        opening = "其中一部分受邀子 Agent 已结束，汇报如下："
+        running_note = (
+            f"仍在运行的子 Agent：{'、'.join(f'`@{name}`' for name in still_running)}。它们可能还在改同一个工作区："
+            "现在只核对上面已交回的部分，不要提交、还原或覆盖它们可能正在改的文件；"
+            "它们结束后（完成或出错）会再交接一次，被主人手动停止的不会。\n\n"
+        )
+    else:
+        opening = "其余受邀子 Agent 也已结束，汇报如下：" if later else "受邀子 Agent 已结束，汇报如下："
+        running_note = ""
     return (
         "主人在本话题通过 `@模型` 派发了完整子 Agent 任务，原话如下：\n\n"
         f"> {user_prompt}\n\n"
-        f"受邀子 Agent 已在当前工作区执行完毕，汇报如下：\n\n{joined}\n\n"
+        f"{opening}\n\n{joined}\n\n{running_note}"
         "请你作为本话题的主模型，结合工作区当前实际状态（若子 Agent 修改了代码，可先用 `git status` / `git diff` 快速核对）"
         "向主人给出清晰简明的跟进回复或完成后续收尾，不必大段重复粘贴子 Agent 原文。"
+        "出错或超时的子 Agent 可能把改动停在一半：先核对它动过的文件，再决定保留还是撤回。"
+        "结论里如有“被拦的操作”，向主人说明并在拿到授权后由你执行，不要绕过拦截。"
     )
 
 
@@ -977,8 +1077,39 @@ def _run_one_invited_subagent(
     steps_by_id: dict[str, dict[str, Any]] = {}
     steps_order: list[str] = []
     tc_by_id: dict[str, dict[str, Any]] = {}
+    edits: dict[str, list[str]] = {}  # An edit step's id -> the files its detail names.
+    seen_session = [""]
+    cwd_of: list[Path | None] = [workdir]
     state_lock = threading.Lock()
     last_flush = [0.0]
+
+    def touched_now() -> list[str]:
+        """The files this subagent's edit steps named, first touched first, without the steps that failed (a refused
+        edit changed nothing). Called with ``state_lock`` held."""
+        found: list[str] = []
+        for step_id in steps_order:
+            if (steps_by_id.get(step_id) or {}).get("status") == "failed":
+                continue
+            for path in edits.get(step_id) or ():
+                if path not in found:
+                    found.append(path)
+        return found
+
+    def note_session() -> None:
+        """Keep where the Harness has this session's own record, once it can be found (not with ``state_lock`` held)."""
+        if record.get("rollout_path"):
+            return
+        found = _session_record(harness, cwd_of[0], seen_session[0])
+        if found:
+            record["rollout_path"] = found
+
+    def seal() -> str:
+        """As the run ends, keep the files it touched in the record and word what the Bridge saw it do (``_work_note``),
+        for a run that ends without a conclusion of its own. Called with ``state_lock`` held."""
+        touched = touched_now()
+        record["touched_files"] = touched
+        notes = agent_turn["thinking"]
+        return _work_note(touched, record.get("recent_steps") or [], str(notes[-1]) if notes else "")
 
     def flush(force: bool = False) -> None:
         now_m = time.monotonic()
@@ -1002,8 +1133,12 @@ def _run_one_invited_subagent(
         flush(force=True)
         return dict(record)
 
-    full_prompt = _subagent_prompt(label, htitle, topic_title, workdir, local_facts, history_excerpt, user_prompt, peer_labels)
     target_app = (getattr(env.topics, "apps", None) or {}).get(harness)
+    base_timeout = int(target_app.harness.context.timeout or 0) if target_app is not None else 0
+    eff_timeout = max(base_timeout, SUBAGENT_TIMEOUT) if base_timeout > 0 else SUBAGENT_TIMEOUT
+    full_prompt = _subagent_prompt(
+        label, htitle, topic_title, workdir, local_facts, history_excerpt, user_prompt, peer_labels, eff_timeout
+    )
 
     with state_lock:
         record["status"] = "running"
@@ -1046,18 +1181,17 @@ def _run_one_invited_subagent(
         except ValueError:
             effort = ""
 
+    # The Harness's own permission settings hold for its subagents too (its sandbox, whether it skips permission
+    # prompts): a subagent is not given more than the Harness it runs on was set up with.
     clean_opts = {
         k: v for k, v in dict(base_tctx.options or {}).items()
         if k not in (TOOL_LIMIT, "mcp_config", "fork_session", "fork_at", "resume_at")
     }
-    if harness == "codex":
-        clean_opts["sandbox"] = "danger-full-access"
 
     cwd = workdir if (workdir is not None and workdir.is_dir()) else base_tctx.default_workdir
+    cwd_of[0] = cwd
     sub_run_dir = state / "subagents" / "runs" / sub_id
     ensure_private_dir(sub_run_dir)
-    base_timeout = int(base_tctx.timeout or 0)
-    eff_timeout = max(base_timeout, SUBAGENT_TIMEOUT) if base_timeout > 0 else SUBAGENT_TIMEOUT
 
     sub_ctx = dataclasses.replace(
         base_tctx,
@@ -1068,7 +1202,6 @@ def _run_one_invited_subagent(
         model=model_id,
         effort=effort,
         timeout=eff_timeout,
-        skip_permissions=True,
         options=clean_opts,
         topic_id="",
         reply_to_message_id="",
@@ -1080,11 +1213,8 @@ def _run_one_invited_subagent(
         sid_s = str(sid or "").strip()
         if not sid_s:
             return
-        rpath = ""
-        if harness == "codex":
-            found_rp = core_subagents.find_codex_rollout(sid_s)
-            if found_rp is not None:
-                rpath = str(found_rp)
+        seen_session[0] = sid_s
+        rpath = _session_record(harness, cwd, sid_s)
         with state_lock:
             if rpath:
                 record["rollout_path"] = rpath
@@ -1135,6 +1265,10 @@ def _run_one_invited_subagent(
                     st = "failed" if raw_st in ("failed", "stopped", "errored") else ("done" if raw_st in ("done", "completed") else "running")
                     at_val = int(data.get("started_at") or data.get("started") or now_ts)
                     step_obj = {"name": title, "detail": detail, "at": at_val, "status": st}
+                    if title in EDIT_TITLES:
+                        named = _edit_paths(str(data.get("detail") or ""))
+                        if named:
+                            edits[sid] = named
                     if sid not in steps_by_id:
                         steps_order.append(sid)
                         tc_obj = {
@@ -1147,8 +1281,11 @@ def _run_one_invited_subagent(
                             "error": st == "failed",
                         }
                         tc_by_id[sid] = tc_obj
-                        if len(agent_turn["tool_calls"]) < 60:
-                            agent_turn["tool_calls"].append(tc_obj)
+                        # The page keeps the newest: a long run's last steps are where its edits are.
+                        kept = agent_turn["tool_calls"]
+                        kept.append(tc_obj)
+                        while len(kept) > KEPT_TOOL_CALLS:
+                            tc_by_id.pop(str(kept.pop(0).get("id") or ""), None)
                         force_now = True
                     else:
                         tc_existing = tc_by_id.get(sid)
@@ -1191,6 +1328,27 @@ def _run_one_invited_subagent(
         process=on_process,
     )
     run_uuid = str(uuid.uuid4())
+
+    def wrap_up() -> None:
+        """Tell the running subagent, once, that its time is nearly up. One try: a RunHandle's writes are never replayed,
+        and one that is refused or fails leaves the run to go on to its limit as before."""
+        if stop_event.is_set():
+            return
+        with _LOCK:
+            ctrl = _SUBAGENT_CONTROLS.get(sub_id)
+        steer = getattr(ctrl, "steer", None)
+        if not callable(steer) or not getattr(ctrl, "supports_steer", True):
+            return
+        try:
+            steer(WRAP_UP_WORDS.format(minutes=max(1, int(WRAP_UP_LEAD) // 60)), f"wrapup-{run_uuid}")
+        except Exception:  # noqa: BLE001
+            pass
+
+    wrap_timer = None
+    if eff_timeout - WRAP_UP_LEAD > 0:
+        wrap_timer = threading.Timer(eff_timeout - WRAP_UP_LEAD, wrap_up)
+        wrap_timer.daemon = True
+        wrap_timer.start()
     try:
         res = normalize_run_result(
             backend.run(
@@ -1214,10 +1372,9 @@ def _run_one_invited_subagent(
         elif fail_code in model_health.FAILOVER_CODES:
             model_health.observe(state, harness, model_id, status="failed", error=fail_code, cooldown=True)
 
-        if harness == "codex" and res.session_id and not record.get("rollout_path"):
-            rp = core_subagents.find_codex_rollout(str(res.session_id))
-            if rp is not None:
-                record["rollout_path"] = str(rp)
+        if res.session_id:
+            seen_session[0] = str(res.session_id)
+        note_session()
 
         parsed_rollout = None
         if harness == "codex" and record.get("rollout_path") and Path(str(record["rollout_path"])).is_file():
@@ -1233,7 +1390,7 @@ def _run_one_invited_subagent(
                 if p_turns:
                     last_pt = p_turns[-1]
                     if last_pt.get("tool_calls") and not agent_turn["tool_calls"]:
-                        agent_turn["tool_calls"] = list(last_pt["tool_calls"])[:60]
+                        agent_turn["tool_calls"] = list(last_pt["tool_calls"])[-KEPT_TOOL_CALLS:]
                     if last_pt.get("thinking") and len(last_pt["thinking"]) > len(agent_turn["thinking"]):
                         agent_turn["thinking"] = list(last_pt["thinking"])[-20:]
                     if not streamed_body and str(last_pt.get("body") or "").strip():
@@ -1250,18 +1407,23 @@ def _run_one_invited_subagent(
             record["last_activity_at"] = now_ts
             record["ended_at"] = now_ts
             agent_turn["ended_at"] = now_ts
+            work_note = seal()
             if stop_event.is_set():
                 record["status"] = "interrupted"
-                record["conclusion"] = (streamed_body or "已停止")[:3000]
+                said = streamed_body or "已停止"
+                record["conclusion"] = _said_with_note(said, work_note)[:3000]
                 agent_turn["status"] = "stopped"
-                agent_turn["body"] = (streamed_body or "已停止")[:16000]
+                agent_turn["body"] = said[:16000]
             elif res.is_error:
+                # It ended (a time limit, an upstream fault) without a conclusion of its own: its record says why, then
+                # what the Bridge saw it do, so the main model is not left to guess from the worktree.
                 record["status"] = "failed"
-                detail = str(res.failure_detail or final_text or _human_error(fail_code)).strip()
-                record["conclusion"] = detail[:3000] or "子 Agent 执行失败"
+                detail = str(res.failure_detail or final_text or _human_error(fail_code)).strip() or "子 Agent 执行失败"
+                wrote = "" if not streamed_body or streamed_body == detail else "结束前它写到这里：\n" + streamed_body[-1000:]
+                record["conclusion"] = "\n\n".join(x for x in (detail[:1200], work_note, wrote) if x)[:3000]
                 agent_turn["status"] = "failed"
-                combined = (streamed_body + "\n\n" + record["conclusion"]).strip() if streamed_body else record["conclusion"]
-                agent_turn["body"] = combined[:16000]
+                combined = (streamed_body + "\n\n" + detail).strip() if streamed_body and streamed_body != detail else detail
+                agent_turn["body"] = "\n\n".join(x for x in (combined, work_note) if x)[:16000]
             else:
                 record["status"] = "completed"
                 body_done = final_text or streamed_body or "已完成任务"
@@ -1272,11 +1434,13 @@ def _run_one_invited_subagent(
         flush(force=True)
     except JobCancelled:
         now_ts = int(time.time())
+        note_session()
         with state_lock:
             record["status"] = "interrupted"
             record["last_activity_at"] = now_ts
             record["ended_at"] = now_ts
-            record["conclusion"] = (str(agent_turn.get("body") or "").strip() or "已停止")[:3000]
+            said = str(agent_turn.get("body") or "").strip() or "已停止"
+            record["conclusion"] = _said_with_note(said, seal())[:3000]
             agent_turn["status"] = "stopped"
             if not agent_turn["body"]:
                 agent_turn["body"] = "已停止"
@@ -1285,17 +1449,20 @@ def _run_one_invited_subagent(
     except Exception as exc:  # noqa: BLE001 - isolate background subagent errors
         env.runtime.log(f"invited subagent {sub_id} failed: {type(exc).__name__}: {exc}")
         now_ts = int(time.time())
+        note_session()
         with state_lock:
             record["status"] = "failed"
             record["last_activity_at"] = now_ts
             record["ended_at"] = now_ts
             err_line = f"子 Agent 运行异常：{type(exc).__name__}: {str(exc)[:200]}"
-            record["conclusion"] = err_line
+            record["conclusion"] = "\n\n".join(x for x in (err_line, seal()) if x)[:3000]
             agent_turn["status"] = "failed"
             agent_turn["body"] = (str(agent_turn.get("body") or "").strip() + "\n\n" + err_line).strip()[:16000]
             agent_turn["ended_at"] = now_ts
         flush(force=True)
     finally:
+        if wrap_timer is not None:
+            wrap_timer.cancel()
         with _LOCK:
             _SUBAGENT_STOPS.pop(sub_id, None)
             _SUBAGENT_CONTROLS.pop(sub_id, None)
@@ -1350,76 +1517,114 @@ def _run_subagents_batch_bg(
                 ): idx
                 for idx, (part, rec, sev) in enumerate(zip(participants, initial_records, stop_events))
             }
-            ordered_results: dict[int, dict[str, Any]] = {}
-            for fut in as_completed(fut_map):
+            def result_of(fut) -> dict[str, Any]:
                 idx = fut_map[fut]
                 part = participants[idx]
                 try:
                     done_rec = fut.result()
                 except Exception as exc:  # noqa: BLE001
                     done_rec = {"status": "failed", "conclusion": f"执行异常：{type(exc).__name__}", "artifacts": [], "rollout_path": ""}
-                ordered_results[idx] = {
+                return {
                     "thread_id": initial_records[idx]["thread_id"],
                     "label": part["label"],
                     "harness_title": part["harness_title"],
                     "status": done_rec.get("status", "failed"),
                     "conclusion": done_rec.get("conclusion", ""),
                     "artifacts": done_rec.get("artifacts") or [],
+                    "touched_files": done_rec.get("touched_files") or [],
                     "rollout_path": done_rec.get("rollout_path") or "",
                 }
-            finished = [ordered_results[i] for i in range(len(participants)) if i in ordered_results]
 
-        # Skip automatic main-model wakeup if no subagent produced a completed result (all stopped or failed).
-        if not finished or not any(r.get("status") == "completed" for r in finished):
-            return
-
-        now_ts = int(time.time())
-        for r in finished:
-            tid = str(r.get("thread_id") or "")
-            if not tid:
-                continue
-            existing = next((x for x in core_subagents.list_persisted(state, topic_id) if x.get("thread_id") == tid), None)
-            if existing is not None:
-                existing["reported_to_parent_at"] = now_ts
-                core_subagents.save_invited_subagent(state, existing, None)
-
-        handoff_prompt = _subagent_handoff_prompt(user_prompt, finished)
-        handoff_msg_id = f"web-subagent-handoff-{batch_id}"
-        remember_topic_message(state, topic_id, chat, handoff_msg_id)
-        where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": handoff_msg_id})
-        if where.topic_id != topic_id:
-            return
-
-        steering = app.steering
-        topic_jobs = env.runtime.jobs.topic_jobs(topic_id, chat)
-        live = supplement_target_of(topic_jobs, steering.steer_stage)
-        if live is not None and steering.steer_stage(live) != "paused":
-            try:
-                requeue = {"text": handoff_prompt, "prompt": handoff_prompt, **({"sender_id": owner} if owner else {})}
-                steering.deliver_steer(where, live, handoff_prompt, handoff_msg_id, asked=message_words(handoff_prompt), requeue=requeue)
-                _notify_sync(on_update)
-                return
-            except SteerUncertain:
-                _notify_sync(on_update)
-                return
-            except SteerRefused:
-                pass
-        if any(steering.steer_stage(j) != "ended" for j in topic_jobs):
-            queued_inputs.enqueue_item(state, topic_id, f"q-{handoff_msg_id}", handoff_prompt)
-            _notify_sync(on_update)
-            return
-
-        app.submission.enqueue_chat_job(
-            where,
-            handoff_prompt,
-            chat,
-            handoff_msg_id,
-            prompt_content=handoff_prompt,
-            sender_id=owner,
-        )
-        _notify_sync(on_update)
+            # The ones that have ended are handed over without waiting for the slowest: after the first of a part ends,
+            # the others get HANDOFF_GRACE to end with it, then what there is goes to the main model, which is told who
+            # still runs. So a batch is handed over in as many parts as its subagents end apart.
+            waiting = set(fut_map)
+            part_no = 0
+            handed = False
+            while waiting:
+                done, waiting = wait_futures(waiting, return_when=FIRST_COMPLETED)
+                if waiting:
+                    more, waiting = wait_futures(waiting, timeout=HANDOFF_GRACE)
+                    done |= more
+                part_no += 1
+                finished = [result_of(fut) for fut in sorted(done, key=lambda f: fut_map[f])]
+                still_running = [str(participants[fut_map[f]]["label"]) for f in sorted(waiting, key=lambda f: fut_map[f])]
+                # One the owner stopped by hand needs no word to the main model; one that completed or failed does (a
+                # failed one may have left changes halfway, and the owner is waiting to hear).
+                if not any(r.get("status") in ("completed", "failed") for r in finished):
+                    continue
+                try:
+                    handed = _hand_over(
+                        env, app, state, chat, topic_id, owner, user_prompt, finished, still_running,
+                        f"web-subagent-handoff-{batch_id}" + (f"-{part_no}" if handed else ""), handed, on_update,
+                    ) or handed
+                except Exception as exc:  # noqa: BLE001 - one part's failure does not keep the others from being handed over
+                    env.runtime.log(f"model subagent batch {batch_id} handoff {part_no} failed: {type(exc).__name__}: {exc}")
     except Exception as exc:  # noqa: BLE001 - isolate background batch handoff errors
         env.runtime.log(f"model subagent batch {batch_id} handoff failed: {type(exc).__name__}: {exc}")
+
+
+def _hand_over(
+    env,
+    app,
+    state: Path,
+    chat: str,
+    topic_id: str,
+    owner: str,
+    user_prompt: str,
+    finished: list[dict[str, Any]],
+    still_running: list[str],
+    handoff_msg_id: str,
+    later: bool,
+    on_update,
+) -> bool:
+    """Give the main model of ``topic_id`` what ``finished`` subagents handed in: into its running turn as a supplement,
+    behind a turn that is not over as a queued input, or as a turn of its own. False when the topic no longer takes it."""
+    now_ts = int(time.time())
+    for r in finished:
+        tid = str(r.get("thread_id") or "")
+        if not tid:
+            continue
+        existing = next((x for x in core_subagents.list_persisted(state, topic_id) if x.get("thread_id") == tid), None)
+        if existing is not None:
+            existing["reported_to_parent_at"] = now_ts
+            core_subagents.save_invited_subagent(state, existing, None)
+
+    handoff_prompt = _subagent_handoff_prompt(user_prompt, finished, still_running=still_running, later=later)
+    remember_topic_message(state, topic_id, chat, handoff_msg_id)
+    where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": handoff_msg_id})
+    if where.topic_id != topic_id:
+        return False
+
+    steering = app.steering
+    topic_jobs = env.runtime.jobs.topic_jobs(topic_id, chat)
+    live = supplement_target_of(topic_jobs, steering.steer_stage)
+    if live is not None and steering.steer_stage(live) != "paused":
+        try:
+            requeue = {"text": handoff_prompt, "prompt": handoff_prompt, **({"sender_id": owner} if owner else {})}
+            steering.deliver_steer(where, live, handoff_prompt, handoff_msg_id, asked=message_words(handoff_prompt), requeue=requeue)
+            _notify_sync(on_update)
+            return True
+        except SteerUncertain:
+            _notify_sync(on_update)
+            return True
+        except SteerRefused:
+            pass
+    if any(steering.steer_stage(j) != "ended" for j in topic_jobs):
+        queued_inputs.enqueue_item(state, topic_id, f"q-{handoff_msg_id}", handoff_prompt)
+        _notify_sync(on_update)
+        return True
+
+    app.submission.enqueue_chat_job(
+        where,
+        handoff_prompt,
+        chat,
+        handoff_msg_id,
+        prompt_content=handoff_prompt,
+        sender_id=owner,
+    )
+    _notify_sync(on_update)
+    return True
 
 
 def start_model_subagents(
