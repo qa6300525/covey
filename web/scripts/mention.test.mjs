@@ -212,3 +212,28 @@ test('去向的结构化写法：协作写汇总、协助，直达和经管家�
   assert.equal(rows.find((r) => r.key === 'ob-o1').route, '→ T586 汇总 · 协助 T505、T601');
   assert.deepEqual(rows.find((r) => r.key === 'ob-o2').routeView, { to: ['k12'] });
 });
+
+test('话题内 @ 模型胶囊：支持带斜杠与 [1m] 的模型 key 往返编码、纯正文提取与移除', () => {
+  const claudeKey = M.modelMentionKey('claude:claude/claude-opus-5-5[1m]');
+  const gptKey = M.modelMentionKey('codex:gpt-6.2-sol');
+  assert.equal(M.isModelMention(claudeKey), true);
+  assert.equal(M.isModelMention('k586'), false);
+  assert.equal(M.modelKeyFromMention(claudeKey), 'claude:claude/claude-opus-5-5[1m]');
+
+  const md = `${M.mentionToken(claudeKey, 'Claude Opus 5.5 · routing group (1M context)')} ${M.mentionToken(gptKey, 'GPT-6.2 Sol · Codex')} 帮我定位并修复这个死锁问题`;
+  assert.deepEqual(
+    M.mentionsIn(md).map((x) => x.key),
+    [claudeKey, gptKey],
+  );
+  assert.equal(M.stripMentionsText(md), '帮我定位并修复这个死锁问题');
+  assert.equal(
+    M.stripMentionsText(`${M.mentionToken(claudeKey, 'Claude Opus 5.5')}   `),
+    '',
+  );
+  assert.equal(
+    M.plainMentions(md),
+    '@Claude Opus 5.5 · routing group (1M context) @GPT-6.2 Sol · Codex 帮我定位并修复这个死锁问题',
+  );
+  const dropped = M.dropMention(md, claudeKey);
+  assert.deepEqual(M.mentionsIn(dropped).map((x) => x.key), [gptKey]);
+});

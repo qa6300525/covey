@@ -156,6 +156,59 @@ def _extract_artifacts(text: str) -> list[str]:
     return found
 
 
+extract_artifacts = _extract_artifacts
+
+
+def invalidate_topic_cache(state_dir: Path | str, topic_id: str | None = None) -> None:
+    """Clear cached topic subagent sync snapshots so live invited subagent updates push immediately."""
+    s_str = str(state_dir)
+    t_str = str(topic_id or "")
+    with _LOCK:
+        for k in [k for k in _TOPIC_SYNC_CACHE if k[0] == s_str and (not t_str or k[1] == t_str)]:
+            _TOPIC_SYNC_CACHE.pop(k, None)
+
+
+def save_invited_subagent(
+    state_dir: Path | str,
+    record: dict[str, Any],
+    turns: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Persist an @-model invited subagent card and optional conversation turns atomically."""
+    tid = str(record.get("thread_id") or "").strip()
+    topic_id = str(record.get("topic_id") or "").strip()
+    if not tid or not topic_id:
+        return record
+    sdir = _subagents_dir(state_dir)
+    safe = _safe_id(tid)
+    card_path = sdir / f"{safe}.json"
+    turns_path = sdir / f"{safe}.turns.json"
+    rec = dict(record)
+    rec["source"] = "invited"
+    rec["file_mtime_ns"] = time.time_ns()
+    if turns is not None:
+        rec["file_size"] = len(turns)
+    with _LOCK:
+        try:
+            _write_json_atomic(card_path, rec)
+            if turns is not None:
+                _write_json_atomic(turns_path, {"turns": turns})
+        except OSError:
+            pass
+    invalidate_topic_cache(state_dir, topic_id)
+    return rec
+
+
+def load_invited_turns(state_dir: Path | str, thread_id: str) -> list[dict[str, Any]]:
+    """Read persisted conversation turns for an invited subagent, or [] when absent."""
+    tid = str(thread_id or "").strip()
+    if not tid:
+        return []
+    turns_path = _subagents_dir(state_dir) / f"{_safe_id(tid)}.turns.json"
+    data = _read_json(turns_path)
+    turns = data.get("turns") if isinstance(data, dict) else None
+    return [t for t in turns if isinstance(t, dict)] if isinstance(turns, list) else []
+
+
 def _is_boilerplate(text: str) -> bool:
     stripped = text.strip()
     if not stripped:
@@ -775,11 +828,23 @@ def sync_topic_subagents(
     turns_by_tid: dict[str, list[dict[str, Any]]] = {}
 
     for tid, (meta, parent_agent) in discovered.items():
+        if (known_records.get(tid) or {}).get("source") == "invited":
+            continue
         parsed = parse_rollout(meta["rollout_path"])
         if parsed is not None:
             rec = _merge_rollout_record(state_dir, topic_id, meta, parsed, parent_agent_id=parent_agent)
             cards_by_id[tid] = rec
             turns_by_tid[tid] = parsed.get("turns") or []
+
+    for tid, rec in cards_by_id.items():
+        if tid not in turns_by_tid:
+            inv_turns = load_invited_turns(state_dir, tid)
+            if inv_turns:
+                turns_by_tid[tid] = inv_turns
+            elif rec.get("rollout_path") and Path(str(rec["rollout_path"])).is_file():
+                parsed = parse_rollout(rec["rollout_path"])
+                if parsed is not None:
+                    turns_by_tid[tid] = parsed.get("turns") or []
 
     ordered = sorted(
         cards_by_id.values(),

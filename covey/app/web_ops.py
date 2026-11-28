@@ -208,6 +208,9 @@ class Ops:
             raise ValueError("话是空的")
         if len(text) > SAY_CHARS:
             raise ValueError(f"话太长（超过 {SAY_CHARS} 字）")
+        raw_models = payload.get("models")
+        if isinstance(raw_models, list) and raw_models and not is_butler_root(topic, chat) and payload.get("room") is not True:
+            return self.say_model_subagents(state, chat, row, payload, text, files)
         if self.collaborating(topic, payload):
             return self.say_collab(state, chat, row, payload)
         if is_butler_root(topic, chat):
@@ -669,14 +672,19 @@ class Ops:
         waiting = self.asking(state, chat, topic) or any(
             record.get("status") == "waiting_user" for record in topic_job_records(state, topic, chat_id=chat))
         from covey.app.launch import close_open_launches
+        from covey.app import model_council
+        touch = (lambda: self.on_touch(topic)) if self.on_touch is not None else None
+        stopped_subs = model_council.stop_topic_subagents(state, topic, on_update=touch)
         starts = bool(board_read.launch_card(state, topic, chat))
-        if job is None and not waiting and not starts:
+        if job is None and not waiting and not starts and stopped_subs == 0:
             if lead and not was_lead_paused:
                 return "已暂停负责人自动开轮；给负责人发消息可继续"
             if lead:
                 raise ValueError("这个负责人现在没有在做、排队或等你回答的任务（自动开轮已暂停）")
             raise ValueError("这个话题现在没有在做、排队或等你回答的任务")
         said = []
+        if stopped_subs > 0:
+            said.append(f"已停止 {stopped_subs} 个受邀子 Agent")
         if job is not None:
             now_mono = time.monotonic()
             # Prune old entries so the dict stays tiny.
@@ -1033,7 +1041,41 @@ class Ops:
     def edit_resend(self, state, chat, row, payload) -> str:
         return web_local_ops.edit_resend(self, state, chat, row, payload)
 
-    # -- 话题内多模型讨论 (app/model_council.py) --------------------------------------------------------------------------------
+    # -- 话题内 @模型 子 Agent 与多模型讨论 (app/model_council.py) ---------------------------------------------------------------
+
+    def say_model_subagents(self, state, chat, row, payload, text, files) -> str:
+        from covey.app import model_council
+        topic = str(row.get("topic_key") or "")
+        if not topic or is_butler_root(topic, chat):
+            raise ValueError("请在具体话题里通过 @ 邀请模型子 Agent")
+        lead = projects.lead_record(state, topic, chat)
+        if lead:
+            app = self.lead_app(state, lead)
+            if lead.get("state") == projects.DONE:
+                projects.update(state, lead["id"], project_loop.owner_spoke)
+            topic_title = str(lead.get("title") or "专项负责人")
+            workdir = app.harness.context.default_workdir
+        else:
+            app, ctx = self.topic(state, chat, topic)
+            meta = read_object(topic_file(state, topic))
+            topic_title = str(meta.get("title") or "")
+            raw_dir = str(meta.get("workdir") or getattr(ctx, "workdir", "") or "").strip()
+            workdir = Path(raw_dir) if raw_dir else ctx.default_workdir
+        full_text = self.attach(state, topic, text, files)
+        touch = (lambda: self.on_touch(topic)) if self.on_touch is not None else None
+        return model_council.start_model_subagents(
+            self.env,
+            app,
+            state,
+            chat,
+            topic,
+            str(row.get("op_id") or ""),
+            full_text,
+            list(payload.get("models") or ()),
+            topic_title=topic_title,
+            workdir=workdir,
+            on_update=touch,
+        )
 
     def council(self, state, chat, row, payload) -> str:
         from covey.app import model_council
@@ -1073,7 +1115,10 @@ class Ops:
         if not projects.lead_record(state, topic, chat):
             self.topic(state, chat, topic)
         touch = (lambda: self.on_touch(topic)) if self.on_touch is not None else None
-        return model_council.stop_council(state, topic, str(payload.get("council_id") or ""), on_update=touch)
+        cid = str(payload.get("council_id") or "")
+        if cid.startswith("at-"):
+            return model_council.stop_subagent(state, topic, cid, on_update=touch)
+        return model_council.stop_council(state, topic, cid, on_update=touch)
 
     # -- 可编辑待发队列 (core/queued_inputs.py) --------------------------------------------------------------------------------
 

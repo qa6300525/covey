@@ -453,7 +453,8 @@ class Collector:
         involved = sorted((cid, web_sync.rev(record)) for cid, record in self.collab_now.items()
                           if topic in parties(record)) if topic in self.collab_topics else []
         joined = sorted((pid, projects.joined_at(record, topic)) for pid, record in self.projects.items() if projects.joined_at(record, topic))
-        sub_stamp = [(r.get("thread_id"), r.get("status"), r.get("file_mtime_ns"), r.get("file_size"))
+        sub_stamp = [(r.get("thread_id"), r.get("status"), r.get("file_mtime_ns"), r.get("file_size"),
+                      r.get("last_activity_at"), r.get("ended_at"))
                      for r in core_subagents.list_persisted(state, topic)]
         council_stamp = [(c.get("id"), c.get("status"), c.get("updated_at"))
                          for c in core_council.list_councils(state, topic)]

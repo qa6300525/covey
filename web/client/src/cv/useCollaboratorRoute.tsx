@@ -1,19 +1,30 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import { toast } from 'sonner';
-import type { CollabView, SayFile, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
-import { newOpId, useSendOutbox } from '@client/src/hooks/use-workbench';
+import type { CollabView, LaunchModel, SayFile, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
+import { newOpId, useSendOutbox, useSettings } from '@client/src/hooks/use-workbench';
 import { addPending, getDraft, patchPending, setDraft } from '@client/src/lib/conv-store';
 import { errorText } from '@client/src/lib/workbench-format';
 import { useSay, type ComposerHandle, type ComposerRoute, type KeyLike } from './Composer';
-import { CouncilStrip, CouncilTrigger, DEFAULT_COUNCIL_DRAFT, type CouncilDraft } from './CouncilPicker';
+import { sortModels } from './modelSort';
 import { members as roomMembers, quoteText, speaker, type Member, type RoomTurn } from './room';
-import { RouteChip, RouteTop } from './RoomBits';
-import { dropMention, participants, plainMentions, type MentionAttrs } from './mention';
+import { RouteChip, RouteTop, type ModelMentionCandidate } from './RoomBits';
+import {
+  dropMention,
+  isModelMention,
+  mentionsIn,
+  modelKeyFromMention,
+  modelMentionKey,
+  participants,
+  plainMentions,
+  stripMentionsText,
+  type MentionAttrs,
+  type MentionRef,
+} from './mention';
 import { clearMentionEnv, onMentionRequest, setMentionEnv } from './MentionNode';
 import type { Trigger } from './RichText';
 import {
-  candidates, knownKey, mentionInfo, plan as planSay, sayPayload, searchCandidates, syncPicks,
+  candidates, knownKey, mentionInfo, plan as planSay, quoted, sayPayload, searchCandidates, syncPicks,
   type Candidate, type Group, type MentionInfo, type Plan, type PlanInput, type QuoteRef,
 } from './collab';
 
@@ -49,7 +60,7 @@ export interface UseCollaboratorRouteParams {
   onUnfollow: () => void;
 }
 
-/** 点名（@ 胶囊）、汇总方路由、结构化引用、大厅划词引用与 ?collab= 定位 */
+/** 大厅点名（@ 成员胶囊 + 汇总方路由）与话题页 @ 模型（拉起完整子 Agent）及引用逻辑 */
 export function useCollaboratorRoute({
   topicKey,
   mode,
@@ -77,26 +88,67 @@ export function useCollaboratorRoute({
   const location = useLocation();
   const send = useSendOutbox();
   const say = useSay(topicKey);
+  const { data: settings } = useSettings();
 
   const memberList: Member[] = useMemo(() => roomMembers(snap), [snap]);
   const fixedLead: Member | null = room?.lead ? (memberList.find((m: Member) => m.key === room.lead?.key) ?? null) : null;
-  const [picks, setPicks] = useState<string[]>(() => participants([], getDraft(topicKey)));
+  const canRoomPick: boolean = !!room && !fixedLead;
+  const canModelAt: boolean = !room && mode === 'topic' && !butler && !answering && (topic?.kind === 'topic' || topic?.kind === 'lead');
+
+  const [picks, setPicks] = useState<string[]>(() =>
+    participants([], getDraft(topicKey)).filter((k: string) => !isModelMention(k)),
+  );
   const [chosen, setChosen] = useState<string | null>(null);
   const [quote, setQuote] = useState<QuoteRef | null>(null);
   const [trigger, setTrigger] = useState<Trigger | null>(null);
   const [active, setActive] = useState<number>(0);
   const [sel, setSel] = useState<TextSelectionQuote | null>(null);
-  const [councilDraft, setCouncilDraft] = useState<CouncilDraft>(() => ({ ...DEFAULT_COUNCIL_DRAFT }));
-  useEffect(() => {
-    setCouncilDraft({ ...DEFAULT_COUNCIL_DRAFT });
-  }, [topicKey]);
 
-  const canPick: boolean = room ? !fixedLead : mode === 'topic' && !butler && topic?.kind === 'topic' && !answering;
+  const currentModelKey: string | undefined = topic?.config?.model;
+  const allModels: ModelMentionCandidate[] = useMemo(() => {
+    const raw: LaunchModel[] = settings?.data?.launch?.models ?? [];
+    return sortModels(
+      raw,
+      (m: LaunchModel) => m.key,
+      (m: LaunchModel) => m.label,
+      (m: LaunchModel) => m.health,
+    ).map(({ item: m, family }) => ({
+      key: m.key,
+      label: m.label,
+      harness_title: m.harness_title,
+      family: family.label,
+      health: m.health,
+      isMain: !!currentModelKey && m.key === currentModelKey,
+    }));
+  }, [settings, currentModelKey]);
+
+  const modelByKey = useMemo(
+    () => new Map<string, ModelMentionCandidate>(allModels.map((m) => [m.key, m])),
+    [allModels],
+  );
+
+  const modelFound: ModelMentionCandidate[] | null = useMemo(() => {
+    if (!canModelAt || !trigger) return null;
+    const q: string = trigger.query.trim().toLowerCase();
+    if (!q) return allModels;
+    const hits = allModels.filter((m: ModelMentionCandidate) =>
+      m.label.toLowerCase().includes(q)
+      || m.key.toLowerCase().includes(q)
+      || m.harness_title.toLowerCase().includes(q)
+      || m.family.toLowerCase().includes(q),
+    );
+    return hits.sort((a: ModelMentionCandidate, b: ModelMentionCandidate) => {
+      const aPre = a.label.toLowerCase().startsWith(q) || a.family.toLowerCase().startsWith(q) ? 0 : 1;
+      const bPre = b.label.toLowerCase().startsWith(q) || b.family.toLowerCase().startsWith(q) ? 0 : 1;
+      return aPre - bPre;
+    });
+  }, [canModelAt, trigger, allModels]);
+
   const here: string | null = room ? null : topicKey;
   const planInput: PlanInput = {
     where: room ? 'room' : 'topic',
     here,
-    picks: fixedLead ? [fixedLead.key] : canPick ? picks : [],
+    picks: fixedLead ? [fixedLead.key] : canRoomPick ? picks : [],
     integrator: chosen,
     quote,
     snap,
@@ -106,18 +158,26 @@ export function useCollaboratorRoute({
   const planRef = useRef<PlanInput>(planInput);
   planRef.current = planInput;
   const sayPlan: Plan = planSay(planInput);
-  const cands: Candidate[] = useMemo(() => (canPick ? candidates(snap, here ? [here] : []) : []), [canPick, snap, here]);
-  const found: Candidate[] | null = canPick && trigger ? searchCandidates(cands, trigger.query) : null;
-  const infoOf = (k: string): MentionInfo => mentionInfo(k, snap, butlerKey);
+  const cands: Candidate[] = useMemo(() => (canRoomPick ? candidates(snap, here ? [here] : []) : []), [canRoomPick, snap, here]);
+  const found: Candidate[] | null = canRoomPick && trigger ? searchCandidates(cands, trigger.query) : null;
+  const infoOf = (k: string): MentionInfo => {
+    if (isModelMention(k)) {
+      const mk = modelKeyFromMention(k);
+      const hit = modelByKey.get(mk);
+      return { key: k, kind: 'model', label: hit?.label ?? mk };
+    }
+    return mentionInfo(k, snap, butlerKey);
+  };
 
   const onText = (v: string): void => {
     setText(v);
-    if (!canPick) return;
+    if (!canRoomPick) return;
     const cur: PlanInput = planRef.current;
     const next = syncPicks(cur, v);
-    if (next.integrator !== cur.integrator || next.picks.length !== cur.picks.length || next.picks.some((k: string, i: number) => k !== cur.picks[i])) {
-      planRef.current = { ...cur, picks: next.picks, integrator: next.integrator };
-      setPicks(next.picks);
+    const roomOnlyPicks = next.picks.filter((k: string) => !isModelMention(k));
+    if (next.integrator !== cur.integrator || roomOnlyPicks.length !== cur.picks.length || roomOnlyPicks.some((k: string, i: number) => k !== cur.picks[i])) {
+      planRef.current = { ...cur, picks: roomOnlyPicks, integrator: next.integrator };
+      setPicks(roomOnlyPicks);
       setChosen(next.integrator);
     }
   };
@@ -156,6 +216,16 @@ export function useCollaboratorRoute({
     focusInput();
   };
 
+  const pickModel = (item: ModelMentionCandidate): void => {
+    inputRef.current?.mention(
+      { key: modelMentionKey(item.key), kind: 'model', label: item.label },
+      trigger ?? undefined,
+    );
+    setTrigger(null);
+    setActive(0);
+    focusInput();
+  };
+
   const dropKey = (key: string): void => {
     const v: string = dropMention(text, key);
     setDraft(topicKey, v);
@@ -167,23 +237,44 @@ export function useCollaboratorRoute({
     inputRef.current?.insert(text && !/\s$/u.test(text) ? ' @' : '@');
   };
 
-  useEffect(() => (canPick ? onMentionRequest((a: MentionAttrs) => {
+  useEffect(() => (canRoomPick ? onMentionRequest((a: MentionAttrs) => {
     inputRef.current?.mention(a);
     focusInput();
-  }) : undefined), [canPick]);
+  }) : undefined), [canRoomPick]);
 
-  const mentionKeys: string[] = picks;
-  const infoMap = useMemo(
-    () => new Map<string, MentionInfo>(mentionKeys.filter((k: string) => knownKey(k, snap, butlerKey)).map((k: string) => [k, mentionInfo(k, snap, butlerKey)])),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [mentionKeys.join('\u0000'), snap, butlerKey],
+  const modelMentionsInDraft: MentionRef[] = useMemo(
+    () => (canModelAt ? mentionsIn(text).filter((m: MentionRef) => isModelMention(m.key)) : []),
+    [canModelAt, text],
   );
-  const summarizer: string | null = sayPlan.chip === 'collab' ? sayPlan.owner : null;
-  const canSet: boolean = sayPlan.chip === 'collab' || sayPlan.chip === 'router';
+  const pickedModels: string[] = useMemo(
+    () => [...new Set<string>(modelMentionsInDraft.map((m: MentionRef) => modelKeyFromMention(m.key)).filter(Boolean))],
+    [modelMentionsInDraft],
+  );
+
+  const infoMap = useMemo(() => {
+    const m = new Map<string, MentionInfo>();
+    if (canRoomPick) {
+      for (const k of picks) {
+        if (knownKey(k, snap, butlerKey)) m.set(k, mentionInfo(k, snap, butlerKey));
+      }
+    }
+    if (canModelAt) {
+      for (const ref of modelMentionsInDraft) {
+        const mk = modelKeyFromMention(ref.key);
+        const hit = modelByKey.get(mk);
+        m.set(ref.key, { key: ref.key, kind: 'model', label: hit?.label ?? ref.label });
+      }
+    }
+    return m;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canRoomPick, canModelAt, picks.join('\u0000'), modelMentionsInDraft, modelByKey, snap, butlerKey]);
+
+  const summarizer: string | null = canRoomPick && sayPlan.chip === 'collab' ? sayPlan.owner : null;
+  const canSet: boolean = canRoomPick && (sayPlan.chip === 'collab' || sayPlan.chip === 'router');
   const setIntegrator = (k: string): void => setChosen(k);
 
   useEffect(() => {
-    if (!canPick) return undefined;
+    if (!canRoomPick && !canModelAt) return undefined;
     setMentionEnv({ info: infoMap, summarizer, canSet, setIntegrator, remove: dropKey });
     return undefined;
   });
@@ -191,28 +282,32 @@ export function useCollaboratorRoute({
 
   const routeSend = (raw: string, files: SayFile[]): boolean => {
     const value: string = plainMentions(raw);
-    if (!room && councilDraft.models.length > 0) {
-      const clean: string = value.trim();
-      if (!clean) {
-        toast.error('请先写清楚要大家讨论的问题');
+    const modelsInMsg: string[] = !room
+      ? [...new Set<string>(mentionsIn(raw).filter((x: MentionRef) => isModelMention(x.key)).map((x: MentionRef) => modelKeyFromMention(x.key)).filter(Boolean))]
+      : [];
+    if (!room && modelsInMsg.length > 0) {
+      const taskBody: string = stripMentionsText(raw);
+      if (!taskBody && !files.length && !quote) {
+        toast.error('请写清楚要交给子 Agent 处理的问题或任务');
         return false;
       }
-      if (running) {
-        toast.error('当前话题正在执行中，等这一轮结束后再发起多模型讨论');
+      if (modelsInMsg.length > 6) {
+        toast.error('单次最多同时 @ 6 个模型');
         return false;
       }
+      const body: string = quoted(value, quote).trim();
       const id: string = newOpId();
-      addPending(topicKey, { id, text: clean, at: Date.now(), baseSeq: maxSeq, phase: 'sending' });
+      const shown = files.map((f: SayFile) => ({ name: f.name, mime: f.mime }));
+      addPending(topicKey, { id, text: body, at: Date.now(), baseSeq: maxSeq, phase: 'sending', ...(shown.length ? { files: shown } : {}) });
       send.mutate(
         {
           op_id: id,
-          kind: 'council',
+          kind: 'say',
           topic_key: topicKey,
           payload: {
-            text: clean,
-            models: councilDraft.models,
-            rounds: councilDraft.models.length >= 2 ? councilDraft.rounds : 1,
-            angle: councilDraft.angle,
+            text: body,
+            ...(files.length ? { files } : {}),
+            models: modelsInMsg,
           },
         },
         {
@@ -220,7 +315,8 @@ export function useCollaboratorRoute({
           onError: (e: Error) => patchPending(topicKey, id, { phase: 'failed', error: errorText(e) }),
         },
       );
-      setCouncilDraft({ ...DEFAULT_COUNCIL_DRAFT });
+      setQuote(null);
+      setTrigger(null);
       return true;
     }
     if (sayPlan.blocked) {
@@ -254,6 +350,25 @@ export function useCollaboratorRoute({
   };
 
   const pickerKeys = (e: KeyLike): boolean => {
+    if (modelFound) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setTrigger(null);
+        return true;
+      }
+      if (!modelFound.length) return false;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        setActive((i: number) => (i + (e.key === 'ArrowDown' ? 1 : modelFound.length - 1)) % modelFound.length);
+        return true;
+      }
+      if ((e.key === 'Enter' && !e.metaKey && !e.ctrlKey) || e.key === 'Tab') {
+        e.preventDefault();
+        pickModel(modelFound[Math.min(active, modelFound.length - 1)]);
+        return true;
+      }
+      return false;
+    }
     if (!found) return false;
     if (e.key === 'Escape') {
       e.preventDefault();
@@ -274,45 +389,34 @@ export function useCollaboratorRoute({
     return false;
   };
 
-  const canCouncil: boolean = !room && mode === 'topic' && !butler && !answering && (topic?.kind === 'topic' || topic?.kind === 'lead');
-  const route: ComposerRoute | null = room || canPick || canCouncil ? {
+  const activeListLen: number = modelFound?.length ?? found?.length ?? 1;
+  const route: ComposerRoute | null = room || canModelAt ? {
     top: (
       <RouteTop
         plan={sayPlan}
         quote={quote}
         found={found}
-        active={Math.min(active, Math.max(0, (found?.length ?? 1) - 1))}
+        modelFound={modelFound}
+        groupModels={!!modelFound && !(trigger?.query.trim())}
+        active={Math.min(active, Math.max(0, activeListLen - 1))}
         info={infoOf}
         onPick={pickKey}
+        onPickModel={pickModel}
         onClearQuote={() => setQuote(null)}
-        onInvite={!room && canPick ? invite : undefined}
-        councilTrigger={canCouncil ? (
-          <CouncilTrigger
-            draft={councilDraft}
-            onChange={setCouncilDraft}
-            currentModelKey={topic?.config?.model}
-            disabled={running}
-          />
-        ) : undefined}
-        councilStrip={canCouncil && councilDraft.models.length > 0 ? (
-          <CouncilStrip
-            draft={councilDraft}
-            onChange={setCouncilDraft}
-            currentModelKey={topic?.config?.model}
-          />
-        ) : undefined}
-        hasPicks={picks.length > 0}
       />
     ),
-    chip: fixedLead || councilDraft.models.length > 0 ? null : <RouteChip plan={sayPlan} info={infoOf} here={here} chosen={!!chosen} onIntegrator={(k: string | null) => setChosen(k)} />,
-    title: councilDraft.models.length > 0 ? `邀请 ${councilDraft.models.length} 个模型讨论，再由当前话题主模型汇总` : sayPlan.title,
+    chip: fixedLead || !canRoomPick ? null : <RouteChip plan={sayPlan} info={infoOf} here={here} chosen={!!chosen} onIntegrator={(k: string | null) => setChosen(k)} />,
+    onAtClick: canModelAt && allModels.length > 0 ? invite : undefined,
+    title: pickedModels.length > 0
+      ? `派 ${pickedModels.length} 个模型作为完整子 Agent 工作，完成后交回当前主模型`
+      : sayPlan.title,
     keys: pickerKeys,
     send: routeSend,
     onTrigger: (t: Trigger | null) => {
       setTrigger(t);
       if (t) setActive(0);
     },
-    ...(sayPlan.blocked ? { blocked: sayPlan.blocked } : {}),
+    ...(canRoomPick && sayPlan.blocked ? { blocked: sayPlan.blocked } : {}),
   } : null;
 
   const replyCollab = (row: RoomTurn, c: CollabView | undefined): void => {

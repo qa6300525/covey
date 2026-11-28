@@ -63,8 +63,10 @@
 .cv .who .rm-pic .a-avatar{width:18px;height:18px}
 .cv .who .a-tbadge{height:18px;min-width:18px;padding:0 5px;border-radius:5px;font-size:10.5px}
 .cv .who .rm-av{width:18px;height:18px;font-size:10px}
+.cv .who .rm-av.model{background:color-mix(in srgb,var(--accent-t) 18%,var(--s2));color:var(--accent-t)}
 .who-n{color:var(--t1);font-size:inherit;white-space:nowrap}
 .cv .mn{display:inline-flex;align-items:center;gap:5px;height:22px;max-width:16em;padding:0 8px 0 2px;margin:0 1px;border-radius:11px;background:var(--sel);color:var(--accent-t);font-size:.92em;line-height:1;cursor:pointer;user-select:none;vertical-align:middle;white-space:nowrap}
+.cv .mn.model{max-width:24em}
 .cv .mn .who{gap:4px}
 .cv .mn .who-n{display:none}
 .cv .mn-n{overflow:hidden;text-overflow:ellipsis;color:var(--t1)}

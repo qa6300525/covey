@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowUp, Code2, ExternalLink, FileText, Maximize2, Minimize2, Plus, RotateCw, Square, X } from 'lucide-react';
+import { ArrowUp, AtSign, Code2, ExternalLink, FileText, Maximize2, Minimize2, Plus, RotateCw, Square, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { SayFile, SayPayload, SlashCommandItem } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
@@ -107,6 +107,8 @@ export interface ComposerRoute {
   onTrigger?: (t: Trigger | null) => void;
   /** 底栏左侧的小胶囊（由谁汇总）；手机放输入框上方一行 */
   chip?: React.ReactNode;
+  /** 底栏 @ 快捷按钮（话题页点击在光标处插入 @ 以邀请模型子 Agent） */
+  onAtClick?: () => void;
   /** 发送钮的 title：完整的去向（“由 T586 汇总，请 T505 协助”） */
   title?: string;
   /** 发起前就拦下的原因（协助方太多）：发送钮点不了，写着为什么 */
@@ -609,6 +611,18 @@ export const Composer: React.FC<{
       <Plus />
     </button>
   );
+  const atBtn = !fresh && route?.onAtClick ? (
+    <button
+      type="button"
+      className="cp-ic"
+      onClick={route.onAtClick}
+      aria-label="邀请模型作为子 Agent"
+      title="邀请其他模型作为完整子 Agent 来工作（也可直接输入 @）"
+      data-testid="at-model-btn"
+    >
+      <AtSign />
+    </button>
+  ) : null;
   const tools = (
     <>
       <button type="button" className={`cp-ic${source ? ' on' : ''}`} onClick={() => { setSource(!source); window.requestAnimationFrame(() => (source ? rich.current?.focus() : localRef.current?.focus())); }} aria-pressed={source} aria-label="Markdown 源码" title={source ? '回到边写边渲染' : '看 Markdown 源码'}>
@@ -686,6 +700,11 @@ export const Composer: React.FC<{
           <button type="button" className="pl" onClick={() => pick.current?.click()} disabled={!!noFiles} aria-label="添加图片或文件" title={noFiles || '添加图片或文件'} style={{ border: 0 }}>
             <Plus />
           </button>
+          {!fresh && route?.onAtClick ? (
+            <button type="button" className="pl" onClick={route.onAtClick} aria-label="邀请模型作为子 Agent" title="邀请模型作为子 Agent（@）" style={{ border: 0, marginLeft: -4 }}>
+              <AtSign />
+            </button>
+          ) : null}
           <div className="in" style={{ padding: '6px 14px', display: 'flex', alignItems: 'center' }}>
             {area}
           </div>
@@ -723,6 +742,7 @@ export const Composer: React.FC<{
         {area}
         <div className="bar">
           {plus}
+          {atBtn}
           {route?.chip && !fresh ? <span className="cp-chip">{route.chip}</span> : null}
           {config ?? <span className="t3" style={{ fontSize: 12 }}>{extra}</span>}
           {config && extra ? <span className="t3 cp-extra" style={{ fontSize: 12 }}>{extra}</span> : null}

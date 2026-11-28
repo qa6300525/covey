@@ -32,8 +32,8 @@ export interface Candidate extends Participant {
 /** 胶囊和头像条上画一位要的：种类、名字、头像（和 RoomBits 的 RoleAvatar 对上） */
 export interface MentionInfo {
   key: string;
-  kind: 'butler' | 'lead' | 'topic';
-  /** 管家、“夜航改版 负责人”、“T12” */
+  kind: 'butler' | 'lead' | 'topic' | 'model';
+  /** 管家、“夜航改版 负责人”、“T12” 或模型显示名 */
   label: string;
   avatar?: string;
   number?: number | null;

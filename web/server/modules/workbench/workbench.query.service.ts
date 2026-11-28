@@ -166,6 +166,17 @@ const SAY_TO_MAX = 8;
 function sayRouting(payload: Record<string, unknown>, topicKey: string): void {
   if (payload.queue !== undefined && typeof payload.queue !== 'boolean') throw new BadRequestException('queue 要是布尔');
   if (payload.room !== undefined && typeof payload.room !== 'boolean') throw new BadRequestException('room 要是布尔');
+  if (payload.models !== undefined) {
+    const models: unknown = payload.models;
+    if (
+      !Array.isArray(models)
+      || !models.length
+      || models.length > 6
+      || !models.every((m: unknown) => typeof m === 'string' && m.trim().length > 0 && m.length <= 200)
+    ) {
+      throw new BadRequestException('models 要是 1–6 个模型');
+    }
+  }
   if (typeof payload.to === 'string') payload.to = payload.to ? [payload.to] : undefined;
   if (payload.to !== undefined) {
     const to: unknown = payload.to;

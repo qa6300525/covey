@@ -205,6 +205,189 @@ class ModelCouncilTest(unittest.TestCase):
             self.assertIn("Ledger.after()", saved.get("brief", ""))
             self.assertIn("Ledger.after()", core_mc.web_view(saved).get("brief", ""))
 
+    def test_invited_model_subagent_runs_full_backend_and_hands_off(self) -> None:
+        from covey.core import subagents as core_subagents
+        from covey.core.harness import BridgeContext, RunResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            workdir = root / "repo"
+            workdir.mkdir(parents=True, exist_ok=True)
+            topic_id = "topic_at_sub_001"
+            tdir = state / "topics" / topic_id
+            tdir.mkdir(parents=True, exist_ok=True)
+            history_path = tdir / "history.jsonl"
+            history_path.write_text('{"role": "assistant", "content": "正在排查锁竞争"}\n', encoding="utf-8")
+
+            enqueued: list[dict] = []
+
+            class FakeSubmission:
+                def event_context(self, _ctx, _evt):
+                    return SimpleNamespace(topic_id=topic_id, history_path=history_path)
+
+                def enqueue_chat_job(self, where, text, chat, msg_id, *, prompt_content="", sender_id=""):
+                    enqueued.append({"topic_id": where.topic_id, "text": text, "msg_id": msg_id})
+                    return SimpleNamespace(job_id=9101)
+
+            class FakeSteering:
+                def steer_stage(self, _job):
+                    return "ended"
+
+            rejected_questions: list[str] = []
+
+            class FakeControl:
+                def reject_question(self, req_id, reason):
+                    rejected_questions.append(f"{req_id}:{reason[:12]}")
+
+                def close(self):
+                    pass
+
+            class FakeBackend:
+                def normalize_model_settings(self, _ctx, model, effort):
+                    return model, effort
+
+                def run(self, request):
+                    assert request.context.skip_permissions is True
+                    assert request.context.workdir == workdir
+                    ctrl = FakeControl()
+                    request.observers.control(ctrl)
+                    request.emit("user_question", {"request_id": "q1"}, ctrl)
+                    request.emit("progress_note", {"text": "先读取 covey/core/locks.py"})
+                    request.emit("step", {"id": "s1", "title": "读取文件", "detail": "covey/core/locks.py", "status": "running", "started": 1700000001})
+                    request.emit("step", {"id": "s1", "title": "读取文件", "detail": "covey/core/locks.py", "status": "done", "started": 1700000001})
+                    request.emit("token_usage", {"input_tokens": 1200, "output_tokens": 300, "cache_read_tokens": 800})
+                    return RunResult("已定位并修复 `covey/core/locks.py` 的重入问题，单测全绿。", "sess-123", False)
+
+            base_ctx = BridgeContext(
+                profile=None,
+                workspace_name="URM",
+                default_workdir=workdir,
+                workdir=workdir,
+                state_dir=state,
+                history_path=history_path,
+                session_path=tdir / "session_id",
+                sessions_dir=state / "sessions",
+                model="claude/claude-opus-5-5[1m]",
+                effort="high",
+                timeout=0,
+                backend_cmd=["claude"],
+                skip_permissions=True,
+                options={"tool_limit": "consult"},
+            )
+            claude_app = SimpleNamespace(
+                spec=SimpleNamespace(name="claude"),
+                submission=FakeSubmission(),
+                steering=FakeSteering(),
+                harness=SimpleNamespace(context=base_ctx, backend=FakeBackend()),
+                models=SimpleNamespace(configured_context=lambda ctx: ctx),
+            )
+            env = SimpleNamespace(
+                state_dir=state,
+                runtime=SimpleNamespace(
+                    owner_open_id="ou_owner",
+                    jobs=SimpleNamespace(topic_jobs=lambda tid, chat: []),
+                    log=lambda msg: None,
+                ),
+                topics=SimpleNamespace(apps={"claude": claude_app}, default="claude"),
+            )
+
+            participant = {
+                "key": "claude:claude/claude-opus-5-5[1m]",
+                "harness": "claude",
+                "harness_title": "Claude Code",
+                "model": "claude/claude-opus-5-5[1m]",
+                "label": "Claude Opus 5.5 · routing group (1M context)",
+                "effort": "high",
+            }
+            sub_id = "at-testop-1"
+            init_rec = {
+                "thread_id": sub_id,
+                "topic_id": topic_id,
+                "parent_thread_id": "",
+                "parent_agent_id": "",
+                "name": f"@{participant['label']}",
+                "agent_path": participant["key"],
+                "role": "subagent",
+                "depth": 1,
+                "model": participant["model"],
+                "model_name": f"Claude Code · {participant['label']}",
+                "task": "@Claude Opus 5.5 帮我直接修掉锁重入并跑单测",
+                "rollout_path": "",
+                "status": "preparing",
+                "started_at": 1700000000,
+                "last_activity_at": 1700000000,
+                "ended_at": 0,
+                "tokens": {"input": 0, "output": 0, "cache_read": 0, "total": 0},
+                "recent_steps": [],
+                "step_count": 0,
+                "conclusion": "",
+                "artifacts": [],
+                "reported_to_parent_at": 0,
+                "source": "invited",
+            }
+            core_subagents.save_invited_subagent(state, init_rec, [{"role": "owner", "status": "done", "body": init_rec["task"], "thinking": [], "tool_calls": [], "started_at": 1700000000, "ended_at": 1700000000}])
+
+            touches: list[int] = []
+            app_mc._run_subagents_batch_bg(
+                env,
+                claude_app,
+                state,
+                "oc_chat",
+                topic_id,
+                "排查锁重入",
+                workdir,
+                "ou_owner",
+                "testop",
+                init_rec["task"],
+                [participant],
+                [init_rec],
+                [app_mc.threading.Event()],
+                lambda: touches.append(1),
+            )
+
+            self.assertEqual(len(rejected_questions), 1)
+            cards, turns_map = core_subagents.sync_topic_subagents(state, topic_id, set())
+            self.assertEqual(len(cards), 1)
+            self.assertEqual(cards[0]["status"], "completed")
+            self.assertEqual(cards[0]["step_count"], 1)
+            self.assertEqual(cards[0]["tokens"]["total"], 1500)
+            self.assertIn("covey/core/locks.py", cards[0]["conclusion"])
+            self.assertIn("covey/core/locks.py", cards[0]["artifacts"])
+            self.assertEqual(len(turns_map.get(sub_id) or []), 2)
+            self.assertEqual(turns_map[sub_id][1]["tool_calls"][0]["name"], "读取文件")
+            self.assertEqual(len(enqueued), 1)
+            self.assertIn("Claude Opus 5.5", enqueued[0]["text"])
+            self.assertIn("covey/core/locks.py", enqueued[0]["text"])
+            # Already marked reported_to_parent_at so prompt_block does not duplicate it
+            self.assertEqual(core_subagents.prompt_block(state, topic_id, set()), "")
+
+    def test_stop_invited_subagent_marks_interrupted(self) -> None:
+        from covey.core import subagents as core_subagents
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            topic_id = "topic_stop_sub"
+            rec = {
+                "thread_id": "at-stopop-1",
+                "topic_id": topic_id,
+                "name": "@Gemini 4 Carbon",
+                "model": "gemini-4-carbon",
+                "model_name": "Antigravity · Gemini 4 Carbon",
+                "status": "running",
+                "started_at": 1700000000,
+                "last_activity_at": 1700000005,
+                "ended_at": 0,
+                "source": "invited",
+            }
+            core_subagents.save_invited_subagent(state, rec, [])
+            self.assertIn(topic_id, core_subagents.active_topic_ids(state))
+            stopped_count = app_mc.stop_topic_subagents(state, topic_id)
+            self.assertEqual(stopped_count, 1)
+            self.assertNotIn(topic_id, core_subagents.active_topic_ids(state))
+            cards, _ = core_subagents.sync_topic_subagents(state, topic_id, set())
+            self.assertEqual(cards[0]["status"], "interrupted")
+
 
 if __name__ == "__main__":
     unittest.main()

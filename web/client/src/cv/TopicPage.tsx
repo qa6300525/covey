@@ -237,7 +237,7 @@ const TopicPage: React.FC = () => {
               </>
             )
           }
-          foot={<SubagentCards key={`sa-${key}`} subagents={t?.subagents} parentRunning={running} />}
+          foot={<SubagentCards key={`sa-${key}`} topicKey={key} subagents={t?.subagents} parentRunning={running} />}
         />
       </div>
       {desktop && railOpen ? <ProgressRail topicKey={key} /> : null}

@@ -1172,6 +1172,8 @@ export interface SayPayload {
   to?: string[];
   integrator?: string;
   quote?: SayQuote;
+  /** 话题页通过 @ 邀请作为完整子 Agent 工作的模型目录 key 列表 */
+  models?: string[];
 }
 /** outbox kind=stop 的 payload（v31）：带 collab 时只停这次协作排队和在跑的咨询轮，不停接收方别的工作 */
 export interface StopPayload {
