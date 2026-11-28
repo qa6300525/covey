@@ -270,6 +270,28 @@ test('登录后：读看板、话题、发一句', async () => {
   assert.equal((await fetch(`${base}/openapi/sync/inbox`, { headers: { cookie } })).status, 401);
 });
 
+test('额度启用后，主人能提交刷新并读到发布的额度', async () => {
+  const cookie = approved.session;
+  const quota = { id: 'codex', name: 'Codex', status: 'ok', updatedAt: 1795900000, stale: false,
+    windows: [{ id: 'week', label: '每周', remainingPct: 75, resetsAt: null }], balances: [] };
+  const push = async (key, rev, data) => {
+    const res = await open('upsert', { method: 'POST', key: SECOND_KEY, body: { items: [{ type: 'settings', key, rev, data }] } });
+    assert.ok(res.ok, await res.text());
+  };
+  const usage = { history: { days: [{ date: '2026-11-28' }] } };
+  await push('usage', 'usage-off', usage);
+  await push('resource_quota', 'quota-data', { resources: [quota] });
+  assert.equal((await (await api('/api/usage', { cookie })).json()).resourceQuota, undefined);
+  await push('usage', 'usage-on', { ...usage, resource_quota_enabled: true });
+  assert.deepEqual((await (await api('/api/usage', { cookie })).json()).resourceQuota, [quota]);
+  const body = { op_id: 'quota-test', kind: 'quota_refresh', payload: {} };
+  assert.equal((await api('/api/outbox', { method: 'POST', body })).status, 401);
+  assert.equal((await api('/api/outbox', { method: 'POST', cookie, body: { ...body, payload: { source: 'codex' } } })).status, 400);
+  assert.ok((await api('/api/outbox', { method: 'POST', cookie, body })).ok);
+  const inbox = await (await open('inbox', { key: SECOND_KEY })).json();
+  assert.ok(inbox.items.some((item) => item.op_id === body.op_id && item.kind === body.kind));
+});
+
 test('登录后：已登录的浏览器列表标出当前这个', async () => {
   const res = await api('/api/auth/sessions', { cookie: approved.session });
   const { sessions } = await res.json();
