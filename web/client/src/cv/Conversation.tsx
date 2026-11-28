@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ArrowDown, Paperclip } from 'lucide-react';
 import { toast } from 'sonner';
@@ -266,8 +266,9 @@ export const Conversation: React.FC<{
     return { groupCouncils: byGroup, unmatchedCouncils: tail };
   }, [mode, councils, groups]);
   const councilSignal: string = councils.map((c: CouncilView) => `${c.id}:${c.status}:${c.updated_at ?? 0}`).join(',');
+  const subagentSignal: string = (topic?.subagents ?? []).map((s) => `${s.thread_id}:${s.status}:${s.step_count}:${s.conclusion.length}`).join(',');
   const clearSelRef = useRef<() => void>(() => {});
-  const signal = `${turns.length}:${turns[turns.length - 1]?.body.length ?? 0}:${turns[turns.length - 1]?.steps?.length ?? 0}:${pending.length}:${question?.token ?? ''}:${question?.state ?? ''}:${running}:${councilSignal}`;
+  const signal = `${turns.length}:${turns[turns.length - 1]?.body.length ?? 0}:${turns[turns.length - 1]?.steps?.length ?? 0}:${pending.length}:${outbox[0]?.seq ?? 0}:${question?.token ?? ''}:${question?.state ?? ''}:${running}:${councilSignal}:${subagentSignal}`;
   const {
     box,
     latest,
@@ -279,6 +280,7 @@ export const Conversation: React.FC<{
     onKeyDown,
     onPointerDown,
     toLatest,
+    followOnSend,
     jumpToSeq,
     unfollowAndSync,
   } = useScrollFollow({
@@ -292,6 +294,20 @@ export const Conversation: React.FC<{
     onUserScroll,
     onScrollSideEffect: () => clearSelRef.current(),
   });
+  const prevPendingCount = useRef<number>(pending.length);
+  const prevFormLocked = useRef<boolean>(form.locked);
+  useLayoutEffect(() => {
+    const prevP: number = prevPendingCount.current;
+    const prevL: boolean = prevFormLocked.current;
+    prevPendingCount.current = pending.length;
+    prevFormLocked.current = form.locked;
+    if (pending.length > prevP || (!prevL && form.locked)) followOnSend();
+  }, [pending.length, form.locked, followOnSend]);
+  useEffect(() => {
+    prevPendingCount.current = pending.length;
+    prevFormLocked.current = form.locked;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [topicKey]);
 
   const {
     route,
@@ -609,6 +625,7 @@ export const Conversation: React.FC<{
           ) : null
         }
         onQueueEnqueue={mode === 'topic' && !butler ? onQueueEnqueue : undefined}
+        onSent={followOnSend}
         harness={topic?.harness}
         config={config ?? ownConfig}
         sendLabel={answering ? '提交回答' : '发送'}

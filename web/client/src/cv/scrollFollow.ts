@@ -107,6 +107,9 @@ export const pulled = (s: Follow, before: number, after: number): Follow =>
 /** 点「回到最新」 */
 export const home = (s: Follow): Follow => ({ ...s, follow: true, homing: true, ownTop: null, downBy: 0 });
 
+/** 你刚发出一句话：立刻恢复跟随到底（清除此前手动上翻或跳转的暂停状态） */
+export const sent = (s: Follow): Follow => ({ ...s, follow: true, homing: false, ownTop: null, downBy: 0 });
+
 /** 跳到某一轮（链接带 seq）或别的不是贴底的程序定位 */
 export const unfollow = (s: Follow): Follow => ({ ...s, follow: false, homing: false });
 

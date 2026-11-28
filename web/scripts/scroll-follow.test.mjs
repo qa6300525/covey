@@ -193,6 +193,22 @@ test('Conversation.tsx 接法：用 scrollFollow，不再自己按 800ms 窗口�
   }
 });
 
+test('上翻看旧消息后发出新消息：立即恢复跟随并拉到最新，后续流式输出继续贴底', () => {
+  const f = new Feed({ height: 3000, client: 500 });
+  f.wheel(-1200);
+  assert.equal(f.s.follow, false);
+  assert.ok(F.showLatest(f.s, f.m));
+  // 用户在输入框发出一句新话：恢复跟随并拉到底
+  f.s = F.sent(f.s);
+  assert.equal(f.s.follow, true);
+  assert.equal(f.s.homing, false);
+  f.grow(80); // 新消息气泡挂载
+  assert.equal(f.distance, 0, '发出新消息后立即贴到最底');
+  assert.equal(F.showLatest(f.s, f.m), false, '「回到最新」按钮随之收起');
+  f.grow(140); // 模型开始流式回复
+  assert.equal(f.distance, 0, '后续模型回复继续自动贴底');
+});
+
 test('键盘方向', () => {
   assert.equal(F.keyDir('PageUp'), 'up');
   assert.equal(F.keyDir(' ', true), 'up');

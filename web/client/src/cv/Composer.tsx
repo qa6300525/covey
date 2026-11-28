@@ -220,9 +220,11 @@ export const Composer: React.FC<{
   queuedSlot?: React.ReactNode;
   /** 排队模式下发送：不写入对话流气泡，直接进入待发队列栏 */
   onQueueEnqueue?: (text: string, files: SayFile[]) => void;
+  /** 消息成功发出时的回调（用于立即把对话流拉回最底并恢复跟随） */
+  onSent?: () => void;
   /** 当前话题所用 Harness（用于优先排序 /命令 和 skill 候选） */
   harness?: string;
-}> = ({ topicKey, maxSeq, placeholder: basePlaceholder, hint, onStop, stopping = false, extra, config, value, onValue, onSubmit, canSubmit, sendLabel: baseLabel = '发送', inputRef, launch, route, launchOnly = false, liveMode, queuedSlot, onQueueEnqueue, harness }) => {
+}> = ({ topicKey, maxSeq, placeholder: basePlaceholder, hint, onStop, stopping = false, extra, config, value, onValue, onSubmit, canSubmit, sendLabel: baseLabel = '发送', inputRef, launch, route, launchOnly = false, liveMode, queuedSlot, onQueueEnqueue, onSent, harness }) => {
   const [own, setOwn] = useState<string>(() => getDraft(topicKey));
   const text: string = value ?? own;
   const desktop: boolean = useIsDesktop();
@@ -425,6 +427,7 @@ export const Composer: React.FC<{
       if (onSubmit(text)) {
         change('');
         setBig(false);
+        onSent?.();
       }
       return;
     }
@@ -438,16 +441,21 @@ export const Composer: React.FC<{
         toast.message(route.blocked);
         return;
       }
-      if (route.send(text, att.files)) done();
+      if (route.send(text, att.files)) {
+        done();
+        onSent?.();
+      }
       return;
     }
     if (liveMode && !onSubmit && liveMode.mode === 'queue' && onQueueEnqueue) {
       onQueueEnqueue(text, att.files);
       done();
+      onSent?.();
       return;
     }
     say(text, maxSeq, att.files, liveMode && !onSubmit && liveMode.mode === 'queue' ? { queue: true } : undefined);
     done();
+    onSent?.();
   };
   const sendable: boolean = onSubmit
     ? !!canSubmit

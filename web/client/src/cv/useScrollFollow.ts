@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import type { TurnView } from '@shared/api.interface';
 import { getScroll, setScroll } from '@client/src/lib/conv-store';
@@ -184,6 +184,23 @@ export function useScrollFollow({
     const reduce: boolean = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     el.scrollTo({ top: el.scrollHeight, behavior: reduce ? 'auto' : 'smooth' });
   };
+  /** 用户刚发出新消息：立即清掉刚点过对话区的误判窗口、恢复自动跟随并贴到最底 */
+  const followOnSend = useCallback((): void => {
+    clickAt.current = 0;
+    userAt.current = 0;
+    fs.current = F.sent(fs.current);
+    setLatest(false);
+    pull();
+    const el: HTMLDivElement | null = box.current;
+    if (el) setScroll(topicKey, { top: el.scrollTop, bottom: true });
+    window.requestAnimationFrame(() => {
+      pull();
+      syncLatest();
+      const cur: HTMLDivElement | null = box.current;
+      if (cur) setScroll(topicKey, { top: cur.scrollTop, bottom: true });
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [topicKey]);
   const jumpToSeq = (seq: number): void => {
     setJump((j) => ({ seq, id: (j?.id ?? 0) + 1, at: location.key }));
   };
@@ -199,6 +216,7 @@ export function useScrollFollow({
     onKeyDown,
     onPointerDown,
     toLatest,
+    followOnSend,
     jumpToSeq,
     unfollowAndSync,
   };
