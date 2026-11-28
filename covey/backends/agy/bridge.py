@@ -157,16 +157,37 @@ def usage_counts(usage):
     return output, uncached, read
 
 
+def _agy_context_window(model, usage=None):
+    """Reported or known context window size for ``model`` on Antigravity; None when unknown."""
+    if isinstance(usage, dict):
+        for key in ("context_window", "max_context_tokens", "model_context_window"):
+            val = usage.get(key)
+            if type(val) is int and val > 0:
+                return val
+    slug = str(model or "").strip().lower()
+    if not slug:
+        return None
+    if "gemini" in slug:
+        return 1_000_000
+    if "claude" in slug:
+        return 200_000
+    if slug.startswith(("gpt-", "o1", "o3", "o4")):
+        return 258_400
+    return None
+
+
 class AntigravityEventAdapter:
     """``step_update`` rows to public Harness events. Thinking and tool output are never published."""
 
-    def __init__(self, emit):
+    def __init__(self, emit, model=""):
         self.emit = emit
+        self.model = str(model or "")
         self.steps = Steps(emit)
         self.notes = AnswerNotes(emit)
         self.texts = {}  # step key -> the text streamed so far
         self.segment = 0  # Which agy process of the turn (a supplement starts the next one).
         self.tokens = TurnTokens()
+        self.context_extra = {}  # Latest model request's context_tokens / context_window
         self.counted = False  # Whether a model request's usage was added.
         self.first_output = False
 
@@ -177,7 +198,9 @@ class AntigravityEventAdapter:
     def accept(self, row, now):
         if row.get("event") == "result":
             if not self.counted:  # No model request said its usage: the turn's total, untimed.
-                self.add_usage((row.get("result") or {}).get("usage") if isinstance(row.get("result"), dict) else None)
+                res = row.get("result") if isinstance(row.get("result"), dict) else {}
+                turns = res.get("num_turns")
+                self.add_usage(res.get("usage"), single_request=turns in (None, 1))
             return
         step = row.get("step_update")
         if row.get("event") != "step_update" or not isinstance(step, dict):
@@ -196,7 +219,8 @@ class AntigravityEventAdapter:
             if step.get("state") == "DONE":
                 # One model request: its usage and the time it took (thinking and text, no tool).
                 seconds = step.get("duration_seconds")
-                self.add_usage(step.get("usage"), seconds if isinstance(seconds, (int, float)) else None)
+                self.add_usage(step.get("usage"), seconds if isinstance(seconds, (int, float)) else None,
+                               single_request=True)
         elif kind == "system_message":
             self.notes.to_notes(now)  # A subagent came back: what the model wrote before it is a progress note.
         elif kind in ("tool", "subagent"):
@@ -218,11 +242,24 @@ class AntigravityEventAdapter:
         self.notes.to_notes(now)
         self.segment += 1
 
-    def add_usage(self, usage, seconds=None):
+    def add_usage(self, usage, seconds=None, *, single_request=True):
         counts = usage_counts(usage)
         if counts is not None and self.tokens.add(*counts, 0, seconds=seconds):
             self.counted = True
-            self.emit("token_usage", self.tokens.payload())
+            if single_request:
+                output, uncached, read = counts
+                ctx_tokens = (
+                    (uncached if type(uncached) is int and uncached >= 0 else 0)
+                    + (read if type(read) is int and read >= 0 else 0)
+                    + (output if type(output) is int and output >= 0 else 0)
+                )
+                if ctx_tokens > 0:
+                    window = _agy_context_window(self.model, usage)
+                    self.context_extra = {
+                        "context_tokens": ctx_tokens,
+                        **({"context_window": window} if type(window) is int and window >= ctx_tokens else {}),
+                    }
+            self.emit("token_usage", self.tokens.payload(**self.context_extra))
 
 
 SLUG_RE = re.compile(r"[a-z][a-z0-9]*(?:[-._][a-z0-9]+)+")
@@ -774,7 +811,7 @@ def run_stream(request, argv, stdin, env, switch=None):
     ``switch`` gives for the failure (the agy_turn hook's ``(env, note)``; None: the turn fails as it did)."""
     ctx, expected_session = request.context, request.session_id
     state = ReplyState(ctx.options, request.inputs.run_id, request.publish)
-    adapter = AntigravityEventAdapter(lambda kind, data: request.emit(kind, data, None))
+    adapter = AntigravityEventAdapter(lambda kind, data: request.emit(kind, data, None), model=ctx.model)
     control = AgyControl(lambda kind, data: request.emit(kind, data, control), device=bool(device_of(ctx)))
     cancel_event = request.inputs.cancel_event
     deadline = time.monotonic() + ctx.timeout if ctx.timeout > 0 else None
@@ -886,10 +923,17 @@ def run_stream(request, argv, stdin, env, switch=None):
         except Exception:
             pass
     observed = process.poll() if process is not None else None
-    return state.finish(text, rows.sid or expected_session, status, code,
+    untouched = (
+        status != "completed"
+        and rows.sid is None
+        and not rows.invalid
+        and "user_input" not in rows.kinds.values()
+    )
+    sid = rows.sid or (None if untouched else expected_session)
+    return state.finish(text, sid, status, code,
                         identity=bool(rows.sid and rows.result is not None and not rows.invalid),
                         cleanup=not forced_cleanup and type(observed) is int and (rc is None or observed == rc),
-                        cancel_event=cancel_event, emit=request.emit)
+                        cancel_event=cancel_event, emit=request.emit, session_untouched=untouched)
 
 
 HARNESS_REGISTRY.register("agy", AntigravityBackend)

@@ -31,7 +31,7 @@ from covey.cards.review import stopped_sentence
 from covey.core.state import write_json
 from covey.core.logs import append_private_text
 from covey.core.butler import traits, worded
-from covey.app import auto_retry, butler_reactions, butler_relay, butler_reply, butler_tracks, policy_retry, project_lead, track_digest
+from covey.app import auto_retry, butler_reactions, butler_relay, butler_reply, butler_tracks, policy_retry, project_lead, session_recovery, track_digest
 from covey.app.turn_delivery import TurnDelivery, outgoing_markdown, show_outcome
 from covey.app.turn_images import TurnImages
 from covey.app.turn_settle import TurnResult, settle_turn
@@ -68,7 +68,7 @@ class TurnProgress:
             self.job.progress_body_cleared = self.job.body_clear_pending = True
 
 
-def _start_turn(ctx, job, *, sessions, runtime, record_job_state):
+def _start_turn(ctx, job, *, sessions, runtime, record_job_state, compaction=None, harness_name=""):
     """Mark the job started: the topic's native session pointer, a run id, an empty checkpoint and a
     trace (every backend reports structured events). Returns (revision, session_id) of the session."""
     runtime.log(f"starting reply job #{job.job_id} message_id={job.message_id}")
@@ -77,7 +77,11 @@ def _start_turn(ctx, job, *, sessions, runtime, record_job_state):
     revision, session_id = sessions.capture_session(ctx)
     # A project's lead keeps its session only as a cache (app/project_lead.py): rebuilt when it is old, big or on another model.
     revision, session_id = project_lead.settle_session(ctx, job, sessions, runtime, revision, session_id)
+    revision, session_id = session_recovery.settle_session(
+        ctx, job, sessions, runtime, revision, session_id, compaction=compaction, harness_name=harness_name
+    )
     job.session_id = session_id
+    job.session_touched = False
     job.bridge_run_id = str(uuid.uuid4())
     job.verified_reply = None
     job.checkpoint_path = str(ctx.state_dir / "checkpoints" / (job_key(job.message_id, job.job_id) + ".json"))
@@ -195,7 +199,10 @@ def process_bridge_reply_job(job: Any, ctx: Any, *, harness, runtime, messenger,
         job.execution_started = True
     butler_reactions.begin(messenger, ctx.state_dir, ctx.profile, job, runtime.log)  # 排队中 off, OnIt on (多路并行).
     capabilities = backend_capabilities(getattr(harness, "backend", None), ctx)
-    revision, session_id = _start_turn(ctx, job, sessions=sessions, runtime=runtime, record_job_state=record_job_state)
+    revision, session_id = _start_turn(
+        ctx, job, sessions=sessions, runtime=runtime, record_job_state=record_job_state,
+        compaction=getattr(runs, "compaction", None), harness_name=harness.spec.name,
+    )
     timing.mark("turn")
     turn, snapshot = _run_turn(job, ctx, harness=harness, runtime=runtime, cards=cards, sessions=sessions, runs=runs,
                                record_job_state=record_job_state, send_text=send_text, capabilities=capabilities,
@@ -321,7 +328,16 @@ def _run_turn(job, ctx, *, harness, runtime, cards, sessions, runs, record_job_s
     finally:
         if not turn.session_finalized:
             try:
-                sessions.finalize_session_from_worker(ctx, job, session_id, job.session_id, revision, allow_resume=False)
+                untouched = (
+                    getattr(job, "session_touched", True) is False
+                    and job.native_session_claims <= ({session_id} if session_id else set())
+                )
+                if untouched:
+                    sessions.finalize_session_from_worker(
+                        ctx, job, session_id, None, revision, allow_resume=True, clear_pointer=False
+                    )
+                else:
+                    sessions.finalize_session_from_worker(ctx, job, session_id, job.session_id, revision, allow_resume=False)
             except Exception as exc:
                 runtime.log("session protection failed: " + type(exc).__name__)
         if activity is not None:

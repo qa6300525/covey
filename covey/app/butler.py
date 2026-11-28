@@ -406,14 +406,22 @@ def butler_turn(ctx, job, prompt, session_id, compaction, log, harness=None):
     try:
         # A request this turn takes compacts the session first; one left to the idle compaction does not.
         request = None if track else compaction.request(ctx)
-        # Whole on a Harness the Bridge does not compact (compaction.supported): it may compact on its own, unseen.
-        snapshot = take_snapshot(ctx, job.chat_id, key, save=not track,
-                                 full=bool(track) or not session_id or not compaction.supported(ctx)
-                                 or (request is not None and not left_for_idle(request)))
+        # Whole on a new session, after compaction, or on a non-compacting Harness whose last turn reported no
+        # context_tokens (or whose context_tokens dropped, indicating native auto-compaction).
+        unseen_compact = not compaction.supported(ctx) and _unseen_native_compaction(ctx, job.chat_id, key)
+        full_snap = (
+            bool(track)
+            or not session_id
+            or unseen_compact
+            or (request is not None and not left_for_idle(request))
+        )
+        snapshot = take_snapshot(ctx, job.chat_id, key, save=not track, full=full_snap)
     except Exception as exc:  # noqa: BLE001 - the owner's message goes on without it
         log(f"main thread snapshot unavailable job=#{job.job_id}: {type(exc).__name__}")
         snapshot = "[快照暂时读不到，需要时用 topics_list]"
-    return ctx, butler_message(snapshot, prompt, digest_note(ctx, job, key, track, note, log))
+        full_snap = True
+    return ctx, butler_message(snapshot, prompt, digest_note(ctx, job, key, track, note, log),
+                               resumed=bool(session_id) and not full_snap)
 
 
 def digest_note(ctx, job, key, track, note, log) -> str:
@@ -608,6 +616,26 @@ def render_snapshot(groups, previous, *, full, at, receipts) -> str:
     return "\n".join((head, *sections))
 
 
+def _unseen_native_compaction(ctx, chat: str, current_key: str) -> bool:
+    """Whether a Harness that the Bridge does not compact lacks context_tokens telemetry on its last turn
+    or experienced a sharp context_tokens drop (native CLI auto-compaction), requiring a full snapshot."""
+    path = topic_file(ctx.state_dir, butler_topic_id(chat)).parent / SNAPSHOT
+    saved = read_object(path)
+    last = saved.get("job")
+    if not isinstance(last, str) or last == current_key:
+        return True
+    record = read_job_record(job_path(ctx.state_dir, last)) or {}
+    if record.get("status") not in GOOD_ENDS:
+        return True
+    tokens = record.get("context_tokens")
+    if type(tokens) is not int or tokens <= 0:
+        return True
+    prev_tokens = saved.get("context_tokens")
+    if type(prev_tokens) is int and prev_tokens > 0 and tokens < int(prev_tokens * 0.7):
+        return True
+    return False
+
+
 def take_snapshot(ctx, chat, key, *, full, now=None, save=True) -> str:
     """This turn's snapshot text; saved, for the next turn to compare with (``save`` False: a track's, which only reads
     the record and leaves it as the butler's last turn made it)."""
@@ -618,17 +646,25 @@ def take_snapshot(ctx, chat, key, *, full, now=None, save=True) -> str:
     if isinstance(previous, dict) and "results" in previous and "result" not in previous:
         previous = {**previous, "result": previous["results"]}  # Saved by an older release: the group's old key.
     last = saved.get("job")
+    last_record = read_job_record(job_path(ctx.state_dir, last)) if isinstance(last, str) and last != key else None
     # The same job again, or a last turn that did not end well, may not have read it.
-    settled = isinstance(last, str) and last != key and (read_job_record(job_path(ctx.state_dir, last)) or {}).get("status") in GOOD_ENDS
+    settled = isinstance(last_record, dict) and last_record.get("status") in GOOD_ENDS
     # A compaction since (app/idle_compaction.py, between the turns) dropped what the session had read.
     compacted = idle_compaction.compacted_at(path.parent) > float(saved.get("at") or 0)
     full = full or compacted or not settled or not isinstance(previous, dict)
     groups = snapshot_groups(ctx, chat, now)
     text = render_snapshot(groups, previous if isinstance(previous, dict) else {}, full=full,
                            at=time.strftime("%m-%d %H:%M", time.localtime(now)), receipts=(ctx.state_dir / SEEN_FILE).exists())
-    health = model_health.summary_block(ctx.state_dir, now=now)
+    health = model_health.summary_block(ctx.state_dir, now=now) if full else ""
     if health:
         text = text + "\n\n" + health
     if save:
-        write_json(path, {"schema_version": 1, "job": key, "at": now, "groups": groups}, ensure_ascii=False)
+        last_tokens = (last_record or {}).get("context_tokens")
+        write_json(path, {
+            "schema_version": 1,
+            "job": key,
+            "at": now,
+            "groups": groups,
+            **({"context_tokens": last_tokens} if type(last_tokens) is int and last_tokens > 0 else {}),
+        }, ensure_ascii=False)
     return text

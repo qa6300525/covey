@@ -49,6 +49,7 @@ RECOVERY = {
                        "- 点任务卡上的“🔁 换配置”换其他模型，或检查代理出口地区。"),
 }
 RECOVERY_DEFAULT = "未取得可交付的已验证公开回复，原生会话不可续接。"
+RECOVERY_UNTOUCHED = "本轮在进入原会话前即中止，之前保存的会话仍保留，问题解决后可直接继续或重试。"
 # The line before a saved reply sent despite the failure, where the default wording misleads.
 NOTICE = {
     "background_timeout": ("以下是本轮最后一条完整回复。需要继续时，在本话题发一条消息：会开一个新会话，"
@@ -189,6 +190,7 @@ class ExecutionOutcome:
     resume_allowed: bool = False
     reply_fingerprint: str = ""
     policy_event: dict | None = None
+    session_untouched: bool = False
 
     def __post_init__(self):
         if self.policy_event is not None and (not valid_policy_event(self.policy_event) or self.resume_allowed
@@ -201,10 +203,12 @@ class ExecutionOutcome:
                 or not isinstance(self.error_code, str) or self.error_code not in ERROR_CODES):
             raise ValueError("invalid execution outcome")
         if any(type(v) is not bool for v in (self.identity_confirmed, self.cleanup_confirmed,
-                                             self.protection_confirmed, self.resume_allowed)):
+                                             self.protection_confirmed, self.resume_allowed, self.session_untouched)):
             raise ValueError("invalid execution confirmation")
         if self.resume_allowed and (self.status != "completed" or not self.delivery_authorized):
             raise ValueError("incomplete execution cannot authorize continuation")
+        if self.session_untouched and (self.status == "completed" or self.reply_fingerprint):
+            raise ValueError("completed execution cannot be marked untouched")
 
     @property
     def is_policy_stop(self):
@@ -216,6 +220,8 @@ class ExecutionOutcome:
         value = asdict(self)
         if self.policy_event is None:
             value.pop("policy_event")
+        if not self.session_untouched:
+            value.pop("session_untouched", None)
         return value
 
     @property
@@ -245,4 +251,5 @@ class ExecutionOutcome:
         """The task card's text when the run produced no reply that may be sent; ``detail`` as in summary."""
         if self.policy_event is not None:
             return self.summary(detail) + POLICY_RECOVERY
-        return self.summary(detail) + RECOVERY.get(self.error_code, RECOVERY_DEFAULT)
+        fallback = RECOVERY_UNTOUCHED if self.session_untouched else RECOVERY_DEFAULT
+        return self.summary(detail) + RECOVERY.get(self.error_code, fallback)

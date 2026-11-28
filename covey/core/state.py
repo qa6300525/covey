@@ -144,17 +144,13 @@ def write_json(path: Path, value, **dumps) -> None:
             and dumps.get("indent") in (None, False, True, 1, 2)
         )
     ):
-        folder = path.parent
-        raw = fast_json.dumps_bytes(
+        raw = fast_json.dumps_str(
             value,
             indent=bool(dumps.get("indent")),
             sort_keys=bool(dumps.get("sort_keys")),
             default=dumps.get("default"),
         )
-        if folder not in _PRIVATE_DIRS:
-            ensure_private_dir(folder)
-            _PRIVATE_DIRS.add(folder)
-        atomic_write_bytes(path, raw, remake=lambda: ensure_private_dir(folder))
+        write_private_text(path, raw)
         return
     write_private_text(path, json.dumps(value, **dumps))
 

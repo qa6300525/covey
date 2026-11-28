@@ -199,6 +199,17 @@ def lead_rules(style=None, practice=PRACTICE) -> str:
     return "\n".join(layers)
 
 
+def lead_resume_rules(style=None) -> str:
+    """Compact reminder for a resumed lead session whose first turn already holds ``lead_rules``."""
+    wake = WOKEN if projects.autowake_enabled() else NOT_WOKEN
+    return "\n".join((
+        "[负责人规则（续接）]",
+        "- 继续遵守本会话首轮的负责人规则：只读不改文件、不跑命令，用 Bridge 工具（project_topic_start / project_topic_send / project_note / project_checklist / project_finish 等）推进专项。",
+        "- 以本轮最新“专项状态”磁盘数据为准；" + wake,
+        style_rule(style_of({"style": style})) if style else style_rule(STYLE_DEFAULT),
+    ))
+
+
 # The record's lists.
 
 def entry(text, **fields) -> dict:
@@ -569,13 +580,17 @@ def previous_turn(state_dir, topic_id, key):
 
 
 def rebuild_reason(state_dir, topic_id, key, model, now=None) -> str:
-    """Why the lead's session must be built again ('' when it may go on): the previous turn read over RESET_TOKENS, the
-    topic was idle over RESET_IDLE, or the model is not the previous turn's."""
+    """Why the lead's session must be built again ('' when it may go on): the previous turn's context window
+    exceeded RESET_TOKENS (falling back to per-step/single-step input_tokens when context_tokens is absent),
+    the topic was idle over RESET_IDLE, or the model is not the previous turn's."""
     last = previous_turn(state_dir, topic_id, key)
     if last is None:
         return ""
-    tokens = last.get("input_tokens")
-    tokens = tokens if type(tokens) is int else last.get("context_tokens")
+    tokens = last.get("context_tokens")
+    if type(tokens) is not int:
+        raw = last.get("input_tokens")
+        steps = last.get("tool_calls")
+        tokens = raw // max(1, steps + 1) if type(raw) is int and type(steps) is int and steps > 0 else raw
     if type(tokens) is int and tokens > RESET_TOKENS:
         return f"上一轮读了 {tokens} token"
     ended = board_read.ended_at(last)
@@ -632,7 +647,8 @@ def lead_turn(ctx, job, prompt, session_id, log, release, now=None):
     except Exception as exc:  # noqa: BLE001 - the turn goes on with the rules alone
         log(f"lead state pack unavailable job=#{job.job_id}: {type(exc).__name__}")
         pack = "[专项状态暂时读不到：先用 topic_read 看话题]"
-    return ctx, "\n\n".join((lead_rules(record.get("style")), pack, prompt))
+    rules = lead_resume_rules(record.get("style")) if session_id else lead_rules(record.get("style"))
+    return ctx, "\n\n".join((rules, pack, prompt))
 
 
 # What the turn did.

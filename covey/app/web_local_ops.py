@@ -198,7 +198,19 @@ def edit_resend(ops, state, chat, row: dict, payload: dict) -> str:
         raise ValueError("只能修改你发出的历史消息")
 
     kept_raw = [line for line, _ in valid_lines[: seq - 1]]
+    kept_dicts = [item for _, item in valid_lines[: seq - 1]]
     dropped_count = len(valid_lines) - len(kept_raw)
+    cutoff_time = None
+    for prev_row in reversed(kept_dicts):
+        ts = core_topics.epoch_seconds(str(prev_row.get("time") or "")) if hasattr(core_topics, "epoch_seconds") else None
+        if ts is None:
+            from covey.core.state import epoch_seconds as _epoch_s
+            ts = _epoch_s(str(prev_row.get("time") or ""))
+        if ts is not None:
+            cutoff_time = ts
+            break
+    if cutoff_time is None and not kept_dicts:
+        cutoff_time = 0.0
     write_private_text(hist_path, ("\n".join(kept_raw) + "\n") if kept_raw else "")
 
     tdir = hist_path.parent
@@ -210,12 +222,19 @@ def edit_resend(ops, state, chat, row: dict, payload: dict) -> str:
     }
     if getattr(where, "session_path", None):
         session_candidates.add(Path(where.session_path))
+    prev_sid = ""
     for sp in session_candidates:
         try:
             if sp.is_file():
+                if not prev_sid:
+                    prev_sid = sp.read_text(encoding="utf-8", errors="ignore").strip()
                 sp.unlink()
         except OSError:
             pass
+    from covey.app import session_recovery
+    session_recovery.record_rewind(
+        hist_path, seq=seq, dropped=dropped_count, prev_session_id=prev_sid, cutoff_time=cutoff_time
+    )
 
     t_path = topic_file(state, topic)
     if t_path.is_file():

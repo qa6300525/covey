@@ -16,8 +16,8 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-from covey.app import (collab_channel, device_files, knowledge_turn, memory_turn, owner_send, project_context, repo_peers, subagent_recovery,
-                       tool_limits, workspace_gists)
+from covey.app import (collab_channel, device_files, knowledge_turn, memory_turn, owner_send, project_context, repo_peers,
+                       session_recovery, subagent_recovery, tool_limits, workspace_gists)
 from covey.core.statuses import ENDED
 from covey.app.leftovers import stop_task_leftovers
 from covey.app.butler import butler_turn
@@ -35,6 +35,7 @@ from covey.core.harness import (CONSULT, TOOL_LIMIT, BridgeContext, JobCancelled
                                          backend_capabilities, normalize_run_result)
 from covey.core.jobs import BridgeReplyJob as ReplyJob
 from covey.core.jobs import upsert_job_record
+from covey.core.locks import LOCK as TOPIC_LOCK
 from covey.core import memory
 from covey.core import principles as owner_principles
 from covey.core.butler import is_butler_topic, traits
@@ -43,10 +44,10 @@ from covey.core.proxy import brief_history, owner_turn_note
 from covey.core.redaction import topic_redaction
 from covey.core.result import ExecutionOutcome
 from covey.core.saved_results import consume_paused_question_answer, observe_verified_reply
-from covey.core.session_guard import claim_native_session
+from covey.core.session_guard import claim_native_session, finish_native_session
 from covey.core.history_storage import recent_history
-from covey.core.state import read_json
-from covey.core.topics import proxy_topic, read_topic
+from covey.core.state import read_json, read_object, write_json
+from covey.core.topics import proxy_topic, read_topic, topic_file
 
 MAX_IN_TURN_FAILOVERS = 2
 
@@ -228,14 +229,13 @@ class Runs:
     ) -> RunResult:
         job.bridge_run_id = job.bridge_run_id or str(uuid.uuid4())
         job.native_session_claims = set()
+        job.session_touched = False
         job.result_backend = self.harness.spec.name
         job.last_backend_control = None
         live = _Live(ctx)
         if isinstance(job.recovery_context, dict) and "native_question_continuation" in job.recovery_context:
             session_id = consume_paused_question_answer(ctx, job, self.harness.spec.name, session_id)
         callbacks = self._callbacks(live, job, session_id)
-        if session_id:
-            callbacks.session(session_id)
         prompt, rules, system, attachments = self._prompt(live, job, session_id)
         cancel = getattr(job, "cancel_event", None)
         if cancel is not None and cancel.is_set():
@@ -245,11 +245,13 @@ class Runs:
         refused = self._refusal(live.ctx, session_id, job)
         if refused is not None:
             return refused
+        if session_id:
+            callbacks.session(session_id)
         live.ctx = self.rewinds.turn_context(live.ctx, job, session_id)
         live.ctx = self.compaction.turn_context(live.ctx, job, session_id)
         live.ctx = devices.spawn_extras(live.ctx, job.checkpoint_path)  # A device's checkpoint mirror and seed file.
         return self._run(live.ctx, job, session_id, progress_callback, callbacks, prompt, rules if system else "",
-                         attachments)
+                         attachments, live=live)
 
     def _callbacks(self, live: _Live, job: ReplyJob, session_id: str | None) -> RunCallbacks:
         """The run's callbacks: the backend's control, native sessions (claimed; marked as having the bridge rules
@@ -395,21 +397,25 @@ class Runs:
         if ctx.device:
             detail = self._device_refusal(ctx, job)
             if detail:
-                outcome = ExecutionOutcome("failed", "workdir_missing", cleanup_confirmed=True, protection_confirmed=True)
+                outcome = ExecutionOutcome("failed", "workdir_missing", cleanup_confirmed=True,
+                                           protection_confirmed=True, session_untouched=True)
                 return RunResult(outcome.summary(detail), session_id, True, None, outcome, failure_detail=detail)
         elif not Path(ctx.workdir).is_dir():
             # Every backend would fail to start here, each with a generic transport error.
-            outcome = ExecutionOutcome("failed", "workdir_missing", cleanup_confirmed=True, protection_confirmed=True)
+            outcome = ExecutionOutcome("failed", "workdir_missing", cleanup_confirmed=True,
+                                       protection_confirmed=True, session_untouched=True)
             return RunResult(outcome.summary(), session_id, True, None, outcome)
         refused = self._redaction_refusal(ctx)
         if refused:
             # Never sent unredacted: a Harness without the relay does not start (core/redaction.py).
-            outcome = ExecutionOutcome("failed", "redaction_failed", cleanup_confirmed=True, protection_confirmed=True)
+            outcome = ExecutionOutcome("failed", "redaction_failed", cleanup_confirmed=True,
+                                       protection_confirmed=True, session_untouched=True)
             return RunResult(outcome.summary(refused), session_id, True, None, outcome, failure_detail=refused)
         refused = self._limit_refusal(ctx)
         if refused:
             # A member's turn of a read-only group never runs where it could do more (app/tool_limits.py READ).
-            outcome = ExecutionOutcome("failed", "read_only_refused", cleanup_confirmed=True, protection_confirmed=True)
+            outcome = ExecutionOutcome("failed", "read_only_refused", cleanup_confirmed=True,
+                                       protection_confirmed=True, session_untouched=True)
             return RunResult(outcome.summary(refused), session_id, True, None, outcome, failure_detail=refused)
         return None
 
@@ -454,12 +460,54 @@ class Runs:
             return current_effort
         return str(entry.get("recommended") or entry.get("default") or levels[0])
 
+    @staticmethod
+    def _same_session_family(prev_model: str, next_model: str) -> bool:
+        """Whether ``prev_model`` and ``next_model`` share gateway route and model family so an untouched
+        native session can safely resume without cross-provider / encrypted-reasoning mismatch."""
+        a, b = str(prev_model or "").strip().lower(), str(next_model or "").strip().lower()
+        if not a or not b:
+            return False
+        gw_a = a.split("/", 1)[0] if "/" in a else ""
+        gw_b = b.split("/", 1)[0] if "/" in b else ""
+        if gw_a != gw_b:
+            return False
+        tail_a, tail_b = a.rsplit("/", 1)[-1], b.rsplit("/", 1)[-1]
+        for fam in ("claude", "gemini", "gpt", "deepseek", "qwen", "kimi"):
+            if (fam in tail_a) != (fam in tail_b):
+                return False
+        return True
+
+    def _persist_failover_model(self, ctx: BridgeContext, job: ReplyJob, initial_model: str, fb_model: str, fb_effort: str) -> None:
+        """Update the topic's bound model to ``fb_model`` when it still names the unavailable ``initial_model``."""
+        topic_id = str(getattr(job, "topic_id", "") or ctx.topic_id or "")
+        if not topic_id or is_butler_topic(topic_id, getattr(job, "chat_id", "")):
+            return
+        path = topic_file(ctx.state_dir, topic_id)
+        if not path.is_file():
+            alt = ctx.history_path.parent / "topic.json"
+            path = alt if alt.is_file() else path
+        if not path.is_file():
+            return
+        try:
+            with TOPIC_LOCK:
+                saved = read_object(path)
+                if not saved or saved.get("harness_id") != self.harness.spec.name:
+                    return
+                if str(saved.get("model") or "") != initial_model:
+                    return
+                updated = {**saved, "model": fb_model, "effort": fb_effort}
+                write_json(path, updated, ensure_ascii=False, indent=2)
+        except OSError:
+            return
+
     def _run(self, ctx: BridgeContext, job: ReplyJob, session_id: str | None, progress_callback, callbacks, prompt: str,
-             system_rules: str, attachments) -> RunResult:
+             system_rules: str, attachments, *, live: _Live | None = None) -> RunResult:
         """The turn on the backend, with zero-progress in-turn failover on model unavailability, then leftovers cleanup."""
-        tried = {str(ctx.model or "")}
+        initial_model = str(ctx.model or "")
+        tried = {initial_model}
         failovers = 0
         while True:
+            job.session_touched = True
             try:
                 result = normalize_run_result(self.harness.backend.run(RunRequest(ctx, prompt, session_id, progress_callback,
                     callbacks, RunInputs(job.cancel_event, job.checkpoint_path, tuple(attachments), job.bridge_run_id),
@@ -468,6 +516,8 @@ class Runs:
                 # The backend has closed its Harness: what the turn's commands left running (app/leftovers.py).
                 stop_task_leftovers(self.runtime, self.interaction, ctx, job)
             outcome = result.outcome
+            if outcome is not None and getattr(outcome, "session_untouched", False) is True:
+                job.session_touched = False
             fail_code = outcome.error_code if outcome is not None else ""
             zero_progress = (
                 getattr(job.tool_trace, "total", 0) == 0
@@ -499,6 +549,16 @@ class Runs:
             prev_model = ctx.model
             failovers += 1
             tried.add(fb_model)
+            untouched_prev = getattr(outcome, "session_untouched", False) is True
+            keep_session = bool(session_id) and untouched_prev and self._same_session_family(prev_model, fb_model)
+            for claimed in list(job.native_session_claims):
+                try:
+                    finish_native_session(
+                        ctx, self.harness.spec.name, claimed, job.bridge_run_id,
+                        allow_resume=bool(claimed == session_id and untouched_prev),
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             ctx = dataclasses.replace(ctx, model=fb_model, effort=fb_effort)
             job.model = fb_model
             job.effort = fb_effort
@@ -506,21 +566,32 @@ class Runs:
             job.verified_reply = None
             job.bridge_run_id = str(uuid.uuid4())
             job.native_session_claims = set()
-            job.session_id = session_id
-            if session_id:
-                callbacks.session(session_id)
+            if not keep_session and session_id is not None:
+                session_id = None
+                job.session_id = None
+                if live is not None:
+                    live.ctx = ctx
+                    prompt, rules, system, attachments = self._prompt(live, job, None)
+                    ctx = live.ctx
+                    system_rules = rules if system else ""
+            else:
+                job.session_id = session_id
+                if session_id:
+                    callbacks.session(session_id)
             try:
                 upsert_job_record(ctx.state_dir, job.message_id, model=fb_model, effort=fb_effort)
             except OSError:
                 pass
             why = model_health.error_label(fail_code)
             self.runtime.log(f"in-turn model failover job=#{job.job_id} harness={self.harness.spec.name} "
-                             f"from={prev_model} to={fb_model} code={fail_code}")
+                             f"from={prev_model} to={fb_model} code={fail_code} keep_session={keep_session}")
             try:
                 self._bridge_note(ctx, job, f"bridge-failover-{failovers}",
                                   f"模型 {prev_model} {why}，已自动切换到 {fb_model} 重试（第 {failovers}/{MAX_IN_TURN_FAILOVERS} 次）")
             except Exception:  # noqa: BLE001 - failover goes on without the card note
                 pass
+        if failovers > 0 and not result.is_error and initial_model:
+            self._persist_failover_model(ctx, job, initial_model, ctx.model, ctx.effort)
         self._leave_checkpoint_question(ctx, job, result)
         return result
 
@@ -562,6 +633,19 @@ class Runs:
                            and not self._limit_refusal(ctx)),
             note=lambda text: self._bridge_note(ctx, job, "bridge-handoff", text),
             show=lambda element: self._handoff_block(ctx, job, element))
+        if not handoff and not proxy_topic(ctx) and not self.slim(ctx, job):
+            history_snapshot, handoff = session_recovery.recover_turn(
+                ctx,
+                job,
+                history_snapshot,
+                harness=self.harness,
+                topics=getattr(self.switch, "topics", None),
+                cancel=getattr(job, "cancel_event", None),
+                ready=lambda: ((bool(ctx.device) or Path(ctx.workdir).is_dir()) and not self._redaction_refusal(ctx)
+                               and not self._limit_refusal(ctx)),
+                note=lambda text: self._bridge_note(ctx, job, "bridge-recovery", text),
+                log=self.runtime.log,
+            )
         earlier = earlier_history(history_snapshot, job.message_id, user_text)
         if proxy_topic(ctx):
             earlier = brief_history(earlier)  # Each earlier batch by its messages; its rules are this batch's.

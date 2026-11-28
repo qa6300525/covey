@@ -205,6 +205,7 @@ def run_appserver(request, env):
     generation_clock = None
     status, code, text = "failed", "transport_error", ""
     identity = cleanup = protection = False
+    turn_sent = False
     native_question = False
     paused_turn_id = ""
     legacy_exception = None
@@ -239,6 +240,7 @@ def run_appserver(request, env):
         adapter = CodexEventAdapter(lambda kind, data: event(kind, data, rpc), rpc.thread_id)
         generation_clock = ActiveGenerationClock()
         first_token_start = generation_clock.last
+        turn_sent = True
         start_turn(rpc, request, ctx, prompt, session_id)
         identity = True
         control(rpc)
@@ -265,7 +267,7 @@ def run_appserver(request, env):
                 except Exception:
                     pass
             status, code, cleanup, protection = close_turn(rpc, control, event, status, code)
-    sid = rpc.thread_id if rpc is not None and rpc.thread_id else session_id
+    sid = rpc.thread_id if rpc is not None and rpc.thread_id else (session_id if turn_sent or code == "identity_mismatch" else None)
     cancel = request.inputs.cancel_event
     if native_question and status == "completed" and not cancel.is_set():
         refused = paused_question_end(rpc, state, ctx, started, paused_turn_id, identity and cleanup and protection)
@@ -274,6 +276,7 @@ def run_appserver(request, env):
         status, code = refused
     if legacy_exception is not None and not state.enabled:
         raise legacy_exception
+    untouched = status != "completed" and not turn_sent and code != "identity_mismatch"
     # trace_finished went out with the controls (close_turn).
     return state.finish(text, sid, status, code, identity=identity, cleanup=cleanup, protection=protection,
-                        cancel_event=cancel)
+                        cancel_event=cancel, session_untouched=untouched)

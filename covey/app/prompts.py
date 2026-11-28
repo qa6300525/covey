@@ -614,7 +614,18 @@ def tool_nudge(text) -> dict:
     return {"after": TOOL_NUDGE_CALLS, "text": TOOL_NUDGE_TEXT}
 
 
-def butler_message(snapshot: str, message: str, note: str = "") -> str:
-    """A butler turn's message: its rules, the snapshot of the owner's topics, then the turn's own message.
-    ``note``: a track's parallel note (app/butler_tracks.py), between the snapshot and the message."""
-    return "\n\n".join((butler_rules(), snapshot, *((note,) if note else ()), message))
+def butler_resume_rules() -> str:
+    """Compact reminder for a resumed butler turn whose session already holds ``butler_rules()``."""
+    return "\n".join((
+        "[管家规则（续接）]",
+        "- 继续遵守本会话首轮的管家规则：几秒内能答完的快答直接答；要查一圈、跑命令、改文件或预计超半分钟的事用 topic_start / topic_send 派给话题。",
+        "- 要主人拍板的事写进检查点 requires_user / question / questions；长期原则用 principle_save。",
+        area_rule(),
+    ))
+
+
+def butler_message(snapshot: str, message: str, note: str = "", *, resumed: bool = False) -> str:
+    """A butler turn's message: its rules (compact reminder when ``resumed``), the snapshot of the owner's topics,
+    then the turn's own message. ``note``: a track's parallel note (app/butler_tracks.py), between the snapshot and the message."""
+    rules = butler_resume_rules() if resumed else butler_rules()
+    return "\n\n".join((rules, snapshot, *((note,) if note else ()), message))

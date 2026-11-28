@@ -130,8 +130,24 @@ def _authorize_public_reply(turn, result, ctx, job, outcome, reply, *, sessions,
 
 def _finalize_without_public_reply(turn, result, ctx, job, reply, claimed_roots, *, sessions, session_id, revision):
     """Protect or record the native session of a turn without a public reply to authorize; a paused
-    native question keeps its session blocked for the answer."""
+    native question keeps its session blocked for the answer. When the backend failed before entering
+    the native session (``outcome.session_untouched``), release any pre-claimed ``session_id`` without
+    blocking or clearing the topic's healthy session pointer."""
     new_session_id = result.session_id
+    outcome = result.outcome
+    untouched = (
+        not turn.allow_resume
+        and outcome is not None
+        and getattr(outcome, "session_untouched", False) is True
+        and not job.native_question_deferred
+        and claimed_roots <= ({session_id} if session_id else set())
+    )
+    if untouched:
+        sessions.finalize_session_from_worker(
+            ctx, job, session_id, None, revision, allow_resume=True, clear_pointer=False
+        )
+        turn.session_finalized = True
+        return
     if turn.allow_resume and job.native_question_deferred:
         if len(claimed_roots) != 1 or not sessions.finalize_session_from_worker(ctx, job, session_id, new_session_id, revision, allow_resume=False):
             raise ValueError("原生问答会话保护未确认")
