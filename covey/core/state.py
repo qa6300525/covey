@@ -12,6 +12,8 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
+from covey.core import fast_json
+
 PRIVATE_DIR_MODE = 0o700
 PRIVATE_FILE_MODE = 0o600
 
@@ -78,7 +80,14 @@ def atomic_write_bytes(path: Path, data: bytes, *, prefix: str | None = None, su
             pass
         raise
     if notify:
-        from covey.core.store import invalidate_directory, note_change
+        from covey.core.store import JOURNALED, invalidate_directory, is_record_name, note_change
+        if folder.name in JOURNALED and is_record_name(path.name):
+            try:
+                st = path.stat()
+                from covey.core import sqlite_cache
+                sqlite_cache.put_record(folder, path.name, st.st_ino, st.st_mtime_ns, st.st_size, data)
+            except OSError:
+                pass
         invalidate_directory(folder, path.name)
         note_change(folder, path.name)  # Other processes catch up from this line (core/store.py).
 
@@ -122,8 +131,31 @@ def claim_once(folder: Path, name: str) -> bool:
     return True
 
 
+_FAST_DUMP_KEYS = frozenset({"ensure_ascii", "indent", "sort_keys", "default"})
+
+
 def write_json(path: Path, value, **dumps) -> None:
-    """``write_private_text`` of ``json.dumps(value, **dumps)``."""
+    """``write_private_text`` of ``json.dumps(value, **dumps)`` (accelerated via Rust orjson when options match)."""
+    if (
+        not dumps
+        or (
+            dumps.keys() <= _FAST_DUMP_KEYS
+            and dumps.get("ensure_ascii") is not True
+            and dumps.get("indent") in (None, False, True, 1, 2)
+        )
+    ):
+        folder = path.parent
+        raw = fast_json.dumps_bytes(
+            value,
+            indent=bool(dumps.get("indent")),
+            sort_keys=bool(dumps.get("sort_keys")),
+            default=dumps.get("default"),
+        )
+        if folder not in _PRIVATE_DIRS:
+            ensure_private_dir(folder)
+            _PRIVATE_DIRS.add(folder)
+        atomic_write_bytes(path, raw, remake=lambda: ensure_private_dir(folder))
+        return
     write_private_text(path, json.dumps(value, **dumps))
 
 
@@ -131,10 +163,10 @@ _RAISE = object()
 
 
 def read_json(path: Path, default=_RAISE):
-    """``json.loads(path.read_text())``: its OSError and ValueError reach the caller unchanged, but for a missing
+    """``fast_json.loads(path.read_bytes())``: its OSError and ValueError reach the caller unchanged, but for a missing
     file when ``default`` is given, which is returned instead."""
     try:
-        return json.loads(path.read_text())
+        return fast_json.loads(path.read_bytes())
     except FileNotFoundError:
         if default is _RAISE:
             raise
@@ -172,7 +204,12 @@ def read_object(path: Path) -> dict:
 
 def write_durable_json(path: Path, value):
     """Written, flushed to disk and recorded in its directory before returning."""
-    write_private_text(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+    folder = path.parent
+    raw = fast_json.dumps_bytes(value, indent=True) + b"\n"
+    if folder not in _PRIVATE_DIRS:
+        ensure_private_dir(folder)
+        _PRIVATE_DIRS.add(folder)
+    atomic_write_bytes(path, raw, remake=lambda: ensure_private_dir(folder))
     with path.open("rb") as handle:
         os.fsync(handle.fileno())
     fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)

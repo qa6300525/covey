@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
-from covey.core import timing
+from covey.core import fast_json, sqlite_cache, timing
 from covey.core.locks import resource_lock
 from covey.core.statuses import QUESTION_TRANSITIONS
 from covey.core.state import atomic_write_bytes
@@ -95,9 +95,15 @@ def note_change(folder, name):
             pass
 
 
-def _record_name(name):
+_ORIG_JSON_LOADS = json.loads
+
+
+def is_record_name(name):
     """A record file's name: ``*.json``, not a dot file (a writer's temp file, the journal), no path."""
     return name.endswith('.json') and not name.startswith('.') and '/' not in name
+
+
+_record_name = is_record_name
 
 
 @contextmanager
@@ -373,6 +379,8 @@ class JsonDirectoryStore:
                        if self.inodes.get(name) != inode or (name not in self.fields and name not in self.invalid)]
             gone = [(name, first, last, None, None, False) for name in set(self.fields) | self.invalid
                     if name not in inodes]
+        if gone and self.journaled:
+            sqlite_cache.delete_many(self.directory, [row[0] for row in gone])
 
         def listed():
             self.listed_at, self.journal = now, position
@@ -393,7 +401,7 @@ class JsonDirectoryStore:
             if not self.journaled or self.fields or self.invalid:
                 return
         try:
-            saved = json.loads((self.directory / INDEX).read_text())
+            saved = fast_json.loads((self.directory / INDEX).read_bytes())
             position = tuple(saved["journal"])
             entries = {name: (int(inode), dict(fields)) for name, (inode, fields) in saved["entries"].items()
                        if _record_name(name)}
@@ -424,8 +432,8 @@ class JsonDirectoryStore:
                                  if name in self.inodes}}
             version = self.version
             self.saved_at = now
-        text = json.dumps(saved, ensure_ascii=False, separators=(",", ":"))
-        atomic_write_bytes(self.directory / INDEX, text.encode("utf-8"), prefix=INDEX + ".", notify=False)
+        raw = fast_json.dumps_bytes(saved)
+        atomic_write_bytes(self.directory / INDEX, raw, prefix=INDEX + ".", notify=False)
         with self.lock:
             self.saved = max(self.saved, version)
         return True
@@ -514,10 +522,74 @@ class JsonDirectoryStore:
         this process's writes. ``again``: a reread of what was written, where a file that is not there is gone;
         otherwise one that cannot be read is invalid, as a scan takes it."""
         paths = list(paths)
+        if not paths:
+            return []
+        if self.journaled and type(self)._read is _ORIG_STORE_READ and json.loads is _ORIG_JSON_LOADS:
+            return self._observe_sqlite(paths, again)
         if len(paths) > SCAN_THREADS:
             with ThreadPoolExecutor(SCAN_THREADS, thread_name_prefix='store-scan') as pool:
                 return list(pool.map(lambda path: self._sample(path, again), paths))
         return [self._sample(path, again) for path in paths]
+
+    def _observe_sqlite(self, paths, again=False):
+        """Batch-read journaled records via SQLite WAL + orjson, verifying (inode, mtime_ns, size) against stat()."""
+        fingerprints, records = self.cache
+        pending: list[tuple[Path, int, tuple[int, int, int] | None, dict | None, bool]] = []
+        wanted: dict[str, tuple[int, int, int]] = {}
+        gone_names: list[str] = []
+        for path in paths:
+            first = next(self.marks)
+            if path.suffix != '.json':
+                if again:
+                    pending.append((path, first, None, None, False))
+                else:
+                    pending.append((path, first, None, None, True))
+                continue
+            try:
+                st = path.stat()
+            except OSError:
+                if again:
+                    gone_names.append(path.name)
+                    pending.append((path, first, None, None, False))
+                else:
+                    pending.append((path, first, None, None, True))
+                continue
+            fp = (st.st_ino, st.st_mtime_ns, st.st_size)
+            if fingerprints.get(path.name) == fp and path.name in records:
+                pending.append((path, first, fp, records[path.name], True))
+            else:
+                wanted[path.name] = fp
+                pending.append((path, first, fp, None, True))
+        if gone_names:
+            sqlite_cache.delete_many(self.directory, gone_names)
+        db_hits = sqlite_cache.get_many(self.directory, wanted) if wanted else {}
+        to_backfill: list[tuple[str, int, int, int, bytes]] = []
+        out = []
+        for path, first, fp, mem_rec, there in pending:
+            if not there or fp is None:
+                out.append((path.name, first, next(self.marks), None, None, there))
+                continue
+            if mem_rec is not None:
+                out.append((path.name, first, next(self.marks), fp, mem_rec, True))
+                continue
+            hit = db_hits.get(path.name)
+            if hit is not None:
+                out.append((path.name, first, next(self.marks), fp, hit, True))
+                continue
+            try:
+                raw = path.read_bytes()
+                value = fast_json.loads(raw)
+            except (OSError, ValueError):
+                out.append((path.name, first, next(self.marks), fp, None, True))
+                continue
+            if isinstance(value, dict):
+                to_backfill.append((path.name, fp[0], fp[1], fp[2], raw))
+                out.append((path.name, first, next(self.marks), fp, value, True))
+            else:
+                out.append((path.name, first, next(self.marks), fp, None, True))
+        if to_backfill:
+            sqlite_cache.put_many(self.directory, to_backfill)
+        return out
 
     def _sample(self, path, again):
         first = next(self.marks)
@@ -588,7 +660,7 @@ class JsonDirectoryStore:
         if fingerprints.get(path.name) == fingerprint and path.name in records:  # A failed read is tried again.
             return path.name, fingerprint, records[path.name]
         try:
-            value = json.loads(path.read_text())
+            value = fast_json.loads(path.read_bytes()) if json.loads is _ORIG_JSON_LOADS else json.loads(path.read_text())
         except (OSError, ValueError):
             return path.name, fingerprint, None
         return path.name, fingerprint, value if isinstance(value, dict) else None
@@ -624,6 +696,7 @@ class JsonDirectoryStore:
             return False
 
 
+_ORIG_STORE_READ = JsonDirectoryStore._read
 _stores = {}
 _guard = threading.Lock()
 
@@ -656,7 +729,7 @@ def update_question(path, change, *, expected=None):
     from covey.core.state import write_private_text
     path = Path(path)
     with resource_lock('question', path):
-        before = json.loads(path.read_text())
+        before = fast_json.loads(path.read_bytes())
         if expected is not None and before.get('status') not in expected:
             return None
         after = change(copy.deepcopy(before))
@@ -670,7 +743,7 @@ def update_question(path, change, *, expected=None):
         if after != before:
             if 'revision' in after:
                 after['revision'] = int(after['revision']) + 1
-            write_private_text(path, json.dumps(after, ensure_ascii=False))
+            write_private_text(path, fast_json.dumps_str(after))
         return after
 
 

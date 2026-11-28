@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from covey.core import fast_json
 from covey.core.locks import resource_lock
 from covey.core.logs import append_private_text
 from covey.core.state import write_private_text
@@ -141,7 +142,7 @@ def append_history(path: Path, role: str, content: str, event: dict[str, Any] | 
             value = event.get(key)
             if value not in (None, "", [], {}):
                 record[key] = value
-    append_private_text(path, json.dumps(record, ensure_ascii=False) + "\n")
+    append_private_text(path, fast_json.dumps_str(record) + "\n")
 
 
 def recent_history(path: Path, limit: int = 12) -> list[dict[str, Any]]:
@@ -152,7 +153,7 @@ def recent_history(path: Path, limit: int = 12) -> list[dict[str, Any]]:
         with closing(history_lines(path, newest_first=True)) as lines:
             for line in lines:
                 try:
-                    item = json.loads(line)
+                    item = fast_json.loads(line)
                 except ValueError:
                     continue
                 if not isinstance(item, dict):
@@ -175,7 +176,7 @@ def recent_rounds(path: Path, rounds: int) -> list[dict[str, Any]]:
         with closing(history_lines(path, newest_first=True)) as lines:
             for line in lines:
                 try:
-                    item = json.loads(line)
+                    item = fast_json.loads(line)
                 except ValueError:
                     continue
                 if not isinstance(item, dict):
@@ -202,7 +203,7 @@ def drop_last_round(path: Path) -> list[str]:
 
     def role(line):
         try:
-            item = json.loads(line)
+            item = fast_json.loads(line)
         except ValueError:
             return None
         if not isinstance(item, dict) or item.get("type") in {"session_reset", "session_resume"}:

@@ -19,7 +19,7 @@ import threading
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from covey.core import env as cenv
+from covey.core import env as cenv, fast_json
 from covey.core.state import read_object, write_json
 
 ENV = "COVEY_WEB"  # ``1``: on; anything else, unset too: off.
@@ -126,7 +126,7 @@ def load_config(path=None) -> Config:
 
 def rev(data) -> str:
     """The hash of an item's data."""
-    return hashlib.sha1(json.dumps(data, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()[:16]
+    return hashlib.sha1(fast_json.dumps_bytes(data, sort_keys=True, default=str)).hexdigest()[:16]
 
 
 def item(kind, key, data) -> dict:
@@ -147,7 +147,7 @@ def batches(items) -> list:
     is three; one item over the size is a batch of its own)."""
     out, current, size = [], [], 0
     for each in items:
-        weight = len(json.dumps(each, ensure_ascii=False).encode()) + 2
+        weight = len(fast_json.dumps_bytes(each)) + 2
         if current and (len(current) >= BATCH_ITEMS or size + weight > BATCH_BYTES):
             out.append(current)
             current, size = [], 0

@@ -372,6 +372,7 @@
 | `core/env.py` | Environment variable names: `COVEY_<X>` is the name, `LARK_BRIDGE_<X>` the old one that still works |
 | `core/extensions.py` | Optional extension packages: which are enabled, where they are found, the data and features they add |
 | `core/failure.py` | Why a turn did not succeed and what can be done next, in plain words |
+| `core/fast_json.py` | Fast JSON serialization and parsing backed by Rust orjson, falling back to stdlib json when unavailable |
 | `core/file_lock.py` | Explicit host-local lock files |
 | `core/gateways.py` | 模型网关的配置：一个网关是“OpenAI Responses / Anthropic Messages 兼容”的上游，由数据描述，可以有多个。 |
 | `core/groups.py` | The group records: one per group, `<state>/groups/<sha256(chat_id)>.json`, with `chat_id`, `active` … |
@@ -440,12 +441,14 @@
 | `core/run_dir.py` | The run directory of a job handed to a task runner, `<state>/runs/<job>/` |
 | `core/saved_results.py` | Private saved replies |
 | `core/scheduler.py` | Bounded concurrency across topics |
+| `core/search_index.py` | SQLite WAL + FTS5 trigram full-text index for butler_search: sub-millisecond turn and checkpoint lookup |
 | `core/serving.py` | The thread a local HTTP server serves on |
 | `core/session_guard.py` | Block only the affected native identity |
 | `core/session_state.py` | A topic's native session id in its state file, read (read_session_id) and replaced only from the revision it … |
 | `core/slash_catalog.py` | Catalog of slash commands and locally installed skills for the Web Workbench composer |
 | `core/source_book.py` | The owner's messages the Bridge still acts on, kept so a recall or an edit of one is noticed |
 | `core/spaces.py` | Spaces: the chats the Bridge works in, and what each is for |
+| `core/sqlite_cache.py` | SQLite WAL-mode cache for JsonDirectoryStore: single-file C-engine storage and batch reads of JSON records |
 | `core/stale.py` | Which waiting jobs and pending questions waited too long (`stale_records`), and the notes they are closed with |
 | `core/state.py` | Shared local state and workspace helpers for Feishu bridge scripts |
 | `core/status_line.py` | The task card's status line as pure functions of what one TaskMonitor tick saw |

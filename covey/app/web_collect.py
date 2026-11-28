@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from covey.app import owner_send, pins, project_lead, project_loop, revisits as revisit_rules, topic_links, web_images, web_live_events, web_pairing, web_room, web_said, web_switch, web_turns
-from covey.core import board_read, collab, collab_records, look, model_council as core_council, project_library, project_memory, projects, queued_inputs as core_queued, revisits, store, subagents as core_subagents, turn_source, web_ended, web_sync
+from covey.core import board_read, collab, collab_records, fast_json, look, model_council as core_council, project_library, project_memory, projects, queued_inputs as core_queued, revisits, store, subagents as core_subagents, turn_source, web_ended, web_sync
 from covey.core import owner_send as owner_send_records
 from covey.core import memory as core_memory
 from covey.core import progress as turn_progress
@@ -843,7 +843,7 @@ class Collector:
         rows = []
         for line in history_lines(path):
             try:
-                row = json.loads(line)
+                row = fast_json.loads(line)
             except ValueError:
                 continue
             if isinstance(row, dict) and row.get("role") in ("user", "assistant"):
