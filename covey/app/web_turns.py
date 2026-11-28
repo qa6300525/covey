@@ -210,6 +210,7 @@ def artifacts_of(state, record, now=None) -> list:
     ``uploading`` while the upload is under way or, without a ledger, within UPLOAD_WAIT of the record's last change. A file's own name
     only: no local path goes to the page. [] without artifacts or when they cannot be read."""
     from covey.app.artifact_policy import drive_paths
+    from covey.core.app_manifest import artifact_upload
     try:
         if not artifact_paths(record):
             return []
@@ -220,7 +221,9 @@ def artifacts_of(state, record, now=None) -> list:
     files, errors = ledger.get("files"), ledger.get("errors")
     files, errors = files if isinstance(files, dict) else {}, errors if isinstance(errors, dict) else {}
     now = time.time() if now is None else now
-    going = ledger.get("status") == "uploading" or (not ledger and now - (epoch_seconds(record.get("updated_at")) or 0) < UPLOAD_WAIT)
+    going = ledger.get("status") == "uploading" or (
+        not ledger and artifact_upload() and now - (epoch_seconds(record.get("updated_at")) or 0) < UPLOAD_WAIT
+    )
     out = []
     home = Path.home().resolve()
     tmp_roots = (home, Path("/tmp").resolve(), Path("/private/tmp").resolve())

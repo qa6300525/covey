@@ -54,7 +54,12 @@ class ManifestTests(unittest.TestCase):
         self.assertIn("event:im.message.message_read_v1", ids(on))
         self.assertIn("menu:digest_board", ids(on))
         self.assertIn("scope:im:message.pins:write_only", ids(on))
+        self.assertIn("scope:space:folder:create", ids(on))
         self.assertEqual([n.name for n in on if n.review], ["im:message.group_msg"])
+        no_drive = ids(manifest.required({"COVEY_ARTIFACT_UPLOAD": "0"}))
+        self.assertNotIn("scope:drive:file:upload", no_drive)
+        self.assertNotIn("scope:space:folder:create", no_drive)
+        self.assertNotIn("scope:docs:permission.member:create", no_drive)
 
     def test_the_proxy_menu_item_only_where_an_extension_has_the_sender(self):
         with mock.patch.object(manifest, "proxy_sender", return_value=False):
@@ -107,7 +112,11 @@ class ConfigTests(unittest.TestCase):
     def test_online_config(self):
         run = fake_cli({
             self.APP: {"ok": True, "data": {"app": {
-                "online_version_id": "oav_1", "scopes": [{"scope": "im:message"}, {"scope": "im:resource"}],
+                "online_version_id": "oav_1", "scopes": [
+                    {"scope": "im:message"},
+                    {"scope": "im:resource", "token_types": ["tenant"]},
+                    {"scope": "space:folder:create", "token_types": ["user"]},
+                ],
                 "callback_info": {"subscribed_callbacks": ["card.action.trigger"]}}}},
             self.APP + "/app_versions/oav_1": {"ok": True, "data": {"app_version": {
                 "version": "1.0.3", "event_infos": [{"event_type": "im.message.receive_v1"}],
