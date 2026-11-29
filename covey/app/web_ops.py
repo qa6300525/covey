@@ -840,8 +840,10 @@ class Ops:
             text = str(original.get("user_text") or "").strip()
             if not text:
                 raise ValueError("这一轮没有记下原话：在话题里说一句，就按新配置开下一轮")
+            message = RECOVER_PREFIX + str(row.get("op_id"))
+            remember_topic_message(state, topic, chat, message)
             job = app.submission.enqueue_chat_job(
-                ctx, text, chat, RECOVER_PREFIX + str(row.get("op_id")),
+                ctx, text, chat, message,
                 prompt_content=original.get("prompt_text") or text, sender_id=original.get("sender_id") or "",
                 source=original.get("turn_source"), read_only=bool(original.get("read_only")),
                 policy_retry=original.get("policy_retry"))

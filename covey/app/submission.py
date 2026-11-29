@@ -18,7 +18,7 @@ from covey.core.scheduler import MAX_WORKERS
 from covey.core.butler import HOLD_STATUS, traits_of
 from covey.core.state import write_json
 from covey.core.history_storage import recent_history
-from covey.core.topics import bind_topic, proxy_topic, read_topic, workspace_locked
+from covey.core.topics import bind_topic, proxy_topic, read_topic, remember_topic_message, workspace_locked
 from covey.core.locks import LOCK, topic_lock
 from covey.core.workspaces import load_config, resolve_selection, topic_context, touch_workspace
 from covey.app import butler_reactions, relay_stops
@@ -222,6 +222,7 @@ class Submission:
         if view is None or name not in view["actions"]:
             return "这个任务现在没有这一步可做。", None
         content, prompt = failure.follow_up(name, record, view)
+        remember_topic_message(ctx.state_dir, ctx.topic_id, chat_id, message_id)
         # Still the task of whoever sent its message (app/tool_limits.py READ), whoever clicked.
         job = self.enqueue_chat_job(ctx, content, chat_id, message_id, prompt_content=prompt,
                                     sender_id=str(record.get("sender_id") or ""))

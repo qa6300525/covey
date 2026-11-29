@@ -347,13 +347,22 @@ FAILURE_BACKOFF_SECONDS = 30.0  # Cooldown after one failed lead turn before aut
 FAILURE_PAUSE_STREAK = 2  # Consecutive failed lead turns pause auto-wakes until the owner speaks or switches config.
 
 
+def _latest_switch_at(state: Path, topic_id: str) -> float:
+    try:
+        switches = load_topic(state, topic_id).get("switches") or ()
+    except (OSError, ValueError):
+        return 0.0
+    last = switches[-1] if isinstance(switches, list) and switches and isinstance(switches[-1], dict) else {}
+    return float(last.get("at") or 0.0)
+
+
 def _lead_failure_guard(state: Path, record: dict, now: float) -> str:
     """Prevent rapid infinite auto-wake loops when the lead fails (e.g. broken model/provider config).
     Returns '' (ok to wake), 'cooldown' (wait FAILURE_BACKOFF_SECONDS), or 'pause' (auto-pause lead wakes)."""
     lead = str(record.get("lead_topic_id") or "")
     if not lead:
         return ""
-    owner_at = float(record.get("owner_at") or 0.0)
+    since = max(float(record.get("owner_at") or 0.0), _latest_switch_at(state, lead))
     ended = [r for r in topic_job_records(state, lead) if r.get("status") in ENDED]
     if not ended:
         return ""
@@ -364,7 +373,7 @@ def _lead_failure_guard(state: Path, record: dict, now: float) -> str:
         if r.get("status") != "failed":
             break
         ts = float(r.get("updated_at_epoch") or 0.0)
-        if owner_at and ts and ts < owner_at:
+        if since and ts and ts < since:
             break
         streak += 1
         if not latest_fail_at:
@@ -379,6 +388,11 @@ def _lead_failure_guard(state: Path, record: dict, now: float) -> str:
 def pause_lead_wakes(state, project_id) -> None:
     with wake_lock(state, project_id):
         projects.update(state, project_id, lambda record: record.update(lead_wakes_paused=True))
+
+
+def resume_lead_wakes(state, project_id) -> None:
+    with wake_lock(state, project_id):
+        projects.update(state, project_id, lambda record: record.pop("lead_wakes_paused", None))
 
 
 REOPENS_KEPT = 10  # The record's ``reopened`` rows kept.
@@ -536,6 +550,7 @@ def heard(state_dir, topic_id, text) -> None:
         project_lead.add_receipt(state_dir, found.id, "owner_said", f"主人在 {label} 里说：{cut(text, SAID)}", thread=topic_id)
         def change(data):
             data["owner_at"] = time.time()
+            data.pop("lead_wakes_paused", None)
             unfinish(data)  # A project its lead finished: his word opens it again.
             if projects.folded(data):
                 reopen(data)  # A project folded away for being idle: his word opens it again.

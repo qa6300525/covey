@@ -152,6 +152,10 @@ def switch(env, op_id, chat, topic_id, payload) -> str:
               **({"lead": lead_harness.named(lead[3])} if lead else {})}
     switched = switch_topic(env.topics, target, chat, form, harness, model, effort, work_mode, place=place, redaction=redaction)
     if switched is not None:
+        if lead:
+            from covey.app import project_loop
+
+            project_loop.resume_lead_wakes(state, lead[3]["id"])
         try:
             model_usage.record(state, chat, key, budget, work_mode, "switch", form="web-" + str(op_id))
         except OSError as exc:

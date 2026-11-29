@@ -311,6 +311,112 @@ class CardSwitchTest(UpCase):
         butler_turn = {**record, "topic_id": butler.butler_topic_id(CHAT)}
         self.assertEqual(web_turns.failure_of(butler_turn)["how"], {"switch_model": web_turns.FEISHU})
 
+    def test_lead_recovery_card_switch_opens_without_project_id_and_resumes_paused_wakes(self):
+        from covey.app import project_loop
+        import time
+        now = time.time()
+        projects.update_card(self.state, self.pid, card_id="", message_id="", sequence=0)
+        project_loop.pause_lead_wakes(self.state, self.pid)
+        for jid in (11, 12):
+            upsert_job_record(self.state, f"lead-fail-{jid}", topic_id=self.lead, chat_id=CHAT, job_id=jid,
+                              status="failed", execution_status="failed", failure_code="rate_limited",
+                              harness_id="claude", binding_revision=1, updated_at_epoch=now - 5)
+        self.assertEqual(project_loop._lead_failure_guard(self.state, projects.read_record(self.state, self.pid), now), "pause")
+        # Recovery card button carries topic_id + binding_revision, without project_id.
+        value = {"kind": hs.OPEN, "topic_id": self.lead, "job_id": 12, "harness_id": "claude", "binding_revision": 1}
+        event = {"chat_id": CHAT, "event_id": "click-rec-open", "message_id": "om_lead_recovery",
+                 "operator_id": self.owner}
+        with FakeCardKit({"data": {"card_id": "card_sw_rec"}}, sent=("om_switch_rec", False)):
+            self.switch.open(self.ctx, event, value)
+        forms = sorted((self.state / "switch-forms").glob("*.json"), key=lambda p: p.stat().st_mtime)
+        self.assertTrue(forms)
+        form, path = json.loads(forms[-1].read_text()), forms[-1]
+        self.assertEqual(form["lead"], {"project_id": self.pid, "name": "迁移订单库"})
+        (_, _, _, _), kwargs = self.sent.call_args
+        self.assertEqual(kwargs.get("reply_to_message_id"), "om_lead_recovery")
+        self.click(form, hs.MODEL, "codex:codex-model")
+        self.click(json.loads(path.read_text()), hs.CONFIRM)
+        self.assertEqual(json.loads(path.read_text())["status"], "done")
+        updated = projects.read_record(self.state, self.pid)
+        self.assertNotIn("lead_wakes_paused", updated)
+        self.assertEqual(project_loop._lead_failure_guard(self.state, updated, time.time()), "")
+        # Clicking the old recovery card again after switching is refused as stale.
+        told = []
+        for each in self.app.topics.apps.values():
+            each.messenger.reply = mock.Mock(side_effect=lambda *a, **k: told.append(a[2]))
+        self.switch.open(self.ctx, {**event, "event_id": "click-rec-stale"}, value)
+        self.assertTrue(any("已换过配置" in line for line in told), told)
+
+    def test_web_switch_and_member_heard_resume_paused_lead_wakes(self):
+        from covey.app import project_loop, web_launch
+        import time
+        now = time.time()
+        for jid in (21, 22):
+            upsert_job_record(self.state, f"lead-f-{jid}", topic_id=self.lead, chat_id=CHAT, job_id=jid,
+                              status="failed", execution_status="failed", failure_code="rate_limited",
+                              harness_id="claude", binding_revision=1, updated_at_epoch=now - 5)
+        project_loop.pause_lead_wakes(self.state, self.pid)
+        self.assertTrue(projects.read_record(self.state, self.pid).get("lead_wakes_paused"))
+        # 1) Owner speaking in a member topic clears lead_wakes_paused via heard().
+        member = self.start("m1", title="修子任务", prompt="x")
+        self.assertTrue(member["ok"], member)
+        member_tid = member["data"]["topic_id"]
+        write_json(topic_file(self.state, member_tid),
+                   {**load_topic(self.state, member_tid), "project": projects.project_field(self.pid, projects.MEMBER)},
+                   ensure_ascii=False, indent=2)
+        project_loop.heard(self.state, member_tid, "你修复一下")
+        self.assertNotIn("lead_wakes_paused", projects.read_record(self.state, self.pid))
+        # 2) Switching lead model from the web page also clears lead_wakes_paused and resets failure streak.
+        project_loop.pause_lead_wakes(self.state, self.pid)
+        write_json(projects.record_path(self.state, self.pid),
+                   {**projects.read_record(self.state, self.pid), "owner_at": 0.0})
+        self.assertEqual(project_loop._lead_failure_guard(self.state, projects.read_record(self.state, self.pid), time.time()), "pause")
+        ops = Ops(self.env)
+        models = {model["key"]: model for model in
+                  web_launch.catalog(self.env, self.app.apps["claude"].harness.context, CHAT)["models"]}
+        config = {**web_switch.topic_config(self.topic()), "model": "codex:codex-model",
+                  "effort": models["codex:codex-model"]["start_budget"]}
+        with mock.patch.object(self.app.runtime.access, "owner_chat", return_value=CHAT), \
+                mock.patch.object(self.app.topics.runtime.jobs, "in_topic", return_value=False):
+            state, words = ops.run({"kind": "switch", "op_id": "op-w-resume", "topic_key": self.lead, "payload": config})
+        self.assertEqual(state, "done", words)
+        after = projects.read_record(self.state, self.pid)
+        self.assertNotIn("lead_wakes_paused", after)
+        self.assertEqual(project_loop._lead_failure_guard(self.state, after, time.time()), "")
+
+    def test_lead_auto_retry_and_web_retry_switched_route_synthetic_messages_back_to_lead(self):
+        from covey.app import web_launch
+        from covey.core.topics import message_topic, move_topic_message
+        # Simulate a lead auto-retry whose synthetic message_id was previously misrouted to a phantom topic.
+        move_topic_message(self.state, "d" * 64, CHAT, "auto-retry-41-1")
+        upsert_job_record(self.state, "auto-retry-41-1", topic_id=self.lead, chat_id=CHAT, job_id=42,
+                          message_id="auto-retry-41-1", status="failed", execution_status="failed",
+                          failure_code="rate_limited", backend="claude", harness_id="claude", binding_revision=1,
+                          user_text="跟进成员话题进度", prompt_text="跟进成员话题进度",
+                          history_path=str(topic_file(self.state, self.lead).parent / "history.jsonl"))
+        ops = Ops(self.env)
+        models = {model["key"]: model for model in
+                  web_launch.catalog(self.env, self.app.apps["claude"].harness.context, CHAT)["models"]}
+        config = {**web_switch.topic_config(self.topic()), "model": "codex:codex-model",
+                  "effort": models["codex:codex-model"]["start_budget"]}
+        with mock.patch.object(self.app.runtime.access, "owner_chat", return_value=CHAT), \
+                mock.patch.object(self.app.topics.runtime.jobs, "in_topic", return_value=False):
+            sw_state, sw_words = ops.run({"kind": "switch", "op_id": "op-sw-lead", "topic_key": self.lead, "payload": config})
+        self.assertEqual(sw_state, "done", sw_words)
+        queued = []
+        codex_app = self.app.topics.apps["codex"]
+        with mock.patch.object(self.app.runtime.access, "owner_chat", return_value=CHAT), \
+                mock.patch.object(codex_app.submission, "enqueue_chat_job",
+                                  side_effect=lambda ctx, text, chat, mid, **kw: (queued.append((ctx, mid)) or SimpleNamespace(job_id=43, message_id=mid))):
+            rec_state, rec_words = ops.run({"kind": "recover", "op_id": "op-rec-lead", "topic_key": self.lead,
+                                            "payload": {"action": "retry", "job_id": "42"}})
+        self.assertEqual(rec_state, "done", rec_words)
+        self.assertIn("任务 #43", rec_words)
+        self.assertEqual(message_topic(self.state, CHAT, "auto-retry-41-1"), self.lead)
+        self.assertEqual(message_topic(self.state, CHAT, "recover-op-rec-lead"), self.lead)
+        (target_ctx, mid), = queued
+        self.assertEqual((target_ctx.topic_id, target_ctx.reply_to_message_id, mid), (self.lead, "", "recover-op-rec-lead"))
+
 
 class CatalogTest(UpCase):
     def test_each_model_on_the_page_says_whether_a_lead_can_run_on_it(self):

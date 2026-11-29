@@ -619,6 +619,7 @@ class TaskControls(Redelivery):
         # The topic's binding, as context_for_topic read it: its controls and a later retry check it,
         # as for a job from a message.
         job.binding_revision = int(ctx.options.get("binding_revision") or 0)
+        remember_topic_message(ctx.state_dir, ctx.topic_id, chat_id, message_id)
         with LOCK:
             self.runtime.jobs.register(job)  # Idle maintenance sees it before its card is sent.
         recorded = False

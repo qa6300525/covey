@@ -41,7 +41,8 @@ from covey.core.jobs import find_job_record, job_key, select_job_records, update
 from covey.core.metrics import run_seconds
 from covey.core.result import INCOMPLETE_STATUS, STATUS_MESSAGES
 from covey.core.saved_results import has_saved_reply
-from covey.core.topics import context_for_topic, read_topic, topic_label
+from covey.core.topics import (context_for_topic, message_topic, move_topic_message, read_topic,
+                               remember_topic_message, synthetic_message, topic_label)
 
 CANCEL_KIND = "bridge_job_retry_cancel"
 RATE_LIMITED, INCOMPLETE, RESTARTED, SERVER_FAULT = "rate_limited", "incomplete", "restarted", "server_fault"
@@ -479,6 +480,17 @@ def record_topic(owner, record) -> dict:
 def retry_context(owner, record, topic):
     """The context ``record``'s task runs again in, as a click on its card builds it: its topic's root message, else (the
     butler's topic has none) the job's own message, which routes to it; also the web page's ``recover`` (app/web_ops.py)."""
+    root_id = str(topic.get("root_id") or "")
+    chat_id = str(record.get("chat_id") or "")
+    message_id = str(record.get("message_id") or "")
+    topic_id = str(topic.get("topic_id") or "")
+    if not root_id and topic_id and record.get("topic_id") == topic_id and chat_id and message_id:
+        state = owner.harness.context.state_dir
+        routed = message_topic(state, chat_id, message_id)
+        if not routed:
+            remember_topic_message(state, topic_id, chat_id, message_id)
+        elif routed != topic_id and synthetic_message(message_id):
+            move_topic_message(state, topic_id, chat_id, message_id)
     event = {"chat_id": record["chat_id"], "message_id": topic["root_id"] or record["message_id"], "root_id": topic["root_id"]}
     return owner.models.configured_context(context_for_topic(owner.harness.context, event, owner.store.sessions_dir))
 

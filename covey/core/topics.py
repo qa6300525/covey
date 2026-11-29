@@ -355,6 +355,15 @@ def _place(ctx, event, base: Path, legacy_harness_id, *, write: bool, make: bool
     return _Place(topic_id, path, data, existing, False)
 
 
+# Synthetic message ids generated for automatic retries, web recovery actions and policy fallback retries.
+# None of them exist on Feishu, so top-level replies must never quote them.
+SYNTHETIC_MESSAGE_PREFIXES = ("auto-retry-", "recover-", "policy-retry-")
+
+
+def synthetic_message(message_id: Any) -> bool:
+    return isinstance(message_id, str) and message_id.startswith(SYNTHETIC_MESSAGE_PREFIXES)
+
+
 def context_for_topic(ctx: Any, event: dict[str, Any], sessions_dir: Any, *, legacy_harness_id: str | None = None,
                       default=None) -> Any:
     """``ctx`` in the topic of ``event``: found by its aliases, made when it is new. ``default()``, when given, is the
@@ -383,7 +392,8 @@ def context_for_topic(ctx: Any, event: dict[str, Any], sessions_dir: Any, *, leg
     # The butler's topic has no root: each message is answered quoting it, at the chat's top level.
     top_level = butler.traits(topic_id, data.get("chat_id")).top_level
     reply_to = message_id if top_level else data["root_id"]
-    if projects.own_message(reply_to) or web_sync.is_web_message(reply_to) or collab.own_message(reply_to):
+    if (projects.own_message(reply_to) or web_sync.is_web_message(reply_to)
+            or collab.own_message(reply_to) or synthetic_message(reply_to)):
         # A project's lead woken or handed the butler's words, words typed on the web page, a turn of 协作: Feishu has no
         # such message, so the answer is a new top-level message.
         reply_to = ""
