@@ -59,6 +59,10 @@ class CommandStopTest(unittest.TestCase):
     @staticmethod
     def group_alive(pgid):
         """Whether a process of group ``pgid`` still runs (a zombie not reaped yet does not)."""
+        if not os.path.isdir("/proc"):  # macOS: one ps for every process's group and state.
+            out = subprocess.run(["ps", "-axo", "pgid=,stat="], capture_output=True, text=True, check=True).stdout
+            rows = (line.split() for line in out.splitlines())
+            return any(len(row) == 2 and row[0] == str(pgid) and not row[1].startswith("Z") for row in rows)
         for entry in os.listdir("/proc"):
             if entry.isdigit():
                 row = procfs.stat(int(entry))

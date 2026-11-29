@@ -82,19 +82,25 @@ class Worker:
 
     def call(self, step, seconds, moved=None):
         """``step``'s value (its exception is raised here). Stuck when it has not ended ``seconds`` after it began, or, with ``moved`` (the
-        monotonic time of the step's last progress), ``seconds`` after its last progress: a long first push that keeps sending is not stuck."""
+        monotonic time of the step's last progress), ``seconds`` after its last progress: a long first push that keeps sending is not stuck.
+        ``seconds`` may be a function, asked again each time the wait runs out: a step's allowance can grow while it runs (WebSync.loop
+        gives one waiting on the page's answer the request's own TIMEOUT)."""
+        allowance = seconds if callable(seconds) else (lambda: seconds)
         self.steps.put(step)
         last = time.monotonic()
         while True:
             try:
-                value, exc = self.ends.get(timeout=max(0.0, last + seconds - time.monotonic()))
+                value, exc = self.ends.get(timeout=max(0.0, last + allowance() - time.monotonic()))
                 break
             except queue.Empty:
                 newer = moved() if moved is not None else 0.0
-                if newer <= last:
-                    self.steps.put(None)
-                    raise Stuck from None
-                last = newer
+                if newer > last:
+                    last = newer
+                    continue
+                if time.monotonic() < last + allowance():
+                    continue  # Its allowance grew meanwhile.
+                self.steps.put(None)
+                raise Stuck from None
         if exc is not None:
             raise exc
         return value

@@ -98,6 +98,63 @@ class QueuedInputsTest(WebCase):
         self.assertEqual(self.app.queued[-1][2], "修改后的第一句")
 
 
+class EditResendHistoryTest(WebCase):
+    """T86 体检第 3 条: edit_resend wrote the archived rows back into history.jsonl (the archive kept: read twice from then
+    on), dropped the rows of other kinds and put an empty line between every two."""
+
+    def setUp(self):
+        super().setUp()
+        import gzip
+        self.topic(status="done", lines=(("user", "第三句"), ("assistant", "第三答"), ("user", "第四句"), ("assistant", "第四答")))
+        self.hist = self.state / "topics" / TOPIC / "history.jsonl"
+        archive = self.hist.parent / "history.jsonl.archive"
+        archive.mkdir()
+        old = [{"time": "2026-11-20T10:00:00+08:00", "role": "user", "content": "第一句"},
+               {"time": "2026-11-20T10:01:00+08:00", "role": "assistant", "content": "第一答"},
+               {"time": "2026-11-20T10:02:00+08:00", "role": "user", "content": "第二句"},
+               {"time": "2026-11-20T10:03:00+08:00", "role": "assistant", "content": "第二答"}]
+        with gzip.open(archive / "0001.jsonl.gz", "wt", encoding="utf-8") as handle:
+            handle.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in old)
+        lines = self.hist.read_text(encoding="utf-8").splitlines(keepends=True)
+        marker = json.dumps({"time": "2026-11-21T09:00:00+08:00", "type": "session_resume", "role": "system"}) + "\n"
+        self.hist.write_text(marker + "".join(lines), encoding="utf-8")
+        self.runtime.access.is_owner = lambda uid: True
+
+    def edit(self, seq, text="改过的第四句", op="op-edit-h"):
+        self.web.outbox.append({"seq": len(self.web.outbox) + 1, "op_id": op, "kind": "edit_resend", "topic_key": TOPIC,
+                                "project_key": "", "payload": {"seq": seq, "text": text}})
+        self.sync.inbox_once()
+        return self.web.acks[-1]
+
+    def chat_rows(self):
+        from covey.core.history_storage import history_lines
+        rows = [json.loads(line) for line in history_lines(self.hist) if line.strip()]
+        return [(row["role"], row["content"]) for row in rows if row.get("role") in ("user", "assistant")]
+
+    def test_the_cut_keeps_the_archive_once_and_the_main_files_rows_as_written(self):
+        self.assertEqual(self.edit(7)["state"], "done")  # The 4th question: 2 archived turns, then 第三句 第三答 第四句.
+        self.assertEqual(self.chat_rows(), [("user", "第一句"), ("assistant", "第一答"), ("user", "第二句"),
+                                            ("assistant", "第二答"), ("user", "第三句"), ("assistant", "第三答"),
+                                            ("user", "改过的第四句")])
+        text = self.hist.read_text(encoding="utf-8")
+        self.assertNotIn("\n\n", text)
+        self.assertNotIn("第一句", text)  # Still in the archive alone.
+        self.assertIn("session_resume", text)  # A row of another kind before the cut stays.
+        self.assertEqual(self.app.queued[-1][2], "改过的第四句")
+
+    def test_an_answer_is_not_edited_and_nothing_is_cut(self):
+        before = self.hist.read_text(encoding="utf-8")
+        self.assertEqual(self.edit(8)["state"], "failed")
+        self.assertEqual(self.hist.read_text(encoding="utf-8"), before)
+
+    def test_an_archived_question_is_not_cut_into(self):
+        before = self.hist.read_text(encoding="utf-8")
+        ack = self.edit(3)
+        self.assertEqual(ack["state"], "failed")
+        self.assertIn("归档", ack["message"])
+        self.assertEqual(self.hist.read_text(encoding="utf-8"), before)
+
+
 class QueuedInputFailureTest(WebCase):
     """A queued input that makes no task is never lost, never sent twice, and is not retried forever."""
 

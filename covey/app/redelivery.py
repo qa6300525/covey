@@ -91,7 +91,7 @@ class Redelivery:
                 saved_job = rebuilt_job(record, chat_id, ctx.topic_id,
                                         record.get("reply_to_message_id") or ctx.reply_to_message_id)
                 delivery_ctx = delivery_context(ctx, record, saved_job)
-                text = display_saved_reply(reply, outcome)
+                text = display_saved_reply(reply, outcome, kept=record.get("session_kept") is True)
                 answer_message = ""
                 if record.get('delivery_ok') is True:
                     sent = True

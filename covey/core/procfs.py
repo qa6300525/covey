@@ -198,6 +198,64 @@ def pid_args(pid) -> str | None:
         return None
 
 
+def pid_environ(pid) -> dict[str, str] | None:
+    """The environment ``pid`` started with, or None when it cannot be read: /proc/<pid>/environ, on macOS what ``ps -E``
+    reads (sysctl KERN_PROCARGS2). macOS hides it for Apple's own binaries (/bin/bash, /usr/bin/python3): None for them."""
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if _HAS_PROC:
+        try:
+            raw = (Path("/proc") / str(pid_int) / "environ").read_bytes()
+        except OSError:
+            return None
+        items = raw.split(b"\0")
+    else:
+        items = _darwin_environ(pid_int)
+        if not items:
+            return None
+    return dict(item.decode("utf-8", "replace").split("=", 1) for item in items if b"=" in item)
+
+
+def _darwin_environ(pid: int) -> list[bytes]:
+    """The environment strings of ``pid`` on macOS; [] when they cannot be read."""
+    return _darwin_procargs(pid)[1]
+
+
+def darwin_argv(pid) -> list[bytes] | None:
+    """``pid``'s argv on macOS as it was given (a newline stays one, where ``ps`` prints ``?``), None when it cannot be read.
+    macOS shows it for every process of this user, Apple's own binaries too."""
+    try:
+        argv = _darwin_procargs(int(pid))[0]
+    except (TypeError, ValueError):
+        return None
+    return argv or None
+
+
+def _darwin_procargs(pid: int) -> tuple[list[bytes], list[bytes]]:
+    """(argv, environment) of KERN_PROCARGS2 — argc, the executable's path, argv, then the environment, each NUL-ended —
+    ([], []) when it cannot be read."""
+    import ctypes
+
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        argmax, size = ctypes.c_int(0), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
+        if libc.sysctl((ctypes.c_int * 2)(1, 8), 2, ctypes.byref(argmax), ctypes.byref(size), None, 0) != 0:  # KERN_ARGMAX
+            return [], []
+        buf, size = ctypes.create_string_buffer(argmax.value), ctypes.c_size_t(argmax.value)
+        if libc.sysctl((ctypes.c_int * 3)(1, 49, pid), 3, buf, ctypes.byref(size), None, 0) != 0:  # KERN_PROCARGS2
+            return [], []
+    except (OSError, AttributeError, ValueError):
+        return [], []
+    raw = buf.raw[:size.value]
+    if len(raw) < 4:
+        return [], []
+    argc = int.from_bytes(raw[:4], "little")
+    parts = raw[4:].partition(b"\0")[2].lstrip(b"\0").split(b"\0")
+    return parts[:argc], [part for part in parts[argc:] if part]
+
+
 def all_ppids() -> dict[int, int]:
     """Mapping of pid -> ppid for live processes."""
     parents: dict[int, int] = {}

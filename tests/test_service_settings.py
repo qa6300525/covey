@@ -182,6 +182,21 @@ class ManagerEnvironmentTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"COVEY_PROBE_SETTING": "1"}):
                 self.assertEqual(manager.manager_environment(Path(root)).get("COVEY_PROBE_SETTING"), "1")
 
+    def test_a_running_managers_own_is_read_on_this_system_too(self):
+        # T86 体检第 4B 条: it was read from /proc only, so on macOS ``unset`` never knew the Manager would pass a setting on.
+        import subprocess
+        import sys
+        from covey.core.process import process_identity
+        from covey.core.state import write_json
+
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                 env={**os.environ, "COVEY_PROBE_MANAGER": "on"})
+        self.addCleanup(lambda: (child.kill(), child.wait()))
+        with tempfile.TemporaryDirectory() as root:
+            write_json(Path(root) / "manager.json", {"process": process_identity(child.pid)})
+            found = manager.manager_environment(Path(root)) or {}
+        self.assertEqual(found.get("COVEY_PROBE_MANAGER"), "on")
+
 
 if __name__ == "__main__":
     unittest.main()

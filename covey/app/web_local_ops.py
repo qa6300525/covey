@@ -10,9 +10,10 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from covey.app import binding, project_loop
-from covey.core import projects, queued_inputs, topics as core_topics, web_sync
+from covey.core import history_storage, projects, queued_inputs, topics as core_topics, web_sync
 from covey.core.butler import is_butler_root
-from covey.core.history_storage import append_history, history_lines
+from covey.core.history_storage import append_history
+from covey.core.session_state import clear_session_pointer
 from covey.core.state import read_object, write_private_text
 from covey.core.topics import remember_topic_message, topic_file
 
@@ -184,22 +185,12 @@ def edit_resend(ops, state, chat, row: dict, payload: dict) -> str:
         raise ValueError("这个话题现在不能收话")
 
     hist_path = Path(where.history_path)
-    valid_lines: list[tuple[str, dict]] = []
-    for raw_line in history_lines(hist_path):
-        try:
-            parsed = json.loads(raw_line)
-        except ValueError:
-            continue
-        if isinstance(parsed, dict) and parsed.get("role") in ("user", "assistant"):
-            valid_lines.append((raw_line, parsed))
-    if seq > len(valid_lines):
-        raise ValueError("找不到要修改的历史消息（可能已被更新或回退）")
-    if valid_lines[seq - 1][1].get("role") != "user":
-        raise ValueError("只能修改你发出的历史消息")
-
-    kept_raw = [line for line, _ in valid_lines[: seq - 1]]
-    kept_dicts = [item for _, item in valid_lines[: seq - 1]]
-    dropped_count = len(valid_lines) - len(kept_raw)
+    # The rows before it, the row itself and how many go: one look and one write of the main file, under the history's
+    # lock, the archive left as it is; nothing is cut unless the row is the owner's (core/history_storage.py cut_history).
+    try:
+        kept_dicts, _, dropped_count = history_storage.cut_history(hist_path, seq, role="user")
+    except history_storage.NotThatRole:
+        raise ValueError("只能修改你发出的历史消息") from None
     cutoff_time = None
     for prev_row in reversed(kept_dicts):
         ts = core_topics.epoch_seconds(str(prev_row.get("time") or "")) if hasattr(core_topics, "epoch_seconds") else None
@@ -211,7 +202,6 @@ def edit_resend(ops, state, chat, row: dict, payload: dict) -> str:
             break
     if cutoff_time is None and not kept_dicts:
         cutoff_time = 0.0
-    write_private_text(hist_path, ("\n".join(kept_raw) + "\n") if kept_raw else "")
 
     tdir = hist_path.parent
     session_candidates = {
@@ -223,13 +213,14 @@ def edit_resend(ops, state, chat, row: dict, payload: dict) -> str:
     if getattr(where, "session_path", None):
         session_candidates.add(Path(where.session_path))
     prev_sid = ""
-    for sp in session_candidates:
+    for sp in sorted(session_candidates):
+        # Under the pointer's lock, its revision moved on (core/session_state.py): a turn that read it cannot put it
+        # back, as a bare unlink let one (T86 体检第 3 条).
         try:
             if sp.is_file():
-                if not prev_sid:
-                    prev_sid = sp.read_text(encoding="utf-8", errors="ignore").strip()
-                sp.unlink()
-        except OSError:
+                old_sid = clear_session_pointer(sp)
+                prev_sid = prev_sid or old_sid
+        except (OSError, ValueError):
             pass
     from covey.app import session_recovery
     session_recovery.record_rewind(

@@ -140,6 +140,8 @@ Bridge 自己停了、或者和飞书断了，它自己说不了话。所以由�
 │  ├─ runs/<任务键>/                任务进程的运行目录，见“任务进程”一节
 │  ├─ turn-ends/                   交给任务进程、Bridge 还没做收尾的任务（任务进程退出时没有 Bridge 在看的，下次启动补做）
 │  ├─ traces/<任务键>.jsonl        执行过程记录
+│  ├─ subagents/                   @模型 子 Agent 的卡片和对话（`<子 Agent>.json`、`.turns.json`）；`runs/<子 Agent>/` 是每次运行的临时目录
+│  ├─ .search-fts.sqlite3*         历史搜索的索引（core/search_index.py），从对话和检查点重建
 │  ├─ checkpoints/                 每个任务的检查点（模型写）
 │  ├─ questions/、held-notes/      待答问题；多题待答时暂存的补充
 │  ├─ interaction-deliveries/      补充和回答的送达记录
@@ -355,7 +357,9 @@ Bridge 的 maintenance 后台线程每小时检查一次（`core/maintenance.py`
 
 维护不删除工作区目录或用户产物。
 
-**备份包含**话题（历史、Session 指针、收到的附件）、任务记录、排队任务、执行过程、检查点、问题、暂存的补充与投递记录、已验证结果和产物投递记录、启动卡和工作区管理卡状态、启动卡预选、`model-usage.json`、群记录、模型设置、后端观测，主人的原则 `principles.json`、知识条目 `knowledge/`、管家设置 `main-thread.json`、脱敏词表 `redaction/config.json`、专项 `projects/`（不含资料库复制的文件）、手上的事和话题看板的记录（`pinned-overview.json`、`pinned-topics.json`、`board-priority.json`、`topic-seen.json`、`status-cards/`）、`digest.json`、私聊顶层告警的记录 `top-notices.json`、欢迎卡的记录 `welcome.json`、网页工作台的操作记录 `web/`、`owner-chat.json`、`migrations.json`，以及 `workspace-config.json`、`session_index.jsonl`、`bot-identity.json`，还有代答的 `proxy/settings.json`、`proxy/contacts/`、`proxy/style.md`、`proxy/owner-context.md`（清单是 `core/backup.py` 的 `BACKUP_DIRS`、`BACKUP_FILES`）。
+**备份包含**话题（历史、Session 指针、收到的附件）、任务记录、排队任务、执行过程、检查点、问题、暂存的补充与投递记录、已验证结果和产物投递记录、启动卡和工作区管理卡状态、启动卡预选、`model-usage.json`、群记录、模型设置、后端观测，主人的原则 `principles.json`、知识条目 `knowledge/`、管家设置 `main-thread.json`、脱敏词表 `redaction/config.json`、专项 `projects/`（不含资料库复制的文件）、手上的事和话题看板的记录（`pinned-overview.json`、`pinned-topics.json`、`board-priority.json`、`topic-seen.json`、`status-cards/`）、`digest.json`、私聊顶层告警的记录 `top-notices.json`、欢迎卡的记录 `welcome.json`、网页工作台的操作记录 `web/`（不含妙搭部署的仓库镜像 `web/repo/`）、@模型 子 Agent 的卡片和对话 `subagents/`（不含 `runs/`）、`owner-chat.json`、`migrations.json`，以及 `workspace-config.json`、`session_index.jsonl`、`bot-identity.json`，还有代答的 `proxy/settings.json`、`proxy/contacts/`、`proxy/style.md`、`proxy/owner-context.md`（清单是 `core/backup.py` 的 `BACKUP_DIRS`、`BACKUP_FILES`）。
+
+**备份不收**：任何 `.key`、`.pem` 文件（`CREDENTIALS`，网页的开放接口密钥 `web/web-openapi.key` 以前也进了包）；记录库的 SQLite 缓存 `jobs/`、`questions/` 下的 `.store.sqlite3` 和历史搜索的索引 `.search-fts.sqlite3`（`CACHE_DBS`：缓存只认原文件的 inode、修改时间和大小，恢复出的文件都对不上；索引从对话重建）；以及任何 SQLite 库的 `-wal`、`-shm`、`-journal`。备份目录里别的 SQLite 库（`.sqlite3`、`.sqlite`、`.db` 且文件头是 SQLite）用它的备份接口拷一份一致的快照放进包里，恢复出来就是一个完整的库文件，不会是一半旧一半新的。2026-11-29 量的：去掉 `web/repo/`（约 9.6 万个文件，占包的九成多）之后，一个包从 165 MB 降到约 13 MB，7 天的备份都留得住（以前只留得下 2 天）。
 
 开了 `COVEY_WEB_SELFHOST=1`（并且 `COVEY_WEB=1`、`COVEY_WEB_CONFIG` 指向本机回环）时，每日备份还多一个成员 `selfhost-web/pglite.tar.gz`：向网页进程要的数据库导出（PGlite 的 `dumpDataDir`，几 MB，几秒；超过 256 MiB 不收），这一项做得成做不成都记在 `maintenance-status.json` 的 `web_backup`（`at`，`bytes` 或 `skipped`/`error` 的原因），不影响状态目录的备份；外部 Postgres 用 `pg_dump` 备份，不在这里。没开自托管时备份内容和状态文件和原来一样。网页的开放接口密钥文件和 TLS 私钥不进备份。状态目录的恢复（`restore_backup`）不碰 `selfhost-web/`；网页数据库用 `python3 -B -m covey.service.web_selfhost --restore-db <备份包或 pglite.tar.gz>` 恢复，见[网页工作台 · 备份与恢复](web.md#备份与恢复)。
 

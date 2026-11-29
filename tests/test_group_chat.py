@@ -222,6 +222,26 @@ class GroupMessageTests(GroupFixture, UnifiedCase):
             self.app.init_target(self.ctx)
         self.assertEqual(self.access.own_ids(), {'ou_bot9', 'cli_app'})  # The saved open_id.
 
+    def test_a_start_whose_auth_check_cannot_run_goes_on_with_the_kept_identity(self):
+        # T86 体检第 8 条: 2026-11-25 a locked keychain, 11-26 a 30 s timeout of `auth status --verify` ended the Bridge at start.
+        import subprocess
+
+        status = {'appId': 'cli_app', 'verified': True, 'identities': {'user': {'openId': 'owner', 'status': 'ready'}}}
+        with mock.patch('covey.app.unified.run_json',
+                        side_effect=[status, {'ok': True, 'data': {'open_id': 'ou_bot9', 'app_name': 'Covey'}}]):
+            self.app.init_target(self.ctx)
+        for failure in (RuntimeError('lark-cli failed: keychain Get failed: keychain access blocked'),
+                        subprocess.TimeoutExpired(['lark-cli', 'auth', 'status'], 30)):
+            self.app.runtime.owner_open_id = ''
+            with mock.patch('covey.app.unified.run_json', side_effect=[failure, RuntimeError('lark-cli failed')]):
+                self.app.init_target(self.ctx)
+            self.assertEqual(self.app.runtime.owner_open_id, 'owner')
+            self.assertEqual(self.access.own_ids(), {'ou_bot9', 'cli_app'})
+        (self.ctx.state_dir / 'bot-identity.json').write_text('{}')  # Nothing kept: the start stops as before.
+        with mock.patch('covey.app.unified.run_json', side_effect=RuntimeError('lark-cli failed: keychain')):
+            with self.assertRaises(RuntimeError):
+                self.app.init_target(self.ctx)
+
     def test_the_old_switch_texts_are_tasks_and_leave_the_group_on(self):
         self.activate('group')
         self.send(group_event('o1', '@Covey 任务'))

@@ -36,7 +36,7 @@ from covey.app.butler_env import arg_text, reply
 from covey.cards.project_card import merged_card
 from covey.core import dispatch_records as drecords
 from covey.core import env as cenv
-from covey.core import butler, butler_opened, butler_settings, devices, project_proposals, projects
+from covey.core import butler, butler_opened, butler_settings, devices, placement, project_proposals, projects
 from covey.core.card_sequence import file_card, reserve
 from covey.core.jobs import topic_job_records
 from covey.core.locks import LOCK, resource_lock, topic_lock
@@ -337,12 +337,12 @@ class Projects:
         project opened directly sends its own."""
         state, origin = Path(self.env.state_dir), record.get("origin") or {}
         if origin.get("kind") != "upgrade":
-            return bool(project_cards.created(self.env, record))
+            return self.own_card(record)
         path = drecords.record_path(state, origin["token"])
         dispatch = read_object(path)
         card_id, message = str(dispatch.get("card_id") or ""), str(dispatch.get("card_message_id") or "")
         if not (card_id and message):
-            return bool(project_cards.created(self.env, record))
+            return self.own_card(record)
         with resource_lock("card", card_id):
             with resource_lock("record", str(path)):
                 saved = read_object(path)
@@ -357,6 +357,15 @@ class Projects:
                         state, record["id"], card_id=card_id, message_id=message, sequence=int(saved.get("sequence") or 0),
                         created_at=saved.get("started_at"))
                 return True
+        return self.own_card(record)
+
+    def own_card(self, record) -> bool:
+        """The project's own card sent (project_cards.created). In Feishu quiet mode (COVEY_FEISHU_QUIET=1) none is sent, by
+        design: the step is done without it, so the members and the lead's start receipt after it still go (as
+        app/butler_topics.py send_root gives a quiet launch its root without a card). Before, the step waited for a card
+        that never came and every later step with it (T86 体检第 2 条)."""
+        if placement.feishu_quiet():
+            return True
         return bool(project_cards.created(self.env, record))
 
     def others(self, record) -> list:

@@ -666,6 +666,53 @@ class BackupListTest(unittest.TestCase):
                    if name not in ELSEWHERE and not any(fnmatch.fnmatch(name, entry) for entry in listed)}
         self.assertEqual(missing, {}, "name it in docs/operations.md 状态目录 and decide its backup (core/backup.py)")
 
+    def test_a_name_kept_in_a_constant_is_listed_too(self):
+        # The search index's file name is a module constant (core/search_index.py DB_FILENAME): the scan of
+        # ``state / "name"`` never saw it, so it was in no list (T86 体检第 7 条).
+        from covey.core import backup, search_index
+        listed = listed_entries()
+        for name in (search_index.DB_FILENAME,):
+            self.assertTrue(any(fnmatch.fnmatch(name, entry) for entry in listed), name)
+            self.assertTrue(self.decided(name) or any(fnmatch.fnmatch(name, entry) for entry in backup.NOT_BACKED_UP), name)
+
+    def test_a_backup_holds_no_key_no_deploy_mirror_and_no_live_database_files(self):
+        # T86 体检第 1 条: web/repo/ (the 妙搭 deploy's checkout, node_modules and all: 92% of a backup), the page's key
+        # web/web-openapi.key and the record caches' SQLite file, WAL and shared memory, read one after the other, were
+        # in every backup; 7 days of backups no longer fitted in BACKUP_BYTES.
+        import sqlite3
+        from covey.core import backup
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            kept = ["web/inbox.json", "web/launches/op1/a.txt", "subagents/at-op-1.json", "subagents/at-op-1.turns.json",
+                    "jobs/k-1.json"]
+            left = ["web/repo/app_x/node_modules/react/index.js", "web/repo/app_x/package.json", "web/web-openapi.key",
+                    "subagents/runs/at-op-1/history.jsonl", "jobs/.store.sqlite3", "jobs/.store.sqlite3-wal",
+                    "jobs/.store.sqlite3-shm", "questions/.store.sqlite3", "knowledge/notes.sqlite3-wal",
+                    "knowledge/notes.sqlite3-shm", "proxy/contacts/tls.pem"]
+            for name in kept + left:
+                (state / name).parent.mkdir(parents=True, exist_ok=True)
+                (state / name).write_text("{}", encoding="utf-8")
+            # A database in a backed-up directory, its last rows still in the WAL (a writer holds it open).
+            for name in ("knowledge/notes.sqlite3-wal", "knowledge/notes.sqlite3-shm"):
+                (state / name).unlink()
+            writer = sqlite3.connect(state / "knowledge" / "notes.sqlite3")
+            self.addCleanup(writer.close)
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("CREATE TABLE notes (text TEXT)")
+            writer.executemany("INSERT INTO notes VALUES (?)", [(f"n{i}",) for i in range(50)])
+            writer.commit()
+            self.assertGreater((state / "knowledge" / "notes.sqlite3-wal").stat().st_size, 0)
+            archive = backup.create_backup(state)
+            held = set(verify_backup(archive))
+            self.assertEqual(sorted(set(kept) - held), [])
+            self.assertEqual(sorted(name for name in held if name.startswith("web/repo/") or name.endswith((".key", ".pem"))
+                                    or ".store.sqlite3" in name or name.endswith(("-wal", "-shm"))), [])
+            restore_backup(archive, state / "restored")
+            restored = sqlite3.connect(state / "restored" / "knowledge" / "notes.sqlite3")
+            self.addCleanup(restored.close)
+            self.assertEqual(restored.execute("SELECT count(*) FROM notes").fetchone()[0], 50)
+
     def test_the_owners_records_go_into_a_backup_and_a_projects_library_files_do_not(self):
         from covey.core import backup
         with tempfile.TemporaryDirectory() as tmp:

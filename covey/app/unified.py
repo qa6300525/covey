@@ -500,12 +500,15 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
         return self.harnesses[self.topics.default].context
 
     def init_target(self, ctx):
-        status = run_json(lark_argv(ctx.profile, 'auth', 'status', '--verify', '--json'))
+        path = ctx.state_dir / 'bot-identity.json'
+        persisted = read_json(path) if path.exists() else {}
+        try:
+            status = run_json(lark_argv(ctx.profile, 'auth', 'status', '--verify', '--json'))
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            status = self.saved_status(persisted, exc)
         actual = status.get('appId', '')
         if not actual or (self.expected_app_id and actual != self.expected_app_id):
             raise ValueError('profile application identity does not match --app-id')
-        path = ctx.state_dir / 'bot-identity.json'
-        persisted = read_json(path) if path.exists() else {}
         if persisted and persisted.get('app_id') != actual:
             raise ValueError('state belongs to another Feishu application; use a separate state directory')
         user = status.get('identities', {}).get('user', {})
@@ -527,6 +530,17 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
         save = {'app_id': actual, 'owner': owner, 'profile': ctx.profile, 'schema_version': 1,
                 **({'bot_open_id': bot_open_id} if bot_open_id else {}), **({'owner_name': name} if name else {})}
         write_json(path, save)
+
+    def saved_status(self, persisted, exc):
+        """What ``auth status`` would say, from the identity an earlier start verified and kept (bot-identity.json), when the
+        check itself could not run: a locked macOS keychain, or Feishu not answering in its 30 s (T86 体检第 8 条: 2026-11-25 and
+        11-26 the Bridge exited at start on these and came back only when its Manager started it again). Only for a kept
+        identity of this --app-id with its owner; otherwise the start stops as before, with the check's error."""
+        app_id, owner = persisted.get('app_id'), persisted.get('owner')
+        if not (app_id and owner) or (self.expected_app_id and app_id != self.expected_app_id):
+            raise exc
+        self.runtime.log(f'auth status unavailable at start ({type(exc).__name__}): going on with the identity kept in bot-identity.json')
+        return {'appId': app_id, 'verified': False, 'identities': {}}
 
     def bot_open_id(self, ctx):
         """This bot's open_id from Feishu: group messages count only when they @ it. '' when unread

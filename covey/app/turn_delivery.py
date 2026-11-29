@@ -232,7 +232,8 @@ class TurnDelivery(AnswerParts, QuietDelivery):
         question_omitted = display_text != turn.final_text
         delivery_text = turn.final_text
         if turn.verified_delivery is not None and turn.verified_outcome.status != "completed":
-            display_text = display_saved_reply(turn.verified_delivery, turn.verified_outcome)
+            display_text = display_saved_reply(turn.verified_delivery, turn.verified_outcome,
+                                               kept=getattr(turn, "session_kept", False) is True)
             delivery_text = display_text
         display_text = outgoing_markdown(display_text, ctx)
         if traits_of(job).linkify_body:
