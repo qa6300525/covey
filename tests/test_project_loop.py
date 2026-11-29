@@ -938,7 +938,7 @@ class SilentTest(DeliverCase):
         controls.record_job_state = mock.Mock()
         record = {"key": job_key("main-send1", 7), "job_id": 7, "message_id": "main-send1", "chat_id": BUTLER_CHAT,
                   "topic_id": self.lead_topic, "reply_to_message_id": "", "user_text": "接着迁", "status": "failed",
-                  "card_message_id": "om_old_card"}
+                  "card_message_id": "om_old_card", "auto_retry_kind": "rate_limited"}
         with mock.patch("covey.app.task_controls.strict_recorded_model_settings", return_value=("m", "")), \
                 mock.patch("covey.app.task_controls.recovery_card", return_value={"body": {"elements": []}}):
             controls.requeue(dataclasses.replace(self.ctx, topic_id=self.lead_topic, reply_to_message_id=""), BUTLER_CHAT,

@@ -172,7 +172,8 @@ class StorageMaintenanceTest(unittest.TestCase):
         new_sent = self.write("proxy/batches/new-sent.json", json.dumps({"id": "new-sent", "status": "sent"}))
         later = time.time() + 31 * DAY
         os.utime(new_sent, (later, later))
-        plan = maintain(self.state, apply=True, now=later)
+        with mock.patch('covey.core.maintenance_rules.open_paths_under', return_value=set()):
+            plan = maintain(self.state, apply=True, now=later)
         self.assertEqual(plan["remove_proxy_batches"], [str(old_sent)])
         self.assertIn(str(shot), plan["remove_temporary"])
         self.assertFalse(old_sent.exists() or shot.exists())
@@ -215,12 +216,14 @@ class StorageMaintenanceTest(unittest.TestCase):
         keep = [self.write(f, '{}') for f in ('jobs/.index', 'jobs/.other.ab12cd34.tmp',
                 'delivery-receipts/one.json', 'native-session-guards/one.json')]
         run = rules.Run(self.state, later, 30)
-        plan = rules.TEMPORARY.select(run)
+        with mock.patch.object(rules, 'open_paths_under', return_value=set()):
+            plan = rules.TEMPORARY.select(run)
         self.assertEqual(set(plan), set(map(str, (old, scratch, index_tmp))))
         # A task resumed since the preview. Its directory stays along with the durable records.
         self.write('subagents/at-ended.json', json.dumps(dict(thread_id='at-ended', status='running', source='invited')))
         os.utime(index_tmp, (later, later))
-        rules.TEMPORARY.apply(run, {'remove_temporary': plan})
+        with mock.patch.object(rules, 'open_paths_under', return_value=set()):
+            rules.TEMPORARY.apply(run, {'remove_temporary': plan})
         self.assertFalse(old.exists())
         self.assertTrue(all(p.exists() for p in (fresh, scratch, index_tmp, *keep)))
 
@@ -231,11 +234,13 @@ class StorageMaintenanceTest(unittest.TestCase):
         ended = self.write('runs/ended/exit.json', json.dumps(dict(status='finished', finished_at=later - 8 * DAY)))
         self.write('runs/incomplete/runner.json', '{}')
         run = rules.Run(self.state, later, 30)
-        with mock.patch.object(Path, 'rglob', side_effect=AssertionError('recursive runner scan')):
+        with mock.patch.object(rules, 'open_paths_under', return_value=set()), \
+                mock.patch.object(Path, 'rglob', side_effect=AssertionError('recursive runner scan')):
             planned = rules.RUNS_DIRS.select(run)
         self.assertEqual(planned, [str(ended.parent)])
         os.utime(ended, (later, later))
-        rules.RUNS_DIRS.apply(run, {'remove_runs': planned})
+        with mock.patch.object(rules, 'open_paths_under', return_value=set()):
+            rules.RUNS_DIRS.apply(run, {'remove_runs': planned})
         self.assertTrue(ended.exists())
 
     def test_unknown_process_usage_keeps_expired_scratch(self):
