@@ -1070,6 +1070,15 @@ class ClaudeCompactionTests(unittest.TestCase):
         kinds = [k for k, _ in self.events]
         self.assertLess(kinds.index("tool"), kinds.index("answer_snapshot"))
 
+    def test_a_request_that_says_why_has_its_words_on_the_step(self):
+        # The net under an ordinary topic (app/session_recovery.py NET_WHY) is no arrangement on a task card.
+        why = "上一轮结束时上下文接近模型窗口上限，先压缩再接着做"
+        answer = self.run_turn(compact_first=True, compact_why=why)
+        self.assertFalse(answer.is_error)
+        running, done = self.steps()
+        self.assertTrue(running["detail"].startswith(why), running["detail"])
+        self.assertEqual(done["detail"], why + " · 压缩前 41.2 万 token → 摘要 9,800 token")
+
     def test_the_command_carries_the_instructions_it_was_given_and_only_those(self):
         # The butler's (app/butler.py COMPACT_INSTRUCTIONS) on one line; a topic's compaction has none.
         for instructions, expected in (("摘要不超过\n约 2000 token", "/compact 摘要不超过 约 2000 token"),

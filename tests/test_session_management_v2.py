@@ -500,6 +500,71 @@ class TopicRolloverThresholdTests(unittest.TestCase):
         self.assertEqual(sid, SID_1)
         self.assertFalse((tdir / "handoff" / session_recovery.ROLLOVER_FILE).exists())
 
+    def test_the_net_rolls_over_near_the_window_where_the_harness_cannot_compact(self):
+        # 87% of the window: Codex's own compaction never ran. No variable set: the net is always there.
+        tid = "b1" * 16
+        ctx, tdir = self.topic(tid, tokens=330_000, window=380_000)
+        _, sid = self.settle(ctx, tid)
+        self.assertIsNone(sid)
+        marker = read_object(tdir / "handoff" / session_recovery.ROLLOVER_FILE)
+        self.assertEqual((marker["session_id"], marker["context_tokens"], marker["context_window"]),
+                         (SID_1, 330_000, 380_000))
+
+    def test_the_net_leaves_a_topic_under_the_share_under_the_floor_or_with_no_window_alone(self):
+        # 79% of the window; 86% of a small one but under MIN_SHARE_TOKENS; a window the backend did not report.
+        for n, (tokens, window) in enumerate(((300_000, 380_000), (110_000, 128_000), (900_000, 0))):
+            tid = f"b{2 + n}" * 16
+            ctx, tdir = self.topic(tid, tokens=tokens, window=window)
+            _, sid = self.settle(ctx, tid)
+            self.assertEqual(sid, SID_1, (tokens, window))
+            self.assertFalse((tdir / "handoff" / session_recovery.ROLLOVER_FILE).exists(), (tokens, window))
+
+    def test_the_net_holds_after_a_question_too(self):
+        for n, status in enumerate(("continued", "waiting_user")):
+            tid = f"b{6 + n}" * 16
+            ctx, tdir = self.topic(tid, status=status, tokens=330_000, window=380_000)
+            _, sid = self.settle(ctx, tid)
+            self.assertIsNone(sid, status)
+            self.assertTrue((tdir / "handoff" / session_recovery.ROLLOVER_FILE).exists(), status)
+
+    def test_the_net_asks_for_a_compaction_and_keeps_the_session_where_the_harness_can_compact(self):
+        asked = []
+        compaction = SimpleNamespace(supported=lambda ctx: True,
+                                     set_requested=lambda ctx, job_id=0, **sizes: asked.append((job_id, sizes)))
+        tid = "b8" * 16
+        ctx, tdir = self.topic(tid, tokens=850_000, window=1_000_000)
+        _, sid = self.settle(ctx, tid, compaction=compaction)
+        self.assertEqual(sid, SID_1)
+        self.assertFalse((tdir / "handoff" / session_recovery.ROLLOVER_FILE).exists())
+        self.assertEqual(asked, [(2, {"tokens": 850_000, "threshold": 820_000, "why": session_recovery.NET_WHY})])
+        # Under the share nothing is asked.
+        asked.clear()
+        ctx, tdir = self.topic("b9" * 16, tokens=600_000, window=1_000_000)
+        _, sid = self.settle(ctx, "b9" * 16, compaction=compaction)
+        self.assertEqual((sid, asked), (SID_1, []))
+
+    def test_the_net_reads_only_the_turn_that_left_this_session(self):
+        # The previous turn's record is of another session (a switch back, a session replaced meanwhile): not this one's size.
+        tid = "c1" * 16
+        ctx, tdir = self.topic(tid, tokens=330_000, window=380_000)
+        upsert_job_record(ctx.state_dir, "u1-1", session_id="019e0000-0000-7000-8000-00000000ffff")
+        _, sid = self.settle(ctx, tid)
+        self.assertEqual(sid, SID_1)
+        self.assertFalse((tdir / "handoff" / session_recovery.ROLLOVER_FILE).exists())
+
+    def test_a_compaction_request_of_the_net_says_why_on_its_step(self):
+        from covey.app.compaction import Compaction
+        tid = "c2" * 16
+        ctx, tdir = self.topic(tid)
+        harness = SimpleNamespace(backend=SimpleNamespace(capabilities=lambda ctx: SimpleNamespace(compaction=True)))
+        compaction = Compaction(harness, runtime=SimpleNamespace(log=lambda line: None, in_runner=True))
+        compaction.set_requested(ctx, 1, tokens=850_000, threshold=820_000, why=session_recovery.NET_WHY)
+        job = BridgeReplyJob(job_id=2, user_text="接着做", chat_id="oc_t", message_id="u2", topic_id=tid, timeout=0)
+        taken = compaction.turn_context(ctx, job, SID_1)
+        self.assertEqual((taken.options.get("compact_first"), taken.options.get("compact_why")),
+                         (True, session_recovery.NET_WHY))
+        self.assertIsNone(compaction.request(ctx))  # Taken by the turn, once.
+
     def test_a_turn_that_asked_a_question_never_rolls_over_before_its_answer(self):
         # ``waiting_user``, then ``continued`` once answered: the answer goes on in the session that asked.
         os.environ[session_recovery.TOPIC_ROLLOVER_ENV] = "200000"

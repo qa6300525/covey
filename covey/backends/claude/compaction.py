@@ -137,7 +137,9 @@ def compact_before_turn(request, env, spawn, emit, flush, usage):
     if why is None:
         return False
     trigger, tokens = why
-    head = lead(trigger, tokens, ctx.options.get("compact_between_turns"))
+    said = ctx.options.get("compact_why")  # The Bridge's own words for why it asked (app/compaction.py turn_context).
+    head = said if trigger == "manual" and isinstance(said, str) and said else lead(
+        trigger, tokens, ctx.options.get("compact_between_turns"))
     steps = Steps(emit)
     steps.put({"public_progress": True, "id": STEP, "name": "context_compaction", "status": "running",
                "detail": head + (f" · 压缩前上下文 {short_count(tokens)} token" if trigger == "manual" and tokens else ""),

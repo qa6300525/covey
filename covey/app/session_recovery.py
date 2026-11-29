@@ -9,6 +9,10 @@ Handles three gaps in native session continuity:
    ``<topic>/handoff/rollover.json`` so the next turn starts a clean native session carrying a fork
    summary (when supported), a local checkpoint/gist digest, and the full
    ``transcript-r<revision>.md`` path. Leads, tracks and 代答 topics never roll over here.
+   The net under an ordinary topic left to its Harness (``near_window``): a turn that ended past
+   ``ROLLOVER_SHARE`` of the model's window means the Harness did not compact, so the next turn compacts the
+   session first where the Harness can (a compaction request, app/compaction.py: the session stays) and rolls
+   over where it cannot.
 2. Mid-topic session reset recovery (``recover_turn``): when ``session_id`` was cleared after a stop
    or failure on a topic with more history than ``recent_history`` keeps (12 rows / 6 rounds), write
    the full ``transcript-r<revision>.md`` and attach a structured checkpoint + ``topic_gist`` digest
@@ -56,6 +60,11 @@ TOPIC_ROLLOVER_ENV = "COVEY_TOPIC_ROLLOVER_TOKENS"
 # (``waiting_user``, ``continued`` once it is answered) never does: the answer must reach the session that asked,
 # not a new one that has only a summary of the question.
 ROLLOVER_STATUSES = frozenset({"done"})
+# The net under an ordinary topic left to its Harness's own compaction (``near_window``) holds after a question too:
+# left alone, a context this near the window overflows it in the next turn, answer or not.
+NET_STATUSES = frozenset({"done", "continued", "waiting_user"})
+# What the compaction's step says on the card when the net asked for it (backends/claude/compaction.py).
+NET_WHY = "上一轮结束时上下文接近模型窗口上限，先压缩再接着做"
 
 
 def topic_rollover_tokens(environ=None) -> int:
@@ -96,6 +105,15 @@ def _over_water(record: dict | None, threshold: int) -> tuple[bool, int, int]:
     return False, tokens, window
 
 
+def near_window(record: dict | None) -> tuple[bool, int, int]:
+    """Whether the turn of ``record`` ended with its context past ROLLOVER_SHARE of the model's window, and at least
+    MIN_SHARE_TOKENS: (it did, tokens, window). A context or a window the backend did not report says no."""
+    tokens, window = (record or {}).get("context_tokens"), (record or {}).get("context_window")
+    tokens = tokens if type(tokens) is int and tokens > 0 else 0
+    window = window if type(window) is int and window > 0 else 0
+    return bool(window and tokens >= MIN_SHARE_TOKENS and tokens >= ROLLOVER_SHARE * window), tokens, window
+
+
 def _previous_done_turn(state_dir: Path, topic_id: str, exclude_job_id: int) -> dict | None:
     try:
         records = [
@@ -122,7 +140,10 @@ def settle_session(
 ) -> tuple[int, str | None]:
     """Drop ``session_id`` before the turn starts when the previous turn ended ``done`` past the
     high-water limit (``rollover_threshold``: the butler without native ``/compact`` coverage, or an ordinary topic
-    with COVEY_TOPIC_ROLLOVER_TOKENS set), recording ``handoff/rollover.json`` for ``recover_turn``."""
+    with COVEY_TOPIC_ROLLOVER_TOKENS set), recording ``handoff/rollover.json`` for ``recover_turn``. An ordinary
+    topic whose previous turn left this session near the model's window (``near_window``, the net) has it compacted
+    first where the Harness can (``compaction``: a request the turn takes, the session kept) and rolls over where
+    it cannot."""
     topic_id = str(getattr(job, "topic_id", "") or ctx.topic_id or "")
     chat_id = str(getattr(job, "chat_id", "") or "")
     if not session_id or not topic_id or proxy_topic(ctx):
@@ -133,10 +154,23 @@ def settle_session(
     if is_main and compaction is not None and compaction.supported(ctx):
         return revision, session_id
     last = _previous_done_turn(ctx.state_dir, topic_id, int(getattr(job, "job_id", 0) or 0))
-    if last is None or last.get("status") not in ROLLOVER_STATUSES:
+    if last is None:
         return revision, session_id
     threshold = rollover_threshold(ctx.state_dir, is_butler=is_main)
-    over, tokens, window = _over_water(last, threshold)
+    over, tokens, window = _over_water(last, threshold) if last.get("status") in ROLLOVER_STATUSES else (False, 0, 0)
+    if (not over and not is_main and last.get("status") in NET_STATUSES
+            and str(last.get("session_id") or "") == session_id):
+        # The net under an ordinary topic: its previous turn left this session near the model's window, so the
+        # Harness did not compact it. Native compaction keeps the session; without it the session rolls over.
+        near, tokens, window = near_window(last)
+        if near and compaction is not None and compaction.supported(ctx):
+            try:
+                compaction.set_requested(ctx, int(getattr(job, "job_id", 0) or 0), tokens=tokens,
+                                         threshold=int(ROLLOVER_SHARE * window), why=NET_WHY)
+            except (OSError, ValueError) as exc:
+                runtime.log(f"session context net: compaction not requested job=#{job.job_id}: {type(exc).__name__}")
+            return revision, session_id
+        over, threshold = near, int(ROLLOVER_SHARE * window)
     if not over:
         return revision, session_id
     with runtime.session_lock:
