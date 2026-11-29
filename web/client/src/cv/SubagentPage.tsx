@@ -3,7 +3,7 @@ import { Link, useLocation, useParams } from 'react-router-dom';
 import { ArrowDown, ArrowLeft, Bot, Brain, Check, ChevronDown, ChevronRight, Copy, Square, Terminal } from 'lucide-react';
 import type { SubagentToolCall, SubagentTurnView } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { newOpId, useSubagent } from '@client/src/hooks/use-workbench';
+import { newOpId, useSnapshot, useSubagent } from '@client/src/hooks/use-workbench';
 import { shortTime } from '@client/src/lib/workbench-format';
 import { Head } from './Shell';
 import { useBack } from './navBack';
@@ -13,6 +13,7 @@ import { sendAndWait } from './sendOp';
 import { ConfirmButton, useTick } from './ui';
 import { ArtifactChip, isSubagentActive, subagentStatusMeta } from './SubagentCards';
 import { subagentPillText, timeLimitText } from './subagentWords';
+import { subagentCardSig as cardSig, subagentPollMs } from './pollPlan';
 import './subagents.css';
 
 /** 离底这么近算在看最新的：新内容来了接着贴底 */
@@ -105,7 +106,18 @@ const TurnBlock: React.FC<{ turn: SubagentTurnView }> = ({ turn }) => {
 const SubagentPage: React.FC = () => {
   const { tid = '' } = useParams();
   const desktop: boolean = useIsDesktop();
-  const { data, isLoading, isError, error } = useSubagent(tid);
+  const { data, isLoading, isError, error, refetch } = useSubagent(tid);
+  // 结束了的不再轮询（T86 体检第 10 条）；快照里父话题的这张卡变了（又在做了、有新活动），说明这里旧了，取一次
+  const { data: snap } = useSnapshot();
+  const parentKey: string = data?.parent?.key ?? '';
+  const snapCard = parentKey ? snap?.topics.find((t) => t.key === parentKey)?.subagents?.find((c) => c.thread_id === tid) : undefined;
+  const snapSig: string = snapCard ? cardSig(snapCard) : '';
+  useEffect(() => {
+    if (!data || !snapSig || snapSig === cardSig(data.card)) return;
+    if (subagentPollMs(data.card, Date.now() / 1000) === false) void refetch();
+    // 只看快照里那张卡的变化：详情取回来以后两边一样，不会接着取
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [snapSig]);
   // 从哪个话题的卡片点进来的（SubagentCards 的链接带着）：数据还没到或取不到时，返回键也回那个话题，不去看板
   const fromTopic: unknown = (useLocation().state as { parent?: unknown } | null)?.parent;
   const fromUrl: string = typeof fromTopic === 'string' && fromTopic ? `/topics/${encodeURIComponent(fromTopic)}` : '/';

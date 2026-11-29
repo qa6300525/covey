@@ -3,7 +3,7 @@ import { Activity, ChevronDown, ChevronUp, Loader2 } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import type { LaunchModel, ModelHealthBadge, SettingsOption } from '@shared/api.interface';
-import { newOpId, SETTINGS_KEY } from '@client/src/hooks/use-workbench';
+import { newOpId, SETTINGS_KEY, useSettings } from '@client/src/hooks/use-workbench';
 import { CustomSelect, HealthDot, type CustomSelectOption } from './CustomSelect';
 import { sortModels } from './modelSort';
 import {
@@ -42,6 +42,8 @@ function bestHealth(models: LaunchModel[]): ModelHealthBadge | undefined {
 
 /** 配置面板：自定义分段 Harness/预算 + 带可用性标签与一键探活的模型选择器 */
 export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: React.ReactNode }> = ({ box, className, foot }) => {
+  // 面板开着（挂着）时设置每 10 秒取一次：模型可用的小绿点、测一下的结果在里面
+  useSettings(true);
   const { data, sel } = box;
   const qc = useQueryClient();
   const [probing, setProbing] = useState<string>('');

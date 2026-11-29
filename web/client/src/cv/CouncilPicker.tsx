@@ -37,7 +37,9 @@ export const CouncilTrigger: React.FC<{
   currentModelKey?: string;
   disabled?: boolean;
 }> = ({ draft, onChange, currentModelKey, disabled = false }) => {
-  const { data: settings } = useSettings();
+  const [open, setOpen] = useState<boolean>(false);
+  // 面板开着时设置每 10 秒取一次（模型可用的小绿点在里面）
+  const { data: settings } = useSettings(open);
   const models = useMemo(
     () =>
       sortModels(
@@ -48,7 +50,6 @@ export const CouncilTrigger: React.FC<{
       ),
     [settings],
   );
-  const [open, setOpen] = useState<boolean>(false);
   const wrapRef = useRef<HTMLSpanElement | null>(null);
 
   useEffect(() => {

@@ -5,7 +5,7 @@ import type { OutboxRequest, OutboxStatus } from '@shared/api.interface';
 import { fetchOutboxStatus, postOutbox } from '@client/src/api/workbench';
 import { ROOM_KEY, SNAPSHOT_KEY, turnsKey } from '@client/src/hooks/use-workbench';
 import { errorText } from '@client/src/lib/workbench-format';
-import { OP_TRIES, OP_WAIT_MS, opDelay, opWords, type OpPhase } from './opWords';
+import { OP_WAIT_MS, opDelay, opWords, type OpPhase } from './opWords';
 
 /* 发件箱的操作统一从这里发、在这里等回执（T647 P1-C2）：说法在 opWords.ts，各处不再自己写一套。 */
 
@@ -17,21 +17,38 @@ export interface OpResult {
   message: string;
 }
 
-/** 等 opId 的回执：先密后疏地问，问到 done/failed 就返回；问不到（网络抖）接着问；等满 ms（默认 OP_WAIT_MS）是 timeout。gone() 为真就不等了 */
-export async function waitOp(opId: string, gone: () => boolean = () => false, ms: number = OP_WAIT_MS): Promise<OpResult> {
-  const tries: number = ms === OP_WAIT_MS ? OP_TRIES : Math.ceil(OP_TRIES * (ms / OP_WAIT_MS));
-  for (let i = 0; i < tries; i += 1) {
-    await sleep(opDelay(i));
-    if (gone()) break;
-    let r: OutboxStatus;
+/** 长轮询一次最多挂多久（服务端 /api/outbox/:opId 的 wait_ms 上限是 10 秒）：挂着等，Covey 回执一到服务端就叫醒这个请求 */
+export const LONG_WAIT_MS = 8000;
+
+/** 等 opId 的回执（各处统一走这一个，T86 体检 S-4）：用长轮询挂着等，回执到了立刻返回，不再隔几百毫秒问一次。
+ * 问不到（网络抖）隔 opDelay 再问；服务端没挂住就回来了（旧服务端不认 wait_ms）也隔 opDelay，不打成密集轮询。
+ * 等满 ms、gone() 为真或 signal 中止时返回 null */
+export async function waitOutbox(
+  opId: string,
+  { ms = OP_WAIT_MS, gone = () => false, signal }: { ms?: number; gone?: () => boolean; signal?: AbortSignal } = {},
+): Promise<OutboxStatus | null> {
+  const deadline: number = Date.now() + ms;
+  let slow = 0;
+  while (Date.now() < deadline) {
+    if (gone() || signal?.aborted) return null;
+    const t0: number = Date.now();
     try {
-      r = await fetchOutboxStatus(opId);
+      const r: OutboxStatus = await fetchOutboxStatus(opId, { waitMs: Math.min(LONG_WAIT_MS, Math.max(1, deadline - t0)), signal });
+      if (r.state === 'done' || r.state === 'failed') return r;
+      if (Date.now() - t0 >= 300) continue;
     } catch {
-      continue;
+      if (signal?.aborted) return null;
     }
-    if (r.state === 'done' || r.state === 'failed') return { phase: r.state, message: r.message || '' };
+    await sleep(opDelay(slow));
+    slow += 1;
   }
-  return { phase: 'timeout', message: '' };
+  return null;
+}
+
+/** 等 opId 的回执：问到 done/failed 就返回；等满 ms（默认 OP_WAIT_MS）是 timeout。gone() 为真就不等了 */
+export async function waitOp(opId: string, gone: () => boolean = () => false, ms: number = OP_WAIT_MS): Promise<OpResult> {
+  const r: OutboxStatus | null = await waitOutbox(opId, { ms, gone });
+  return r && (r.state === 'done' || r.state === 'failed') ? { phase: r.state, message: r.message || '' } : { phase: 'timeout', message: '' };
 }
 
 /** 发一条操作并等回执；onSent 在请求发出去以后调一次（界面从“发送中”换成“等 Covey”） */

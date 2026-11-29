@@ -20,6 +20,7 @@ import type {
 } from '@shared/api.interface';
 import { fetchMe, fetchReport, fetchRoom, fetchSearch, fetchSettings, fetchStats, fetchSubagent, fetchTidy, fetchSnapshot, fetchTurns, fetchUsage, isActionBurstWindow, postOutbox, postTopicArchive, postTopicTitle } from '@client/src/api/workbench';
 import { mergeCollabs } from '@client/src/cv/collab';
+import { ASIDE_TURNS_MS, subagentPollMs, type TurnsUse } from '@client/src/cv/pollPlan';
 
 /** 空闲时默认轮询间隔；运行中或刚发完指令 15s 内自动切换到高频丝滑轮询 */
 export const POLL_MS = 2500;
@@ -123,13 +124,15 @@ export async function fetchMerged(qc: QueryClient, key: string): Promise<TurnsRe
   return { ...res, turns, ...(collabs?.length ? { collabs } : {}) };
 }
 
-/** 一个话题的对话：合并进每话题自己的缓存；没有缓存时先拿快照里的头部当占位，不出骨架 */
-export function useTurns(key: string) {
+/** 一个话题的对话：合并进每话题自己的缓存；没有缓存时先拿快照里的头部当占位，不出骨架。use 见 cv/pollPlan.ts 的 TurnsUse */
+export function useTurns(key: string, use: TurnsUse = 'full') {
   const qc: QueryClient = useQueryClient();
   return useQuery<TurnsResponse>({
     queryKey: turnsKey(key),
     queryFn: () => fetchMerged(qc, key),
+    enabled: use !== 'off',
     refetchInterval: (q) => {
+      if (use === 'aside') return ASIDE_TURNS_MS;
       const d = q.state.data;
       const active =
         !!d &&
@@ -232,8 +235,10 @@ export function useWarmup(): void {
   }, [data, qc]);
   const candidates = useMemo(() => {
     const ts: SnapshotTopic[] = [...(data?.topics ?? [])].sort((a: SnapshotTopic, b: SnapshotTopic) => b.updated_at - a.updated_at);
-    const hot: SnapshotTopic[] = ts.filter((t: SnapshotTopic) => t.state === '等你' || t.state === '在做' || t.unseen || t.kind === 'butler');
-    const rest: SnapshotTopic[] = ts.filter((t: SnapshotTopic) => !hot.includes(t)).slice(0, 4);
+    // 管家不预取：大厅走 /api/room（上面 prefetchRoom 已经取了），管家的这一路只为放下的题 30 秒取一次；以前它在做时每次快照都预取一遍
+    const ts2: SnapshotTopic[] = ts.filter((t: SnapshotTopic) => t.kind !== 'butler');
+    const hot: SnapshotTopic[] = ts2.filter((t: SnapshotTopic) => t.state === '等你' || t.state === '在做' || t.unseen);
+    const rest: SnapshotTopic[] = ts2.filter((t: SnapshotTopic) => !hot.includes(t)).slice(0, 4);
     return [...hot, ...rest].slice(0, WARMUP_MAX).map((t: SnapshotTopic) => ({ key: t.key, updatedAt: t.updated_at }));
   }, [data]);
   useEffect(() => {
@@ -249,15 +254,13 @@ export function useWarmup(): void {
   }, [candidates, qc]);
 }
 
+/** 子 Agent 详情：在做 3 秒一次，结束后补取一小会儿就停（cv/pollPlan.ts 的 subagentPollMs） */
 export const useSubagent = (threadId: string) =>
   useQuery<SubagentDetailResponse>({
     queryKey: ['subagent', threadId],
     queryFn: () => fetchSubagent(threadId),
     enabled: !!threadId,
-    refetchInterval: (q) => {
-      const st = q.state.data?.card.status;
-      return st === 'preparing' || st === 'running' || st === 'waiting' ? 3000 : 15000;
-    },
+    refetchInterval: (q) => subagentPollMs(q.state.data?.card, Date.now() / 1000),
     staleTime: 1500,
     gcTime: KEEP_MS,
   });
@@ -366,16 +369,30 @@ export const useReport = (key: string) =>
   });
 
 export const SETTINGS_KEY = ['settings'] as const;
-/** v7 设置页：打开时每 10 秒拉一次；改完另外隔 1.5 秒、4 秒各拉一次（见 Settings.tsx） */
-export const useSettings = () =>
-  useQuery<SettingsResponse | null>({
+/** 看得见设置会变的地方开着时多久取一次 */
+export const SETTINGS_LIVE_MS = 10000;
+/** 别处读设置（开新话题的模型目录、斜杠命令、能做哪些操作、飞书链接）：挂上时离上次取过这么久才再取，不定时拉 */
+export const SETTINGS_STALE_MS = 60000;
+
+/** v7 设置。全站十几处在读，以前每处都带每 10 秒拉一次，外壳常驻就等于全站一直在拉；现在平时不定时拉，挂上时旧了才取。
+ * live：设置页、换配置/开新话题的面板、邀请模型的面板、@ 候选开着时传 true（模型可用的小绿点在设置里），
+ * 这时每 SETTINGS_LIVE_MS 取一次，打开那一下旧了就马上取。设置页改完另外隔 1.5 秒、4 秒各拉一次（见 Settings.tsx） */
+export function useSettings(live = false) {
+  const qc: QueryClient = useQueryClient();
+  const q = useQuery<SettingsResponse | null>({
     queryKey: SETTINGS_KEY,
     queryFn: fetchSettings,
-    refetchInterval: 10000,
-    staleTime: 10000,
+    refetchInterval: live ? SETTINGS_LIVE_MS : false,
+    staleTime: live ? SETTINGS_LIVE_MS : SETTINGS_STALE_MS,
     gcTime: KEEP_MS,
     placeholderData: keepPreviousData,
   });
+  // 挂着的组件从不看到看（面板打开）：useQuery 不会因为换了 staleTime 就去取，这里补一下（正在取的不会再发一次）
+  useEffect(() => {
+    if (live) void qc.prefetchQuery({ queryKey: SETTINGS_KEY, queryFn: fetchSettings, staleTime: SETTINGS_LIVE_MS, gcTime: KEEP_MS });
+  }, [live, qc]);
+  return q;
+}
 
 export const TIDY_KEY = ['tidy'] as const;
 /** v16 整理专项的建议：看板上每 10 秒拉一次；点完按钮另外隔 1.5 秒、4 秒各拉一次（见 Tidy.tsx） */

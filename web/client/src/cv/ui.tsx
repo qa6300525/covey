@@ -3,15 +3,13 @@ import { AlertTriangle, Asterisk, Check, CheckCircle2, Clock, Code2, Loader2, Sp
 import { useMe } from '@client/src/hooks/use-workbench';
 import { harnessKind } from './lib';
 import { STATES, type ToneKey } from './look.gen';
+import { ticker } from './tick';
 import './look.gen.css';
 
-/** 每秒重算一次“现在”（秒）；reduced-motion 也照走，只是数字 */
+/** 每 ms 重算一次“现在”（秒）；reduced-motion 也照走，只是数字。全站共用一个计时器，页面隐藏时停（cv/tick.ts） */
 export function useTick(ms = 1000): number {
   const [n, setN] = useState<number>(() => Date.now() / 1000);
-  useEffect(() => {
-    const id: number = window.setInterval(() => setN(Date.now() / 1000), ms);
-    return () => window.clearInterval(id);
-  }, [ms]);
+  useEffect(() => ticker.subscribe(ms, (now: number) => setN(now / 1000)), [ms]);
   return n;
 }
 

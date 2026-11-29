@@ -1,3 +1,7 @@
+/** 有同进程唤醒时，长轮询没被叫醒也要隔这么久查一次库（T86 体检 #19b）：叫不醒的写入（别的进程、自托管的登录请求）靠它兜底；
+ * 以前不管叫没叫醒，每 400ms（收件箱）、250ms（等回执）都查一次 */
+export const WAKE_FALLBACK_MS = 2000;
+
 export interface AckSnapshot {
   state: 'done' | 'failed';
   message: string;

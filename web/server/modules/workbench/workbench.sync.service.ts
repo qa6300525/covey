@@ -13,6 +13,7 @@ import {
 } from '@shared/api.interface';
 import { arr, asRows, clipBody, missingTable, num, obj, str } from './workbench.util';
 import { WorkbenchWakeService } from './workbench.wake.service';
+import { WAKE_FALLBACK_MS } from './workbench.wake.logic';
 
 const MAX_ITEMS = 500;
 const CHUNK = 25;
@@ -212,9 +213,10 @@ export class WorkbenchSyncService {
     if (items.length > 0 || clampedWait <= 0) return { items };
     const deadline: number = Date.now() + clampedWait;
     while (Date.now() < deadline && !signal?.aborted) {
-      const slice: number = Math.min(400, deadline - Date.now());
+      const slice: number = Math.min(this.wake ? WAKE_FALLBACK_MS : 400, deadline - Date.now());
       if (slice <= 0) break;
       if (this.wake) {
+        // 被叫醒就马上查；没叫醒挂满 WAKE_FALLBACK_MS 才查一次兜底，不再每 400ms 空查
         seenGen = await this.wake.waitForInboxSince(seenGen, slice, signal);
       } else {
         await new Promise((r) => setTimeout(r, slice));

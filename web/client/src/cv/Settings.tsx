@@ -18,7 +18,8 @@ import type {
   SettingsWorkspaceItem,
   SettingsWorkspacePage,
 } from '@shared/api.interface';
-import { fetchOutboxStatus, postOutbox } from '@client/src/api/workbench';
+import { postOutbox } from '@client/src/api/workbench';
+import { waitOutbox } from './sendOp';
 import { newOpId, SETTINGS_KEY, useSettings } from '@client/src/hooks/use-workbench';
 import { errorText } from '@client/src/lib/workbench-format';
 import { Head } from './Shell';
@@ -47,7 +48,6 @@ interface Ops {
   /** keep：没办成的提示一直留着（表单用：输入还在，人可能没在看）；不给就是 8 秒后收起 */
   run: (id: string, payload: Record<string, unknown>, keep?: boolean) => Promise<OpEnd>;
 }
-const sleep = (ms: number): Promise<void> => new Promise<void>((r) => window.setTimeout(r, ms));
 
 function useOps(): Ops {
   const qc = useQueryClient();
@@ -82,26 +82,19 @@ function useOps(): Ops {
         fade(message);
         return 'failed';
       }
-      // Covey 每半秒取一次发件，回执前已经推了新快照：先密后疏地问，done 就立刻重拉快照，拉到了才算保存完（格子在这之前显示“保存中”）
-      for (let i = 0; i < 70; i += 1) {
-        await sleep(i < 4 ? 250 : i < 10 ? 500 : 1500);
+      // Covey 回执前已经推了新快照：长轮询挂着等回执（sendOp 的 waitOutbox），done 就立刻重拉快照，拉到了才算保存完（格子在这之前显示“保存中”）
+      const r = await waitOutbox(opId, { ms: 90000 });
+      if (r && (r.state === 'done' || r.state === 'failed')) {
         try {
-          const r = await fetchOutboxStatus(opId);
-          if (r.state === 'done' || r.state === 'failed') {
-            try {
-              await refetch();
-            } catch {
-              /* 快照这次没拉到，后面还有一次 */
-            }
-            const message = r.state === 'done' ? plainReceipt(r.message) : opWords('failed', r.message);
-            put({ phase: r.state, message });
-            window.setTimeout(() => void refetch(), 2000);
-            if (r.state === 'failed') fade(message);
-            return r.state;
-          }
+          await refetch();
         } catch {
-          /* 取不到就接着等 */
+          /* 快照这次没拉到，后面还有一次 */
         }
+        const message = r.state === 'done' ? plainReceipt(r.message) : opWords('failed', r.message);
+        put({ phase: r.state, message });
+        window.setTimeout(() => void refetch(), 2000);
+        if (r.state === 'failed') fade(message);
+        return r.state;
       }
       put({ phase: 'late', message: opWords('timeout') });
       window.setTimeout(() => void refetch(), 2000);
@@ -968,7 +961,7 @@ const Body: React.FC<{ data: SettingsData; tab: string; ops: Ops }> = ({ data, t
 
 const SettingsPage: React.FC = () => {
   const { tab } = useParams<{ tab: string }>();
-  const q = useSettings();
+  const q = useSettings(true);
   const ops: Ops = useOps();
   const snap = q.data ?? null;
   const first: string | undefined = snap?.data.tabs?.[0]?.key;

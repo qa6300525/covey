@@ -30,6 +30,7 @@ import { CouncilCard } from './CouncilCard';
 import { SubagentCards } from './SubagentCards';
 import { QueuedTray } from './QueuedTray';
 import { liveSubagents, onlySubagents } from './subagentWords';
+import { turnsUseOf } from './pollPlan';
 import { groupTurns, receiptOf, roomCollabs, topicRows, type Group, type QuoteRef } from './collab';
 import { useCollaboratorRoute } from './useCollaboratorRoute';
 import { useEditResend } from './useEditResend';
@@ -129,7 +130,8 @@ export const Conversation: React.FC<{
 }> = ({ topicKey, mode, who = '', placeholder, butler = false, head, extra, config, onUserScroll, launch, room }) => {
   const desktop: boolean = useIsDesktop();
   const { data: snap } = useSnapshot();
-  const tq = useTurns(topicKey);
+  // 大厅、专项页的对话走 /api/room；话题这一路只有管家要（它点了“不处理”的题只在这一路有），负责人的不取（T86 体检第 10 条）
+  const tq = useTurns(topicKey, turnsUseOf(room, butler));
   const rq = useRoomTurns(!!room);
   const inRoom: boolean = !!room;
   const leadKey: string = room?.lead?.key ?? '';
@@ -154,8 +156,10 @@ export const Conversation: React.FC<{
   const collabs: CollabView[] = (room ? rq.data?.collabs : tq.data?.collabs) ?? NO_COLLABS;
   const collabMap = useMemo(() => new Map<string, CollabView>(collabs.map((c: CollabView) => [c.key, c])), [collabs]);
   const butlerKey: string | null = rq.data?.butler_key ?? snap?.butler_key ?? null;
+  // 管家的题：开着的看快照（快照一直在拉，话题这一路在大厅里 30 秒才取一次，会旧）；点了“不处理”、还能撤销的只在话题这一路有
+  const snapAsk = snap?.questions.find((x) => x.topic_key === topicKey) ?? null;
   const roomQuestion = butler && !room?.lead
-    ? (tq.data?.question ?? snap?.questions.find((x) => x.topic_key === topicKey) ?? null)
+    ? (room ? (snapAsk ?? (tq.data?.question?.restorable ? tq.data.question : null)) : (tq.data?.question ?? snapAsk))
     : null;
   const data = room ? (rq.data ? { ...(tq.data ?? {}), turns: roomTurns as TurnView[], question: roomQuestion, outbox: rq.data.outbox } : undefined) : tq.data;
   const isPlaceholderData: boolean = room ? !rq.data : tq.isPlaceholderData;

@@ -88,7 +88,6 @@ export function useCollaboratorRoute({
   const location = useLocation();
   const send = useSendOutbox();
   const say = useSay(topicKey);
-  const { data: settings } = useSettings();
 
   const memberList: Member[] = useMemo(() => roomMembers(snap), [snap]);
   const fixedLead: Member | null = room?.lead ? (memberList.find((m: Member) => m.key === room.lead?.key) ?? null) : null;
@@ -101,6 +100,8 @@ export function useCollaboratorRoute({
   const [chosen, setChosen] = useState<string | null>(null);
   const [quote, setQuote] = useState<QuoteRef | null>(null);
   const [trigger, setTrigger] = useState<Trigger | null>(null);
+  // @ 候选里列着模型时设置每 10 秒取一次（模型可用的小绿点在里面）；平时不定时拉
+  const { data: settings } = useSettings(canModelAt && trigger !== null);
   const [active, setActive] = useState<number>(0);
   const [sel, setSel] = useState<TextSelectionQuote | null>(null);
 

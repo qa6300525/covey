@@ -54,6 +54,7 @@ import {
 } from '@shared/api.interface';
 import { usageFromSnapshot } from '@shared/usage';
 import { WorkbenchWakeService } from './workbench.wake.service';
+import { WAKE_FALLBACK_MS } from './workbench.wake.logic';
 import { collabOf, turnCollabOf } from '@shared/collab';
 import { arr, asRows, missingTable, num, obj, oneLine, str, unescapeHtml } from './workbench.util';
 import {
@@ -995,9 +996,10 @@ export class WorkbenchQueryService {
   ): Promise<{ state: string; message: string } | null> {
     const deadline: number = Date.now() + waitMs;
     while (Date.now() < deadline && !signal?.aborted) {
-      const slice: number = Math.min(250, deadline - Date.now());
+      const slice: number = Math.min(this.wake ? WAKE_FALLBACK_MS : 250, deadline - Date.now());
       if (slice <= 0) break;
       if (this.wake) {
+        // 回执到了 waitForAck 立刻返回；没到挂满 WAKE_FALLBACK_MS 才查一次库兜底，不再每 250ms 空查
         const mem = await this.wake.waitForAck(opId, slice, signal);
         if (mem) return mem;
       } else {

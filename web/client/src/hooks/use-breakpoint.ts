@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { ticker } from '@client/src/cv/tick';
 
 const QUERY = '(min-width: 1024px)';
 
@@ -15,12 +16,9 @@ export function useIsDesktop(): boolean {
   return on;
 }
 
-/** 每隔 ms 重算一次“现在”，给“最后同步”的灰点用 */
+/** 每隔 ms 重算一次“现在”（毫秒），给“最后同步”的灰点用；和 useTick 共用一个计时器（cv/tick.ts） */
 export function useNow(ms: number): number {
   const [now, setNow] = useState<number>(() => Date.now());
-  useEffect(() => {
-    const id: number = window.setInterval(() => setNow(Date.now()), ms);
-    return () => window.clearInterval(id);
-  }, [ms]);
+  useEffect(() => ticker.subscribe(ms, setNow), [ms]);
   return now;
 }

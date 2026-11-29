@@ -3,13 +3,14 @@ import { Check, Code2, Copy, ExternalLink, FileText, Folder, FolderOpen, Refresh
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { toast } from 'sonner';
 import type { FilePreviewData, OutboxStatus } from '@shared/api.interface';
-import { fetchOutboxStatus, postOutbox } from '@client/src/api/workbench';
+import { postOutbox } from '@client/src/api/workbench';
 import { newOpId } from '@client/src/hooks/use-workbench';
 import { errorText } from '@client/src/lib/workbench-format';
 import { Md } from './Md';
 import { MarqueeTitle } from './MarqueeTitle';
 import { closeFilePreview, openFilePreview, subscribeFilePreview, type FileTarget } from './filePreview';
 import { splitHighlightedLines, useHighlight } from './highlight';
+import { waitOutbox } from './sendOp';
 
 interface CacheEntry {
   at: number;
@@ -31,17 +32,10 @@ async function runBridgeOp(kind: 'file_preview' | 'file_open', payload: Record<s
   if (first.state === 'done' || first.state === 'failed') {
     return { op_id: first.op_id, kind, state: first.state, message: first.message ?? '', created_at: '' };
   }
-  while (Date.now() < deadline) {
-    if (signal?.aborted) throw new Error('aborted');
-    const remain: number = Math.max(0, deadline - Date.now());
-    if (remain <= 0) break;
-    const t0: number = Date.now();
-    const st: OutboxStatus = await fetchOutboxStatus(opId, { waitMs: Math.min(3500, remain), signal });
-    if (st.state === 'done' || st.state === 'failed') return st;
-    if (Date.now() - t0 < 120) {
-      await new Promise((r) => window.setTimeout(r, 150));
-    }
-  }
+  // 余下的时间用统一的长轮询等（sendOp 的 waitOutbox）
+  const st: OutboxStatus | null = await waitOutbox(opId, { ms: Math.max(0, deadline - Date.now()), signal });
+  if (signal?.aborted) throw new Error('aborted');
+  if (st) return st;
   throw new Error('等待本机 Covey 响应超时，请确认本机 Covey Bridge 正在运行');
 }
 

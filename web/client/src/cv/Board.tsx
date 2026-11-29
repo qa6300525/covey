@@ -23,7 +23,7 @@ import { askNumbers, asks, askSum, haltWords, isHalted, type Asks } from './proj
 import { DismissButton, EndButton, RecoverActions, useBoardOn } from './RecoverBits';
 import { canDo } from './v34';
 import { RoleAvatar, TopicBadge } from './RoleAvatar';
-import { useOutboxOp } from './sendOp';
+import { LONG_WAIT_MS, useOutboxOp } from './sendOp';
 import { LaterPanel, ProjectOps } from './V34Bits';
 import { OP_WAIT_MS, opWords } from './opWords';
 import { liveSubagents, liveSubagentsText, onlySubagents } from './subagentWords';
@@ -336,9 +336,10 @@ const TidyButton: React.FC = () => {
   const now: number = useTick(5000);
   const st = useQuery<OutboxStatus>({
     queryKey: ['outbox', op?.id],
-    queryFn: () => fetchOutboxStatus(op?.id ?? ''),
+    // 长轮询（T86 体检 S-4）：挂着等回执，到了立刻回来；还没回就接着挂（间隔只是挂下一次前的空档，不会并发）
+    queryFn: ({ signal }) => fetchOutboxStatus(op?.id ?? '', { waitMs: LONG_WAIT_MS, signal }),
     enabled: !!op && !send.isPending,
-    refetchInterval: (q) => (q.state.data && q.state.data.state !== 'new' ? false : 2000),
+    refetchInterval: (q) => (q.state.data && q.state.data.state !== 'new' ? false : 500),
     retry: 2,
   });
   const go = (): void => {
