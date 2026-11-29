@@ -345,7 +345,9 @@ Bridge 的 maintenance 后台线程每小时检查一次（`core/maintenance.py`
 | 任务记录 | 已结束的删掉没有代码再读的字段，其他字段和 `updated_at` 不变（`records_slimmed=`）；`jobs/`、`questions/`、`held-notes/` 的 `.journal` 超过 1 MiB 时删掉重来 |
 | `tmp/`、`artifact-upload/`、`inbound-messages/`、`stranger-replies/`、`event-spool/`、`turn-ends/`、`proxy/shots/`、`main-thread/opened/`、`main-thread/relays/`、`main-thread/dispatch/`、`main-thread/tracks/` | 7 天内没有改动、也没有进程用着的整个删除 |
 | 同时做几件事里这些事用过的 Claude 会话文件 | 按 `main-thread/tracks/` 账本里的 `session_id`，那一轮结束满 3 天、文件 3 天没改没读的删（`remove_track_sessions`）；不在账本里的不动 |
-| `runs/` 运行目录 | 任务进程已不在、最新文件早于 7 天的删除；任务记录和执行过程保留 |
+| `runs/` 运行目录 | 只清理有 `exit.json` 退出记录的任务。退出时间、目录及固定协议文件（含信箱目录）的修改时间均满 7 天，且进程已退出、目录无人占用才会清理。任务记录和执行过程保留 |
+| Node 编译缓存、索引临时文件、受邀子 Agent 工作目录 | `tmp/node-compile-cache/` 按版本目录中的 8 位十六进制缓存文件逐个计龄。记录库的 `.index.*.tmp` 按写入临时文件处理。`subagents/runs/<id>/` 仅清理有同名卡片、卡片已结束满 7 天的工作目录。三类候选都须满 7 天未改、文件未读、无人占用。macOS 读取本用户的打开文件和工作目录，探测失败时本轮保留候选 |
+| `native-session-guards/`、`delivery-receipts/` | 会话保护记录须由对应任务状态机释放。投递回执用于相同 UUID 的幂等校验。这两类记录的年龄不能证明其已失效，按原规则保留 |
 | 代答批次 `proxy/batches/` | 只删已结束且 30 天没改动的 |
 | 专项记录 `projects/`（`COVEY_PROJECTS`，开发中） | 只删状态是 `done` 或 `cancelled` 且 180 天没改动的，连同它的 `projects/<id>/` 目录（`remove_projects`）；`active`、`paused` 的不动 |
 | 主动记录 `patrol/candidates/`、`patrol/decisions/`（`COVEY_PATROL`） | 日文件 14 天没改动的删（`remove_patrol`）；`state.json` 不动 |

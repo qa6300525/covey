@@ -192,30 +192,52 @@ def is_owned(identity):
     return owned_state(identity) is True
 
 
-def paths_in_use(root: Path) -> set[Path]:
-    """The entries directly under ``root`` that some process of this user has as its working
-    directory or holds open, read from /proc."""
-    if not os.path.isdir("/proc"):
-        return set()
-    root = Path(root).absolute()
-    used = set()
-    for proc in Path("/proc").iterdir():
-        if not proc.name.isdigit():
-            continue
+def open_paths_under(root: Path) -> set[Path] | None:
+    """Files or working directories in this tree in use by this user. Unknown occupancy yields None."""
+    root = Path(root).resolve()
+    prefix = str(root) + os.sep
+    if not os.path.isdir('/proc'):
+        if sys.platform != 'darwin':
+            return None
+        # One process snapshot for the whole tree. No +D recursion through the cache being cleaned.
         try:
-            if proc.stat().st_uid != os.getuid():
+            result = subprocess.run(['/usr/sbin/lsof', '-nP', '-u', str(os.getuid()), '-F0n'],
+                                    capture_output=True, timeout=20, check=True)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.stderr or not result.stdout.startswith(b'p'):
+            return None  # Permission warnings and incomplete listings cannot establish that a path is unused.
+        paths = (os.fsdecode(field[1:]) for field in result.stdout.split(b'\0') if field.startswith(b'n/'))
+        return {Path(name) for name in paths if name == str(root) or name.startswith(prefix)}
+    used = set()
+    try:
+        for proc in Path('/proc').iterdir():
+            if not proc.name.isdigit():
                 continue
-            links = [proc / "cwd", *(proc / "fd").iterdir()]
-        except OSError:
-            continue  # Exited, or not ours to read.
-        for link in links:
             try:
-                target = Path(os.readlink(link))
-            except OSError:
-                continue
-            if target.is_relative_to(root) and target != root:
-                used.add(root / target.relative_to(root).parts[0])
+                if proc.stat().st_uid != os.getuid():
+                    continue
+                for link in [proc / 'cwd', *(proc / 'fd').iterdir()]:
+                    try:
+                        name = os.readlink(link)
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                    if name == str(root) or name.startswith(prefix):
+                        used.add(Path(name))
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # A process or descriptor can exit during the scan.
+    except OSError:
+        return None
     return used
+
+
+def paths_in_use(root: Path) -> set[Path]:
+    """Direct entries used under root. An uninspectable tree counts as occupied."""
+    root = Path(root).resolve()
+    paths = open_paths_under(root)
+    if paths is None or root in paths:
+        return {root}
+    return {root / p.relative_to(root).parts[0] for p in paths}
 
 
 def device_of(ctx):

@@ -199,6 +199,58 @@ class StorageMaintenanceTest(unittest.TestCase):
         self.assertFalse(old.parent.parent.exists() or seen.exists() or told.exists() or spooled.exists())
         self.assertTrue(held.exists() and fresh.exists())
 
+    def test_node_cache_leaves_subagent_scratch_and_index_writers_age_separately(self):
+        import time
+        from covey.core import maintenance_rules as rules
+        old = self.write('tmp/node-compile-cache/v22.16.0-arm64-9e3ad1fa-501/abcde001', 'cache')
+        fresh = self.write(str(old.parent.relative_to(self.state) / 'abcde002'), 'fresh')
+        later = time.time() + 8 * DAY
+        os.utime(fresh, (later, later))
+        scratch = self.write('subagents/runs/at-ended/history.jsonl', 'scratch').parent
+        self.write('subagents/at-ended.json', json.dumps(dict(thread_id='at-ended', status='completed',
+                                                             source='invited', ended_at=later - 8 * DAY)))
+        self.write('subagents/runs/at-live/file', 'x')
+        self.write('subagents/at-live.json', json.dumps(dict(thread_id='at-live', status='running', source='invited')))
+        index_tmp = self.write('jobs/.index.ab12cd34.tmp', 'x')
+        keep = [self.write(f, '{}') for f in ('jobs/.index', 'jobs/.other.ab12cd34.tmp',
+                'delivery-receipts/one.json', 'native-session-guards/one.json')]
+        run = rules.Run(self.state, later, 30)
+        plan = rules.TEMPORARY.select(run)
+        self.assertEqual(set(plan), set(map(str, (old, scratch, index_tmp))))
+        # A task resumed since the preview. Its directory stays along with the durable records.
+        self.write('subagents/at-ended.json', json.dumps(dict(thread_id='at-ended', status='running', source='invited')))
+        os.utime(index_tmp, (later, later))
+        rules.TEMPORARY.apply(run, {'remove_temporary': plan})
+        self.assertFalse(old.exists())
+        self.assertTrue(all(p.exists() for p in (fresh, scratch, index_tmp, *keep)))
+
+    def test_run_selection_uses_exit_evidence_and_rechecks_when_applying(self):
+        import time
+        from covey.core import maintenance_rules as rules
+        later = time.time() + 8 * DAY
+        ended = self.write('runs/ended/exit.json', json.dumps(dict(status='finished', finished_at=later - 8 * DAY)))
+        self.write('runs/incomplete/runner.json', '{}')
+        run = rules.Run(self.state, later, 30)
+        with mock.patch.object(Path, 'rglob', side_effect=AssertionError('recursive runner scan')):
+            planned = rules.RUNS_DIRS.select(run)
+        self.assertEqual(planned, [str(ended.parent)])
+        os.utime(ended, (later, later))
+        rules.RUNS_DIRS.apply(run, {'remove_runs': planned})
+        self.assertTrue(ended.exists())
+
+    def test_unknown_process_usage_keeps_expired_scratch(self):
+        import subprocess
+        import time
+        from covey.core import maintenance_rules as rules, process
+        path = self.write('tmp/old/file', 'x').parent
+        run = rules.Run(self.state, time.time() + 8 * DAY, 30)
+        real_isdir = os.path.isdir
+        with mock.patch.object(process.os.path, 'isdir', side_effect=lambda p: str(p) != '/proc' and real_isdir(p)), \
+                mock.patch.object(subprocess, 'run', side_effect=OSError('occupancy check unavailable')):
+            self.assertEqual(rules.TEMPORARY.select(run), [])
+            rules.TEMPORARY.apply(run, {'remove_temporary': [str(path)]})
+        self.assertTrue(path.exists())
+
     def test_each_diff_is_kept_once_and_job_diffs_stay_bounded(self):
         from covey.core import maintenance_rules
         fat = {"files": [{"path": "a.py", "status": "M", "diff_text": "+x" * 100, "additions": 1, "deletions": 0,
@@ -567,6 +619,7 @@ class StorageMaintenanceTest(unittest.TestCase):
         self.write("traces/done.jsonl", '{"v": 1, "set": [], "full": true}\n')
         self.write("tmp/cache/file", "x" * 10)
         self.write("runs/ended/runner.log", "log")
+        self.write("runs/ended/exit.json", json.dumps({"finished_at": later - 31 * DAY, "status": "finished"}))
         self.write("job-diffs/gone/diff.md", "+x")
         for n in range(8):
             self.write(f"backups/bridge-{n + 10}.tar.gz", "x" * 3)
