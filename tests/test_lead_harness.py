@@ -314,14 +314,14 @@ class CardSwitchTest(UpCase):
     def test_lead_recovery_card_switch_opens_without_project_id_and_resumes_paused_wakes(self):
         from covey.app import project_loop
         import time
-        now = time.time()
         projects.update_card(self.state, self.pid, card_id="", message_id="", sequence=0)
         project_loop.pause_lead_wakes(self.state, self.pid)
+        # Real job records store ISO ``updated_at`` without ``updated_at_epoch``.
         for jid in (11, 12):
             upsert_job_record(self.state, f"lead-fail-{jid}", topic_id=self.lead, chat_id=CHAT, job_id=jid,
                               status="failed", execution_status="failed", failure_code="rate_limited",
-                              harness_id="claude", binding_revision=1, updated_at_epoch=now - 5)
-        self.assertEqual(project_loop._lead_failure_guard(self.state, projects.read_record(self.state, self.pid), now), "pause")
+                              harness_id="claude", binding_revision=1)
+        self.assertEqual(project_loop._lead_failure_guard(self.state, projects.read_record(self.state, self.pid), time.time()), "pause")
         # Recovery card button carries topic_id + binding_revision, without project_id.
         value = {"kind": hs.OPEN, "topic_id": self.lead, "job_id": 12, "harness_id": "claude", "binding_revision": 1}
         event = {"chat_id": CHAT, "event_id": "click-rec-open", "message_id": "om_lead_recovery",
@@ -350,11 +350,11 @@ class CardSwitchTest(UpCase):
     def test_web_switch_and_member_heard_resume_paused_lead_wakes(self):
         from covey.app import project_loop, web_launch
         import time
-        now = time.time()
         for jid in (21, 22):
             upsert_job_record(self.state, f"lead-f-{jid}", topic_id=self.lead, chat_id=CHAT, job_id=jid,
                               status="failed", execution_status="failed", failure_code="rate_limited",
-                              harness_id="claude", binding_revision=1, updated_at_epoch=now - 5)
+                              harness_id="claude", binding_revision=1,
+                              updated_at="2026-11-29T10:00:00Z")
         project_loop.pause_lead_wakes(self.state, self.pid)
         self.assertTrue(projects.read_record(self.state, self.pid).get("lead_wakes_paused"))
         # 1) Owner speaking in a member topic clears lead_wakes_paused via heard().
@@ -366,6 +366,7 @@ class CardSwitchTest(UpCase):
                    ensure_ascii=False, indent=2)
         project_loop.heard(self.state, member_tid, "你修复一下")
         self.assertNotIn("lead_wakes_paused", projects.read_record(self.state, self.pid))
+        self.assertEqual(project_loop._lead_failure_guard(self.state, projects.read_record(self.state, self.pid), time.time()), "")
         # 2) Switching lead model from the web page also clears lead_wakes_paused and resets failure streak.
         project_loop.pause_lead_wakes(self.state, self.pid)
         write_json(projects.record_path(self.state, self.pid),

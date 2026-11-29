@@ -3,6 +3,7 @@ the web page's turn read one view (C4, 2026-11-18)."""
 from __future__ import annotations
 
 import json
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -228,9 +229,13 @@ class CardTest(unittest.TestCase):
             enqueue_chat_job=lambda ctx, content, chat, mid, **kw: queued.append((content, kw["prompt_content"]))
             or SimpleNamespace(job_id=8))
         submission.follow_up_job = lambda *args: Submission.follow_up_job(submission, *args)
-        ctx = SimpleNamespace(topic_id="topic")
+        from covey.core.topics import message_topic
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ctx = SimpleNamespace(topic_id="topic", state_dir=state)
         self.assertEqual(Submission.queue_follow_up(submission, ctx, "chat", "ev1", 7, failure.SPLIT), "")
         self.assertEqual(queued[0][0], "拆小再试：任务 #7")
+        # The follow-up's message id routes back to its topic (a lead's has no root message to route by).
+        self.assertEqual(message_topic(state, "chat", "ev1"), "topic")
         self.assertEqual(Submission.follow_up_job(submission, ctx, "chat", "ev1b", 7, failure.SPLIT), ("", 8))  # Its task's number.
         del queued[1:]
         self.assertEqual(Submission.queue_follow_up(submission, ctx, "chat", "ev2", 7, failure.DIAGNOSE),

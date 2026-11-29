@@ -57,7 +57,7 @@ from covey.core.history_storage import append_history
 from covey.core.jobs import find_job_record, job_field, job_key, topic_job_records
 from covey.core.locks import resource_lock
 from covey.core.loops import every
-from covey.core.state import read_object
+from covey.core.state import epoch_seconds, read_object
 from covey.core.statuses import ENDED, NOT_ENDED
 from covey.core.store import directory_store
 from covey.core.text import cut
@@ -347,13 +347,22 @@ FAILURE_BACKOFF_SECONDS = 30.0  # Cooldown after one failed lead turn before aut
 FAILURE_PAUSE_STREAK = 2  # Consecutive failed lead turns pause auto-wakes until the owner speaks or switches config.
 
 
-def _latest_switch_at(state: Path, topic_id: str) -> float:
+def _lead_switch_state(state: Path, topic_id: str) -> tuple[float, int]:
     try:
-        switches = load_topic(state, topic_id).get("switches") or ()
+        topic = load_topic(state, topic_id)
     except (OSError, ValueError):
-        return 0.0
-    last = switches[-1] if isinstance(switches, list) and switches and isinstance(switches[-1], dict) else {}
-    return float(last.get("at") or 0.0)
+        return 0.0, 0
+    switches = topic.get("switches") or ()
+    if not (isinstance(switches, list) and switches and isinstance(switches[-1], dict)):
+        return 0.0, 0
+    return float(switches[-1].get("at") or 0.0), int(topic.get("binding_revision") or 0)
+
+
+def _job_updated_at(record: dict) -> float:
+    raw = record.get("updated_at_epoch")
+    if isinstance(raw, (int, float)) and raw > 0:
+        return float(raw)
+    return float(epoch_seconds(record.get("updated_at") or record.get("created_at")) or 0.0)
 
 
 def _lead_failure_guard(state: Path, record: dict, now: float) -> str:
@@ -362,17 +371,20 @@ def _lead_failure_guard(state: Path, record: dict, now: float) -> str:
     lead = str(record.get("lead_topic_id") or "")
     if not lead:
         return ""
-    since = max(float(record.get("owner_at") or 0.0), _latest_switch_at(state, lead))
+    switched_at, switched_rev = _lead_switch_state(state, lead)
+    since = max(float(record.get("owner_at") or 0.0), switched_at)
     ended = [r for r in topic_job_records(state, lead) if r.get("status") in ENDED]
     if not ended:
         return ""
-    ended.sort(key=lambda r: (float(r.get("updated_at_epoch") or 0.0), int(r.get("job_id") or 0)))
+    ended.sort(key=lambda r: (_job_updated_at(r), int(r.get("job_id") or 0)))
     streak = 0
     latest_fail_at = 0.0
     for r in reversed(ended):
         if r.get("status") != "failed":
             break
-        ts = float(r.get("updated_at_epoch") or 0.0)
+        if switched_rev and int(r.get("binding_revision") or 0) < switched_rev:
+            break
+        ts = _job_updated_at(r)
         if since and ts and ts < since:
             break
         streak += 1
