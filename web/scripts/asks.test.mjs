@@ -55,7 +55,7 @@ test('要你处理：管家和负责人的题算进等你，可能卡住算，�
   assert.deepEqual(a.stuck.map((t) => t.key), ['T4']);
   assert.deepEqual(a.projects.map((p) => p.key), ['p1']);
   assert.deepEqual(P.askCounts(a), { waiting: 4, stopped: 2, stuck: 1 });
-  assert.equal(P.askTotal(a), 7);
+  assert.equal(P.askSum(P.askCounts(a)), 7);
   assert.deepEqual([...P.stoppedSet(a)], ['T2']);
 });
 
@@ -85,10 +85,6 @@ test('护栏停住的专项：红色“停住了 · 原因”；你自己停的�
   const [halted, mine, folded, live] = snap.projects;
   assert.equal(P.isHalted(halted), true);
   assert.equal(P.isHalted(mine), false);
-  assert.equal(P.projectTone(halted), 'stopped');
-  assert.equal(P.projectTone(mine), 'cancelled');
-  assert.equal(P.projectTone(folded), 'idle');
-  assert.equal(P.projectTone(live), '');
   assert.equal(P.haltWords(halted), '停住了 · token 用完了');
   assert.equal(P.haltWords(mine), '已停止');
   // 认不得的原因也算停住了（同 Covey pause_tone：不当成你停的）

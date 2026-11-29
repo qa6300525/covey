@@ -295,12 +295,6 @@ export function mentionAt(text: string, caret: number): { query: string; start: 
   return { query: m[1], start: caret - m[1].length - 1 };
 }
 
-/** @ 候选：名字里有打的字（不分大小写）的成员 */
-export function mentionMatches(list: Member[], query: string): Member[] {
-  const q: string = query.trim().toLowerCase();
-  return q ? list.filter((m: Member) => m.name.toLowerCase().includes(q)) : list;
-}
-
 const QUOTE_CHARS = 300;
 
 /** 引用的那段：去掉多余空行，太长截断 */
@@ -309,23 +303,3 @@ export function quoteText(text: string): string {
   return t.length > QUOTE_CHARS ? `${t.slice(0, QUOTE_CHARS)}…` : t;
 }
 
-/** 发出去的正文：有引用时在前面放一段 Markdown 引用（“> 引用 T12 标题：”），和飞书里引用一条回复一样交给模型 */
-export function withQuote(text: string, quote: Quote | null): string {
-  const body: string = text.trim();
-  if (!quote) return body;
-  const lines: string[] = quoteText(quote.text).split('\n').map((l: string) => `> ${l}`);
-  return `> 引用 ${quote.who}：\n${lines.join('\n')}\n\n${body}`;
-}
-
-/** 这句话交给谁：@ 的那位优先，其次是引用的那条的话题，都没有就是管家 */
-export function targetOf(to: Member | null, quote: Quote | null, butler: string | null, snap: SnapshotResponse | undefined): Target | null {
-  if (to) return { key: to.key, label: to.name };
-  if (quote) {
-    const p: SnapshotProject | undefined = snap?.projects.find((x: SnapshotProject) => x.lead_topic_key === quote.topic);
-    if (quote.topic === butler) return { key: quote.topic, label: '管家' };
-    if (p) return { key: quote.topic, label: leadName(p.title) };
-    const t: SnapshotTopic | undefined = snap?.topics.find((x: SnapshotTopic) => x.key === quote.topic);
-    return { key: quote.topic, label: t?.number ? `T${t.number}` : t?.title ?? '话题' };
-  }
-  return butler ? { key: butler, label: '管家' } : null;
-}

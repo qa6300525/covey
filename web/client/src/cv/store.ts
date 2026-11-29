@@ -67,9 +67,6 @@ export const setBadgeStyle = (s: BadgeStyle): void => {
   setPref('badge_style', s);
   set({ badgeStyle: s });
 };
-export const setLight = (v: boolean): void => {
-  setPalette(v ? 'mist' : 'obsidian');
-};
 export const setCollapsed = (v: boolean): void => {
   setPref('collapsed', v ? '1' : '0');
   set({ collapsed: v });

@@ -10,16 +10,6 @@ export type OpPhase = 'sending' | 'waiting' | 'done' | 'failed' | 'unsent' | 'ti
 export const OP_WAIT_MS = 60000;
 /** 第 i 次问之前隔多久：头三次 0.7 秒，之后 1.5 秒 */
 export const opDelay = (i: number): number => (i < 3 ? 700 : 1500);
-/** 等满 OP_WAIT_MS 要问几次 */
-export const OP_TRIES: number = (() => {
-  let ms = 0;
-  let n = 0;
-  while (ms < OP_WAIT_MS) {
-    ms += opDelay(n);
-    n += 1;
-  }
-  return n;
-})();
 
 /** 回执里给人看的那句：去掉开关名这类内部词（“整理专项没有开（COVEY_PROJECT_TIDY）”→“整理专项没有开”），多余的空白收成一个 */
 export function plainReceipt(message: string | null | undefined): string {
