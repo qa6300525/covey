@@ -162,8 +162,8 @@ def batches(items) -> list:
 # -- the ledger -----------------------------------------------------------------------------------------------------------------
 
 class Ledger:
-    """<state>/web/inbox.json: {"ops": {op_id: {seq, state, message, acked}}}. One thread uses it (the inbox's); a lock keeps a test's
-    second one honest. ``state``: received (taken, not done), done, failed."""
+    """The inbox and its slow worker share <state>/web/inbox.json: {"ops": {op_id: {seq, state, message, acked}}}.
+    ``state``: received (taken, not done), done, failed."""
 
     def __init__(self, state_dir) -> None:
         self.path = Path(state_dir) / FOLDER / LEDGER
@@ -191,12 +191,19 @@ class Ledger:
                     self.ops[op_id] = {**self.ops[op_id], "acked": True}
             self._save()
 
-    def after(self) -> int:
-        """The seq to ask after: below the lowest one not acknowledged, else the highest seen."""
+    def poll(self, after, in_flight) -> tuple[int, list[dict]]:
+        """Cursor for new work, and finished acks to retry. A worker that died before finish needs its row back.
+        A live worker owns publication through its ack, including any settings push before that ack."""
+        retry = []
         with self.lock:
-            rows = [row for row in self.ops.values() if isinstance(row.get("seq"), int)]
-        pending = [row["seq"] for row in rows if not row.get("acked")]
-        return (min(pending) - 1) if pending else max((row["seq"] for row in rows), default=0)
+            for op_id, row in self.ops.items():
+                if row.get('acked') or op_id in in_flight:
+                    continue
+                if row['state'] == 'received':
+                    after = min(after, row['seq'] - 1)
+                else:
+                    retry.append({'op_id': op_id, 'seq': row['seq'], 'state': row['state'], 'message': row['message']})
+        return after, retry
 
     def _set(self, op_id, row) -> None:
         with self.lock:

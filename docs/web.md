@@ -289,7 +289,7 @@ python3 -B -m covey.service.web_selfhost --restore-db /absolute/path/to/backups/
 
 ### 网页发回的操作
 
-`web-inbox` 线程每 0.5 秒 GET `/sync/inbox?after=<seq>`（取到新操作就立刻再取一次）；先把 seq 和 op_id 记进 `<state>/web/inbox.json`，再执行，按 op_id 去重（重启后也一样；记了没记结果的算“结果不确定”，回 failed，不重发）；执行完 POST `/sync/ack`：设置和启动类操作执行完先推设置再单独 ack，不等同一批里后面的操作；每条这类操作在日志留一行 `web op <kind> seq=… run=…ms push=…ms ack=…ms`（不含内容），用来看各段耗时。数据约定不变，不加版本号。话题、专项必须属于主人的私聊；不认识的、已结束的回 failed 并写原因，网页按 op_id 显示。
+`web-inbox` 线程用 `/sync/inbox?after=<seq>` 长轮询，平时最多等 8 秒，有待发消息时最多等 400 毫秒。取完一页后，查询游标前进到这一页的最大 seq，仍在后台执行的设置或整理操作可稍后回执。重启从 0 查尚未回执的行，已完成但未确认的回执从本地账本重试。先把 seq 和 op_id 记进 `<state>/web/inbox.json`，再执行，按 op_id 去重（重启后也一样；记了没记结果的算“结果不确定”，回 failed，不重发）；执行完 POST `/sync/ack`：设置和启动类操作执行完先推设置再单独 ack，不等同一批里后面的操作；每条这类操作在日志留一行 `web op <kind> seq=… run=…ms push=…ms ack=…ms`（不含内容），用来看各段耗时。数据约定不变，不加版本号。话题、专项必须属于主人的私聊；不认识的、已结束的回 failed 并写原因，网页按 op_id 显示。
 
 | 操作 | 做什么 |
 | --- | --- |

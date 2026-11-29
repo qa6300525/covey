@@ -325,6 +325,29 @@ class AntigravityTests(unittest.TestCase):
             self.backend.refresh_model_catalog(self.ctx)
         self.assertEqual(models_from_listing("Fetching available models...\nModels\n"), {})
 
+    def test_a_failed_models_command_preserves_the_last_answer_for_one_hour(self):
+        from subprocess import CompletedProcess
+        from covey.app import launch_models
+        app = self.app.apps['agy']
+        path = self.ctx.state_dir / 'launch-models' / 'agy.json'
+        catalog = {'example': {'display_name': 'Example', 'levels': [], 'default': ''}}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'models': catalog, 'updated_at': 10000}))
+        def offered():
+            return 'agy:example' in launch_models.available_models(self.app.topics, self.ctx)
+        # A transient nonzero exit supplies no catalog. Time since the last real list bounds the grace period.
+        with mock.patch('covey.backends.agy.bridge.subprocess.run', return_value=CompletedProcess([], 1, '', 'backend busy')):
+            with mock.patch.object(launch_models.time, 'time', return_value=10901):
+                launch_models.refresh_once(self.app.topics, app, self.ctx)
+                self.assertTrue(offered())
+            with mock.patch.object(launch_models.time, 'time', return_value=13601):
+                launch_models.refresh_once(self.app.topics, app, self.ctx)
+                self.assertFalse(offered())
+        with mock.patch('covey.backends.agy.bridge.subprocess.run', return_value=CompletedProcess([], 1, '', '401 unauthorized')), \
+                mock.patch.object(launch_models.time, 'time', return_value=10902):
+            launch_models.refresh_once(self.app.topics, app, self.ctx)
+            self.assertFalse(offered())
+
     def test_the_saved_catalog_keeps_budgets_agy_refuses_from_it(self):
         from covey.app.launch_models import refresh_catalog
         os.environ["FAKE_AGY_SCENARIO"] = "ok"

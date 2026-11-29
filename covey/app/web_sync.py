@@ -104,6 +104,9 @@ class WebSync:
         self.tidy_stamps, self.tidy_lock, self.tidy_failed = None, threading.Lock(), 0  # The 整理专项 item (push_tidy).
         self.asks_failed, self.asks_tried, self.asks_full = 0, None, False  # The 要你处理 item (push_asks): failures in a row, the rev tried last, a pass began.
         self.ledger = None
+        # The last completely consumed page. On restart scan from zero: the server only returns unacked rows,
+        # including any earlier rows left behind if a fast operation from their page was prioritized before a crash.
+        self._inbox_after = 0
         self._in_flight_ops: set[str] = set()
         self._in_flight_lock = threading.Lock()
         self._slow_inbox_pool: ThreadPoolExecutor | None = None
@@ -657,7 +660,14 @@ class WebSync:
         effective_wait = max(0, int(wait_ms or 0))
         if effective_wait > INBOX_QUEUE_WAIT_MS and queued_inputs.topics_with_queue(self.env.state_dir):
             effective_wait = INBOX_QUEUE_WAIT_MS
-        inbox_path = f"/sync/inbox?after={ledger.after()}&limit=100"
+        with self._in_flight_lock:
+            after, retry = ledger.poll(self._inbox_after, self._in_flight_ops)
+        # An ack may have succeeded remotely even when its response was lost. Retry directly from the ledger.
+        for offset in range(0, len(retry), 100):
+            chunk = retry[offset:offset + 100]
+            self.client.request("POST", "/sync/ack", {"results": chunk})
+            ledger.acked([each["op_id"] for each in chunk])
+        inbox_path = f"/sync/inbox?after={after}&limit=100"
         if effective_wait > 0:
             inbox_path += f"&wait_ms={effective_wait}"
         data = self.client.request("GET", inbox_path)
@@ -687,10 +697,15 @@ class WebSync:
         if async_slow and len(raw_items) > 1:
             raw_items.sort(key=lambda r: 0 if isinstance(r, dict) and str(r.get("kind") or "") in self.FAST_INBOX_KINDS else 1)
 
+        through = self._inbox_after
         for row in raw_items:
             op_id, seq = str(row.get("op_id") or ""), row.get("seq")
             if not op_id or not isinstance(seq, int) or isinstance(seq, bool):
                 continue
+            through = max(through, seq)
+            with self._in_flight_lock:
+                if op_id in self._in_flight_ops:
+                    continue
             known = ledger.get(op_id)
             timing = None
             raw_message = None
@@ -735,10 +750,6 @@ class WebSync:
                 if kind_name == "tidy_decide":
                     self.tidy_stamps, wanted = None, True  # Pushed below, before the ack, as the settings are.
             elif known.get("state") == "received":
-                with self._in_flight_lock:
-                    still_running = op_id in self._in_flight_ops
-                if still_running:
-                    continue
                 ledger.finish(op_id, "failed", "这条执行到一半没有结果（Covey 重启或卡住了），结果不确定，没有重发")
             saved = ledger.get(op_id)
             results.append({
@@ -750,6 +761,7 @@ class WebSync:
             if timing is not None and timing[0] in ("settings", "launch", "tidy_decide", "file_preview", "file_open", "edit_resend", "stop", "switch", "queue_edit", "queue_remove", "queue_steer"):
                 flush(timing)  # Acked at once, not after the rest of the batch.
         flush()
+        self._inbox_after = max(self._inbox_after, through)
         chat = self.runtime.access.owner_chat()
         if chat:
             try:

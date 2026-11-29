@@ -366,8 +366,10 @@ class AntigravityBackend(BackendRuntime):
         except OSError as exc:
             raise ValueError(f"agy 不能运行：{exc.strerror or exc}") from None
         if done.returncode != 0:
-            raise ValueError(NOT_LOGGED_IN if AUTH_RE.search(done.stderr + done.stdout) else
-                             f"agy models 失败（退出码 {done.returncode}）")
+            if AUTH_RE.search(done.stderr + done.stdout):
+                raise ValueError(NOT_LOGGED_IN)
+            # A command failure yielded no list. Let the launch menu keep the last verified catalog temporarily.
+            raise RuntimeError(f"agy models 失败（退出码 {done.returncode}）")
         catalog = models_from_listing(done.stdout)
         if not catalog:
             raise ValueError("agy models 没有列出模型")

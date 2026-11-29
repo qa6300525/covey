@@ -1168,13 +1168,64 @@ class InboxTest(WebCase):
         self.assertEqual((seen[0]["state"], seen[0]["seq"]), ("received", 1))
         self.assertEqual(web_sync.Ledger(self.state).get("op-19")["state"], "done")
 
-    def test_after_stays_below_an_operation_whose_ack_did_not_go(self):
-        ledger = web_sync.Ledger(self.state)
-        ledger.take("a", 5)
-        ledger.finish("a", "done", "")
-        self.assertEqual(ledger.after(), 4)
-        ledger.acked(["a"])
-        self.assertEqual(ledger.after(), 5)
+    def test_a_lost_ack_response_is_retried_even_after_the_page_applied_it(self):
+        self.topic()
+        self.web.op('say', 5, 'lost-ack', TOPIC, text='原消息')
+        request = self.sync.client.request
+
+        def lost(method, path, body=None):
+            result = request(method, path, body)
+            if path == '/sync/ack':
+                raise OSError('lost ack response')
+            return result
+
+        with mock.patch.object(self.sync.client, 'request', side_effect=lost), self.assertRaises(OSError):
+            self.sync.inbox_once()
+        again = WebSync(self.runtime, self.env)
+        again.client.opener = http_upstream.opener(direct=True)
+        again.inbox_once()
+        self.assertTrue(again.ledger.get('lost-ack')['acked'])
+        self.assertEqual(len(self.app.queued), 1)
+        self.assertEqual([r['op_id'] for r in self.web.acks], ['lost-ack', 'lost-ack'])
+
+    def test_a_worker_that_exits_before_finishing_returns_an_uncertain_ack(self):
+        self.web.op('settings', 7, 'abandoned')
+        # Leave the operation in flight, then run the worker under our control so its failure has no timing race.
+        pool = self.sync._slow_inbox_pool = mock.Mock()
+        with mock.patch.object(self.sync.ops, 'run', side_effect=OSError('read failed')) as run:
+            self.sync.inbox_once(async_slow=True)
+            self.sync.inbox_once(async_slow=True, wait_ms=8000)
+            self.assertTrue(any('/sync/inbox?after=7&' in path for _, path, _ in self.web.seen))
+            fn, *args = pool.submit.call_args.args
+            fn(*args)
+            self.assertEqual(self.sync.ledger.get('abandoned')['state'], 'received')
+            self.sync.inbox_once(async_slow=True)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(self.web.acks[-1]['state'], 'failed')
+        self.assertIn('没有重发', self.web.acks[-1]['message'])
+
+    def test_fast_priority_does_not_skip_an_earlier_row_after_a_crash(self):
+        self.topic()
+        self.web.op('seen', 3, 'older', TOPIC)
+        self.web.op('file_open', 4, 'later')
+        calls = []
+        def run(row):
+            calls.append(row['op_id'])
+            return 'done', 'ok'
+        request = self.sync.client.request
+        def lost(method, path, body=None):
+            result = request(method, path, body)
+            if path == '/sync/ack':
+                raise OSError('interrupted before the earlier row')
+            return result
+        with mock.patch.object(self.sync.ops, 'run', side_effect=run), mock.patch.object(self.sync.client, 'request', side_effect=lost), self.assertRaises(OSError):
+            self.sync.inbox_once(async_slow=True)
+        fresh = WebSync(self.runtime, self.env)
+        fresh.client.opener = http_upstream.opener(direct=True)
+        with mock.patch.object(fresh.ops, 'run', side_effect=run):
+            fresh.inbox_once(async_slow=True)
+        self.assertEqual(calls, ['later', 'older'])
+        self.assertEqual([r['state'] for r in self.web.outbox], ['done', 'done'])
 
 
 class FilesTest(WebCase):
@@ -2716,9 +2767,15 @@ class RoomTest(WebCase):
         # Fast op (seq=2) is already acked before slow op (seq=1) finishes!
         self.assertIn("op-fast-2", [a["op_id"] for a in self.web.acks])
         self.assertNotIn("op-slow-1", [a["op_id"] for a in self.web.acks])
-        # A follow-up inbox_once while slow op is still in flight skips seq=1 without marking it failed
-        self.assertEqual(self.sync.inbox_once(async_slow=True), 0)
-        gate.set()
+        # The long poll waits beyond both received rows even while the first ack is outstanding.
+        try:
+            self.assertEqual(self.sync.inbox_once(async_slow=True, wait_ms=8000), 0)
+            self.assertIn(('GET', '/sync/inbox?after=2&limit=100&wait_ms=8000', 'Bearer ' + KEY), self.web.seen)
+            self.web.op('seen', 3, 'next-fast', TOPIC)
+            self.assertEqual(self.sync.inbox_once(async_slow=True, wait_ms=8000), 1)
+            self.assertIn('next-fast', [a['op_id'] for a in self.web.acks])
+        finally:
+            gate.set()
         if self.sync._slow_inbox_pool is not None:
             self.sync._slow_inbox_pool.shutdown(wait=True)
         by_id = {a["op_id"]: a["state"] for a in self.web.acks}

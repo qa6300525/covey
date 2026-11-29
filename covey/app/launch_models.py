@@ -270,6 +270,15 @@ def note_unanswered(ctx, name):
         write_json(path, {**cached, 'unanswered_at': time.time()}, ensure_ascii=False)
 
 
+def end_unanswered(ctx, name):
+    """A definite refusal or an empty catalog ends the grace from an earlier unanswered probe."""
+    path = ctx.state_dir / 'launch-models' / (name + '.json')
+    cached = read_object(path)
+    if 'unanswered_at' in cached:
+        del cached['unanswered_at']
+        write_json(path, cached, ensure_ascii=False)
+
+
 def refresh_once(topics, app, ctx):
     """One background refresh of ``app``'s catalog; a failure is logged with its reason, none while the Bridge
     stops (its helper dies with it: <Backend>Catalog_helper_failed). An unexpected one is
@@ -281,6 +290,8 @@ def refresh_once(topics, app, ctx):
             return
         if isinstance(exc, RuntimeError):
             note_unanswered(ctx, app.spec.name)
+        elif isinstance(exc, ValueError):
+            end_unanswered(ctx, app.spec.name)
         topics.runtime.log(f'launch catalog unavailable harness={app.spec.name} error={type(exc).__name__} '
                            f'detail={" ".join(str(exc).split())[:80]}')
 
