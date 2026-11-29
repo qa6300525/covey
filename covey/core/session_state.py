@@ -75,3 +75,16 @@ def compare_and_set_session(path, pattern, revision, old_session_id, new_session
             raise ValueError("会话标识无效")
         _write_session_locked(path, new_session_id)
         return True
+
+
+def clear_session_pointer(path: Path) -> str:
+    """Drop the session pointer ``path`` whatever it names, under its lock, its revision moved on (a turn that read the
+    old pointer cannot write it back: compare_and_set_session sees the revision changed). What it named, '' for none."""
+    with _locked_session_state(path):
+        try:
+            old = path.read_text(encoding="utf-8", errors="ignore").strip()
+        except FileNotFoundError:
+            old = ""
+        write_private_text(_session_revision_path(path), str(_session_revision(path) + 1))
+        path.unlink(missing_ok=True)
+        return old

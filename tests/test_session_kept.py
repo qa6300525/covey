@@ -70,7 +70,7 @@ class WorkerKeepsTests(unittest.TestCase):
                           ClaudeSessionStore())
         app.runtime.log_sink = mock.Mock()
         with contextlib.ExitStack() as stack:
-            tx = MemoryTransport(card_ok=False, text_ok=True, file_ok=True)
+            tx = self.tx = MemoryTransport(card_ok=False, text_ok=True, file_ok=True)
             app.messenger.send_message, app.artifacts.send_result_file = tx.send_text, tx.send_file
             app.cards.streaming = False
             app.cards.finish_result_controls = mock.Mock()
@@ -126,6 +126,10 @@ class WorkerKeepsTests(unittest.TestCase):
         self.assertIs(record["verified_reply_authorized"], True)
         self.assertIn("Synthetic last complete reply", record["final_text"])
         self.assert_kept(ctx, app, OLD, record)
+        # The line before it says what happens now (c2): before, it said a new session would start.
+        sent = "\n".join(str(event[1]) for event in self.tx.events if event[0] in ("body_text", "body_card", "body_file"))
+        self.assertIn(NOTICE_KEPT["cancelled"], sent)
+        self.assertNotIn("新会话", sent)
 
     @staticmethod
     def failed(code, sid=OLD, policy=None):

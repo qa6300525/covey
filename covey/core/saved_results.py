@@ -400,6 +400,9 @@ def saved_delivery_key(prefix, key, reply):
     return f"{prefix}-verified-result-{key}-{reply.fingerprint}"
 
 
-def display_saved_reply(reply, outcome):
-    notice = outcome.notice()
+def display_saved_reply(reply, outcome, *, kept=False):
+    """The saved reply as it goes out: the line before it of a turn that did not complete (``kept``: the turn's native
+    session was kept, app/sessions.py keeps; the line then says the next message goes on in it, not in a new one), then
+    the reply. A redelivery passes the record's ``session_kept``, so it sends the words the first delivery did."""
+    notice = outcome.notice(kept=True) if kept else outcome.notice()
     return notice + "\n\n" + reply.text if notice else reply.text
