@@ -520,6 +520,11 @@ export interface SnapshotTopic {
   owner_send?: OwnerSendDraft[];
   /** 独立跟踪的子 Agent 卡片列表（不依赖主任务这一轮生命周期） */
   subagents?: SubagentCard[];
+  /** v37：话题里在做的子 Agent 有几个（preparing、running、waiting）；没有就不带。主模型在不在跑都算 */
+  subagents_live?: number;
+  /** v37：话题“在做”只是因为子 Agent 在跑（主模型这一轮已结束、没有排队或在做的任务）。这时 tone 是 running、running 为 null，
+   * 主人新发的话 Bridge 排进待发队列，等子 Agent 交回、主模型接手那一轮结束后再发；`queue_steer`（立即发送）不等 */
+  subagents_only?: boolean;
   /** 话题内多模型讨论记录列表 */
   councils?: CouncilView[];
   /** 话题内可编辑的待发消息队列（Codex 风格：当前轮执行期间暂存，执行前可改/可删/可改为插入本轮） */
@@ -663,6 +668,11 @@ export interface SubagentCard {
   step_count: number;
   conclusion: string;
   artifacts: string[];
+  /** v37：停住的原因，只在 failed 时带：timeout、rate_limited、quota_exhausted、server_fault、authentication_error、region_blocked、
+   * error（其他运行异常）。和 covey/app/model_council.py 的 `_ERROR_ZH` 同一套错误码；旧记录没有 */
+  end_reason?: string;
+  /** v37：这个子 Agent 的时限（秒，@模型 邀请的才有） */
+  time_limit?: number;
 }
 
 export interface SubagentToolCall {

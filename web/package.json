@@ -50,6 +50,7 @@
     "test:tidy": "node --test scripts/tidy-panel.test.mjs",
     "test:usage": "node --test scripts/usage.test.mjs",
     "test:process": "node --test scripts/process-fold.test.mjs",
+    "test:subagent": "node --test scripts/subagent-words.test.mjs",
     "test:collab": "node --import ./scripts/alias.mjs --test scripts/collab.test.mjs",
     "test:memory": "node --import ./scripts/alias.mjs --test scripts/memory.test.mjs",
     "test:mention": "node --import ./scripts/alias.mjs --test scripts/mention.test.mjs",

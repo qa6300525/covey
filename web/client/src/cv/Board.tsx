@@ -26,6 +26,7 @@ import { RoleAvatar, TopicBadge } from './RoleAvatar';
 import { useOutboxOp } from './sendOp';
 import { LaterPanel, ProjectOps } from './V34Bits';
 import { OP_WAIT_MS, opWords } from './opWords';
+import { liveSubagents, liveSubagentsText, onlySubagents } from './subagentWords';
 
 const topicPath = (t: SnapshotTopic): string => `/topics/${encodeURIComponent(t.key)}`;
 const tno = (t: SnapshotTopic): string => (t.number ? `T${t.number}` : '');
@@ -191,7 +192,10 @@ const RunRow: React.FC<{ t: SnapshotTopic }> = ({ t }) => {
   const p = t.progress;
   const total: number = p?.plan_total ?? r?.plan_total ?? 0;
   const done: number = p?.plan_total ? (p.plan_done ?? 0) : (r?.plan_done ?? 0);
-  const phase: string = p?.phase || r?.plan_doing || (t.latest_role !== 'owner' ? oneLineText(t.latest, 80) : '') || '在做';
+  // 只有子 Agent 在做（v37）：主模型这一轮已结束，写几个子 Agent 在做，不拿上一轮的阶段和结论
+  const phase: string = onlySubagents(t)
+    ? liveSubagentsText(liveSubagents(t))
+    : p?.phase || r?.plan_doing || (t.latest_role !== 'owner' ? oneLineText(t.latest, 80) : '') || '在做';
   const note: string = progressNote(p, now).text;
   const eta: string = etaText(p?.eta_seconds);
   return (

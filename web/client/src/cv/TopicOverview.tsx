@@ -8,6 +8,7 @@ import { DraftLines, LaterLine } from './V34Bits';
 import { Dot, useTick } from './ui';
 import { fmtDur, hhmm, isFinished, isRunning, isWaiting, shortWhen, toneOf, toneWord, type ToneKey } from './lib';
 import { TopicMemory } from './MemoryPanel';
+import { liveSubagents, liveSubagentsText, onlySubagents } from './subagentWords';
 import { Sheet } from './Sheet';
 import {
   FALLBACK_FAILURE, ago, etaText, firstParagraph, firstSentence, groupRounds, isHelperTurn, lastAgent, lastDoneAgent, listTone, progressNote, splitTitle, stopPressing, type Round,
@@ -121,7 +122,17 @@ export const TopicOverview: React.FC<{
   const eta: string = etaText(p?.eta_seconds);
   // 在等命令、这步比平均慢、可能卡住（slow_step、command，同飞书任务卡的状态行）
   const note = v.live ? progressNote(p, now) : { text: '', stuck: false };
-  if (p?.phase || p?.last_activity || note.text) {
+  // 只有子 Agent 在做（v37）：主模型这一轮已结束、还没接手，先说子 Agent，不拿上一轮的进度说事
+  const subOnly: boolean = onlySubagents(t, !!v.live);
+  const subLine: string = subOnly ? liveSubagentsText(liveSubagents(t)) : '';
+  if (subOnly) {
+    where = (
+      <>
+        <b>{subLine}</b>
+        <span className="a-sub"><span>主模型这一轮已结束，等子 Agent 交回后接着做</span></span>
+      </>
+    );
+  } else if (p?.phase || p?.last_activity || note.text) {
     where = (
       <>
         {p?.phase ? <b>{p.phase}</b> : null}
@@ -170,7 +181,7 @@ export const TopicOverview: React.FC<{
 
   if (compact) {
     const tn: ToneKey = v.failed && !isRunning(t) && !question ? (pressing ? 'stopped' : 'cancelled') : question ? 'waiting' : toneOf(t);
-    const line: string = p?.phase
+    const line: string = subLine || p?.phase
       || (v.live ? `在做第 ${lastRound?.n ?? t.round} 轮` : v.failed ? `第 ${lastRound?.n ?? t.round} 轮${pressing ? '停住了' : '已停止'}：${splitTitle((v.last?.failure ?? FALLBACK_FAILURE).title)[0]}` : question || isWaiting(t) ? '等你' : concl ? `最新结论：${concl}` : '');
     return (
       <section className="a-ov a-ovc" aria-label="话题总览（已收起）">

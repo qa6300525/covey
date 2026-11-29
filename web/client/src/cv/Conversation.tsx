@@ -29,6 +29,7 @@ import { CollabBlock, CollabReceipt } from './CollabBits';
 import { CouncilCard } from './CouncilCard';
 import { SubagentCards } from './SubagentCards';
 import { QueuedTray } from './QueuedTray';
+import { liveSubagents, onlySubagents } from './subagentWords';
 import { groupTurns, receiptOf, roomCollabs, topicRows, type Group, type QuoteRef } from './collab';
 import { useCollaboratorRoute } from './useCollaboratorRoute';
 import { useEditResend } from './useEditResend';
@@ -218,7 +219,12 @@ export const Conversation: React.FC<{
   const outbox: OutboxView[] = data?.outbox ?? [];
   const maxSeq: number = turns.length ? turns[turns.length - 1].seq : 0;
   maxSeqRef.current = maxSeq;
-  const running: boolean = turns.some((t: TurnView) => t.status === 'running') || (!!topic && isRunning(topic));
+  const turnRunning: boolean = turns.some((t: TurnView) => t.status === 'running');
+  const running: boolean = turnRunning || (!!topic && isRunning(topic));
+  // 只有子 Agent 在做（v37）：主模型这一轮已结束、还没接手。这时没有“插入本轮”，新发的话排队，等子 Agent 交回、主模型看完再发
+  const subOnly: boolean = running && onlySubagents(topic, turnRunning);
+  const subLive: number = liveSubagents(topic);
+  const mainRunning: boolean = running && !subOnly;
   const question = data?.question ?? null;
   const loaded: boolean = !isPlaceholderData;
   const [dismissedOps, setDismissedOps] = useState<string[]>([]);
@@ -650,7 +656,7 @@ export const Conversation: React.FC<{
               const gk: string = g.owner[0]?.key ?? g.agent?.key ?? `o${gi}`;
               const councilHits: CouncilView[] | undefined = groupCouncils.get(gi);
               const subHits: SubagentCard[] | undefined = groupSubagents.get(gi);
-              const parentRunning: boolean = running && gi === groups.length - 1;
+              const parentRunning: boolean = mainRunning && gi === groups.length - 1;
               const failAgent: TurnView | null = g.agent && g.agent.status === 'failed' ? g.agent : null;
               const actionable: boolean = !!failAgent && failAgent.seq === lastAgentSeq && !running && !asking;
               const pressing: boolean = !topic || stopPressing(topic);
@@ -750,7 +756,7 @@ export const Conversation: React.FC<{
               <p className="t3" role="note" style={{ fontSize: 12, textAlign: 'center', margin: '10px 0' }}>这一轮没有做完。在下面写一句话，会开始下一轮。</p>
             ) : null}
             {unmatchedSubagents.length ? (
-              <SubagentCards key="sa-tail" topicKey={topicKey} subagents={unmatchedSubagents} parentRunning={running} />
+              <SubagentCards key="sa-tail" topicKey={topicKey} subagents={unmatchedSubagents} parentRunning={mainRunning} />
             ) : null}
             {question ? (
               <div id="a-question">
@@ -781,22 +787,27 @@ export const Conversation: React.FC<{
             ? words.placeholder
             : waiting && !butler
               ? '写你的回答'
-              : mode === 'topic' && running && !butler && liveMode === 'queue'
-                ? (desktop ? '输入下一轮要做的事，回车加入队列，本轮结束后自动执行' : '加入队列…')
-                : placeholder
+              : mode === 'topic' && subOnly && !butler
+                ? (desktop ? '子 Agent 还在做：回车加入队列，等它交回、主模型看完再发' : '加入队列，子 Agent 交回后再发…')
+                : mode === 'topic' && running && !butler && liveMode === 'queue'
+                  ? (desktop ? '输入下一轮要做的事，回车加入队列，本轮结束后自动执行' : '加入队列…')
+                  : placeholder
         }
         hint={answering ? words.hint : undefined}
         onSubmit={answering ? answerFromComposer : undefined}
         canSubmit={answering ? form.complete(text) : undefined}
         launch={launch}
         route={route}
-        liveMode={mode === 'topic' && running && !answering && !butler ? { mode: liveMode, setMode: setLiveMode } : undefined}
+        liveMode={mode === 'topic' && running && !answering && !butler
+          ? (subOnly ? { mode: 'queue', setMode: setLiveMode, queueOnly: true } : { mode: liveMode, setMode: setLiveMode })
+          : undefined}
         queuedSlot={
           mode === 'topic' && !butler ? (
             <QueuedTray
               topicKey={topicKey}
               items={serverQueued}
-              running={running}
+              running={mainRunning}
+              afterSubagents={subOnly}
               optimisticItems={optQueue}
               onOptimisticRemove={(id: string) => setOptQueue((prev) => prev.filter((q) => q.id !== id))}
             />
@@ -809,6 +820,7 @@ export const Conversation: React.FC<{
         sendLabel={answering ? '提交回答' : '发送'}
         onStop={running && !butler ? stop : undefined}
         stopping={running && !butler && stopPending}
+        stopTitle={subOnly && subLive ? `停止 ${subLive} 个子 Agent` : undefined}
         extra={extra !== undefined ? extra : topic?.context ? (ctxLimitOk(topic.context) ? `上下文 ${Math.round(topic.context.used / 1000)}K / ${fmtWindow(topic.context.limit)}` : `上下文 ${Math.round(topic.context.used / 1000)}K`) : undefined}
       />
     </div>

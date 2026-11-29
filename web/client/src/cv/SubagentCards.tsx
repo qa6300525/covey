@@ -8,12 +8,13 @@ import { openFilePreview, parseLocalTextPath, type FileTarget } from './filePrev
 import { Md } from './Md';
 import { fmtDur, fmtTok } from './lib';
 import { sendAndWait } from './sendOp';
+import { subagentPillText, timeLimitText } from './subagentWords';
 import { ConfirmButton, useTick } from './ui';
 import './subagents.css';
 
-// 状态词照 docs/ui.md 第 3 节：在做、做完、停住了（没做成）、已停止（被停掉的）
+// 状态词照 docs/ui.md 第 3 节：在做、做完、停住了（没做成）、已停止（被停掉的）；刚起来还没出第一步的也算在做
 const STATUS_META: Record<SubagentCard['status'], { label: string; cls: string }> = {
-  preparing: { label: '准备中', cls: 'st-run' },
+  preparing: { label: '在做', cls: 'st-run' },
   running: { label: '在做', cls: 'st-run' },
   waiting: { label: '等待中', cls: 'st-wait' },
   completed: { label: '做完', cls: 'st-done' },
@@ -161,6 +162,8 @@ const SubagentItem: React.FC<{
     : 0;
   // 结束了的写一共用了多久（在做的看“活动”那一项）
   const usedSec: number = !active && card.ended_at && card.started_at && card.ended_at > card.started_at ? card.ended_at - card.started_at : 0;
+  // 时限（v37）：在做的、超时停住的写出来，别的不写
+  const limit: string = active || card.end_reason === 'timeout' ? timeLimitText(card) : '';
   const onStopSubagent = async (): Promise<void> => {
     if (!topicKey || stopping) return;
     setStopping(true);
@@ -183,7 +186,7 @@ const SubagentItem: React.FC<{
         </span>
         <span className="sa-badges">
           {idleMin >= 10 ? <span className="sa-pill st-wait">已 {idleMin} 分钟无活动</span> : null}
-          <span className={`sa-pill ${meta.cls}`}>{meta.label}</span>
+          <span className={`sa-pill ${meta.cls}`}>{subagentPillText(meta.label, card)}</span>
           {canStopInvited ? (
             <ConfirmButton className="sa-stop" confirm="确认停止" disabled={stopping} onConfirm={() => void onStopSubagent()} title="停止这个受邀子 Agent。停了接不回来，要再点一下">
               <Square />
@@ -200,6 +203,7 @@ const SubagentItem: React.FC<{
         {card.started_at ? <span>开始 {shortTime(card.started_at)}</span> : null}
         {card.last_activity_at && (active || !usedSec) ? <span>活动 {shortTime(card.last_activity_at)}</span> : null}
         {usedSec > 0 ? <span>用时 {fmtDur(usedSec, false)}</span> : null}
+        {limit ? <span>{limit}</span> : null}
         {card.step_count ? <span>{card.step_count} 步</span> : null}
         {card.tokens.total ? <span>{fmtTok(card.tokens.total)} tok</span> : null}
       </div>

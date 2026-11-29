@@ -12,6 +12,7 @@ import { setTopicRail, useUi } from './store';
 import { MarqueeTitle } from './MarqueeTitle';
 import { Pill } from './ui';
 import { engineText, harnessName, isRunning, isWaiting, toneOf, toneWord, type ToneKey } from './lib';
+import { liveSubagents, onlySubagents } from './subagentWords';
 import { MobileStatus, ProgressRail, TopicOverview } from './TopicOverview';
 import { TopicBadge } from './RoleAvatar';
 import { lastAgent, listTone, stopPressing } from './topicText';
@@ -45,7 +46,8 @@ export const TopicHead: React.FC<{
   // 停住的跟看板走：看板不列了（看过、点了不管了）就是灰的“已停止”，不再是红的“停住了”（T550 P1-4）
   const tn: ToneKey = failed && !isRunning(t) && !isWaiting(t) ? (stopPressing(t) ? 'stopped' : 'cancelled') : listTone(t);
   const word: string = toneWord(tn);
-  const stateText: string = t.round ? `${word} · 第 ${t.round} 轮` : word;
+  // 只有子 Agent 在做（v37）：页头写几个子 Agent，不写第几轮（那一轮已经结束了）
+  const stateText: string = onlySubagents(t) ? `${word} · ${liveSubagents(t)} 个子 Agent` : t.round ? `${word} · 第 ${t.round} 轮` : word;
   const started: string = t.started_at ? `${shortTime(t.started_at).split(' ')[0]} 起` : '';
   const meta: string = [engineText(t), workspace, started].filter(Boolean).join(' · ');
   const archived: boolean = !!t.archived;

@@ -12,6 +12,7 @@ import { fmtDur, fmtTok, hhmm } from './lib';
 import { sendAndWait } from './sendOp';
 import { ConfirmButton, useTick } from './ui';
 import { ArtifactChip, isSubagentActive, subagentStatusMeta } from './SubagentCards';
+import { subagentPillText, timeLimitText } from './subagentWords';
 import './subagents.css';
 
 /** 离底这么近算在看最新的：新内容来了接着贴底 */
@@ -205,7 +206,7 @@ const SubagentPage: React.FC = () => {
       <Head
         title={card.name}
         back={backUrl}
-        badge={<span className={`sa-pill ${meta.cls}`}>{meta.label}</span>}
+        badge={<span className={`sa-pill ${meta.cls}`}>{subagentPillText(meta.label, card)}</span>}
         right={desktop ? (
           <span className="a-hmeta">
             {card.model_name ? <span>{card.model_name}</span> : null}
@@ -232,6 +233,7 @@ const SubagentPage: React.FC = () => {
               {card.started_at ? <span>开始：{shortTime(card.started_at)}</span> : null}
               {card.last_activity_at && (active || !usedSec) ? <span>最后活动：{shortTime(card.last_activity_at)}</span> : null}
               {usedSec > 0 ? <span>用时：{fmtDur(usedSec, false)}</span> : null}
+              {(active || card.end_reason === 'timeout') && timeLimitText(card) ? <span>{timeLimitText(card)}</span> : null}
               {card.step_count ? <span>工具调用：{card.step_count} 次</span> : null}
               {!desktop && card.tokens.total ? <span>{fmtTok(card.tokens.total)} tok</span> : null}
               {idleMin >= 10 ? <span className="sa-pill st-wait">已 {idleMin} 分钟无活动</span> : null}

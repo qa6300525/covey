@@ -217,8 +217,8 @@ export const Composer: React.FC<{
   launchOnly?: boolean;
   /** 大厅给（T624）：输入框上沿的 @、引用条和 @ 候选；发出交给 route.send（它决定交给谁），返回 true 才清空 */
   route?: ComposerRoute | null;
-  /** 话题执行中时：在「排队等待（默认）」与「插入本轮」之间切换 */
-  liveMode?: { mode: 'queue' | 'steer'; setMode: (m: 'queue' | 'steer') => void };
+  /** 话题执行中时：在「排队等待（默认）」与「插入本轮」之间切换；queueOnly（只有子 Agent 在做，没有本轮可插）时只排队、不出切换 */
+  liveMode?: { mode: 'queue' | 'steer'; setMode: (m: 'queue' | 'steer') => void; queueOnly?: boolean };
   /** 输入框上方的待发消息队列栏（Codex 风格） */
   queuedSlot?: React.ReactNode;
   /** 排队模式下发送：不写入对话流气泡，直接进入待发队列栏 */
@@ -227,7 +227,9 @@ export const Composer: React.FC<{
   onSent?: () => void;
   /** 当前话题所用 Harness（用于优先排序 /命令 和 skill 候选） */
   harness?: string;
-}> = ({ topicKey, maxSeq, placeholder: basePlaceholder, hint, onStop, stopping = false, extra, config, value, onValue, onSubmit, canSubmit, sendLabel: baseLabel = '发送', inputRef, launch, route, launchOnly = false, liveMode, queuedSlot, onQueueEnqueue, onSent, harness }) => {
+  /** 停止键的说明（只有子 Agent 在做时写“停止 N 个子 Agent”）；不给就是停止这一轮 */
+  stopTitle?: string;
+}> = ({ topicKey, maxSeq, placeholder: basePlaceholder, hint, onStop, stopping = false, extra, config, value, onValue, onSubmit, canSubmit, sendLabel: baseLabel = '发送', inputRef, launch, route, launchOnly = false, liveMode, queuedSlot, onQueueEnqueue, onSent, harness, stopTitle }) => {
   const [own, setOwn] = useState<string>(() => getDraft(topicKey));
   const text: string = value ?? own;
   const desktop: boolean = useIsDesktop();
@@ -688,7 +690,7 @@ export const Composer: React.FC<{
       </div>
     </div>
   ) : null;
-  const modeToggle = liveMode && !fresh && !onSubmit ? (
+  const modeToggle = liveMode && !liveMode.queueOnly && !fresh && !onSubmit ? (
     <span className="cp-qmode" role="group" aria-label="发送方式">
       <button
         type="button"
@@ -779,8 +781,8 @@ export const Composer: React.FC<{
               onClick={stopping ? undefined : onStop}
               disabled={stopping}
               aria-busy={stopping}
-              aria-label={stopping ? '停止中' : '停止'}
-              title={stopping ? '停止中…' : '停止这一轮（打字后这里变回发送）'}
+              aria-label={stopping ? '停止中' : stopTitle || '停止'}
+              title={stopping ? '停止中…' : `${stopTitle || '停止这一轮'}（打字后这里变回发送）`}
               style={{ border: 0 }}
             >
               <Square />
@@ -823,6 +825,7 @@ export const Composer: React.FC<{
               onClick={stopping ? undefined : onStop}
               disabled={stopping}
               aria-busy={stopping}
+              title={stopTitle}
             >
               <Square /> {stopping ? '停止中…' : '停止'}
             </button>

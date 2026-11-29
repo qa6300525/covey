@@ -13,6 +13,8 @@ export interface QueuedTrayProps {
   topicKey: string;
   items: QueuedInputView[];
   running: boolean;
+  /** 只有子 Agent 在做（v37）：队列等子 Agent 交回、主模型看完再发；“立即发送”不等，会和子 Agent 同时在工作区里干活 */
+  afterSubagents?: boolean;
   optimisticItems?: QueuedInputView[];
   onOptimisticRemove?: (id: string) => void;
 }
@@ -22,6 +24,7 @@ export const QueuedTray: React.FC<QueuedTrayProps> = ({
   topicKey,
   items,
   running,
+  afterSubagents = false,
   optimisticItems = [],
   onOptimisticRemove,
 }) => {
@@ -155,7 +158,13 @@ export const QueuedTray: React.FC<QueuedTrayProps> = ({
       <div className="qt-head">
         <ListOrdered className="qt-ic" aria-hidden="true" />
         <span className="qt-title">待发队列 · {merged.length} 条</span>
-        <span className="qt-sub">{running ? '当前轮结束后自动依次执行 · 执行前可改可删' : '已暂停自动出队 · 可点右侧立即发送或编辑删除'}</span>
+        <span className="qt-sub">
+          {running
+            ? '当前轮结束后自动依次执行 · 执行前可改可删'
+            : afterSubagents
+              ? '子 Agent 交回、主模型看完后自动依次执行 · 执行前可改可删'
+              : '已暂停自动出队 · 可点右侧立即发送或编辑删除'}
+        </span>
       </div>
       <div className="qt-list">
         {merged.map((it, idx) => {
@@ -211,7 +220,7 @@ export const QueuedTray: React.FC<QueuedTrayProps> = ({
                       className="qt-act"
                       disabled={isBusy}
                       onClick={() => steerOne(it)}
-                      title={running ? '不等本轮结束，立即作为补充插入当前轮' : '立即发送'}
+                      title={running ? '不等本轮结束，立即作为补充插入当前轮' : afterSubagents ? '不等子 Agent 交回，立即发送（主模型会和子 Agent 同时在工作区里干活）' : '立即发送'}
                       aria-label={running ? '插入本轮' : '立即发送'}
                     >
                       <CornerDownRight />
