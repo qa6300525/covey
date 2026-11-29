@@ -122,7 +122,7 @@ def dry_run_report(state, *, now=None):
         lines += rule.report(out, plan)
     todo = pending(state)
     lines.append("旧记录迁移（core/migrate.py，--apply 和 Bridge 启动时先做）："
-                 + ("，".join(f"{name} 还没做完，内嵌执行过程待写成 traces/ 文件的记录 {count} 条"
+                 + ("，".join(f"{name} 还没做完，有 {count} 条待迁移记录"
                              for name, count in todo.items()) or "已做完"))
     return "\n".join(lines) + "\n"
 
@@ -146,7 +146,7 @@ def maintenance_loop(runtime, ctx, close_stale=None, prune_web=None):
                             + (" (cleanup deferred: a job started)" if plan["deferred"] else ""))
                 runtime.log("maintenance removed " + " ".join(
                     f"{name.removeprefix('remove_')}={len(plan[name])}" for name in REMOVALS)
-                    + f" slimmed={len(plan['slim_diffs'])} traces_gzipped={len(plan['compress_traces'])}"
+                    + f" traces_gzipped={len(plan['compress_traces'])}"
                     + f" records_slimmed={len(plan['slim_records'])}"
                     + f" closed={len(plan['closed'])}")
             elif backup_due:

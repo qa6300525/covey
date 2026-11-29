@@ -13,7 +13,7 @@ cut off by an old count; MAX_IDLE retries in a row at a reset with no progress s
 stays). COVEY_AUTO_RETRY_LONG=0 gives back the old ladder (two tries, no fault kind, no reset, no jitter). The worker that delivered the failure, or the Bridge that marked the task interrupted (a
 restart found it unfinished, or its task runner got a SIGTERM), writes the schedule into that job's
 record (``auto_retry_state`` "pending", ``auto_retry_at``, ``auto_retry_attempt``, ``auto_retry_kind``;
-none means rate-limited; ``auto_retry_reset_at``, ``auto_retry_progress``, ``auto_retry_idle``);
+a known kind is required; ``auto_retry_reset_at``, ``auto_retry_progress``, ``auto_retry_idle``);
 the Bridge's outbox loop runs ``tick``, which fires it through TaskControls.retry_topic, the
 path of the button, so a restart keeps it. The state then moves on, under the record lock, to
 "submitting" and "queued", or to "cancelled" (``auto_retry_note`` says why), or to "uncertain"
@@ -149,15 +149,13 @@ def made_progress(job, now=None) -> bool:
 
 
 def pending(record):
-    return record.get("auto_retry_state") == "pending"
+    return record.get("auto_retry_state") == "pending" and bool(kind_of(record))
 
 
 def kind_of(record):
-    """The kind of ``record``'s automatic retry; records from before kinds were rate-limited."""
-    # compat(84ad62a): a record from before kinds has none, and was rate-limited; retire when no job record with
-    # an automatic retry lacks auto_retry_kind (compat_report: auto-retry-kind)
+    """The scheduled retry kind. Invalid records have no executable retry."""
     kind = record.get("auto_retry_kind")
-    return kind if kind in KINDS else RATE_LIMITED
+    return kind if isinstance(kind, str) and kind in KINDS else ""
 
 
 def applies(app, ctx, kind):
@@ -410,8 +408,9 @@ def cancel(app, ctx, record, reason):
     """Cancel ``record``'s pending retry; whether this call cancelled it. A manual 检查并继续
     already replaced the card; other reasons are shown on it. ``app`` (its cards and log) is None
     for a Harness no longer in the roster."""
+    spec = KINDS.get(kind_of(record))
     current = advance(ctx.state_dir, record["key"], "pending", "cancelled", auto_retry_note=reason,
-                      status_message=KINDS[kind_of(record)].failed_status)
+                      status_message=spec.failed_status if spec else "自动重试记录缺少有效类型，已取消")
     if current is None or app is None:
         return current is not None
     app.runtime.log(f"auto retry of job #{record.get('job_id')} cancelled: {reason}")
@@ -438,7 +437,9 @@ def tick(gateway, ctx, *, now=None):
             # Never fired twice: a job that names this one went out, or it is uncertain.
             queued = bool(record.get("retried_by")) or any(r.get("retry_of") == record["key"] for r in records)
             advance(ctx.state_dir, record["key"], "submitting", "queued" if queued else "uncertain")
-        elif pending(record):
+        elif not pending(record):
+            cancel(gateway.apps.get(record.get("backend")), ctx, record, "unavailable")
+        else:
             if gateway.runtime.jobs.settling(record.get("message_id")):
                 continue  # Its task runner has not exited yet.
             settle(gateway, ctx, record, records, now)

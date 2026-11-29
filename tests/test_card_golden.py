@@ -435,7 +435,8 @@ def proxy_cards():
     cards = {
         "panel": proxy_panel_card(
             "f" * 24, {"revision": 2, "notice": "✓ 已加入白名单", "query": "张三",
-                       "found": {"query": "张三", "candidates": [{**person, "detail": "数据", "email": "z@example.com"}]}},
+                       "lookup": {"id": "", "text": "张三", "items": [{"query": "张三", "state": "choices",
+                                  "candidates": [{**person, "detail": "数据", "email": "z@example.com"}]}]}},
             settings=settings,
             contacts=[{**person, "paused": False},
                       {"key": "group:oc_fake_g", "kind": "group", "target": "oc_fake_g", "name": "项目群", "paused": True}],

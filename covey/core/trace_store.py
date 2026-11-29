@@ -8,8 +8,6 @@ compacts the file to one full line when it holds several times the live data.
 Daily maintenance gzips the file of a task finished long ago (``compress_trace``);
 ``load_trace`` reads either form.
 
-Records written before this file existed embed a ``trace_snapshot``: core/migrate.py writes it to
-the task's file once (``save_embedded``), so readers look only at the file.
 """
 from __future__ import annotations
 
@@ -152,36 +150,6 @@ def load_trace(state_dir: Path, record: dict) -> dict | None:
     """The task's process snapshot: its own file (gzipped once the task is long finished)."""
     flat = _saved(trace_path(state_dir, str(record["key"]))) if record.get("key") else {}
     return _unflatten(flat) if flat else None
-
-
-def has_trace(state_dir: Path, key: str) -> bool:
-    """Whether load_trace finds the process snapshot of task ``key`` in its file."""
-    return bool(_saved(trace_path(state_dir, key)))
-
-
-def _in_step_order(snapshot: dict) -> dict:
-    """``snapshot`` with its steps (and each child's) in the order ToolTrace.restore takes them: those its
-    step_order names, then the rest. The file keeps only the steps' order."""
-    steps = snapshot.get("steps") or {}
-    ordered = {key: steps[key] for key in snapshot.get("step_order", list(steps)) if key in steps}
-    ordered.update({key: value for key, value in steps.items() if key not in ordered})
-    return {**snapshot, "steps": ordered,
-            "children": {cid: _in_step_order(child) for cid, child in (snapshot.get("children") or {}).items()}}
-
-
-def save_embedded(state_dir: Path, key: str, snapshot: dict) -> bool:
-    """Write the process snapshot an older job record embeds (its ``trace_snapshot``) to task ``key``'s file
-    as one full line, when load_trace finds none there (core/migrate.py). Under the writer's lock, replaced
-    whole; the record keeps its copy, so an older release reads the same. Whether it wrote the file."""
-    path = trace_path(state_dir, key)
-    with resource_lock("trace-store", str(path)):
-        if _saved(path):
-            return False
-        flat = _flatten(_in_step_order(snapshot))
-        write_private_text(path, json.dumps({"v": 1, "full": True, "set": [[list(k), v] for k, v in flat.items()]},
-                                            ensure_ascii=False) + "\n")
-        forget(state_dir, key)
-        return True
 
 
 def compress_trace(state_dir: Path, key: str, *, older_than: float, finished) -> int:

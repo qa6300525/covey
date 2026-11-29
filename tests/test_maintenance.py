@@ -253,15 +253,15 @@ class StorageMaintenanceTest(unittest.TestCase):
 
     def test_each_diff_is_kept_once_and_job_diffs_stay_bounded(self):
         from covey.core import maintenance_rules
-        fat = {"files": [{"path": "a.py", "status": "M", "diff_text": "+x" * 100, "additions": 1, "deletions": 0,
-                          "inline_text": ""}], "summary": {"file_count": 1}}
-        index = self.write("job-diffs/new/diff.json", json.dumps(fat, indent=2))
+        data = {"files": [{"path": "a.py", "status": "M", "additions": 1, "deletions": 0}]}
+        index = self.write("job-diffs/new/diff.json", json.dumps(data))
         self.write("job-diffs/new/diff.md", "+x" * 100)
         gone = self.write("job-diffs/old/diff.md", "+y")
         now = __import__("time").time()
         os.utime(gone, (now - 31 * DAY, now - 31 * DAY))
         plan = maintain(self.state, apply=True, now=now)
-        self.assertEqual((plan["remove_diffs"], plan["slim_diffs"]), ([str(gone.parent)], [str(index)]))
+        self.assertEqual(plan["remove_diffs"], [str(gone.parent)])
+        self.assertNotIn("slim_diffs", plan)
         self.assertFalse(gone.parent.exists())
         self.assertEqual(json.loads(index.read_text())["files"],
                          [{"path": "a.py", "status": "M", "additions": 1, "deletions": 0}])

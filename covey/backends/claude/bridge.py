@@ -63,16 +63,8 @@ CLAUDE_SPEC = HarnessSpec(
 
 class ClaudeBackend(BackendRuntime):
     def add_cli_args(self, parser: Any) -> None:
-        # compat(ab0ce25): options that no longer do anything, kept so a harnesses.json written before still
-        # parses: --claude-transport, whose one-shot cli transport went in ab0ce25 (only stream-json is accepted),
-        # and the TRAE provider's --traex-ppe-env (0fec8a0) and --traex-site (4ed3b95), unlisted, which went with
-        # it; retire when no harnesses.json passes one (compat_report: removed-options)
+        # Public config contract: a deployment can explicitly name the only supported transport.
         parser.add_argument("--claude-transport", choices=["stream-json"], default="stream-json")
-        parser.add_argument("--traex-ppe-env", help=argparse.SUPPRESS)
-        parser.add_argument("--traex-site", help=argparse.SUPPRESS)
-        # --claude-profiles went with the Claude gateway profiles: this machine's own Claude Code
-        # login is what runs; its value is ignored and startup logs one line (same check as the options above)
-        parser.add_argument("--claude-profiles", help=argparse.SUPPRESS)
         parser.add_argument("--model", default=DEFAULT_MODEL, help="claude --model (default: claude-fable-5)")
         parser.add_argument(
             "--effort",
@@ -121,8 +113,6 @@ class ClaudeBackend(BackendRuntime):
             options["compact_between_turns"] = args.claude_compact_between_turns
         if args.claude_login_shell:
             options["login_shell"] = True
-        if args.claude_profiles:
-            options["ignored_claude_profiles"] = True
         return BackendConfig(
             model=args.model,
             effort=args.effort,
@@ -287,8 +277,7 @@ class ClaudeBackend(BackendRuntime):
             f"login_shell={bool(ctx.options.get('login_shell'))} transport=stream-json"
             + (f" auto_compact_window={window}" if window else "")
             + (f" compact_between_turns={between}" if between else "")
-        ] + (["--claude-profiles is no longer used (Claude gateway profiles were removed; this machine's own Claude "
-              "Code login runs); its value is ignored"] if ctx.options.get("ignored_claude_profiles") else [])
+        ]
 
     def on_startup(self, ctx: BridgeContext) -> None:
         return None

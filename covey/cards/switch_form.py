@@ -115,8 +115,7 @@ def switch_settings(form):
                                    work_mode=form.get("selected_work_mode", ""))
     if choice.get("redaction"):
         settings.append(redaction_setting("redaction", REDACTION, form.get("selected_redaction") or "off"))
-    # compat(ecb0458): a record from before the workspace select names only the topic's workspace; retire when no
-    # switch-forms record lacks selected_workspace (compat_report: switch-form-fields)
+    # A refused stale card can still display the workspace it was opened for.
     workspace = form.get("selected_workspace") or form.get("workspace") or ""
     names = form.get("workspaces") or [workspace]
     if form.get("lead"):

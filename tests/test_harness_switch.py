@@ -496,6 +496,17 @@ class HarnessSwitchTests(UnifiedCase):
                 self.assertIn(f"已取消换配置，话题继续使用 {label} · 思考预算 {'模型默认' if current else 'high'}。", notice)
                 self.assertEqual(json.loads(path.read_text())['status'], 'cancelled')
 
+    def test_incomplete_switch_card_cannot_change_binding_or_redaction(self):
+        form, path, _ = self.open()
+        self.click(form, hs.MODEL, 'claude:claude-model')
+        record = json.loads(path.read_text())
+        del record['selected_redaction']
+        path.write_text(json.dumps(record))
+        before = self.topic()
+        self.click(record, hs.CONFIRM)
+        self.assertEqual(self.topic(), before)
+        self.assertIn('请重新打开换配置', self.notice(path))
+
     def test_confirm_rebinds_the_topic_and_keeps_its_workspace(self):
         workdir = self.topic()['workdir']
         revision = self.topic().get('binding_revision', 1)

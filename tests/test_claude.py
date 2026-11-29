@@ -738,17 +738,12 @@ class ClaudeAlignmentTests(unittest.TestCase):
                         ClaudeBackend().run(RunRequest(dataclasses.replace(self.ctx, model=model), "hi"))
                     stream.assert_not_called()
 
-    def test_the_removed_trae_options_still_parse_and_do_nothing(self):
-        # The live harnesses.json passes both (rule 10): they parse, stay out of --help and change no option.
-        def config(*argv):
-            parser = argparse.ArgumentParser()
-            ClaudeBackend().add_cli_args(parser)
-            return parser, ClaudeBackend().build_config(parser.parse_args(list(argv)))
-        parser, old = config("--claude-transport", "stream-json", "--traex-ppe-env", "ppe_trae_eval", "--traex-site", "i18n-tt")
-        _, plain = config()
-        self.assertEqual(old, plain)
-        self.assertEqual(old.options, {"transport": "stream-json"})
-        self.assertNotIn("traex", parser.format_help())
+    def test_retired_profile_and_trae_configuration_is_refused(self):
+        parser = argparse.ArgumentParser()
+        ClaudeBackend().add_cli_args(parser)
+        for flag in ("--traex-ppe-env", "--traex-site", "--claude-profiles"):
+            with self.subTest(flag=flag), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                parser.parse_args([flag, "unused"])
 
     def test_stream_delta_and_child_tools_keep_root_separate(self):
         events = []

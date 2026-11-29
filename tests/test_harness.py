@@ -758,7 +758,7 @@ class RetiredHarnessTests(unittest.TestCase):
         self.assertEqual(self.app.runtime.jobs.queue.qsize(), 0)
         self.assertEqual(sorted(self.sent()), [('任务 #2 停住了：' + NOTICE, self.app.voice.key('retired-stale', 'old-running')),
                                                ('任务 #3 停住了：' + NOTICE, self.app.voice.key('retired-stale', 'old-queued'))])
-        self.assertIn(f'task runner not adopted: {live.name} harness=neeko not in roster', self.logs)
+        self.assertIn(f'task runner not adopted: {live.name} KeyError', self.logs)
         self.assertIn('queued job not restored: old-queued.json harness=neeko not in roster', self.logs)
         maintain(self.state)
         self.assertEqual(sum(r['status'] == 'interrupted' for r in list_job_records(self.state, limit=0)), 2)

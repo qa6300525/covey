@@ -155,6 +155,12 @@ class AutoRetryTest(UnifiedCase):
         [job] = self.queued()
         self.assertEqual((job.auto_retry, job.auto_continue, job.auto_fault), (1, 0, 0))
 
+    def test_a_pending_retry_without_a_known_kind_is_cancelled_without_queuing(self):
+        record = self.failed_job()
+        upsert_job_record(self.ctx.state_dir, record['key'], auto_retry_kind='')
+        self.assertEqual(self.tick(record)['auto_retry_state'], 'cancelled')
+        self.assertEqual(self.queued(), [])
+
     def test_the_due_retry_is_queued_once_as_the_button_does(self):
         record = self.failed_job()
         self.assertEqual(self.tick(record, after=-1)['auto_retry_state'], 'pending')  # Not due yet.
@@ -565,7 +571,7 @@ class AutoRetryCardTest(unittest.TestCase):
     def test_a_pending_retry_shows_its_time_and_a_stop_button(self):
         due = time.time() + 60
         elements = auto_retry.result_elements('topic', 7, {'auto_retry_state': 'pending', 'auto_retry_at': due,
-                                                            'auto_retry_attempt': 1})
+                                                            'auto_retry_attempt': 1, 'auto_retry_kind': 'rate_limited'})
         self.assertEqual([e['element_id'] for e in elements], ['auto_retry_status', 'result_actions', 'result_actions_note'])
         self.assertIn(auto_retry.status_line(due, 1), elements[0]['content'])
         kinds = [c['elements'][0]['value']['kind'] for c in elements[1]['columns']]
@@ -635,7 +641,8 @@ class AutoRetryCardTest(unittest.TestCase):
         app = build_claude_app()
         job = SimpleNamespace(message_id='m', topic_id='topic', job_id=7,
                               progress=SimpleNamespace(card_id='card', element_id='answer', sequence=1))
-        record = {'auto_retry_state': 'pending', 'auto_retry_at': time.time() + 60, 'auto_retry_attempt': 1}
+        record = {'auto_retry_state': 'pending', 'auto_retry_at': time.time() + 60, 'auto_retry_attempt': 1,
+                  'auto_retry_kind': 'rate_limited'}
         app.messenger.write_card = mock.Mock(return_value={'ok': True})
         with mock.patch('covey.app.cards.find_job_record', return_value=record), \
                 mock.patch('covey.app.auto_retry.retry_label', return_value='检查并继续'):

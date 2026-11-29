@@ -316,35 +316,23 @@ class BackendContractTests(unittest.TestCase):
 
 class HarnessContractTests(unittest.TestCase):
     def test_only_the_native_transports_remain(self):
-        # Existing argv may still name the native transport; the retired ones no longer parse.
-        for backend, flag, native, retired in [(ClaudeBackend(), "--claude-transport", "stream-json", "cli"),
-                                               (CodexBackend(), "--codex-transport", "app-server", "exec")]:
+        for backend, native in [(ClaudeBackend(), "stream-json"), (CodexBackend(), "app-server")]:
             parser = argparse.ArgumentParser()
             backend.add_cli_args(parser)
-            self.assertEqual(backend.build_config(parser.parse_args([flag, native])).options["transport"], native)
             self.assertEqual(backend.build_config(parser.parse_args([])).options["transport"], native)
-            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-                parser.parse_args([flag, retired])
             self.assertTrue(backend.capabilities(None).questions)
-
-    def test_the_removed_magpie_option_still_parses_and_is_ignored(self):
-        # The Magpie provider is gone (2026-11-10): an old command line's --codex-magpie-url parses, does nothing
-        # and gets one line at the start; COVEY_MAGPIE_URL is not read.
-        backend = CodexBackend()
         parser = argparse.ArgumentParser()
-        backend.add_cli_args(parser)
-        self.assertNotIn("magpie", parser.format_help())
-        with tempfile.TemporaryDirectory() as root:
-            for argv, env, ignored in ((["--codex-magpie-url", "http://127.0.0.1:3425/v1"], "", True),
-                                       (["--codex-magpie-url="], "", False),
-                                       ([], "http://127.0.0.1:3425/v1", False)):
-                with self.subTest(argv=argv, env=env), mock.patch.dict("os.environ", {"COVEY_MAGPIE_URL": env}):
-                    options = backend.build_config(parser.parse_args(argv)).options
-                    self.assertFalse([key for key in options if "magpie" in key and key != "ignored_magpie_url"])
-                    ctx = make_context(Path(root), options=options)
-                    lines = [line for line in backend.startup_lines(ctx) if "no longer used" in line]
-                    self.assertEqual(len(lines), int(ignored))
-                    self.assertTrue(all(line.startswith("--codex-magpie-url") for line in lines))
+        ClaudeBackend().add_cli_args(parser)
+        self.assertEqual(ClaudeBackend().build_config(parser.parse_args(["--claude-transport", "stream-json"])).options["transport"], "stream-json")
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            parser.parse_args(["--claude-transport", "cli"])
+
+    def test_released_codex_has_no_switch_for_retired_transports_or_magpie(self):
+        parser = argparse.ArgumentParser()
+        CodexBackend().add_cli_args(parser)
+        for args in (["--codex-transport", "app-server"], ["--codex-magpie-url", "unused"]):
+            with self.subTest(args=args), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                parser.parse_args(args)
 
     def test_a_codex_job_on_a_magpie_model_is_refused_before_codex_starts(self):
         from support.fake_backends import codex_server
@@ -354,23 +342,6 @@ class HarnessContractTests(unittest.TestCase):
             with codex_server() as server, self.assertRaisesRegex(ValueError, "已下线的供应商「Magpie」.*换配置"):
                 CodexBackend().run(RunRequest(ctx, "probe"))
             server.assert_not_called()
-
-    def test_the_removed_claude_profiles_option_still_parses_and_is_ignored(self):
-        # Claude gateway profiles are gone (2026-11-14): an old command line's --claude-profiles parses, does
-        # nothing and gets one line at the start.
-        backend = ClaudeBackend()
-        parser = argparse.ArgumentParser()
-        backend.add_cli_args(parser)
-        self.assertNotIn("claude-profiles", parser.format_help())
-        with tempfile.TemporaryDirectory() as root:
-            for argv, ignored in ((["--claude-profiles", "/absolute/claude-profiles.json"], True), ([], False)):
-                with self.subTest(argv=argv):
-                    options = backend.build_config(parser.parse_args(argv)).options
-                    self.assertFalse([key for key in options if "profiles" in key and key != "ignored_claude_profiles"])
-                    lines = [line for line in backend.startup_lines(make_context(Path(root), options=options))
-                             if "no longer used" in line]
-                    self.assertEqual(len(lines), int(ignored))
-                    self.assertTrue(all(line.startswith("--claude-profiles") for line in lines))
 
     def test_a_claude_job_on_a_profile_model_is_refused_before_claude_starts(self):
         with tempfile.TemporaryDirectory() as root:

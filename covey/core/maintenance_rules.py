@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import gzip
 import hashlib
-import json
 import os
 import re
 import shutil
@@ -27,7 +26,7 @@ from covey.core.projects import CANCELLED, DONE, valid_id
 from covey.core.proxy import BATCH_TRANSITIONS
 from covey.core.run_dir import ACKS, DONE as RUN_DONE, EXIT, HANDOFF, INBOX, LOG, REPLIES, REQUESTS, RUNNER, RUNS, WAKE, read_exit, runner_alive, runner_info
 from covey.core.stale import STALE_DAYS, stale_records
-from covey.core.state import DAY, read_json, read_object, write_private_text
+from covey.core.state import DAY, read_object
 from covey.core.statuses import NOT_ENDED
 from covey.core.store import JOURNAL, JOURNALED, directory_store
 from covey.core.trace_store import compress_trace, trace_path
@@ -117,23 +116,6 @@ def _untouched_since(path, cutoff):
     except OSError:
         return False
     return True
-
-
-def _fat_diff_index(path):
-    """A diff.json from before each diff was stored once: it repeats the diff text diff.md holds."""
-    with path.open("rb") as handle:
-        return b'"diff_text"' in handle.read(64 * 1024)
-
-
-# compat(30c3d17): diff.json files written before each diff was stored once, with _fat_diff_index and the plan's
-# slim_diffs; retire when no job-diffs/*/diff.json repeats its diff text (compat_report: fat-diff-index)
-def slim_diff_index(path):
-    """Drop the repeated diff text from an older diff.json; its per-file stats stay."""
-    data = read_json(path)
-    for item in data.get("files", []):
-        item.pop("diff_text", None)
-        item.pop("inline_text", None)
-    write_private_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
 def diff_uploaded(state, folder):
@@ -748,39 +730,30 @@ class Locks(Rule):
 
 class Diffs(Rule):
     """job-diffs/ folders to remove: older than ``days``, then the oldest uploaded ones while over DIFF_BYTES; never
-    one changed in the last day. The older diff.json files of the rest that repeat their diff text are slimmed."""
-    keys = ("remove_diffs", "slim_diffs")
+    one changed in the last day."""
+    keys = ("remove_diffs",)
     days = DIFF_DAYS
 
     def select(self, run):
-        remove, slim, rows = [], [], []
+        remove, rows = [], []
         folder = run.state / "job-diffs"
         for job in sorted(folder.iterdir()) if folder.is_dir() else []:
             if job.is_symlink() or not job.is_dir():
                 continue
             files = [p for p in job.iterdir() if p.is_file() and not p.is_symlink()]
             changed = max((p.stat().st_mtime for p in files), default=job.stat().st_mtime)
-            index = job / "diff.json"
-            fat = index in files and _fat_diff_index(index)
-            rows.append((changed, sum(p.stat().st_size for p in files if not (fat and p == index)), job, fat))
+            rows.append((changed, sum(p.stat().st_size for p in files), job))
         total = sum(row[1] for row in rows)
-        for changed, size, job, fat in sorted(rows, key=lambda row: row[0]):
+        for changed, size, job in sorted(rows, key=lambda row: row[0]):
             if changed < run.now - DAY and (changed < run.cutoff(self.days)
                                             or total > DIFF_BYTES and diff_uploaded(run.state, job)):
                 remove.append(str(job))
                 total -= size
-            elif fat:
-                slim.append(str(job / "diff.json"))
-        return remove, slim
+        return remove
 
     def apply(self, run, plan):
         for name in plan["remove_diffs"]:
             shutil.rmtree(name, ignore_errors=True)
-        for name in plan["slim_diffs"]:
-            try:
-                slim_diff_index(Path(name))
-            except (OSError, ValueError):
-                pass  # Removed or rewritten meanwhile; the next run looks again.
 
     def report(self, out, plan):
         state = out.state
@@ -789,7 +762,6 @@ class Diffs(Rule):
         for name in plan["remove_diffs"]:
             uploaded = "云空间上传已确认" if diff_uploaded(state, Path(name)) else f"上传未确认，满 {self.days} 天"
             lines.append(f"  {out.rel(name)} {mib(tree_bytes(name))} {out.changed(name):.1f} 天未改动 {uploaded}")
-        lines.append(f"精简旧 diff.json：{len(plan['slim_diffs'])} 个，现共 {mib(sum(tree_bytes(n) for n in plan['slim_diffs']))}")
         return lines
 
 

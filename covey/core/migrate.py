@@ -7,10 +7,6 @@ it is one read of that file. Until then it runs again from the top: each file is
 replace) under the lock its writer holds, and only when it is still missing, so a run cut short resumes where
 it stopped. Nobody sees a change: the records keep what older releases read.
 
-- embedded-trace: a job record from before traces/ (ff57531) embeds its process snapshot (``trace_snapshot``;
-  ``tool_steps``, ``agents`` and ``child_steps`` were only ever written beside it). It goes to
-  traces/<key>.jsonl (trace_store.save_embedded) unless load_trace finds one there; load_trace then reads
-  only the file. No release since ff57531 writes ``trace_snapshot`` into a record.
 - desk-retire: a front-desk topic (前台话题: one the butler opened with main-thread.json's desk_topics on in
   an older release, registered by an empty file <state>/main-thread/desk/<topic_id>) is frozen: its topic.json gets
   ``retired: "desk"`` (core/topics.py RETIRED_DESK), every field it had kept, and nothing goes into it from then on
@@ -30,21 +26,17 @@ it stopped. Nobody sees a change: the records keep what older releases read.
   (core/redaction.py): the list is written again without them (``anywhere`` stays), once. An older release reads a row
   without one as automatic.
 """
-# compat(ff57531): the one place that reads a job record's embedded process snapshot; retire when every job record
-# that embeds one has its traces/ file in every deployment (compat_report: embedded-trace)
 from __future__ import annotations
 
 import time
 from pathlib import Path
 
 from covey.core import butler_settings, projects, redaction
-from covey.core.jobs import find_job_record, read_job_record
+from covey.core.jobs import find_job_record
 from covey.core.locks import LOCK, resource_lock
 from covey.core.state import epoch_seconds, read_object, write_json
-from covey.core.trace_store import has_trace, save_embedded
 
 MIGRATIONS = "migrations.json"
-EMBEDDED_TRACE = "embedded-trace"
 DESK_RETIRE = "desk-retire"
 REDACTION_DEFAULT = "redaction-default"
 PROJECT_JOINED = "project-joined"
@@ -66,47 +58,11 @@ def _mark(state_dir: Path, name: str, value: dict) -> None:
         write_json(path, {**read_object(path), name: value}, ensure_ascii=False, indent=2, sort_keys=True)
 
 
-def _embedded(state_dir: Path):
-    """(key, snapshot) of each job record that embeds a process snapshot."""
-    folder = Path(state_dir) / "jobs"
-    for path in sorted(folder.glob("*.json")) if folder.is_dir() else ():
-        record = read_job_record(path) if not path.name.startswith(".") else None
-        snapshot = (record or {}).get("trace_snapshot")
-        if snapshot and isinstance(snapshot, dict) and record.get("key"):
-            yield str(record["key"]), snapshot
-
-
-def embedded_traces(state_dir: Path) -> tuple[int, list[str]]:
-    """Write each embedded process snapshot to its file: (files written, keys of the records it could not
-    write). A record it could not write shows an empty process panel until a later run writes it, so the
-    summary line names it; one that fails for any reason (a full disk, a snapshot of an odd shape) does not
-    stop the Bridge's start."""
-    written, failed = 0, []
-    for key, snapshot in _embedded(state_dir):
-        try:
-            written += save_embedded(Path(state_dir), key, snapshot)
-        except Exception:
-            failed.append(key)
-    return written, failed
-
-
 def pending(state_dir: Path) -> dict:
     """What the steps not marked done would still do (step -> records), reading only: maintenance --dry-run."""
     state_dir = Path(state_dir)
     finished = done(state_dir)
     return {name: still(state_dir) for name, (_, still) in STEPS.items() if name not in finished}
-
-
-def _unwritten(state_dir: Path) -> int:
-    """The embedded snapshots without their traces/ file yet."""
-    return sum(1 for key, _ in _embedded(state_dir) if not _has_file(state_dir, key))
-
-
-def _has_file(state_dir: Path, key: str) -> bool:
-    try:
-        return has_trace(state_dir, key)
-    except OSError:
-        return False
 
 
 def _desk_topics(state_dir: Path):
@@ -251,6 +207,6 @@ def drop_stand_ins(state_dir: Path) -> tuple[int, list[str]]:
 
 # The steps in the order they run: name -> (what it does: files written and the keys of the records it could not
 # write; what it would still do: records, reading only). A new step is one more row.
-STEPS = {EMBEDDED_TRACE: (embedded_traces, _unwritten), DESK_RETIRE: (retire_desk_topics, _desk_left),
+STEPS = {DESK_RETIRE: (retire_desk_topics, _desk_left),
          REDACTION_DEFAULT: (merge_redaction_default, _redaction_default_left), PROJECT_JOINED: (stamp_joined, _joined_left),
          REDACTION_STAND_IN: (drop_stand_ins, _stand_ins_left)}

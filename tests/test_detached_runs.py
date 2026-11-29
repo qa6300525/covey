@@ -91,14 +91,13 @@ class TraceStoreTests(unittest.TestCase):
         self.assertLess(len(path.read_text().splitlines()), 15)
         self.assertEqual(trace_store.load_trace(self.state, {"key": "job"})["steps"]["a"]["n"], 39)
 
-    def test_a_record_from_before_the_file_is_read_from_the_file_its_migration_wrote(self):
-        old = snapshot({"a": {"status": "done"}}, started_at=5)
-        record = {"key": "old", "trace_snapshot": old}
-        self.assertIsNone(trace_store.load_trace(self.state, record))  # Only the file is read (core/migrate.py).
-        self.assertTrue(trace_store.save_embedded(self.state, "old", old))
-        self.assertEqual(trace_store.load_trace(self.state, record), {k: v for k, v in old.items() if k != "children"})
-        self.assertFalse(trace_store.save_embedded(self.state, "old", snapshot({"b": {}})))  # A file is never replaced.
-        self.assertIsNone(trace_store.load_trace(self.state, {"key": "none"}))
+    def test_loading_a_trace_uses_the_file_even_if_a_job_retained_an_embedded_snapshot(self):
+        older = snapshot({"a": {"status": "running"}})
+        record = {"key": "old", "trace_snapshot": older}
+        self.assertIsNone(trace_store.load_trace(self.state, record))
+        current = snapshot({"a": {"status": "done"}})
+        trace_store.save_trace(self.state, "old", current)
+        self.assertEqual(trace_store.load_trace(self.state, record)["steps"], current["steps"])
 
 
 class QueuedSaveTests(unittest.TestCase):

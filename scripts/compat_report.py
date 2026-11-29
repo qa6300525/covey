@@ -15,7 +15,7 @@ bin/covey_paths.py service-root prints; when it cannot be read, its check says �
 stays.
 
 REMOVED lists code already taken out (with the batch that did it): the condition it was removed on
-must keep holding until the task runners it served are gone, so a count there makes the exit status 1.
+must keep holding until the task runners it served are gone, so a positive or unknown count there makes the exit status 1.
 Read-only: no write, no lock, no network. Run it before a deploy that removes one, or at any time.
 """
 from __future__ import annotations
@@ -136,8 +136,8 @@ def _harness_config(facts):
 
 
 # Claude's options kept only so an older Harness config parses: what they do went (backends/claude/bridge.py);
-# a trailing "-" names a family by its prefix.
-REMOVED_OPTIONS = ("--claude-transport", "--traex-", "--claude-profiles")
+# --claude-transport stream-json remains a supported explicit spelling. A trailing "-" matches a family.
+REMOVED_OPTIONS = ("--traex-", "--claude-profiles")
 
 
 def removed_options(facts):
@@ -215,8 +215,12 @@ def unsaved_card_sequence(facts):
 def local_state(facts):
     if (text := _harness_config(facts)) is None:
         return None, f"读不到 {facts.harness_config}"
-    count = text.count("/.local-state/")
-    return count, f"{facts.harness_config.name} 里 {count} 处路径在 .local-state 下" if count else ""
+    refs = text.count("/.local-state/")
+    roots = {facts.repo, *(Path(str(r.get("release"))) for _, r in facts.runners if r.get("release"))}
+    old = sum(1 for root in roots if (root / ".local-state").exists() or (root / ".local-state").is_symlink())
+    detail = "、".join(s for s in (f"{facts.harness_config.name} 里 {refs} 处路径在 .local-state 下" if refs else "",
+                                   f"{old} 个代码目录含 .local-state" if old else "") if s)
+    return refs + old, detail
 
 
 def panel_lookups(facts):
@@ -244,14 +248,14 @@ def removed_harness_runners(facts):
 
 
 def auto_retry_kinds(facts):
-    """Scheduled or submitting automatic retries without a kind: the ones app/auto_retry.py kind_of still reads. A
+    """Scheduled or submitting automatic retries without a kind. A
     policy stop's auto_retry_state "cancelled" has no kind and is never read for one."""
     return sum(1 for _, record in facts.jobs if record.get("auto_retry_state") in ("pending", "submitting")
                and not record.get("auto_retry_kind")), ""
 
 
 def fat_diff_indexes(facts):
-    """job-diffs/*/diff.json files that still repeat their diff text (core/maintenance_rules.py _fat_diff_index)."""
+    """job-diffs/*/diff.json files in the older format that repeats diff text."""
     count = 0
     for path in sorted((facts.state / "job-diffs").glob("*/diff.json")) if (facts.state / "job-diffs").is_dir() else []:
         try:
@@ -284,26 +288,26 @@ def lock_recheck(facts):
 CHECKS = (
     Check("retired-harness", "d3aaeb6", ("app/topics.py",), retired_topics),
     Check("retired-provider", "826a0d9", ("core/providers.py",), retired_provider_choices),
-    Check("removed-options", "ab0ce25", ("backends/claude/bridge.py",), removed_options),
-    Check("codex-transport", "ab0ce25", ("backends/codex/bridge.py",), codex_transport),
-    Check("codex-magpie-url", "58800eb", ("backends/codex/bridge.py",), codex_option("--codex-magpie-url")),
-    Check("doubao-jobs", "5535387", ("app/harnesses.py",), doubao_jobs),
     Check("retired-launch-form", "3bfb9be", ("app/launch.py",), retired_launch_forms),
-    Check("embedded-trace", "ff57531", ("core/migrate.py",), embedded_traces),
     Check("card-sequence-floor", "d46ccbc", ("core/card_sequence.py",), unsaved_card_sequence),
-    Check("local-state", "43e99b4", ("core/paths.py",), local_state),
-    Check("panel-lookup", "73dd0f3", ("cards/proxy_panel.py",), panel_lookups),
-    Check("trace-pages", "dd3ee63", ("app/interaction.py",), paged_cards),
     Check("steer-refused", "b20cfed", ("app/runner_ipc.py",), runners_before("b20cfed")),
-    Check("removed-harness-runners", "ff57531", ("app/detached.py",), removed_harness_runners),
     Check("policy-event-runners", "fb0b267", ("core/result.py",), runners_before("fb0b267")),
-    Check("auto-retry-kind", "84ad62a", ("app/auto_retry.py",), auto_retry_kinds),
-    Check("fat-diff-index", "30c3d17", ("core/maintenance_rules.py",), fat_diff_indexes),
-    Check("switch-form-fields", "ecb0458", ("app/harness_switch.py", "cards/switch_form.py"), switch_form_fields),
 )
-# Taken out; (check, the batch that did). The count must stay 0 while a task runner it served could live.
+# Retired branches retain a read-only compatibility check, including when its evidence is unavailable.
 REMOVED = (
     (Check("lock-recheck", "5ad7924", ("core/maintenance.py",), lock_recheck), "repo review batch 5a"),
+    (Check("removed-options", "ab0ce25", ("backends/claude/bridge.py",), removed_options), "T86 #25"),
+    (Check("codex-transport", "ab0ce25", ("backends/codex/bridge.py",), codex_transport), "T86 #25"),
+    (Check("codex-magpie-url", "58800eb", ("backends/codex/bridge.py",), codex_option("--codex-magpie-url")), "T86 #25"),
+    (Check("doubao-jobs", "5535387", ("app/harnesses.py",), doubao_jobs), "T86 #25"),
+    (Check("embedded-trace", "ff57531", ("core/migrate.py",), embedded_traces), "T86 #25"),
+    (Check("local-state", "43e99b4", ("core/paths.py",), local_state), "T86 #25"),
+    (Check("panel-lookup", "73dd0f3", ("cards/proxy_panel.py",), panel_lookups), "T86 #25"),
+    (Check("trace-pages", "dd3ee63", ("app/interaction.py",), paged_cards), "T86 #25"),
+    (Check("removed-harness-runners", "ff57531", ("app/detached.py",), removed_harness_runners), "T86 #25"),
+    (Check("auto-retry-kind", "84ad62a", ("app/auto_retry.py",), auto_retry_kinds), "T86 #25"),
+    (Check("fat-diff-index", "30c3d17", ("core/maintenance_rules.py",), fat_diff_indexes), "T86 #25"),
+    (Check("switch-form-fields", "ecb0458", ("app/harness_switch.py", "cards/switch_form.py"), switch_form_fields), "T86 #25"),
 )
 
 
@@ -314,7 +318,7 @@ def report(state: Path, repo: Path = REPO, harness_config: Path | None = None,
     for check, removed in [(c, "") for c in CHECKS] + list(REMOVED):
         count, detail = check.count(facts)
         if removed:
-            verdict = "已删" if count == 0 else "已删但还有数据要它"
+            verdict = "不知道" if count is None else "已删" if count == 0 else "已删但还有数据要它"
         else:
             verdict = "不知道" if count is None else "可删" if count == 0 else "还要留"
         rows.append({"check": check.name, "commit": check.commit, "files": list(check.files), "count": count,
@@ -341,7 +345,7 @@ def main(argv=None) -> int:
             count = "?" if row["count"] is None else row["count"]
             print(f"{row['verdict']}\t{row['check']}\t{' '.join(row['files'])} ({row['commit']})\t{count}"
                   + (f"\t{row['detail']}" if row["detail"] else "") + (f"\t{row['removed']}" if row["removed"] else ""))
-    return 1 if any(row["removed"] and row["count"] for row in rows) else 0
+    return 1 if any(row["removed"] and row["count"] != 0 for row in rows) else 0
 
 
 if __name__ == "__main__":

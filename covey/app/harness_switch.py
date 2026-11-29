@@ -469,9 +469,9 @@ class HarnessSwitch(CardActionQueue):
                     # The topic's own model and budget, untouched: kept exactly (a budget preset, a native default).
                     model, effort = str(topic.get("model") or ""), str(topic.get("effort") or "")
                 was = topic.get(REDACTION_KEY) is True
-                # compat(ecb0458): a card from before its 敏感词脱敏 select leaves the topic's choice as it is; retire
-                # when no switch-forms record lacks the select's field (compat_report: switch-form-fields)
-                redaction = record["selected_redaction"] == "on" if "selected_redaction" in record else was
+                if record.get("selected_redaction") not in ("off", "on") or "selected_workspace" not in record:
+                    raise ValueError("配置卡信息不完整，请重新打开换配置")
+                redaction = record["selected_redaction"] == "on"
                 if redaction and not choice.get("redaction"):
                     raise ValueError(REDACTION_ONLY)
                 if lead_of(record) and not lead_harness.can_lead(choice):
