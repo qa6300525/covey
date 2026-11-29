@@ -11,7 +11,8 @@
 .cv .a-rnowmore .a-rn{flex:none;color:var(--accent-t)}
 .cv .a-rnowmore .a-rids{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:11.5px var(--mono);color:var(--t3)}
 .cv .a-rnowmore svg,.cv .a-rfold svg{width:13px;height:13px;flex:none;color:var(--accent-t)}
-.cv .a-rnowmore:hover .a-rn,.cv .a-rfold:hover{text-decoration:underline}
+.cv .a-rnowmore:hover .a-rn{text-decoration:underline}
+@media (hover:hover){.cv .a-rfold:hover{text-decoration:underline}}
 .cv .a-rblk{padding-bottom:6px}
 .cv .a-rblk+.a-rblk{border-top:1px solid var(--line);margin-top:6px}
 .cv .a-rhint{font-size:11px;color:var(--t3)}
@@ -23,8 +24,8 @@
 .cv .a-mem{margin:0 -10px;border-radius:9px}
 .cv .a-mem.open{background:var(--s2);box-shadow:inset 0 0 0 1px var(--line)}
 .cv .a-mrow{display:flex;align-items:center;gap:8px;width:100%;min-width:0;padding:7px 10px;border:0;background:none;border-radius:9px;cursor:pointer;text-align:left;color:var(--t1);font-size:13px}
-.cv .a-mrow:hover{background:var(--hover)}
-.cv .a-mem.open .a-mrow:hover{background:none}
+@media (hover:hover){.cv .a-mrow:hover{background:var(--hover)}}
+@media (hover:hover){.cv .a-mem.open .a-mrow:hover{background:none}}
 .cv .a-mrow .tag{flex:none;min-width:58px;justify-content:center}
 .cv .a-msum{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.45}
 .cv .a-mem.open .a-msum{color:var(--t2)}
@@ -33,14 +34,14 @@
 .cv .a-mfull{font-size:13px;line-height:1.6;color:var(--t1);overflow-wrap:anywhere;white-space:pre-wrap}
 .cv .a-mmeta{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;margin-top:7px;font-size:11.5px;color:var(--t3)}
 .cv .a-mmeta a{color:var(--accent-t)}
-.cv .a-mmeta a:hover{text-decoration:underline}
+@media (hover:hover){.cv .a-mmeta a:hover{text-decoration:underline}}
 .cv .a-mmeta .sp{flex:1}
 .cv .a-mwrong{background:none;border:0;padding:2px 0;font-size:12px;color:var(--t2);cursor:pointer}
-.cv .a-mwrong:hover{color:var(--fail);text-decoration:underline}
+@media (hover:hover){.cv .a-mwrong:hover{color:var(--fail);text-decoration:underline}}
 .cv .a-file{margin:0 -10px;border-radius:9px}
 .cv .a-file>.fi{width:100%;margin:0;border:0;background:none;text-align:left;color:inherit;font:inherit;cursor:pointer}
 .cv .a-file.open{background:var(--s2);box-shadow:inset 0 0 0 1px var(--line)}
-.cv .a-file.open>.fi:hover{background:none}
+@media (hover:hover){.cv .a-file.open>.fi:hover{background:none}}
 .cv .a-fchev{width:14px;height:14px;flex:none;color:var(--t3);transition:transform .15s}
 .cv .a-file.open .a-fchev{transform:rotate(180deg)}
 .cv .fi .fic svg{width:15px;height:15px}

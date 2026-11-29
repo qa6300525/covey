@@ -66,6 +66,8 @@ export interface CustomSelectProps {
   disabled?: boolean;
   compact?: boolean;
   searchable?: boolean;
+  /** 搜索框里的提示（如“搜索模型…”）；不给就是“搜索…” */
+  searchPlaceholder?: string;
   showHealthDot?: boolean;
   headerSummary?: string;
   headerAction?: React.ReactNode;
@@ -87,6 +89,7 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
   disabled = false,
   compact = false,
   searchable = false,
+  searchPlaceholder = '搜索…',
   showHealthDot = false,
   headerSummary,
   headerAction,
@@ -168,16 +171,18 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
     };
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
+        // 下拉开着时 Esc 只关下拉：外面的换配置面板也在 document 上听 Esc，这里在捕获阶段先拿到并拦住，不然两层一起关
         e.stopPropagation();
+        e.stopImmediatePropagation();
         setOpen(false);
         triggerRef.current?.focus();
       }
     };
     document.addEventListener('pointerdown', onDown);
-    document.addEventListener('keydown', onKey);
+    document.addEventListener('keydown', onKey, true);
     return () => {
       document.removeEventListener('pointerdown', onDown);
-      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('keydown', onKey, true);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
@@ -267,7 +272,7 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
                       ref={searchRef}
                       type="text"
                       value={query}
-                      placeholder="搜索模型…"
+                      placeholder={searchPlaceholder}
                       onChange={(e) => {
                         setQuery(e.target.value);
                         setActiveIdx(0);

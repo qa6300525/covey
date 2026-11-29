@@ -59,9 +59,7 @@
   transition: border-color 0.14s var(--ease), background 0.14s var(--ease);
 }
 
-.cv .qt-item:hover {
-  border-color: var(--line2);
-}
+@media (hover:hover){.cv .qt-item:hover{border-color:var(--line2)}}
 
 .cv .qt-item.editing {
   border-color: var(--a1);
@@ -125,17 +123,9 @@
   height: 13px;
 }
 
-.cv .qt-act:hover:not(:disabled) {
-  background: var(--hover);
-  color: var(--t1);
-  border-color: var(--line);
-}
+@media (hover:hover){.cv .qt-act:hover:not(:disabled){background:var(--hover);color:var(--t1);border-color:var(--line)}}
 
-.cv .qt-act.danger:hover:not(:disabled) {
-  color: var(--fail);
-  border-color: color-mix(in srgb, var(--fail) 35%, transparent);
-  background: color-mix(in srgb, var(--fail) 8%, transparent);
-}
+@media (hover:hover){.cv .qt-act.danger:hover:not(:disabled){color:var(--fail);border-color:color-mix(in srgb, var(--fail) 35%, transparent);background:color-mix(in srgb, var(--fail) 8%, transparent)}}
 
 .cv .qt-act:disabled {
   opacity: 0.45;

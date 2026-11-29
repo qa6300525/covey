@@ -97,10 +97,7 @@
   transition: background 0.14s var(--ease), color 0.14s var(--ease), border-color 0.14s var(--ease), box-shadow 0.14s var(--ease);
 }
 
-.cv .mp-seg-btn:hover:not(:disabled) {
-  color: var(--t1);
-  background: var(--hover);
-}
+@media (hover:hover){.cv .mp-seg-btn:hover:not(:disabled){color:var(--t1);background:var(--hover)}}
 
 .cv .mp-seg-btn.on {
   background: var(--s1);
@@ -155,11 +152,7 @@
   transition: border-color 0.14s var(--ease), color 0.14s var(--ease), background 0.14s var(--ease);
 }
 
-.cv .mp-probe-btn:hover:not(:disabled) {
-  border-color: var(--a1);
-  color: var(--accent-t);
-  background: color-mix(in srgb, var(--a1) 7%, var(--s1));
-}
+@media (hover:hover){.cv .mp-probe-btn:hover:not(:disabled){border-color:var(--a1);color:var(--accent-t);background:color-mix(in srgb, var(--a1) 7%, var(--s1))}}
 
 .cv .mp-probe-btn:disabled {
   opacity: 0.6;
@@ -214,9 +207,7 @@
   box-shadow: none;
 }
 
-.cv .cs-trigger:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--a1) 55%, var(--line2));
-}
+@media (hover:hover){.cv .cs-trigger:hover:not(:disabled){border-color:color-mix(in srgb, var(--a1) 55%, var(--line2))}}
 
 .cv .cs-trigger.open {
   border-color: var(--a1);
@@ -306,9 +297,7 @@
   cursor: pointer;
 }
 
-.cv-portal-root .cs-head-act:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--a1) 12%, transparent);
-}
+@media (hover:hover){.cv-portal-root .cs-head-act:hover:not(:disabled){background:color-mix(in srgb, var(--a1) 12%, transparent)}}
 
 .cv-portal-root .cs-head-act:disabled {
   opacity: 0.55;
@@ -368,10 +357,10 @@
   transition: background 0.1s var(--ease);
 }
 
-.cv-portal-root .cs-item:hover:not(:disabled),
 .cv-portal-root .cs-item.hi:not(:disabled) {
   background: var(--hover);
 }
+@media (hover:hover){.cv-portal-root .cs-item:hover:not(:disabled){background:var(--hover)}}
 
 .cv-portal-root .cs-item.on {
   background: color-mix(in srgb, var(--a1) 12%, transparent);

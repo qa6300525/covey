@@ -24,7 +24,7 @@
 
 /* ---------- 看板右栏：本周用量 ---------- */
 .nb-ph .nb-more{margin-left:auto;font-size:12px;font-weight:400;letter-spacing:0;color:var(--t3)}
-.nb-ph .nb-more:hover{color:var(--t1)}
+@media (hover:hover){.nb-ph .nb-more:hover{color:var(--t1)}}
 .nb-usage .ub{margin-top:10px}
 
 /* ---------- 用量页 ---------- */
@@ -43,7 +43,7 @@
 .us-ranges{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:18px}
 .us-seg{display:inline-flex;border:1px solid var(--line2);border-radius:8px;padding:2px;gap:2px}
 .us-seg button{border:0;background:transparent;color:var(--t3);font:inherit;font-size:12.5px;padding:3px 12px;border-radius:6px;cursor:pointer}
-.us-seg button:hover{color:var(--t1)}
+@media (hover:hover){.us-seg button:hover{color:var(--t1)}}
 .us-seg button[aria-pressed="true"]{background:var(--s3);color:var(--t1);font-weight:500}
 .us-when{font-size:12px;color:var(--t3);font-variant-numeric:tabular-nums}
 .us-sum{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}

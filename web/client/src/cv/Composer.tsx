@@ -188,7 +188,7 @@ const DraftLightbox: React.FC<{ items: Attachment[]; at: number; onAt: (i: numbe
 
 /**
  * 底部输入框（T616）：
- * - 桌面 Enter 换行、⌘/Ctrl+Enter 发送；手机 Enter 换行、发送钮发。列表项里按 Enter 续下一项，Tab / Shift+Tab 缩进列表项。
+ * - 桌面 Enter 发送、⌘/Ctrl+Enter 或 Shift+Enter 换行；手机 Enter 换行、发送钮发。列表项里按 Enter 续下一项，Tab / Shift+Tab 缩进列表项。
  * - 边写边渲染（RichText）：写 Markdown 直接变样子，发出去的仍是 Markdown 文字；「</>」切到源码（纯文字框），选择记在本机。
  * - 随内容长高（上限按对话区算），再高出滚动条；「放大」切成大编辑区，再点或 Esc 收回。
  * - 写的字和附件按对话存（换对话、刷新都在，发出去才清）；附件小卡点开看大图，文件在新标签页打开。

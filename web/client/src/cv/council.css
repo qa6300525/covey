@@ -28,12 +28,12 @@
   transition: background .12s, border-color .12s, color .12s;
 }
 
-.mc-invite:hover,
 .mc-invite.open {
   border-color: color-mix(in srgb, var(--a1) 45%, var(--line));
   background: color-mix(in srgb, var(--a1) 8%, var(--s1));
   color: var(--a1);
 }
+@media (hover:hover){.mc-invite:hover{border-color:color-mix(in srgb, var(--a1) 45%, var(--line));background:color-mix(in srgb, var(--a1) 8%, var(--s1));color:var(--a1)}}
 
 .mc-invite svg {
   width: 13px;
@@ -109,9 +109,7 @@
   transition: background .1s, border-color .1s;
 }
 
-.mc-opt:hover {
-  background: var(--hover);
-}
+@media (hover:hover){.mc-opt:hover{background:var(--hover)}}
 
 .mc-opt.on {
   border-color: color-mix(in srgb, var(--a1) 42%, var(--line));
@@ -273,10 +271,7 @@
   cursor: pointer;
 }
 
-.mc-chip-x:hover {
-  background: var(--hover);
-  color: var(--t1);
-}
+@media (hover:hover){.mc-chip-x:hover{background:var(--hover);color:var(--t1)}}
 
 .mc-chip-x svg {
   width: 10px;
@@ -298,10 +293,7 @@
   white-space: nowrap;
 }
 
-.mc-pill-btn:hover {
-  border-color: var(--line2);
-  color: var(--t1);
-}
+@media (hover:hover){.mc-pill-btn:hover{border-color:var(--line2);color:var(--t1)}}
 
 .mc-clear {
   margin-left: auto;
@@ -314,10 +306,7 @@
   border-radius: 6px;
 }
 
-.mc-clear:hover {
-  background: var(--hover);
-  color: var(--t1);
-}
+@media (hover:hover){.mc-clear:hover{background:var(--hover);color:var(--t1)}}
 
 /* 对话流里的多模型讨论卡片 */
 .mc-card {
@@ -462,10 +451,7 @@
   transition: background .1s, border-color .1s, color .1s;
 }
 
-.mc-tab:hover {
-  background: var(--hover);
-  color: var(--t1);
-}
+@media (hover:hover){.mc-tab:hover{background:var(--hover);color:var(--t1)}}
 
 .mc-tab.on {
   border-color: color-mix(in srgb, var(--a1) 48%, var(--line));

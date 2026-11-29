@@ -1,10 +1,11 @@
 /* 协作（包 E）、正文里的 @ 胶囊和底栏的汇总小胶囊（T642）、协作往返、协助方回执 */
 .rm-menu{position:absolute;left:0;bottom:calc(100% + 4px);z-index:20;display:flex;flex-direction:column;gap:2px;min-width:180px;max-width:320px;padding:4px;border:1px solid var(--line2);border-radius:8px;background:var(--s3);box-shadow:0 6px 18px rgba(0,0,0,.25)}
 .rm-menu button{display:flex;align-items:center;gap:8px;height:28px;padding:0 8px;border:0;border-radius:6px;background:none;color:var(--t1);font-size:13px;text-align:left;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.rm-menu button:hover,.rm-menu button:focus-visible{background:var(--hover)}
+.rm-menu button:focus-visible{background:var(--hover)}
+@media (hover:hover){.rm-menu button:hover{background:var(--hover)}}
 .rm-menu .t3{font-size:11.5px}
 .rm-invite{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px;border:1px dashed var(--line2);border-radius:11px;background:none;color:var(--t3);font-size:12px;cursor:pointer;align-self:flex-start}
-.rm-invite:hover{color:var(--accent-t);border-color:var(--accent-t)}
+@media (hover:hover){.rm-invite:hover{color:var(--accent-t);border-color:var(--accent-t)}}
 .rm-invite svg{width:12px;height:12px}
 .rm-pick .rm-ptitle{color:var(--t3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
 .rm-pick .rm-pstate{color:var(--t3);font-size:11.5px;flex:none}
@@ -36,10 +37,10 @@
 .cb-evi{display:inline-flex;align-items:center;gap:6px;max-width:100%;min-height:22px;padding:0 8px;border-radius:6px;background:var(--s1);box-shadow:inset 0 0 0 1px var(--line);color:var(--t2)}
 .cb-evi>span,.cb-evi>a{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .cb-evi a{display:inline-flex;align-items:center;gap:3px;color:var(--accent-t);text-decoration:none}
-.cb-evi a:hover{text-decoration:underline}
+@media (hover:hover){.cb-evi a:hover{text-decoration:underline}}
 .cb-evi a svg{display:inline-block;width:11px;height:11px;flex:none}
 .cb-src{flex:none;font-size:11.5px;color:var(--t3);text-decoration:none}
-.cb-src:hover{color:var(--accent-t)}
+@media (hover:hover){.cb-src:hover{color:var(--accent-t)}}
 .cb-meta{display:flex;gap:10px;flex-wrap:wrap;margin-top:4px;font-size:12px;color:var(--t3)}
 .cb-meta a{color:var(--accent-t);text-decoration:none}
 .cb-why{margin-top:2px;font-size:12px;color:var(--st-stopped)}
@@ -70,19 +71,21 @@
 .cv .mn .who{gap:4px}
 .cv .mn .who-n{display:none}
 .cv .mn-n{overflow:hidden;text-overflow:ellipsis;color:var(--t1)}
-.cv .mn:hover{box-shadow:inset 0 0 0 1px var(--accent-t)}
+@media (hover:hover){.cv .mn:hover{box-shadow:inset 0 0 0 1px var(--accent-t)}}
 .cv .mn.sel,.cv .mn.sum{box-shadow:inset 0 0 0 1px var(--accent-t)}
 .cv .mn.sel{box-shadow:0 0 0 2px var(--accent-t)}
 .cv .mn-sum{flex:none;height:14px;padding:0 5px;border-radius:7px;background:var(--accent-t);color:#fff;font-size:10px;line-height:14px;font-weight:600}
 .cv .mn-menu{position:fixed;z-index:60;display:flex;flex-direction:column;gap:2px;width:220px;padding:4px;border:1px solid var(--line2);border-radius:8px;background:var(--s3);box-shadow:0 6px 18px rgba(0,0,0,.25)}
 .cv .mn-menu button{display:flex;align-items:center;gap:8px;height:30px;padding:0 8px;border:0;border-radius:6px;background:none;color:var(--t1);font-size:13px;text-align:left;cursor:pointer}
-.cv .mn-menu button:hover:not(:disabled),.cv .mn-menu button:focus-visible{background:var(--hover)}
+.cv .mn-menu button:focus-visible{background:var(--hover)}
+@media (hover:hover){.cv .mn-menu button:hover:not(:disabled){background:var(--hover)}}
 .cv .mn-menu button:disabled{color:var(--t3);cursor:default}
 .cv .mn-menu svg{width:14px;height:14px;flex:none}
 .cv .cp-chip{flex:0 1 auto;min-width:0;display:inline-flex}
 .rc-wrap{position:relative;display:inline-flex;min-width:0}
 .rc{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 8px 0 9px;border:1px solid var(--line2);border-radius:13px;background:var(--s1);color:var(--t2);font-size:12px;white-space:nowrap;cursor:pointer;max-width:100%}
-.rc:hover,.rc.open{border-color:var(--accent-t);color:var(--t1)}
+.rc.open{border-color:var(--accent-t);color:var(--t1)}
+@media (hover:hover){.rc:hover{border-color:var(--accent-t);color:var(--t1)}}
 .rc svg{width:13px;height:13px;flex:none;color:var(--accent-t)}
 .rc .rc-d{width:12px;height:12px;color:var(--t3)}
 .rc.bad{cursor:default;border-color:var(--st-stopped);color:var(--st-stopped);white-space:normal;height:auto;min-height:26px;padding:3px 10px;line-height:1.35}
@@ -98,7 +101,8 @@
 .rt{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap;vertical-align:middle}
 .mm{position:relative;flex:none}
 .mm-btn{display:inline-flex;align-items:center;gap:5px;height:30px;padding:0 10px;border:1px solid var(--line2);border-radius:15px;background:var(--s1);color:var(--t2);font-size:12.5px;cursor:pointer;white-space:nowrap}
-.mm-btn:hover,.mm-btn.on{border-color:var(--accent-t);color:var(--t1)}
+.mm-btn.on{border-color:var(--accent-t);color:var(--t1)}
+@media (hover:hover){.mm-btn:hover{border-color:var(--accent-t);color:var(--t1)}}
 .mm-btn svg{width:14px;height:14px}
 .mm-n{padding:0 5px;border-radius:8px;background:var(--s3);color:var(--t2);font-size:11px;line-height:16px}
 .mm-pop{position:absolute;right:0;top:calc(100% + 6px);z-index:40;width:340px;max-height:min(70vh,520px);display:flex;flex-direction:column;border:1px solid var(--line2);border-radius:10px;background:var(--s3);box-shadow:0 10px 28px rgba(0,0,0,.3);overflow:hidden}
@@ -108,7 +112,8 @@
 .mm-list{overflow:auto;padding:4px}
 .mm-gh{padding:6px 8px 2px;font-size:11.5px;color:var(--t3)}
 .mm-row{display:flex;align-items:center;gap:8px;width:100%;height:30px;padding:0 8px;border:0;border-radius:6px;background:none;color:var(--t1);font-size:13px;text-align:left;cursor:pointer}
-.mm-row:hover,.mm-row:focus-visible{background:var(--hover)}
+.mm-row:focus-visible{background:var(--hover)}
+@media (hover:hover){.mm-row:hover{background:var(--hover)}}
 .mm-row.dim{opacity:.7}
 .mm-t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--t2)}
 .mm-s{flex:none;font-size:11.5px}

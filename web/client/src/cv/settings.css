@@ -4,7 +4,7 @@
 .cv .st-tabs{display:flex;gap:2px;overflow-x:auto;border-bottom:1px solid var(--line);margin:0 0 16px;scrollbar-width:none}
 .cv .st-tabs::-webkit-scrollbar{display:none}
 .cv .st-tabs a{padding:9px 14px;font-size:13.5px;color:var(--t3);border-bottom:2px solid transparent;margin-bottom:-1px;white-space:nowrap}
-.cv .st-tabs a:hover{color:var(--t1)}
+@media (hover:hover){.cv .st-tabs a:hover{color:var(--t1)}}
 .cv .st-tabs a.on{color:var(--t1);font-weight:700;border-bottom-color:var(--a1)}
 .cv .st-top{display:flex;align-items:flex-start;gap:12px;margin-bottom:12px}
 .cv .st-sum{flex:1;min-width:0;color:var(--t3);font-size:12.5px;line-height:1.5;padding-top:6px}
@@ -41,26 +41,26 @@
 .cv .st-cell .st-rc,.cv .st-cell .lx-n{margin:0;font-size:12px;line-height:1.5;overflow-wrap:anywhere}
 .cv .st-one{font-size:13px;line-height:32px;color:var(--t2);text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
 .cv .st-cell .st-sel{width:260px;max-width:100%;height:32px;padding:0 30px 0 10px;border-radius:8px;border:1px solid var(--line2);background-color:var(--s2);color:var(--t1);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;appearance:none;-webkit-appearance:none;background-repeat:no-repeat;background-position:right 10px center;background-size:12px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5' fill='none' stroke='%238b92a2' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")}
-.cv .st-cell .st-sel:hover:not(:disabled){border-color:var(--a1)}
+@media (hover:hover){.cv .st-cell .st-sel:hover:not(:disabled){border-color:var(--a1)}}
 .cv .st-cell .st-sel:focus-visible,.cv .st-cell .st-opt:focus-visible{outline:2px solid var(--a1);outline-offset:1px}
 .cv .st-cell .st-opts{display:inline-flex;flex-wrap:nowrap;gap:0;box-sizing:border-box;height:32px;max-width:100%;padding:2px;border:1px solid var(--line2);border-radius:8px;background:var(--s2)}
 .cv .st-cell .st-opt{flex:1 1 auto;min-width:48px;height:26px;min-height:0;padding:0 12px;border:0;border-radius:6px;background:transparent;color:var(--t2);font-size:13px;line-height:26px;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.cv .st-cell .st-opt:hover:not(:disabled){color:var(--t1)}
+@media (hover:hover){.cv .st-cell .st-opt:hover:not(:disabled){color:var(--t1)}}
 .cv .st-cell .st-opt.on{background:color-mix(in srgb,var(--a1) 24%,var(--s1));color:var(--t1)}
 .cv .lx-r.st-cell{padding:8px 0}
 .cv .st-opts{display:flex;flex-wrap:wrap;gap:6px}
 .cv .st-opt{min-height:30px;padding:4px 12px;border-radius:8px;border:1px solid var(--line2);background:transparent;color:var(--t2);font-size:13px;line-height:1.35;text-align:left;cursor:pointer;transition:all .15s var(--ease)}
-.cv .st-opt:hover:not(:disabled){border-color:var(--a1);color:var(--t1)}
+@media (hover:hover){.cv .st-opt:hover:not(:disabled){border-color:var(--a1);color:var(--t1)}}
 .cv .st-opt.on{border-color:var(--a1);background:color-mix(in srgb,var(--a1) 14%,transparent);color:var(--t1)}
 .cv .st-opt:disabled{opacity:.55;cursor:default}
 .cv .st-sel{height:32px;max-width:100%;padding:0 10px;border-radius:8px;border:1px solid var(--line2);background:var(--s3);color:var(--t1);font-size:13px;color-scheme:dark}
 .cv.light .st-sel{color-scheme:light}
 .cv .st-sel:disabled{opacity:.55}
 .cv .st-link{display:inline-flex;align-items:center;gap:4px;background:none;border:0;padding:0;font-size:12.5px;color:var(--t3);cursor:pointer}
-.cv .st-link:hover:not(:disabled){color:var(--a1)}
+@media (hover:hover){.cv .st-link:hover:not(:disabled){color:var(--a1)}}
 .cv .st-link:disabled{opacity:.5;cursor:default}
 .cv .st-link.danger{color:var(--fail)}
-.cv .st-link.danger:hover:not(:disabled){color:var(--fail);text-decoration:underline}
+@media (hover:hover){.cv .st-link.danger:hover:not(:disabled){color:var(--fail);text-decoration:underline}}
 .cv .btn.danger{background:transparent}
 .cv .st-quiet{background:none;border-color:transparent;color:var(--t3)}
 .cv .st-ws{padding:12px 16px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:5px}
@@ -138,7 +138,7 @@
 .cv .st-term.gone .st-tw{color:var(--fail);text-decoration:line-through}
 .cv .st-term.gone{background:color-mix(in srgb,var(--fail) 6%,transparent);padding-right:16px}
 .cv .st-x{flex:none;width:32px;height:32px;border:0;border-radius:8px;background:none;color:var(--t3);font-size:12px;cursor:pointer}
-.cv .st-x:hover:not(:disabled){color:var(--fail);background:var(--s3)}
+@media (hover:hover){.cv .st-x:hover:not(:disabled){color:var(--fail);background:var(--s3)}}
 .cv .st-x:disabled{opacity:.4;cursor:default}
 .cv .st-tbox{padding:12px 16px}
 .cv .st-probs{margin-top:8px;font-size:12px;line-height:1.6;color:var(--fail)}
@@ -214,7 +214,8 @@
   .cv .st-gr.cfg>.st-cell .st-l,.cv .st-gr.cfg>.st-cell .lx-l{font-size:12.5px}
 }
 .cv .sidelink{display:flex;align-items:center;gap:10px;color:inherit;height:100%;padding:0 4px}
-.cv .sidelink:hover,.cv .sidelink.on{color:var(--t1)}
+.cv .sidelink.on{color:var(--t1)}
+@media (hover:hover){.cv .sidelink:hover{color:var(--t1)}}
 .cv .sidelink.on svg{color:var(--a1)}
 .cv .st-cell{position:relative}
 .cv .st-cell.saving .st-l,.cv .st-cell.saving .st-c>:first-child{opacity:.55;transition:opacity .12s}

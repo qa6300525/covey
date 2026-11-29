@@ -244,7 +244,9 @@ export const CouncilCard: React.FC<{
                     <span className="mc-tab-sec">{fmtDur(entry.seconds)}</span>
                   ) : entry.status === 'running' ? (
                     <span className="mc-tab-sec">思考中</span>
-                  ) : entry.status === 'failed' || entry.status === 'skipped' ? (
+                  ) : entry.status === 'failed' ? (
+                    <span className="mc-tab-sec">出错</span>
+                  ) : entry.status === 'skipped' ? (
                     <span className="mc-tab-sec">已跳过</span>
                   ) : null}
                 </button>

@@ -303,7 +303,7 @@ export const QuestionPanel: React.FC<{ form: QuestionForm; text: string; onWrite
         等你 · 要你定
         {question.questions.length > 1 ? <span className="t3">· {question.questions.length} 道题</span> : null}
         <span style={{ flex: 1 }} />
-        <button type="button" aria-expanded="true" aria-label="收起问题" onClick={() => setFolded(true)} style={{ display: 'inline-flex', alignItems: 'center', gap: 2, background: 'none', border: 0, cursor: 'pointer', color: 'inherit', fontSize: 12 }}>
+        <button type="button" className="qc-fold" aria-expanded="true" aria-label="收起问题" onClick={() => setFolded(true)} style={{ display: 'inline-flex', alignItems: 'center', gap: 2, background: 'none', border: 0, cursor: 'pointer', color: 'inherit', fontSize: 12 }}>
           收起 <ChevronDown style={{ width: 13, height: 13 }} />
         </button>
       </div>
@@ -435,10 +435,10 @@ const AsidePanel: React.FC<{ form: QuestionForm }> = ({ form }) => {
   if (!question || !question.restorable) return null;
   const busy: boolean = form.pending || (form.act === 'restore' && (form.phase === 'sent' || form.phase === 'done'));
   return (
-    <div className="qc" aria-label="先不管的题" style={{ borderColor: 'var(--line)', boxShadow: 'none' }}>
+    <div className="qc" aria-label="不处理的题" style={{ borderColor: 'var(--line)', boxShadow: 'none' }}>
       <div className="qh" style={{ color: 'var(--t2)' }}>
         <CircleHelp />
-        {hm(question.closed_at)}先不管了 · {question.questions.length} 道题
+        {hm(question.closed_at)}不处理 · {question.questions.length} 道题
         <span style={{ flex: 1 }} />
         <button type="button" className="btn" disabled={busy} onClick={() => form.restore()}>
           撤销

@@ -18,7 +18,7 @@
 .cv .nb-act .rc-btns{flex:1 1 auto;min-width:0;flex-wrap:nowrap}
 .cv .rc-end{display:inline-flex;align-items:center;gap:6px;margin-left:auto;flex:none}
 .cv .btn.txt.rc-endbtn{padding:0 6px;color:var(--t3)}
-.cv .btn.txt.rc-endbtn:hover{color:var(--fail)}
+@media (hover:hover){.cv .btn.txt.rc-endbtn:hover{color:var(--fail)}}
 @media (max-width:767px){
   .cv .nb-act .rc-btns{flex-wrap:wrap}
 }

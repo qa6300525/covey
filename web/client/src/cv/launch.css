@@ -7,7 +7,7 @@
 .cv .lx-tags::-webkit-scrollbar{display:none}
 .cv .lx-tag{flex:none;padding:2px 8px;border-radius:999px;border:1px solid var(--line2);background:var(--s2);color:var(--t1);font-size:12px;white-space:nowrap}
 .cv .lx-edit{display:inline-flex;align-items:center;gap:2px;flex:none;margin-left:auto;background:none;border:0;padding:2px 0 2px 4px;font-size:12px;color:var(--t3);cursor:pointer;white-space:nowrap}
-.cv .lx-edit:hover{color:var(--a1)}
+@media (hover:hover){.cv .lx-edit:hover{color:var(--a1)}}
 .cv .lx-edit svg{width:14px;height:14px}
 .cv .lx-hint{font-size:12px;line-height:1.5;color:var(--t3);padding:0 2px 6px}
 .cv .lx-hint.bad{color:var(--fail)}

@@ -7,14 +7,15 @@
 .rm-mgroup{padding:6px 8px 2px;font-size:11px;font-weight:600;color:var(--t3);letter-spacing:.02em}
 .rm-mpick .rm-mname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--t1);font-weight:500}
 .rm-pick{display:flex;align-items:center;gap:8px;height:28px;padding:0 8px;border:0;border-radius:6px;background:none;color:var(--t1);font-size:13px;cursor:pointer;text-align:left}
-.rm-pick.on,.rm-pick:hover{background:var(--hover)}
+.rm-pick.on{background:var(--hover)}
+@media (hover:hover){.rm-pick:hover{background:var(--hover)}}
 .rm-none{font-size:12px;padding:4px 8px}
 .rm-quote{display:flex;align-items:center;gap:6px;padding:4px 8px;border-left:3px solid var(--accent-t);background:var(--s2);border-radius:0 6px 6px 0;font-size:12px;min-width:0}
 .rm-quote svg{width:12px;height:12px;color:var(--accent-t);flex:none}
 .rm-qwho{color:var(--t2);font-weight:600;white-space:nowrap;flex:none}
 .rm-qtx{color:var(--t3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
 .rm-x{display:inline-grid;place-items:center;width:18px;height:18px;border:0;border-radius:9px;background:none;color:var(--t3);cursor:pointer;flex:none}
-.rm-x:hover{color:var(--t1);background:var(--hover)}
+@media (hover:hover){.rm-x:hover{color:var(--t1);background:var(--hover)}}
 .rm-x svg{width:12px;height:12px}
 .mcroute{padding:0 12px 6px}
 .rm-relay{position:relative;margin:10px 0;border:1px solid var(--line);border-radius:10px;background:var(--s1);overflow:hidden}
@@ -32,7 +33,7 @@
   .rm-acts{position:static;opacity:1;background:none;padding:0 8px 4px 31px}
 }
 .rm-act{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 6px;border:0;border-radius:6px;background:none;color:var(--t3);font-size:12px;cursor:pointer;text-decoration:none}
-.rm-act:hover{color:var(--accent-t);background:var(--hover)}
+@media (hover:hover){.rm-act:hover{color:var(--accent-t);background:var(--hover)}}
 .rm-act svg{width:12px;height:12px}
 .msg .rm-qbtn{opacity:0;transition:opacity .12s}
 .msg:hover .rm-qbtn,.msg:focus-within .rm-qbtn{opacity:1}

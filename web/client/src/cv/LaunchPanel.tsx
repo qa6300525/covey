@@ -184,6 +184,7 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
               <CustomSelect
                 label="模型"
                 searchable
+                searchPlaceholder="搜索模型…"
                 showHealthDot
                 options={modelChoices}
                 value={sel.model}
@@ -266,6 +267,7 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
                   label="工作区"
                   compact
                   searchable
+                  searchPlaceholder="搜索工作区…"
                   options={data.workspaces.map((w) => ({ value: w.name, text: w.device ? `${w.name}（${w.device}）` : w.name }))}
                   value={sel.workspace}
                   onPick={(v: string) => box.edit((d, s) => pickWorkspace(d, s, v))}
@@ -348,7 +350,7 @@ export const LaunchLine: React.FC<{ box: LaunchBox }> = ({ box }) => {
             ))}
           </div>
           <button type="button" className="lx-edit" aria-expanded={box.open} onClick={() => box.setOpen(!box.open)}>
-            {box.open ? '收起' : '调整'}
+            {box.open ? '收起' : '换配置'}
             {box.open ? <ChevronUp /> : <ChevronDown />}
           </button>
         </>

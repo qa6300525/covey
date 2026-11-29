@@ -11,7 +11,7 @@
 .cv .composer .bar{min-width:0}
 .cv .cp-ic{width:28px;height:28px;flex:none;display:grid;place-items:center;border-radius:8px;border:0;background:transparent;color:var(--t2);cursor:pointer}
 .cv .cp-ic svg{width:16px;height:16px}
-.cv .cp-ic:hover:not(:disabled){background:var(--s3);color:var(--t1)}
+@media (hover:hover){.cv .cp-ic:hover:not(:disabled){background:var(--s3);color:var(--t1)}}
 .cv .cp-ic.on{background:color-mix(in srgb,var(--a1) 18%,transparent);color:var(--t1)}
 .cv .cp-ic:disabled{opacity:.4;cursor:not-allowed}
 .cv .stopb{flex:none;white-space:nowrap}
@@ -61,7 +61,7 @@
 .cv .cp-size{font-size:11px;color:var(--t3);white-space:nowrap}
 .cv .cp-att.bad .cp-size{color:var(--fail)}
 .cv .cp-x{width:22px;height:22px;flex:none;display:grid;place-items:center;border:0;border-radius:6px;background:transparent;color:var(--t3);cursor:pointer}
-.cv .cp-x:hover{background:var(--s3);color:var(--t1)}
+@media (hover:hover){.cv .cp-x:hover{background:var(--s3);color:var(--t1)}}
 .cv .cp-x svg{width:13px;height:13px}
 .cv .cp-bar{position:absolute;left:0;bottom:0;height:2px;background:var(--a1);transition:width .2s}
 .cv .mdans.mdsaid{margin:0;padding:0;max-width:none}
@@ -79,7 +79,8 @@
 .cv .cfg{flex:0 1 auto;min-width:0;max-width:100%;display:inline-flex}
 .cv .cfg-ro{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cv .cfg-btn{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:100%;padding:3px 8px;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--t3);font-size:12px;cursor:pointer}
-.cv .cfg-btn:hover,.cv .cfg-btn.on{border-color:var(--line2);background:var(--s2);color:var(--t1)}
+.cv .cfg-btn.on{border-color:var(--line2);background:var(--s2);color:var(--t1)}
+@media (hover:hover){.cv .cfg-btn:hover{border-color:var(--line2);background:var(--s2);color:var(--t1)}}
 .cv .cfg-btn svg{width:14px;height:14px;flex:none}
 .cv .cfg-tx{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cv .cfg-pop{position:absolute;left:0;right:0;bottom:calc(100% + 8px);z-index:30;max-height:min(70vh,620px);overflow-y:auto;border-radius:12px;border:1px solid var(--line2);background:var(--s1);box-shadow:0 18px 48px -12px rgba(0,0,0,.55);padding:10px 14px 8px}
@@ -102,7 +103,7 @@
 .cv .mdsaid li.task-list-item input{margin:0 6px 0 0;vertical-align:-2px}
 .cv .cp-qmode{display:inline-flex;align-items:center;padding:2px;border-radius:8px;border:1px solid var(--line2);background:var(--s2);gap:2px;flex:none}
 .cv .cp-qmode button{border:0;border-radius:6px;background:transparent;color:var(--t3);font-size:11.5px;line-height:20px;padding:0 8px;cursor:pointer;white-space:nowrap}
-.cv .cp-qmode button:hover{color:var(--t1)}
+@media (hover:hover){.cv .cp-qmode button:hover{color:var(--t1)}}
 .cv .cp-qmode button.on{background:var(--s1);color:var(--t1);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.18)}
 .cv .mcqmode{display:flex;justify-content:flex-end;margin:0 12px 4px}
 .cv .cp-slash{position:absolute;left:0;right:0;bottom:calc(100% + 6px);z-index:35;border:1px solid var(--line2);border-radius:10px;background:var(--s1);box-shadow:0 14px 40px -10px rgba(0,0,0,.45);overflow:hidden}
@@ -110,7 +111,8 @@
 .cv .cp-slash-h{display:flex;align-items:center;justify-content:space-between;padding:6px 10px;border-bottom:1px solid var(--line);font-size:11px;color:var(--t2)}
 .cv .cp-slash-list{max-height:260px;overflow-y:auto;padding:4px}
 .cv .cp-slash-item{display:flex;align-items:center;gap:8px;width:100%;padding:6px 8px;border:0;border-radius:7px;background:transparent;color:var(--t1);font-size:12.5px;text-align:left;cursor:pointer;min-width:0}
-.cv .cp-slash-item:hover,.cv .cp-slash-item.on{background:var(--hover)}
+.cv .cp-slash-item.on{background:var(--hover)}
+@media (hover:hover){.cv .cp-slash-item:hover{background:var(--hover)}}
 .cv .cp-slash-lbl{flex:none;font-family:var(--mono,monospace);font-weight:600;color:var(--accent-t)}
 .cv .cp-slash-tag{flex:none;font-size:10.5px;padding:0 6px;border-radius:999px;background:var(--s2);color:var(--t3);line-height:18px}
 .cv .cp-slash-tag.command{color:var(--st-running)}

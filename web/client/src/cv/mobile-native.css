@@ -496,6 +496,25 @@ body {
   font-weight: 500;
 }
 
+/* 手机上不到 40px 的几个点击目标放大：答题卡的“收起”、新话题输入框上沿的“换配置”、邀请模型标签上的 ×。
+   × 的样子不变，可点的范围用透明的一圈撑大 */
+.cv.m .qc-fold,
+.cv.m .lx-edit {
+  min-height: 40px;
+  padding-left: 10px;
+  padding-right: 4px;
+}
+
+.cv.m .mc-chip-x {
+  position: relative;
+}
+
+.cv.m .mc-chip-x::after {
+  content: "";
+  position: absolute;
+  inset: -12px -10px;
+}
+
 /* ---------- 7. 话题页：顶栏下固定的状态行，点开是底部弹层（总览、步骤、记忆） ---------- */
 .cv.m .a-ovwrap.a-mstat {
   padding: 6px 10px 0;

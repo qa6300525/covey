@@ -357,11 +357,7 @@
   transition: background .12s, color .12s, border-color .12s;
 }
 
-.cv .nb-end-slot .end-link:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--fail) 9%, transparent);
-  border-color: color-mix(in srgb, var(--fail) 26%, transparent);
-  color: var(--fail);
-}
+@media (hover:hover){.cv .nb-end-slot .end-link:hover:not(:disabled){background:color-mix(in srgb, var(--fail) 9%, transparent);border-color:color-mix(in srgb, var(--fail) 26%, transparent);color:var(--fail)}}
 
 /* ---------- 4. 话题输入框顶栏与底栏和谐化 ---------- */
 
@@ -399,12 +395,7 @@
   flex: none;
 }
 
-.cv .rm-invite:hover,
-.cv .mc-invite:hover {
-  background: var(--hover);
-  border-color: var(--line);
-  color: var(--t1);
-}
+@media (hover:hover){.cv .rm-invite:hover,.cv .mc-invite:hover{background:var(--hover);border-color:var(--line);color:var(--t1)}}
 
 .cv .mc-invite.open {
   background: color-mix(in srgb, var(--a1) 10%, var(--s1));
@@ -541,12 +532,12 @@
   transition: background .12s, color .12s, border-color .12s;
 }
 
-.sf-theme-btn:hover,
 .sf-theme-btn.on {
   background: var(--hover);
   border-color: var(--line);
   color: var(--t1);
 }
+@media (hover:hover){.sf-theme-btn:hover{background:var(--hover);border-color:var(--line);color:var(--t1)}}
 
 .sf-theme-btn svg {
   width: 14px;
@@ -597,9 +588,7 @@
   text-align: left;
 }
 
-.sf-swatch:hover {
-  border-color: var(--line2);
-}
+@media (hover:hover){.sf-swatch:hover{border-color:var(--line2)}}
 
 .sf-swatch.on {
   border-color: var(--a1);

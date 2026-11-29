@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Code2, Copy, ExternalLink, FileText, Folder, FolderOpen, RefreshCw, X } from 'lucide-react';
+import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { toast } from 'sonner';
 import type { FilePreviewData, OutboxStatus } from '@shared/api.interface';
 import { fetchOutboxStatus, postOutbox } from '@client/src/api/workbench';
@@ -45,6 +46,8 @@ async function runBridgeOp(kind: 'file_preview' | 'file_open', payload: Record<s
 }
 
 export const FilePreviewDrawer: React.FC = () => {
+  // 文件是在跑 Covey 的那台电脑上打开的：手机上叫“本机”会以为是手机，照实说（下面的 openWord）
+  const desktop: boolean = useIsDesktop();
   const [target, setTarget] = useState<FileTarget | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [data, setData] = useState<FilePreviewData | null>(null);
@@ -158,13 +161,14 @@ export const FilePreviewDrawer: React.FC = () => {
     }).catch(() => toast.error('复制失败'));
   };
 
+  const openWord: string = desktop ? '在本机打开' : '在电脑上打开';
   const onOpenLocal = async (reveal = false): Promise<void> => {
     if (opening) return;
     setOpening(true);
     try {
       const st = await runBridgeOp('file_open', { path: fullPath, reveal });
-      if (st.state === 'failed') toast.error(st.message || '本机打开失败');
-      else toast.message(st.message || `已在本机打开 ${displayName}`);
+      if (st.state === 'failed') toast.error(st.message || (desktop ? '本机打开失败' : '没能在电脑上打开'));
+      else toast.message(st.message || `已${openWord} ${displayName}`);
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : errorText(e));
     } finally {
@@ -200,9 +204,9 @@ export const FilePreviewDrawer: React.FC = () => {
                 <span>{mdSource ? '渲染' : '源码'}</span>
               </button>
             ) : null}
-            <button type="button" className="btn sm" onClick={() => void onOpenLocal(false)} disabled={opening} title="用 Mac 默认应用在本机打开">
+            <button type="button" className="btn sm" onClick={() => void onOpenLocal(false)} disabled={opening} title={desktop ? '用 Mac 默认应用在本机打开' : '在跑 Covey 的那台电脑上用默认应用打开，不是在这部手机上'}>
               <ExternalLink />
-              <span>在本机打开</span>
+              <span>{openWord}</span>
             </button>
             <button type="button" className="btn sm" onClick={onCopyPath} title="复制绝对路径">
               {copiedPath ? <Check /> : <Copy />}
@@ -228,7 +232,7 @@ export const FilePreviewDrawer: React.FC = () => {
               <p>{err}</p>
               <div className="fp-state-acts">
                 <button type="button" className="btn sm" onClick={() => void onOpenLocal(false)} disabled={opening}>
-                  <ExternalLink /> 尝试在本机打开
+                  <ExternalLink /> 尝试{openWord}
                 </button>
                 <button type="button" className="btn sm" onClick={onCopyPath}>
                   <Copy /> 复制路径
@@ -267,7 +271,7 @@ export const FilePreviewDrawer: React.FC = () => {
               <p>该文件为二进制格式（{data.ext || '未知'} · {fmtBytes(data.size)}），不支持网页文本预览</p>
               <div className="fp-state-acts">
                 <button type="button" className="btn sm pri" onClick={() => void onOpenLocal(false)} disabled={opening}>
-                  <ExternalLink /> 在本机打开
+                  <ExternalLink /> {openWord}
                 </button>
                 <button type="button" className="btn sm" onClick={() => void onOpenLocal(true)} disabled={opening}>
                   <FolderOpen /> 在访达显示
@@ -278,7 +282,7 @@ export const FilePreviewDrawer: React.FC = () => {
             <>
               {data.truncated ? (
                 <div className="fp-trunc">
-                  文件较大（{fmtBytes(data.size)}），仅预览前 200 KB（约 {data.total_lines} 行）。可点击右上角「在本机打开」查看完整内容。
+                  文件较大（{fmtBytes(data.size)}），仅预览前 200 KB（约 {data.total_lines} 行）。可点击右上角「{openWord}」查看完整内容。
                 </div>
               ) : null}
               {isMd && !mdSource ? (
