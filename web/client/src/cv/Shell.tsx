@@ -3,7 +3,6 @@ import { Link, Outlet, useLocation, useNavigate, useMatch } from 'react-router-d
 import { useQueryClient } from '@tanstack/react-query';
 import { Archive, ArchiveRestore, ArrowLeft, Bot, ChevronDown, ChevronRight, FolderOpen, LayoutDashboard, ListTree, Menu, Palette, PanelLeft, Pencil, Plus, Search, Settings, Share2, Sparkles } from 'lucide-react';
 import { toast } from 'sonner';
-import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import type { SnapshotProject, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
@@ -1363,9 +1362,10 @@ const Shell: React.FC = () => {
       <div className={cls}>
         <div style={{ display: 'grid', placeItems: 'center', height: '100dvh', gap: 12, textAlign: 'center' }}>
           <p style={{ color: 'var(--fail)' }}>{errorText(error)}</p>
-          <Button variant="outline" size="sm" onClick={() => refetch()}>
+          {/* 原生按钮加站里的 .btn：全站只有这一处用 ui/button，它把 radix 的 Slot 和 cva 带进了首屏包（T86 体检第 13 条） */}
+          <button type="button" className="btn sm" onClick={() => void refetch()}>
             重试
-          </Button>
+          </button>
         </div>
       </div>
     );
