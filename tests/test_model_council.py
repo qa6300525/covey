@@ -513,6 +513,44 @@ class ModelCouncilTest(unittest.TestCase):
             msg_id = made.enqueued[0]["msg_id"]
             self.assertEqual(job_key(msg_id, 0), msg_id)
 
+    def test_codex_rollout_supplies_missing_steps_on_cancel_and_exception(self) -> None:
+        import json
+        from covey.core import subagents as core_subagents
+        from covey.core.harness import JobCancelled
+
+        for error, status, turn_status in ((JobCancelled('stopped'), 'interrupted', 'stopped'),
+                                            (RuntimeError('backend failed'), 'failed', 'failed')):
+            with self.subTest(status), tempfile.TemporaryDirectory() as tmp:
+                rollout = Path(tmp) / 'rollout.jsonl'
+                rows = [dict(type='response_item', payload=p) for p in (
+                    dict(type='function_call', name='read', call_id='read-1', arguments='{}'),
+                    dict(type='function_call_output', call_id='read-1', output='ok'),
+                    dict(type='function_call', name='search', call_id='search-2', arguments='{}'),
+                )]
+                rollout.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+
+                class Backend:
+                    def run(self, request):
+                        request.observers.session('session-1')
+                        raise error
+
+                made = _invited(Path(tmp), Backend(), harness='codex')
+                part = made.participant('Gateway', 'gateway/model')
+                rec = made.record('at-rollout-1', part)
+                with patch.object(app_mc, '_session_record', return_value=str(rollout)):
+                    app_mc._run_subagents_batch_bg(made.env, made.app, made.state, 'oc_chat', made.topic_id, 'topic',
+                        made.workdir, 'ou_owner', 'replay', rec['task'], [part], [rec], [app_mc.threading.Event()], None)
+                saved = core_subagents.list_persisted(made.state, made.topic_id)[0]
+                self.assertEqual((saved['status'], saved['step_count']), (status, 2))
+                self.assertEqual([s['status'] for s in saved['recent_steps']], ['done', 'failed'])
+                turn = core_subagents.load_invited_turns(made.state, rec['thread_id'])[1]
+                self.assertEqual(turn['status'], turn_status)
+                self.assertEqual([(t['id'], t['status']) for t in turn['tool_calls']],
+                                 [('read-1', 'done'), ('search-2', 'failed')])
+                self.assertEqual(len(made.enqueued), int(status == 'failed'))
+                self.assertEqual(saved.get('end_reason'), 'error' if status == 'failed' else None)
+                self.assertEqual(core_subagents.parse_rollout(rollout)['recent_steps'][-1]['status'], 'running')
+
     def test_stopped_subagents_wake_nobody(self) -> None:
         from covey.core.harness import JobCancelled
 

@@ -135,17 +135,7 @@ class QuestionDisplay:
                 if not mirror_first:
                     self.paint_mirror(ctx, record)
                 return
-            with self.runtime.jobs.lock:
-                job = self.runtime.jobs.by_id.get(int(record["job_id"]))
-                if job and (job.topic_id != ctx.topic_id or job.chat_id != record["chat_id"]):
-                    job = None
-            if job:
-                self.cards.set_task_element(ctx, job, question_element(record))
-            elif record.get("card_id"):
-                original = self.harness.topic_record(ctx, record["chat_id"], record["job_id"])
-                if original:
-                    self.cards.update_record_panel(ctx, record["chat_id"], "answer-state-" + str(time.time_ns()),
-                        {"message_id": original.get("card_message_id", "")}, original, question_element(record))
+            self._paint_task_element(ctx, record, question_element(record))
             if not mirror_first:
                 self.paint_mirror(ctx, record)
         except Exception as exc:  # noqa: BLE001 - answer delivery is independent from UI
@@ -155,18 +145,22 @@ class QuestionDisplay:
         """The question's element on its task's card, drawn as the record says now (the task's live card, or the record's card
         when the task is gone): what a question the lead held shows once it is the owner's (app/triage.py). Raises on a card
         that cannot be written; the caller says so in the log."""
+        element = triage_element(record) if triage.state(record) == triage.ESCALATED and record.get("status") == "pending" else question_element(record)
+        self._paint_task_element(ctx, record, element)
+
+    def _paint_task_element(self, ctx, record, element):
         with self.runtime.jobs.lock:
             job = self.runtime.jobs.by_id.get(int(record["job_id"]))
             if job and (job.topic_id != ctx.topic_id or job.chat_id != record["chat_id"]):
                 job = None
-        element = triage_element(record) if triage.state(record) == triage.ESCALATED and record.get("status") == "pending" else question_element(record)
         if job:
             self.cards.set_task_element(ctx, job, element)
-        elif record.get("card_id"):
-            original = self.harness.topic_record(ctx, record["chat_id"], record["job_id"])
-            if original:
-                self.cards.update_record_panel(ctx, record["chat_id"], "answer-state-" + str(time.time_ns()),
-                    {"message_id": original.get("card_message_id", "")}, original, element)
+            return
+        # The question may have its own published card even when quiet mode omitted the original task card.
+        original = self.harness.topic_record(ctx, record["chat_id"], record["job_id"])
+        if original and original.get("card_id") and original.get("card_message_id"):
+            self.cards.update_record_panel(ctx, record["chat_id"], "answer-state-" + str(time.time_ns()),
+                {"message_id": original["card_message_id"]}, original, element)
 
     @staticmethod
     def _asked_target(ctx, job, target):

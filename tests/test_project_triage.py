@@ -162,6 +162,33 @@ class ShowTest(Held):
         self.assertEqual((record["token"], output), (TOKEN, "三张样卡在上面"))
         self.assertEqual(display.mirror.call_args.kwargs["job"]["key"], "k-bbbb")
 
+    def test_saved_task_card_address_controls_repainting_after_the_task_ends(self):
+        from covey.app.question_display import QuestionDisplay
+
+        cards = mock.Mock()
+        harness = SimpleNamespace(voice=None, topic_record=mock.Mock())
+        jobs = SimpleNamespace(lock=threading.Lock(), by_id={})
+        display = QuestionDisplay(harness, runtime=SimpleNamespace(jobs=jobs), messenger=None,
+                                  cards=cards, questions=None)
+        for paint in (display.paint_task_card, display.paint):
+            # paint() handles a standalone card separately; here exercise its embedded-element path.
+            q = question(display_pending=False, body_delivery_required=False, card_id='question-card')
+            if paint == display.paint_task_card:
+                q.update(question_message_id='om_question', triage={'state': triage.ESCALATED})
+            for original in ({'key': 'job'}, {'key': 'job', 'card_id': 'unsent'},
+                             {'key': 'job', 'card_message_id': 'om_task'}):
+                with self.subTest(paint=paint.__name__, original=original):
+                    harness.topic_record.return_value = original
+                    cards.update_record_panel.reset_mock()
+                    paint(self.ctx, q)
+                    cards.update_record_panel.assert_not_called()
+            original = {'key': 'job', 'card_id': 'task-card', 'card_message_id': 'om_task'}
+            harness.topic_record.return_value = original
+            q.pop('card_id')
+            paint(self.ctx, q)
+            self.assertEqual(cards.update_record_panel.call_args.args[3:5], ({'message_id': 'om_task'}, original))
+            cards.update_record_panel.reset_mock()
+
     def test_the_copy_of_a_question_handed_on_brings_the_turn_s_longer_progress_notes(self):
         from covey.core.trace import STAGE_HEADING, task_trace
         from covey.core.trace_store import save_trace

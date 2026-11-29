@@ -1173,6 +1173,36 @@ def _run_one_invited_subagent(
         if found:
             record["rollout_path"] = found
 
+    def finish_steps(failed: bool) -> str:
+        """Fill gaps in streamed progress from this Codex run before recording any terminal outcome."""
+        note_session()
+        parsed = None
+        if harness == "codex" and record.get("rollout_path"):
+            try:
+                parsed = core_subagents.parse_rollout(record["rollout_path"])
+            except Exception as exc:  # An optional replay must still let us persist the backend's actual outcome.
+                env.runtime.log(f"invited subagent {sub_id} rollout unreadable: {type(exc).__name__}")
+        with state_lock:
+            if parsed:
+                last = next((turn for turn in reversed(parsed["turns"]) if turn.get("role") == "agent"), {})
+                # parse_rollout caches its return value. Copy any steps whose status we finalize below.
+                if not agent_turn["tool_calls"]:
+                    agent_turn["tool_calls"] = [dict(tc) for tc in last.get("tool_calls", [])[-KEPT_TOOL_CALLS:]]
+                if len(last.get("thinking", [])) > len(agent_turn["thinking"]):
+                    agent_turn["thinking"] = last["thinking"][-20:]
+                if not agent_turn["body"]:
+                    agent_turn["body"] = str(last.get("body") or "").strip()[:16000]
+                if parsed["recent_steps"] and not record.get("recent_steps"):
+                    record["recent_steps"] = [dict(step) for step in parsed["recent_steps"][-3:]]
+                    record["step_count"] = parsed["step_count"]
+            for tc in agent_turn["tool_calls"]:
+                if tc.get("status") == "running":
+                    tc.update(status="failed" if failed else "done", error=failed)
+            for step in record.get("recent_steps") or ():
+                if step.get("status") == "running":
+                    step["status"] = "failed" if failed else "done"
+            return str(agent_turn.get("body") or "").strip()
+
     def seal() -> str:
         """As the run ends, keep the files it touched in the record and word what the Bridge saw it do (``_work_note``),
         for a run that ends without a conclusion of its own. Called with ``state_lock`` held."""
@@ -1450,36 +1480,9 @@ def _run_one_invited_subagent(
 
         if res.session_id:
             seen_session[0] = str(res.session_id)
-        note_session()
-
-        parsed_rollout = None
-        if harness == "codex" and record.get("rollout_path") and Path(str(record["rollout_path"])).is_file():
-            try:
-                parsed_rollout = core_subagents.parse_rollout(record["rollout_path"])
-            except Exception:  # noqa: BLE001
-                parsed_rollout = None
+        streamed_body = finish_steps(failed=res.is_error or stop_event.is_set())
 
         with state_lock:
-            streamed_body = str(agent_turn.get("body") or "").strip()
-            if parsed_rollout is not None:
-                p_turns = [t for t in (parsed_rollout.get("turns") or ()) if isinstance(t, dict) and t.get("role") == "agent"]
-                if p_turns:
-                    last_pt = p_turns[-1]
-                    if last_pt.get("tool_calls") and not agent_turn["tool_calls"]:
-                        agent_turn["tool_calls"] = list(last_pt["tool_calls"])[-KEPT_TOOL_CALLS:]
-                    if last_pt.get("thinking") and len(last_pt["thinking"]) > len(agent_turn["thinking"]):
-                        agent_turn["thinking"] = list(last_pt["thinking"])[-20:]
-                    if not streamed_body and str(last_pt.get("body") or "").strip():
-                        streamed_body = str(last_pt["body"]).strip()
-                if parsed_rollout.get("recent_steps") and not record.get("recent_steps"):
-                    record["recent_steps"] = list(parsed_rollout["recent_steps"])[-3:]
-                    record["step_count"] = int(parsed_rollout.get("step_count") or len(record["recent_steps"]))
-            for tc in agent_turn["tool_calls"]:
-                if tc.get("status") == "running":
-                    tc["status"] = "failed" if res.is_error else "done"
-            for st_item in record.get("recent_steps") or ():
-                if st_item.get("status") == "running":
-                    st_item["status"] = "failed" if res.is_error else "done"
             record["last_activity_at"] = now_ts
             record["ended_at"] = now_ts
             agent_turn["ended_at"] = now_ts
@@ -1511,7 +1514,7 @@ def _run_one_invited_subagent(
         flush(force=True)
     except JobCancelled:
         now_ts = int(time.time())
-        note_session()
+        finish_steps(failed=True)
         with state_lock:
             record["status"] = "interrupted"
             record["last_activity_at"] = now_ts
@@ -1526,7 +1529,7 @@ def _run_one_invited_subagent(
     except Exception as exc:  # noqa: BLE001 - isolate background subagent errors
         env.runtime.log(f"invited subagent {sub_id} failed: {type(exc).__name__}: {exc}")
         now_ts = int(time.time())
-        note_session()
+        finish_steps(failed=True)
         with state_lock:
             record["status"] = "failed"
             record["end_reason"] = "error"
