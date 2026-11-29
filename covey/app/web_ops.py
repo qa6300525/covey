@@ -240,6 +240,13 @@ class Ops:
             if self.on_touch is not None:
                 self.on_touch(topic)
             return "已加入待发队列，当前轮结束后自动执行（执行前随时可改可删）"
+        if not has_active and payload.get("now") is not True and self.subagents_hold(topic):
+            # The main model runs no turn but its @-model subagents do (data contract v37 subagents_only): what the owner
+            # says goes after their handover, not into a turn beside them. ``now`` (立即发送, queue_steer) starts one.
+            queued_inputs.enqueue_item(state, topic, f"q-{row.get('op_id')}", text)
+            if self.on_touch is not None:
+                self.on_touch(topic)
+            return "子 Agent 还在做，已加入待发队列，等它交回、主模型看完后自动发（执行前随时可改可删）"
         # The task that runs, not a message queued behind it (app/runtime.py supplement_target).
         live = None if want_queue else supplement_target_of(topic_jobs, steering.steer_stage)
         if live is not None and steering.steer_stage(live) != "paused":
@@ -1152,6 +1159,13 @@ class Ops:
             self.on_touch(topic)
         return "已移出待发队列" if removed is not None else "这条排队消息已经不在队列里了"
 
+    @staticmethod
+    def subagents_hold(topic) -> bool:
+        """Whether ``topic``'s @-model subagents hold what the owner queues (app/model_council.py holds_queue)."""
+        from covey.app import model_council
+
+        return model_council.holds_queue(topic)
+
     def queue_steer(self, state, chat, row, payload) -> str:
         topic = str(row.get("topic_key") or "")
         item_id = str(payload.get("item_id") or "").strip()
@@ -1164,7 +1178,8 @@ class Ops:
             raise ValueError("这条排队消息已经发出或被移出了")
         index, item = taken
         try:
-            result = self.say(state, chat, row, {"text": item["text"]})
+            # 立即发送: now, beside @-model subagents that run (say would queue it again behind their handover).
+            result = self.say(state, chat, row, {"text": item["text"], "now": True})
         except BaseException:
             # Not said: it goes back where it was, unchanged, and the page shows the op failed.
             queued_inputs.put_back(state, topic, item, index)
@@ -1185,6 +1200,8 @@ class Ops:
         for topic in queued_inputs.topics_with_queue(state):
             if is_butler_root(topic, chat):
                 continue
+            if self.subagents_hold(topic):
+                continue  # Its @-model subagents run or have not handed over yet: the queue goes after their handover.
             topic_jobs = self.runtime.jobs.topic_jobs(topic, chat)
             if any(job_stage(j) != "ended" for j in topic_jobs):
                 continue

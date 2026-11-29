@@ -249,5 +249,92 @@ class QueuedInputFailureTest(WebCase):
         self.assertEqual(queued_inputs.take_corrupt(), [])
 
 
+class SubagentsHoldTheQueueTest(WebCase):
+    """While only a topic's @-model subagents run, what the owner says waits for their handover (第 17 条, v37)."""
+
+    def setUp(self):
+        super().setUp()
+        from covey.app import model_council
+
+        self.mc = model_council
+        for table in (model_council._TOPIC_SUBAGENTS, model_council._TOPIC_BATCHES):
+            patch = mock.patch.dict(table, {}, clear=True)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.topic(status="done")  # The main model's last turn ended; nothing of it is queued or runs.
+
+    def running(self):
+        self.mc._TOPIC_SUBAGENTS[TOPIC] = {"at-op-1"}
+        self.mc._TOPIC_BATCHES[TOPIC] = 1
+
+    def test_say_is_queued_not_a_turn_beside_the_subagents(self):
+        self.running()
+        self.web.op("say", 1, "op-s1", TOPIC, text="顺便把文档也改了")
+        self.sync.inbox_once()
+        self.assertEqual(self.web.acks[-1]["state"], "done")
+        self.assertIn("子 Agent 还在做，已加入待发队列", self.web.acks[-1]["message"])
+        self.assertEqual(self.app.queued, [])
+        self.assertEqual([(i["id"], i["text"]) for i in queued_inputs.list_items(self.state, TOPIC)],
+                         [("q-op-s1", "顺便把文档也改了")])
+
+    def test_say_with_now_and_send_now_start_a_turn(self):
+        self.running()
+        self.web.op("say", 1, "op-n1", TOPIC, text="现在就做", now=True)
+        self.sync.inbox_once()
+        self.assertEqual(self.app.queued, [(TOPIC, "web-op-n1", "现在就做")])
+        queued_inputs.enqueue_item(self.state, TOPIC, "q-wait", "排着的")
+        self.web.op("queue_steer", 2, "op-n2", TOPIC, item_id="q-wait")
+        self.sync.inbox_once()
+        self.assertEqual(self.web.acks[-1]["state"], "done")
+        self.assertEqual(self.app.queued[-1], (TOPIC, "web-op-n2", "排着的"))  # Not queued again behind the handover.
+        self.assertEqual(queued_inputs.list_items(self.state, TOPIC), [])
+
+    def test_the_queue_waits_for_the_handover_then_drains(self):
+        queued_inputs.enqueue_item(self.state, TOPIC, "q-1", "等交接后再发")
+        self.running()
+        self.sync.inbox_once()
+        self.assertEqual(self.app.queued, [])  # A subagent runs.
+        self.mc._TOPIC_SUBAGENTS.clear()  # It ended; its batch waits up to HANDOFF_GRACE before the handover.
+        self.sync.inbox_once()
+        self.assertEqual(self.app.queued, [])
+        self.mc._batch_ended(TOPIC)  # Handed over (or all were stopped and there was none to make).
+        self.assertFalse(self.mc.holds_queue(TOPIC))
+        self.sync.inbox_once()
+        self.assertEqual(self.app.queued, [(TOPIC, "web-q-1", "等交接后再发")])
+
+    def test_the_topic_says_only_its_subagents_run(self):
+        from covey.core import subagents as core_subagents
+        from test_web_sync import T0
+
+        core_subagents.save_invited_subagent(self.state, {
+            "thread_id": "at-op-1", "topic_id": TOPIC, "name": "@Gemini", "status": "running", "started_at": int(T0),
+            "last_activity_at": int(T0), "ended_at": 0, "time_limit": 900, "source": "invited"}, [])
+
+        def topic_now():
+            self.web.upserts.clear()
+            self.sync.collector.touch(TOPIC)
+            self.sync.push_once(T0 + len(self.web.acks) + 1)
+            return next(each["data"] for each in self.web.items("topic") if each["key"] == TOPIC)
+
+        self.running()
+        data = topic_now()
+        self.assertEqual((data["tone"], data["state"], data["subagents_live"], data.get("subagents_only")),
+                         ("running", "在做", 1, True))
+        self.assertEqual(data["subagents"][0]["time_limit"], 900)
+
+        self.question()  # 等你 comes first.
+        data = topic_now()
+        self.assertEqual((data["tone"], data["subagents_live"]), ("waiting", 1))
+        self.assertNotIn("subagents_only", data)
+
+    def test_a_running_main_turn_takes_the_say_as_before(self):
+        self.running()
+        self.jobs[TOPIC] = [SimpleNamespace(job_id=7)]
+        self.web.op("say", 1, "op-r1", TOPIC, text="补一句")
+        self.sync.inbox_once()
+        self.assertEqual(self.app.steered, [(7, "web-op-r1", "补一句")])
+        self.assertEqual(queued_inputs.list_items(self.state, TOPIC), [])
+
+
 if __name__ == "__main__":
     unittest.main()

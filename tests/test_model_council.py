@@ -588,6 +588,158 @@ class ModelCouncilTest(unittest.TestCase):
             self.assertIn("时间提醒", told[0])
             self.assertEqual(len(made.enqueued), 1)
 
+    def test_stop_signals_the_subagent_process_group(self) -> None:
+        # T86 体检第 4 条: stop_group(proc) was called without its grace, the TypeError was swallowed and no stop ever
+        # signalled the run's process group.
+        import subprocess
+        import sys
+        from covey.core import subagents as core_subagents
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            topic_id, sub_id = "topic_stop_proc", "at-stopproc-1"
+            core_subagents.save_invited_subagent(state, {
+                "thread_id": sub_id, "topic_id": topic_id, "name": "@Gemini 4 Carbon", "model": "gemini-4-carbon",
+                "status": "running", "started_at": 1700000000, "last_activity_at": 1700000005, "ended_at": 0,
+                "source": "invited",
+            }, [])
+            proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+            self.addCleanup(lambda: proc.poll() is None and proc.kill())
+            with patch.dict(app_mc._SUBAGENT_PROCS, {sub_id: proc}), \
+                    patch.dict(app_mc._TOPIC_SUBAGENTS, {topic_id: {sub_id}}):
+                self.assertEqual(app_mc.stop_subagent(state, topic_id, sub_id), "已停止该子 Agent")
+                proc.wait(timeout=10)  # Before the fix: TimeoutExpired, nothing signalled it.
+                self.assertEqual(app_mc.live_subagents(topic_id), 0)
+            self.assertIsNotNone(proc.returncode)
+            saved = core_subagents.list_persisted(state, topic_id)[0]
+            self.assertEqual(saved["status"], "interrupted")
+            self.assertNotIn("end_reason", saved)
+
+    def test_an_event_after_the_stop_does_not_write_it_back_as_running(self) -> None:
+        from covey.core import subagents as core_subagents
+        from covey.core.harness import JobCancelled
+
+        begun, halted = app_mc.threading.Event(), app_mc.threading.Event()
+        seen_after: list[str] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            made = None
+
+            class LateBackend:
+                def run(self, request):
+                    request.emit("tool", {"id": "s1", "name": "read", "detail": "a.py", "status": "running"})
+                    begun.set()
+                    request.inputs.cancel_event.wait(10)
+                    halted.wait(10)  # The stop wrote its record.
+                    request.emit("tool", {"id": "s2", "name": "read", "detail": "b.py", "status": "running"})
+                    seen_after.append(core_subagents.list_persisted(made.state, made.topic_id)[0]["status"])
+                    raise JobCancelled("任务已停止")
+
+            made = _invited(Path(tmp), LateBackend())
+            part = made.participant("Gemini 4 Carbon", "gemini-4-carbon")
+            rec = made.record("at-late-1", part)
+            sev = app_mc.threading.Event()
+            with patch.dict(app_mc._SUBAGENT_STOPS, {"at-late-1": sev}):
+                worker = app_mc.threading.Thread(
+                    target=app_mc._run_subagents_batch_bg,
+                    args=(made.env, made.app, made.state, "oc_chat", made.topic_id, "停掉", made.workdir, "ou_owner",
+                          "late", rec["task"], [part], [rec], [sev], None),
+                )
+                worker.start()
+                self.assertTrue(begun.wait(10))
+                app_mc.stop_subagent(made.state, made.topic_id, "at-late-1")
+                halted.set()
+                worker.join(15)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(seen_after, ["interrupted"])
+            saved = core_subagents.list_persisted(made.state, made.topic_id)[0]
+            self.assertEqual(saved["status"], "interrupted")
+            self.assertEqual(made.enqueued, [])
+
+    def test_a_failed_subagent_says_why_and_each_says_its_time_limit(self) -> None:
+        from covey.core import subagents as core_subagents
+        from covey.core.harness import RunResult
+        from covey.core.result import ExecutionOutcome
+
+        cases = [
+            ("claude-time", ExecutionOutcome("timed_out", "background_timeout"), "timeout"),
+            ("codex-time", ExecutionOutcome("timed_out", "timeout"), "timeout"),
+            ("limit", ExecutionOutcome("failed", "rate_limited"), "rate_limited"),
+            ("odd", ExecutionOutcome("failed", "process_exit"), "error"),
+            ("raised", None, "error"),
+            ("done", "ok", None),
+        ]
+        for name, outcome, reason in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                class Backend:
+                    def run(self, request, outcome=outcome):
+                        if outcome is None:
+                            raise RuntimeError("坏了")
+                        if outcome == "ok":
+                            return RunResult("做完了。", None, False)
+                        return RunResult("", None, True, outcome=outcome)
+
+                made = _invited(Path(tmp), Backend())
+                part = made.participant("Gemini 4 Carbon", "gemini-4-carbon")
+                rec = made.record(f"at-why-{name}", part)
+                app_mc._run_subagents_batch_bg(
+                    made.env, made.app, made.state, "oc_chat", made.topic_id, "为什么", made.workdir, "ou_owner", name,
+                    rec["task"], [part], [rec], [app_mc.threading.Event()], None,
+                )
+                cards, _ = core_subagents.sync_topic_subagents(made.state, made.topic_id, set())
+                self.assertEqual(cards[0]["status"], "completed" if reason is None else "failed")
+                self.assertEqual(cards[0].get("end_reason"), reason)
+                self.assertEqual(cards[0]["time_limit"], app_mc.SUBAGENT_TIMEOUT)
+
+        self.assertEqual(app_mc.end_reason("settle_timeout"), "timeout")
+        self.assertEqual(app_mc.end_reason("", "timed_out"), "timeout")
+        self.assertEqual(app_mc.end_reason("stopped"), "error")
+        self.assertEqual(app_mc.end_reason("server_fault", "failed"), "server_fault")
+
+    def test_the_batch_holds_the_queue_until_it_handed_over(self) -> None:
+        from covey.core.harness import RunResult
+
+        held: list[bool] = []
+
+        class Backend:
+            def run(self, request):
+                held.append(app_mc.holds_queue(made.topic_id))
+                return RunResult("查完了。", None, False)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(app_mc._TOPIC_BATCHES, {}, clear=True), \
+                patch.dict(app_mc._TOPIC_SUBAGENTS, {}, clear=True):
+            made = _invited(Path(tmp), Backend())
+            part = made.participant("Gemini 4 Carbon", "gemini-4-carbon")
+            rec = made.record("at-hold-1", part)
+            app_mc._TOPIC_BATCHES[made.topic_id] = 1  # As start_model_subagents counts the batch it starts.
+
+            def hand_over(*args, **kwargs):
+                held.append(app_mc.holds_queue(made.topic_id))  # The handover is made while the queue is held.
+                return True
+
+            with patch.object(app_mc, "_hand_over", hand_over):
+                app_mc._run_subagents_batch_bg(
+                    made.env, made.app, made.state, "oc_chat", made.topic_id, "交接", made.workdir, "ou_owner", "hold",
+                    rec["task"], [part], [rec], [app_mc.threading.Event()], None,
+                )
+            self.assertEqual(held, [True, True])
+            self.assertFalse(app_mc.holds_queue(made.topic_id))
+
+    def test_a_handover_that_must_be_queued_goes_before_what_the_owner_queued(self) -> None:
+        from covey.core import queued_inputs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            made = _invited(Path(tmp), None)
+            made.env.runtime.jobs = SimpleNamespace(topic_jobs=lambda tid, chat: [SimpleNamespace(job_id=5)])
+            made.app.steering.steer_stage = lambda job: "paused"
+            queued_inputs.enqueue_item(made.state, made.topic_id, "q-owner", "主人排着的话")
+            finished = [{"thread_id": "at-q-1", "label": "Fast", "harness_title": "Codex", "status": "completed",
+                         "conclusion": "查完了。", "artifacts": [], "touched_files": [], "rollout_path": ""}]
+            self.assertTrue(app_mc._hand_over(made.env, made.app, made.state, "oc_chat", made.topic_id, "ou_owner", "看看",
+                                              finished, [], "web-subagent-handoff-q", False, None))
+            ids = [i["id"] for i in queued_inputs.list_items(made.state, made.topic_id)]
+            self.assertEqual(ids, ["q-web-subagent-handoff-q", "q-owner"])
+
     def test_subagent_prompt_says_the_limit_and_what_to_do_when_refused(self) -> None:
         words = app_mc._subagent_prompt("Fast", "Codex", "话题", None, "", "", "看看交互", ["Fast"], 900)
         self.assertIn("限时约 15 分钟", words)

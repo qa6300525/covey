@@ -67,6 +67,46 @@ _SUBAGENT_STOPS: dict[str, threading.Event] = {}
 _SUBAGENT_CONTROLS: dict[str, Any] = {}
 _SUBAGENT_PROCS: dict[str, Any] = {}
 _TOPIC_SUBAGENTS: dict[str, set[str]] = {}
+# A topic's batches whose thread has not ended: from the start until its last handover went to the main model (or there
+# was none to make). _TOPIC_SUBAGENTS is emptied as each subagent ends, up to HANDOFF_GRACE before its handover.
+_TOPIC_BATCHES: dict[str, int] = {}
+# Seconds stop_group waits after each signal when the owner stops a subagent (as backends/claude/process.py close).
+STOP_GRACE = 3
+# A failed subagent's ``end_reason`` (data contract v37): the error codes the page has words for, others are "error".
+END_REASONS = frozenset({"timeout", "rate_limited", "quota_exhausted", "server_fault", "authentication_error", "region_blocked"})
+
+
+def live_subagents(topic_id: str) -> int:
+    """How many @-model subagents of ``topic_id`` run in this Bridge now (its records may say more after a restart)."""
+    with _LOCK:
+        return len(_TOPIC_SUBAGENTS.get(topic_id) or ())
+
+
+def holds_queue(topic_id: str) -> bool:
+    """Whether what the owner says in ``topic_id`` waits for its @-model subagents: one runs, or a batch has not handed
+    over yet (its subagents ended, its handover still to come). A Bridge restart ends both."""
+    with _LOCK:
+        return bool(_TOPIC_SUBAGENTS.get(topic_id)) or _TOPIC_BATCHES.get(topic_id, 0) > 0
+
+
+def _batch_ended(topic_id: str) -> None:
+    with _LOCK:
+        left = _TOPIC_BATCHES.get(topic_id, 0) - 1
+        if left > 0:
+            _TOPIC_BATCHES[topic_id] = left
+        else:
+            _TOPIC_BATCHES.pop(topic_id, None)
+
+
+def end_reason(code: str, status: str = "") -> str:
+    """Why a subagent failed, as the page words it: a time limit, whatever the Harness calls it (Claude Code's
+    ``background_timeout``/``settle_timeout``, a ``timed_out`` outcome), is ``timeout``; a code the page has no
+    words for is ``error``."""
+    if code in END_REASONS:
+        return code
+    if status == "timed_out" or code.endswith("_timeout"):
+        return "timeout"
+    return "error"
 
 _ERROR_ZH = {
     "rate_limited": "上游限流已跳过",
@@ -1147,6 +1187,10 @@ def _run_one_invited_subagent(
             return
         last_flush[0] = now_m
         with state_lock:
+            if stop_event.is_set() and record.get("status") in core_subagents.ACTIVE_STATUSES:
+                # Stopped: _halt_one_subagent wrote it interrupted; a late event of the run must not write it back as
+                # running. The run's last flush, once the backend returned, writes how it ended.
+                return
             snap_rec = dict(record)
             snap_turns = [dict(owner_turn), {
                 **agent_turn,
@@ -1172,6 +1216,7 @@ def _run_one_invited_subagent(
 
     with state_lock:
         record["status"] = "running"
+        record["time_limit"] = eff_timeout  # Data contract v37: the card says 限时 N 分钟.
         record["last_activity_at"] = int(time.time())
     flush(force=True)
 
@@ -1194,6 +1239,7 @@ def _run_one_invited_subagent(
                 agent_turn["body"] = out_text.strip()[:16000]
             else:
                 record["status"] = "failed"
+                record["end_reason"] = end_reason(str(err_code or ""))
                 msg = _human_error(err_code)
                 record["conclusion"] = f"执行未能完成：{msg}"
                 agent_turn["status"] = "failed"
@@ -1448,6 +1494,7 @@ def _run_one_invited_subagent(
                 # It ended (a time limit, an upstream fault) without a conclusion of its own: its record says why, then
                 # what the Bridge saw it do, so the main model is not left to guess from the worktree.
                 record["status"] = "failed"
+                record["end_reason"] = end_reason(fail_code, str(getattr(outcome, "status", "") or ""))
                 detail = str(res.failure_detail or final_text or _human_error(fail_code)).strip() or "子 Agent 执行失败"
                 wrote = "" if not streamed_body or streamed_body == detail else "结束前它写到这里：\n" + streamed_body[-1000:]
                 record["conclusion"] = "\n\n".join(x for x in (detail[:1200], work_note, wrote) if x)[:3000]
@@ -1482,6 +1529,7 @@ def _run_one_invited_subagent(
         note_session()
         with state_lock:
             record["status"] = "failed"
+            record["end_reason"] = "error"
             record["last_activity_at"] = now_ts
             record["ended_at"] = now_ts
             err_line = f"子 Agent 运行异常：{type(exc).__name__}: {str(exc)[:200]}"
@@ -1596,6 +1644,11 @@ def _run_subagents_batch_bg(
                     env.runtime.log(f"model subagent batch {batch_id} handoff {part_no} failed: {type(exc).__name__}: {exc}")
     except Exception as exc:  # noqa: BLE001 - isolate background batch handoff errors
         env.runtime.log(f"model subagent batch {batch_id} handoff failed: {type(exc).__name__}: {exc}")
+    finally:
+        # Its handovers are made (a turn of their own, or into one that runs): what the owner queued meanwhile may go
+        # now, behind them (app/web_ops.py drain_queued_inputs). Also when all were stopped and there was none.
+        _batch_ended(topic_id)
+        _notify_sync(on_update)
 
 
 def _hand_over(
@@ -1645,7 +1698,10 @@ def _hand_over(
         except SteerRefused:
             pass
     if any(steering.steer_stage(j) != "ended" for j in topic_jobs):
-        queued_inputs.enqueue_item(state, topic_id, f"q-{handoff_msg_id}", handoff_prompt)
+        # At the head: what the owner queued while the subagents ran goes after their handover (app/web_ops.py say).
+        ts = time.time()
+        queued_inputs.put_back(state, topic_id, {"id": f"q-{handoff_msg_id}", "text": handoff_prompt, "created_at": ts,
+                                                 "updated_at": ts}, 0)
         _notify_sync(on_update)
         return True
 
@@ -1798,10 +1854,25 @@ def start_model_subagents(
         name=f"at-subagent-{safe_op[:14]}",
         daemon=True,
     )
-    worker.start()
+    with _LOCK:
+        _TOPIC_BATCHES[topic_id] = _TOPIC_BATCHES.get(topic_id, 0) + 1
+    try:
+        worker.start()
+    except BaseException:
+        _batch_ended(topic_id)
+        raise
 
     names_str = "、".join(f"@{p['label']}" for p in participants)
     return f"已派子 Agent {names_str} 开始工作"
+
+
+def _stop_process(proc) -> None:
+    """stop_group on a stop thread. Only an OSError (the group is gone, not ours) is let be: a mistake here raised a
+    TypeError the old ``except Exception`` hid, and no stop ever signalled the process (T86 体检第 4 条)."""
+    try:
+        stop_group(proc, STOP_GRACE)
+    except OSError:
+        pass
 
 
 def _halt_one_subagent(state: Path, topic_id: str, sub_id: str) -> bool:
@@ -1809,6 +1880,12 @@ def _halt_one_subagent(state: Path, topic_id: str, sub_id: str) -> bool:
         sev = _SUBAGENT_STOPS.get(sub_id)
         ctrl = _SUBAGENT_CONTROLS.get(sub_id)
         proc = _SUBAGENT_PROCS.get(sub_id)
+        # No longer 在做 (live_subagents) though its run may take a moment to end; its batch holds the queue till then.
+        tset = _TOPIC_SUBAGENTS.get(topic_id)
+        if tset is not None:
+            tset.discard(sub_id)
+            if not tset:
+                _TOPIC_SUBAGENTS.pop(topic_id, None)
     if sev is not None:
         sev.set()
     if ctrl is not None:
@@ -1817,10 +1894,10 @@ def _halt_one_subagent(state: Path, topic_id: str, sub_id: str) -> bool:
         except Exception:  # noqa: BLE001
             pass
     if proc is not None:
-        try:
-            stop_group(proc)
-        except Exception:  # noqa: BLE001
-            pass
+        # Off the caller's thread (a web op stopping several): SIGTERM to the run's group, SIGKILL after STOP_GRACE.
+        # The backend stops it too once it sees the stop event; this is for one that does not.
+        threading.Thread(target=_stop_process, args=(proc,), name=f"at-subagent-stop-{sub_id[:12]}",
+                         daemon=True).start()
     existing = next((x for x in core_subagents.list_persisted(state, topic_id) if x.get("thread_id") == sub_id), None)
     if existing is None or existing.get("status") not in core_subagents.ACTIVE_STATUSES:
         return sev is not None

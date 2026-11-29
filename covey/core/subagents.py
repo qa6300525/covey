@@ -852,7 +852,14 @@ def sync_topic_subagents(
     )[:MAX_CARDS_PER_TOPIC]
     cards: list[dict[str, Any]] = []
     for r in ordered:
+        # Data contract v37, an @-model subagent's (app/model_council.py): why a failed one stopped, its time limit.
+        extra: dict[str, Any] = {}
+        if r.get("status") == "failed" and r.get("end_reason"):
+            extra["end_reason"] = str(r["end_reason"])
+        if int(r.get("time_limit") or 0) > 0:
+            extra["time_limit"] = int(r["time_limit"])
         cards.append({
+            **extra,
             "thread_id": r["thread_id"],
             "parent_thread_id": r.get("parent_thread_id") or "",
             "parent_agent_id": r.get("parent_agent_id") or "",

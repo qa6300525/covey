@@ -641,7 +641,12 @@ class Collector:
         # on a launch card that can still start it (``form``, its record).
         form = board_read.launch_form(state, topic, chat) if latest and latest.get("status") == board_read.START else {}
         starts = bool(form)
-        word = self.word(records, latest, questions, starts)
+        # 在做 only because its @-model subagents run (data contract v37 subagents_only): no turn of the main model is queued or
+        # runs, nothing waits for the owner. What he says meanwhile is queued behind their handover (app/web_ops.py say).
+        subagents_only = (not (butler or project) and self.live_subagents(topic) > 0
+                          and not any(record.get("status") in RUNNING for record in records)
+                          and not (starts or any(board_read.asks(row) for row in questions)))
+        word = self.word(records, latest, questions, starts, subagents=subagents_only)
         self.states[topic] = word
         label, title = ("", BUTLER_TITLE) if butler else ("", LEAD_TITLE) if project else board_read.topic_label(state, topic)
         data = read_object(topic_file(state, topic))
@@ -675,7 +680,7 @@ class Collector:
         if live is not None:  # Its running turn's progress (core/progress.py), from the record the task monitor keeps.
             body["progress"] = turn_progress.progress(live, now=now or time.time(), history=turn_progress.turn_seconds(
                 records, exclude=live.get("job_id")))
-        body["tone"] = self.tone(records, latest, questions, body["unseen"], body.get("progress"), starts)
+        body["tone"] = self.tone(records, latest, questions, body["unseen"], body.get("progress"), starts, subagents=subagents_only)
         # 终结 on the page (core/web_ended.py): 已停止 until a newer task, whatever the board's switches.
         if not (butler or project) and body["tone"] in web_ended.ENDABLE:
             newest = max(records, key=lambda r: int(r.get("job_id") or 0), default=None)
@@ -712,6 +717,12 @@ class Collector:
                 sub_cards, sub_turns_map = [], {}
         if sub_cards:
             body["subagents"] = sub_cards
+        live_cards = sum(1 for card in sub_cards if card.get("status") in core_subagents.ACTIVE_STATUSES)
+        if live_cards:  # Data contract v37: the subagents that are 在做, whether the main model runs or not.
+            body["subagents_live"] = live_cards
+        if subagents_only:
+            body["subagents_only"] = True
+            body["subagents_live"] = max(live_cards, self.live_subagents(topic))
         if not butler:
             try:
                 raw_councils = core_council.list_councils(state, topic)
@@ -798,13 +809,21 @@ class Collector:
         return {**found, "updated_at": record.get("updated_at") or 0} if found else None
 
     @staticmethod
-    def word(records, latest, questions, starts=False) -> str:
+    def live_subagents(topic) -> int:
+        """How many @-model subagents of ``topic`` run in this Bridge (app/model_council.py live_subagents)."""
+        from covey.app import model_council
+
+        return model_council.live_subagents(topic)
+
+    @staticmethod
+    def word(records, latest, questions, starts=False, *, subagents=False) -> str:
         """The topic's state word. 等你 for 等我 (core/board_read.py waits: a question that ``asks``, or ``starts``, its
-        task waiting for 开始 on a launch card); running is what RUNNING says; a ``continued`` turn's outcome is its
-        follow-up's, so the turn before it speaks; any other status (one this does not know) is not running: 空闲."""
+        task waiting for 开始 on a launch card); running is what RUNNING says, or ``subagents`` (only its @-model
+        subagents run); a ``continued`` turn's outcome is its follow-up's, so the turn before it speaks; any other
+        status (one this does not know) is not running: 空闲."""
         if starts or any(board_read.asks(row) for row in questions):
             return "等你"
-        if any(record.get("status") in RUNNING for record in records):
+        if subagents or any(record.get("status") in RUNNING for record in records):
             return "在做"
         if latest is not None and latest.get("status") == "continued":
             latest = next((record for record in reversed(records) if record.get("status") in STATE_WORDS), None)
@@ -815,16 +834,19 @@ class Collector:
         return STATE_WORDS.get(latest.get("status"), "空闲")
 
     @staticmethod
-    def tone(records, latest, questions, unseen, progress, starts=False) -> str:
+    def tone(records, latest, questions, unseen, progress, starts=False, *, subagents=False) -> str:
         """The topic's state as a core/look.py STATES key (data contract v5 ``tone``): the page colours by it, and says
         its word. As ``word`` reads the records, and more: 可能卡住 for a running turn that may be stuck, 有结果 for an
         ended one not seen (``unseen``) and 做完 once seen, 停住了 for a failed one and for one stopped by anyone but the
-        owner (core/look.py owner_stopped), 已停止 for his own."""
+        owner (core/look.py owner_stopped), 已停止 for his own; running while only its @-model subagents run
+        (``subagents``, v37)."""
         if starts or any(board_read.asks(row) for row in questions):  # 等我, as ``word``.
             return "waiting"
         live = next((record for record in reversed(records) if record.get("status") in RUNNING), None)
         if live is not None:
             return look.record_tone(live, stuck=bool((progress or {}).get("maybe_stuck")))
+        if subagents:
+            return "running"
         if latest is not None and latest.get("status") == "continued":
             latest = next((record for record in reversed(records) if record.get("status") in STATE_WORDS), None)
         if latest is not None and board_read.set_aside(latest, questions):

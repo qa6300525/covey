@@ -182,6 +182,7 @@ python3 -B -m covey.service.web_selfhost --restore-db /absolute/path/to/backups/
 - **Covey 定时回看**（v34，v35 加字段，`app/web_collect.py` 的 `later_and_drafts`）：开了[到点回来看](usage.md#到点回来看)（`COVEY_REVISIT=1`）、话题有一条预约时，普通话题带 `revisit`：`{at, what, set_at, running}`，`at` 是约定的时刻（秒），`what` 是到点要看什么（一行，最多 200 字），`set_at`（v35）是这条预约约下的时刻（秒，带小数，「取消」带着它，防止误删换过的新预约），`running`（v35）为 true 表示 Covey 已经排出回看那一轮、正在回看（这时取消不了），还没到点或已到点没排出去的是 false。只有普通话题有：话题归进了专项、成了专项负责人或管家的话题，旧的预约不再推（Covey 在话题归进专项时删掉它，存量的由 `revisits` 线程下一次看到时删）。取消了、回看那一轮结束了、开关关着时没有这个字段。
 - **等你确认的代发草稿**（v34，同上）：部署有代答发送器、没关 `COVEY_OWNER_SEND` 时，普通话题带 `owner_send`：等你在飞书草稿卡上确认的草稿（`core/owner_send.py` 的 drafted，和发不出去、要在卡上再点一次的 unsent），最新的在前，最多 5 条，每条 `{id, to, state, preview, created_at}`：`to` 是发给谁（最多 60 字），`state` 是 `waiting`（等你确认）或 `failed`（没发出去），`preview` 是正文开头（一行，最多 120 字）。没有这样的草稿就没有这个字段。网页只读，「去飞书确认」打开飞书（`settings.feishu`）；**网页没有发送代发的操作**，确认和发出只在飞书原卡上。
 - **当前配置**（v21）：普通话题带 `config`：`{model, effort, work_mode, workspace, run_mode, redaction}`，`model` 和 `settings.launch.models` 的 `key` 是同一套（绑的是预算预设的，换算成那个模型加预设的预算），`run_mode` 是 `direct` 或 `worktree`，`redaction` 是 `on`/`off`（`app/web_switch.py` 的 `topic_config`，只读 topic.json）。网页的换配置面板从它开始选；`model` 不在目录里时要重选模型。专项负责人（`kind: lead`）也带（v36）：面板只列 `bridge_tools` 为 true 的模型，不画工作区和运行方式（照原样发回），换法同专项卡的「换配置」（[专项 · 负责人用哪个 Harness](projects.md#负责人用哪个-harness)）。管家不带。
+- **只有子 Agent 在做**（v37，`app/web_collect.py` 的 `topic_items`）：普通话题有在做的子 Agent（`preparing`、`running`、`waiting`）时带 `subagents_live`（几个，主模型在不在跑都算，和 `subagents` 里这几种状态的卡片数一致），没有就不带。主模型没有排队或在做的任务、也没在等你，只因这个 Bridge 里的 @模型 子 Agent 在跑时，另带 `subagents_only: true`：`state` 是“在做”、`tone` 是 `running`，没有在跑的一轮（`running` 为 null）。判断顺序：等你 > 主模型在做 > 只有子 Agent 在做 > 原来的读法。Bridge 重启后残留的“在做”记录不算（`app/model_council.py` 的 `live_subagents` 只看这个进程里在跑的）。飞书看板不变。
 - **从没开工的话题**：任务都没跑过、最后一个没开工就取消了（启动卡被停掉收起），推成“已停止”（`tone: cancelled`），全图归到折起来的做完组，不算空闲。
 - **等你点开始的话题**：最新的任务在等你在启动卡上点开始（启动卡还能用）时，话题是“等你”（`tone: waiting`，开了看板时 `board` 也是 waiting），`harness`、`model`、`model_name`、`workspace` 是启动卡上现在选的（点开始就用它们），不是话题等开始时先占着的绑定（回复告警卡这类消息开的话题先绑默认的 Harness 和工作区）；不带 `config`，配置由启动卡定，点了开始才能在网页上换。
 
@@ -315,6 +316,7 @@ python3 -B -m covey.service.web_selfhost --restore-db /absolute/path/to/backups/
 
 - 话题有任务在跑就是补充，没在跑就开下一轮（消息 id `web-<op_id>`）。
 - 话题在等你答题时，和在飞书话题里发一句话一样：只有一道题在等时这句话就是回答；几道题在等、或题还在负责人手上时拒绝，题不会因此关掉。
+- 话题没有排队或在做的任务、但它的 @模型 子 Agent 在跑或还没交接完（`app/model_council.py` 的 `holds_queue`：子 Agent 都结束后到交接轮建好前，最多 `HANDOFF_GRACE` 90 秒）时（v37），不论带不带 `queue: true` 都进待发队列，回执“子 Agent 还在做，已加入待发队列，等它交回、主模型看完后自动发”；不和子 Agent 并行开一轮。`payload.now` 为 true 时照旧马上开一轮，待发队列的“立即发送”（`queue_steer`）就是这样发的。出队（`drain_queued_inputs`）同样等这批交接完：交接轮先跑，它结束后才依次发；交接只能排进待发队列时排在队首。子 Agent 全被你停掉、没有交接轮时，这批收尾后照常出队。
 - `topic_key` 是管家时，当作你在私聊顶层发了这句话，走和飞书消息同一个入口（准入、去重、扩展、管家），管家照常直接答、开话题、交给专项。管家没开时回 failed，不会变成一个新话题。`web-<op_id>` 不是飞书里的消息：这一轮的回复不引用它、不加表情，作为私聊里新的顶层消息发出。
 - `topic_key` 是负责人时，等于引用专项卡回复：负责人在跑就作为补充，没在跑就开它的下一轮；专项已结束、没开 `COVEY_PROJECTS` 时回 failed。
 
@@ -456,3 +458,4 @@ python3 -B -m covey.service.web_selfhost --restore-db /absolute/path/to/backups/
 | v34 | `project_finish`、`project_stop`、`memory_undo` 操作；话题的 `revisit`、`owner_send`（`COVEY_REVISIT`、代发关着时没有）；回答那一轮的 `criteria`、`delivery`；`settings` 的 `ops` 和 `asks` 条目；`look.json` 的 `retired` |
 | v35 | `revisit_cancel` 操作（网页上取消 Covey 定时回看）；话题 `revisit` 加 `set_at`、`running`（正在回看的也推了）；网页上的说法改成“Covey 将于 … 自动回看” |
 | v36 | 专项负责人的 `config`，`switch` 接受负责人（只换模型、预算、脱敏）；`launch.models` 的 `bridge_tools`；负责人那一轮“换个模型”的 `how` 是 `switch`；`settings.config` 的 `lead`（专项负责人一段） |
+| v37 | 话题的 `subagents_live`、`subagents_only`（只有子 Agent 在做时 `tone` 是 running）；子 Agent 卡的 `end_reason`（停住了的原因：timeout、rate_limited、quota_exhausted、server_fault、authentication_error、region_blocked，其他运行异常是 error，被停掉的不带）、`time_limit`（@模型 子 Agent 的时限，秒）；只有子 Agent 在做时 `say` 进待发队列、`say` 的 `now`，待发队列等交接完再出队 |
