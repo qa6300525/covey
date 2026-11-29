@@ -166,14 +166,27 @@ NOT_BACKED_UP = {
 }
 
 
-def backed_up_name(name):
+def backed_up_name(name, folder):
     """Whether a file named ``name`` in a backed-up directory goes into a backup: not a writer's temporary file, a
     credential (CREDENTIALS), a cache database (CACHE_DBS) or a database's WAL, shared memory or journal."""
     if name.startswith(".") and name.endswith(".tmp"):
         return False
     if name.endswith(CREDENTIALS) or name in CACHE_DBS:
         return False
-    return not name.endswith(SQLITE_SIDECARS)
+    for side in SQLITE_SIDECARS:
+        if name.endswith(side):
+            base = name[:-len(side)]
+            if base in CACHE_DBS or base.lower().endswith(('.sqlite3', '.sqlite', '.db')):
+                return False
+            # An extensionless database has sidecars too. Ordinary attachments can also end in '-journal'.
+            sibling = Path(folder) / base
+            try:
+                if sibling.is_file() and not sibling.is_symlink() and not base.endswith(CREDENTIALS):
+                    with sibling.open('rb') as source:
+                        return source.read(len(SQLITE_MAGIC)) != SQLITE_MAGIC
+            except FileNotFoundError:
+                pass
+    return True
 
 
 def backup_paths(state):
@@ -186,7 +199,7 @@ def backup_paths(state):
         skipped = BACKUP_SKIP.get(name, frozenset())
         for folder, dirs, files in os.walk(state / name):
             dirs[:] = sorted(d for d in dirs if d != ".locks" and d not in skipped)
-            paths += [Path(folder) / f for f in sorted(files) if backed_up_name(f)]
+            paths += [Path(folder) / f for f in sorted(files) if backed_up_name(f, folder)]
     return paths
 
 

@@ -733,6 +733,7 @@ class BackupListTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             state = Path(folder) / 'state'
             (state / 'knowledge').mkdir(parents=True)
+            (state / 'knowledge' / 'travel-journal').write_text('note')
             db = state / 'knowledge' / 'notes?#1'
             with closing(sqlite3.connect(db)) as writer:
                 writer.execute('PRAGMA journal_mode=WAL')
@@ -740,7 +741,7 @@ class BackupListTest(unittest.TestCase):
                 writer.execute('INSERT INTO records VALUES (42)')
                 writer.commit()
                 archive = backup.create_backup(state)
-            self.assertEqual(set(backup.verify_backup(archive)), {'knowledge/notes?#1'})
+            self.assertEqual(set(backup.verify_backup(archive)), {'knowledge/notes?#1', 'knowledge/travel-journal'})
             restored = Path(folder) / 'restore'
             backup.restore_backup(archive, restored)
             with closing(sqlite3.connect(restored / 'knowledge' / db.name)) as reader:
