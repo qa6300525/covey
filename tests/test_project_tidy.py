@@ -315,6 +315,18 @@ class AutoJoinTest(TidyCase):
         self.tidy.drain(self.ctx, CHAT, time.time())
         self.assertIsNone(projects.topic_project(self.state, topic))
 
+    def test_rule_declined_finishes_new_and_essence_updates_in_one_call(self):
+        member = self.topic('Existing project topic')
+        self.project('Project', [member])
+        self.filler()
+        for reason in ('new', 'essence'):
+            with self.subTest(reason=reason):
+                topic = self.gisted(reason, {'essence': B, 'related': [f'T{self.number(member)}']})
+                before = len(self.judged())
+                result = self.tidy.realtime.handle(self.ctx, CHAT, topic, reason, time.time())
+                self.assertEqual((result, len(self.judged()) - before), ('rule_declined', 1))
+                self.assertIsNone(projects.topic_project(self.state, topic))
+
     def test_each_owner_turn_is_judged_against_the_projects_once_a_gist_and_a_sure_join_is_done(self):
         member = self.topic("一轮")
         pid = self.project("DataLab Prompt 优化", [member])

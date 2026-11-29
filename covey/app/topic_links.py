@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import quote
 
@@ -39,6 +41,10 @@ BUDGET = 5.0  # Seconds one text may spend reading messages (in parallel).
 _NUMBER = re.compile(r"(?<![A-Za-z0-9_\[/#])(\*\*)?T(\d{2,6})(\*\*)?(?![A-Za-z0-9_\]])(?!\**[·・.\-][0-9A-Za-z])")
 _CODE = re.compile(r"```.*?```|`[^`\n]*`|\[[^\]\n]*\]\([^)\n]*\)", re.S)
 _index_cache: dict = {}
+_MISS_TTL = 300
+_MISS_LIMIT = 2048
+_misses: OrderedDict[tuple, float] = OrderedDict()
+_miss_lock = threading.Lock()
 
 
 def thread_link(chat_id, thread_id, position="") -> str:
@@ -134,12 +140,21 @@ def _where(state_dir, topic_id, message_id, profile, fetch) -> dict:
         known = entry
     if known and (known.get("thread_id") or known.get("position")):
         return known
+    key = (str(state_dir), profile, message_id)
+    with _miss_lock:
+        if _misses.get(key, 0) > time.monotonic():
+            return {}
     try:
         where = _read_message(message_id, profile, fetch)
-    except Exception as exc:  # no link, the T number stays plain
+    except Exception as exc:  # Message lookups are optional for card delivery.
         logging.getLogger(__name__).warning("message position lookup failed: %s", type(exc).__name__)
-        return {}
-    if not (where["thread_id"] or where["position"]):
+        where = {}
+    if not (where.get("thread_id") or where.get("position")):
+        with _miss_lock:
+            _misses[key] = time.monotonic() + _MISS_TTL
+            _misses.move_to_end(key)
+            if len(_misses) > _MISS_LIMIT:
+                _misses.popitem(last=False)
         return {}
     try:
         _save(state_dir, topic_id, message_id, {**where, "at": time.time()})

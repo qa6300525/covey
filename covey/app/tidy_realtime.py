@@ -34,8 +34,7 @@ class Realtime:
             if pid:
                 outcome = self.rule_confirm(ctx, chat, topic, pid, why, now)
                 self.runtime.log(f"project tidy realtime topic={topic[:12]} reason={reason} outcome={outcome} by=rule")
-                if outcome == "joined" or reason == facts.TURN:  # This gist was judged just now: no second call for the turn.
-                    return outcome
+                return outcome  # rule_confirm recorded the verdict for this gist, including a declined join.
         if reason == facts.TURN:
             return "kept_out" if kept_out else self.turn_judge(ctx, chat, topic, records, now)
         if self.shared.topic_count(state, chat, now) < proposals.number("min_topics"):

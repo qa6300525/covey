@@ -28,7 +28,7 @@ class AntigravityTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         clean = {k: v for k, v in os.environ.items() if not k.startswith("FAKE_AGY")}
-        patcher = mock.patch.dict(os.environ, {**clean, "HOME": str(self.root),
+        patcher = mock.patch.dict(os.environ, {**clean, "HOME": str(self.root), "GEMINI_API_KEY": "fake-for-test",
                                                "FAKE_AGY_RECORD": str(self.root / "record.json")}, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -310,6 +310,17 @@ class AntigravityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.backend.run(RunRequest(dataclasses.replace(self.ctx, effort="ultra"), "x"))
         self.assertFalse((self.root / "record.json").exists())
+
+    def test_catalog_precheck_skips_cli_without_login_and_bounds_signed_in_probe(self):
+        from subprocess import CompletedProcess
+        with mock.patch.object(self.backend, 'environment', return_value={'HOME': str(self.root)}) as environment, \
+                mock.patch('covey.backends.agy.bridge.subprocess.run', return_value=CompletedProcess([], 0, 'gemini-example\tExample', '')) as run:
+            with self.assertRaisesRegex(ValueError, '还没有登录'):
+                self.backend.refresh_model_catalog(self.ctx)
+            run.assert_not_called()
+            environment.return_value['GEMINI_API_KEY'] = 'fake-for-test'
+            self.backend.refresh_model_catalog(self.ctx)
+            self.assertLessEqual(run.call_args.kwargs['timeout'], 15)
 
     def test_catalog_lists_agy_models_and_refuses_without_a_login(self):
         os.environ["FAKE_AGY_SCENARIO"] = "ok"

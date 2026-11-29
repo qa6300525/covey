@@ -50,7 +50,7 @@ from covey.backends.agy.home import PrivateHome
 from covey.core.harness import (BackendConfig, BackendRuntime, HARNESS_REGISTRY, HarnessCapabilities, HarnessSpec,
                                 JobCancelled, LEAD, TOOL_LIMIT, UUID_RE, for_device)
 from covey.core import env as cenv
-from covey.core import extensions, model_health, procfs
+from covey.core import agy_home, extensions, model_health, procfs
 from covey.core.process import device_of, is_owned, process_identity, stop_group, stream_subprocess_lines
 from covey.core.process_env import child_process_env, process_device
 from covey.core.protocol import retry_note
@@ -64,7 +64,7 @@ from covey.core.usage import TurnTokens
 DEFAULT_MODEL = ""  # agy's own default (its saved /model, else the account's).
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 STDERR_LINES = 40
-MODELS_SECONDS = 60  # How long ``agy models`` may take for the launch catalog.
+MODELS_SECONDS = 15  # Bound the periodic refresh of the local model menu.
 # What agy's error says when the turn failed for the account, not the task (its own words, matched loosely).
 REGION_RE = re.compile(
     r"location is not supported|region.{0,24}not supported|country.{0,24}not supported|unsupported_country_region",
@@ -357,8 +357,11 @@ class AntigravityBackend(BackendRuntime):
 
     def refresh_model_catalog(self, ctx):
         """The models ``agy models`` lists for the signed-in account; none (not signed in, not installed) raises."""
+        env = self.environment(ctx)
+        if not agy_home.signed_in(env):
+            raise ValueError(NOT_LOGGED_IN)
         try:
-            done = subprocess.run([*ctx.backend_cmd, "models"], cwd=str(ctx.workdir), env=self.environment(ctx),
+            done = subprocess.run([*ctx.backend_cmd, "models"], cwd=str(ctx.workdir), env=env,
                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=MODELS_SECONDS,
                                   start_new_session=True, check=False)
         except subprocess.TimeoutExpired:
