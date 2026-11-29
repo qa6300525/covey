@@ -16,8 +16,10 @@ from support.records import write_job, write_topic
 from support.world import harness_app
 
 from covey.app import answer_cards, memory_collect, memory_turn
+from covey.app import runs as runs_module
 from covey.app.card_actions import ACTIONS
-from covey.app.prompts import MEMORY_FIX_RULE, MEMORY_HEAD, MEMORY_LAYER_RULES, MEMORY_RULES, memory_block, resume_reminders
+from covey.app.prompts import (MEMORY_FIX_RULE, MEMORY_HEAD, MEMORY_LAYER_RULES, MEMORY_RULES, RESUME_RULES_SAME, memory_block,
+                               resume_reminders)
 from covey.backends.claude.bridge import CLAUDE_SPEC
 from covey.backends.claude.sessions import ClaudeSessionStore
 from covey.cards import answer_card as cards
@@ -26,6 +28,7 @@ from covey.core.checkpoint import CHECKPOINT_RULES, checkpoint_rules
 from covey.core.jobs import BridgeReplyJob as ReplyJob
 from covey.core.jobs import find_job_record
 from covey.core.state import write_json
+from covey.core.trace_store import save_trace
 
 ON = {memory.ENV: "1"}
 OWNER, DM = "ou_owner", "oc_dm"
@@ -257,6 +260,128 @@ class TurnTest(TurnCase):
         self.env(**{knowledge.ENV: ""})
         self.assertTrue(memory_turn.fix_rule(self.ctx, self.job("记住这个坑"), lambda: True))
         self.assertIsNotNone(runs)
+
+
+class ResumeRulesTest(TurnCase):
+    """An ordinary topic's resumed turns (app/runs.py resume_rules_whole, COVEY_RESUME_RULES_EVERY): the workspace, memory,
+    principles, project memory and checkpoint contract go whole only when they changed, every N turns, or the session may
+    have lost them; the butler's family every turn."""
+
+    def setUp(self):
+        super().setUp()
+        self.env(**ON)
+        self.seed()
+        self.ctx.topic_id = TOPIC
+        self.runs = self.app().runs
+
+    def turn(self, n, *, status="done", session="s1", text="帮我检查代码"):
+        """Turn ``n`` of the topic resumed in ``session``: its record running while the prompt is built, then ``status``."""
+        job = self.job(text, job_id=n, topic=TOPIC, session_id=session)
+        write_job(self.state, f"om{n}", job_id=n, topic_id=TOPIC, chat_id=DM, status="running", session_id=session)
+        prompt = self.runs._with_rules(self.ctx, job, "MSG", "RULES", system=False, fresh=False, rules_session=False)
+        write_job(self.state, f"om{n}", status=status)
+        return prompt
+
+    def whole(self, prompt):
+        return MEMORY_HEAD in prompt and CHECKPOINT_RULES in prompt and RESUME_RULES_SAME not in prompt
+
+    def short(self, prompt):
+        return (RESUME_RULES_SAME in prompt and MEMORY_HEAD not in prompt and CHECKPOINT_RULES not in prompt
+                and "发版前先跑全量" not in prompt and resume_reminders() in prompt)
+
+    def test_unchanged_rules_go_whole_once_then_one_line(self):
+        first, second = self.turn(1), self.turn(2)
+        self.assertTrue(self.whole(first))
+        self.assertTrue(self.short(second), second)
+        self.assertTrue(second.startswith("MSG\n\n" + resume_reminders() + "\n\n" + RESUME_RULES_SAME))
+        one, two = find_job_record(self.state, "om1"), find_job_record(self.state, "om2")
+        self.assertEqual((one["rules_whole"], two["rules_whole"]), (True, False))
+        self.assertEqual(one["rules_digest"], two["rules_digest"])
+        self.assertEqual(one["memory_ids"], two["memory_ids"])  # Still in the session: the numbers are recorded.
+
+    def test_the_fix_rule_still_comes_on_a_short_turn(self):
+        self.turn(1)
+        second = self.turn(2, text="以后别再先问我侧重点了")
+        self.assertTrue(self.short(second))
+        self.assertTrue(second.endswith(MEMORY_FIX_RULE))
+
+    def test_changed_memory_goes_whole(self):
+        self.turn(1)
+        principles.save(self.state, "owner", "提交前先跑 lint")
+        second = self.turn(2)
+        self.assertTrue(self.whole(second))
+        self.assertIn("提交前先跑 lint", second)
+        self.assertTrue(self.short(self.turn(3)))
+
+    def test_every_n_turns_it_goes_whole_again(self):
+        self.env(**{runs_module.RESUME_RULES_ENV: "3"})
+        shape = [self.whole(self.turn(n)) for n in range(1, 8)]
+        self.assertEqual(shape, [True, False, False, True, False, False, True])
+
+    def test_every_one_is_every_turn_and_nonsense_is_the_default(self):
+        self.env(**{runs_module.RESUME_RULES_ENV: "1"})
+        self.assertTrue(all(self.whole(self.turn(n)) for n in range(1, 4)))
+        for raw in ("x", "0", "-2", ""):
+            self.assertEqual(runs_module.resume_rules_every({runs_module.RESUME_RULES_ENV: raw}), 5)
+        self.assertEqual(runs_module.resume_rules_every({}), 5)
+
+    def test_after_a_failed_or_stopped_turn_it_goes_whole(self):
+        for status in ("failed", "cancelled", "interrupted"):
+            with self.subTest(status=status):
+                base = {"failed": 10, "cancelled": 20, "interrupted": 30}[status]
+                self.turn(base + 1)
+                self.assertTrue(self.short(self.turn(base + 2, status=status)))
+                self.assertTrue(self.whole(self.turn(base + 3)))
+
+    def test_a_waiting_or_answered_turn_keeps_it_short(self):
+        self.turn(1)
+        self.assertTrue(self.short(self.turn(2, status="waiting_user")))
+        self.assertTrue(self.short(self.turn(3, status="waiting_user")))
+        write_job(self.state, "om3", status="continued")  # Its question answered, the topic went on.
+        self.assertTrue(self.short(self.turn(4)))
+
+    def test_another_session_goes_whole(self):
+        self.turn(1)
+        self.assertTrue(self.whole(self.turn(2, session="s2")))
+        self.assertTrue(self.short(self.turn(3, session="s2")))
+        self.assertTrue(self.whole(self.turn(4, session="")))  # A session not known: whole.
+
+    def test_a_compaction_in_the_previous_turn_goes_whole(self):
+        self.turn(1)
+        save_trace(self.state, "om1", {"steps": {"compact-auto-1": {
+            "id": "compact-auto-1", "name": runs_module.COMPACTION_STEP, "status": "success", "started_at": NOW}}})
+        self.assertTrue(self.whole(self.turn(2)))
+        self.assertTrue(self.short(self.turn(3)))
+
+    def test_token_counts_that_look_compacted_go_whole(self):
+        # No compaction step (Codex reports none): the counts alone. Turn 3's context is smaller than turn 2's.
+        self.turn(1)
+        write_job(self.state, "om1", context_tokens=100_000, context_window=380_000)
+        self.assertTrue(self.short(self.turn(2)))
+        write_job(self.state, "om2", context_tokens=150_000, context_window=380_000)
+        self.assertTrue(self.short(self.turn(3)))  # Growing, under 60% of the window: nothing lost.
+        write_job(self.state, "om3", context_tokens=60_000, context_window=380_000)
+        self.assertTrue(self.whole(self.turn(4)))  # It shrank: compacted meanwhile.
+        write_job(self.state, "om4", context_tokens=240_000, context_window=380_000)
+        self.assertTrue(self.whole(self.turn(5)))  # Past 60% of the window: the Harness compacts about here.
+
+    def test_the_butler_and_a_lead_get_it_every_turn_and_nothing_is_recorded(self):
+        for name in ("is_butler_topic", "is_lead"):
+            with self.subTest(name=name), mock.patch.object(runs_module, name, return_value=True):
+                base = {"is_butler_topic": 10, "is_lead": 20}[name]
+                self.assertTrue(all(self.whole(self.turn(base + n)) for n in range(1, 4)))
+                self.assertNotIn("rules_whole", find_job_record(self.state, f"om{base + 2}"))
+        with mock.patch.object(runs_module, "track_of", return_value=2):
+            self.assertTrue(all(self.whole(self.turn(30 + n)) for n in range(1, 4)))
+
+    def test_a_new_session_and_system_rules_are_as_they_were(self):
+        self.turn(1)
+        self.turn(2)
+        job = self.job(job_id=3, topic=TOPIC, session_id="")
+        fresh = self.runs._with_rules(self.ctx, job, "MSG", "RULES", system=False, fresh=True, rules_session=False)
+        self.assertEqual(fresh, "RULES\n\nMSG")
+        system = self.runs._with_rules(self.ctx, job, "MSG", "RULES", system=True, fresh=False, rules_session=True)
+        self.assertEqual(system, "MSG")
 
 
 class CollectCase(Case):

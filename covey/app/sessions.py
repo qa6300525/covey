@@ -18,7 +18,9 @@ import hashlib
 import json
 from pathlib import Path
 
-from covey.core.harness import BridgeContext
+from covey.core.harness import BridgeContext, backend_capabilities
+from covey.core.jobs import RECALLED
+from covey.core.look import OWNER_STOPS
 from covey.core.session_guard import claim_native_session, finish_native_session, session_is_blocked
 from covey.core.state import read_json, utc_now_iso, write_json
 from covey.core.logs import append_private_text
@@ -26,6 +28,10 @@ from covey.core.session_state import capture_session_state, compare_and_set_sess
 from covey.core.session_state import read_session_id as state_read_session_id
 
 SYSTEM_RULES_DIR = "system-rules-sessions"
+# A turn ended by these keeps its native session where the Harness can resume it (``resume_interrupted``): the owner's
+# own stops (a recall is not one: its message is gone) and the failures below, which say nothing of the session.
+KEPT_STOPS = OWNER_STOPS - {RECALLED}
+KEPT_FAILURES = frozenset({"rate_limited"})
 
 
 def _rules_mark(ctx, backend: str, sid: str) -> Path:
@@ -131,3 +137,49 @@ class Sessions:
             # The native identity remains blocked even if /new changed this pointer.
             compare_and_set_session(ctx.session_path, self.harness.spec.session_pattern, revision, old_sid, None)
         return protected
+
+    def keeps(self, ctx, job, outcome, old_sid, new_sid) -> bool:
+        """Whether the turn's one native session stays resumable although the turn did not complete: the owner stopped
+        it (not by a recall) or a rate limit ended it (``KEPT_FAILURES``), on a Harness that resumes such a session
+        (``resume_interrupted``); never after a SIGTERM to the task runner, a paused native question, a policy stop,
+        or with more than one root session."""
+        try:
+            if not backend_capabilities(getattr(self.harness, "backend", None), ctx).resume_interrupted:
+                return False
+        except Exception:  # noqa: BLE001 - a Harness that cannot say keeps nothing
+            return False
+        if job.interrupted or job.native_question_deferred:
+            return False
+        if outcome is not None and outcome.policy_event is not None:
+            return False
+        if job.cancel_event.is_set():
+            if job.cancel_requested_by not in KEPT_STOPS:
+                return False
+        elif not (outcome is not None and outcome.status == "failed" and outcome.error_code in KEPT_FAILURES):
+            return False
+        return len({sid for sid in (*job.native_session_claims, old_sid, new_sid) if sid}) == 1
+
+    def keep_session_from_worker(self, ctx, job, old_sid, new_sid, revision) -> bool:
+        """Release the guard of the turn's one native session (``keeps``) without a verified reply, and point the topic
+        at it when the turn started it. Whether it was kept: when not, the caller blocks it as before."""
+        roots = {sid for sid in (*job.native_session_claims, old_sid, new_sid) if sid}
+        if len(roots) != 1:
+            return False
+        sid = next(iter(roots))
+        try:
+            claims = job.native_session_claims
+            if sid not in claims:
+                if not self.harness.spec.session_pattern.fullmatch(sid):
+                    return False
+                claim_native_session(ctx, self.harness.spec.name, sid, job.bridge_run_id)
+                claims.add(sid)
+                job.native_session_claims = claims
+            if not finish_native_session(ctx, self.harness.spec.name, sid, job.bridge_run_id, True):
+                return False
+            if sid != old_sid:
+                self.record_session_from_worker(ctx, old_sid, sid, revision)
+        except Exception as exc:  # noqa: BLE001 - the caller blocks the session instead
+            self.runtime.log(f"{self.harness.spec.name} session not kept: {type(exc).__name__}")
+            return False
+        self.runtime.log(f"kept {self.harness.spec.name} session {sid} after an unfinished turn")
+        return True

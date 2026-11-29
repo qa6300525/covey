@@ -388,13 +388,15 @@ class ButlerIncrementalAndRecoveryRolloverTests(unittest.TestCase):
 
         app = harness_app(CODEX_SPEC, CodexBackend(), CodexSessionStore())
 
-        # Case A: High-water auto-rollover in settle_session -> clears SID_1 and calls handoff_summary
+        # Case A: High-water auto-rollover in settle_session (an ordinary topic only with
+        # COVEY_TOPIC_ROLLOVER_TOKENS set) -> clears SID_1 and calls handoff_summary
         write_session_id(ctx.session_path, SID_1)
         rev, sid = app.sessions.capture_session(ctx)
         j9 = BridgeReplyJob(job_id=9, user_text="第 9 轮追问", chat_id="oc_t", message_id="u9", topic_id=tid, timeout=0)
-        rev2, sid2 = session_recovery.settle_session(
-            ctx, j9, app.sessions, app.runtime, rev, sid, compaction=app.compaction, harness_name="codex"
-        )
+        with mock.patch.dict(os.environ, {session_recovery.TOPIC_ROLLOVER_ENV: "200000"}):
+            rev2, sid2 = session_recovery.settle_session(
+                ctx, j9, app.sessions, app.runtime, rev, sid, compaction=app.compaction, harness_name="codex"
+            )
         self.assertIsNone(sid2)
         self.assertGreater(rev2, rev)
         append_history(ctx.history_path, "user", "第 9 轮追问", {"message_id": "u9"})
@@ -420,6 +422,143 @@ class ButlerIncrementalAndRecoveryRolloverTests(unittest.TestCase):
         self.assertIn("[历史消息编辑重跑]", prompt_rewound)
         self.assertIn("clean.parquet", prompt_rewound)
         self.assertNotIn("future_leak.json", prompt_rewound)
+
+
+class TopicRolloverThresholdTests(unittest.TestCase):
+    """settle_session: ordinary topics leave compaction to the Harness unless COVEY_TOPIC_ROLLOVER_TOKENS is set;
+    the butler keeps rolling over at its compact_tokens on a Harness without native /compact."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.env = mock.patch.dict(os.environ)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        for name in (session_recovery.TOPIC_ROLLOVER_ENV, "LARK_BRIDGE_TOPIC_ROLLOVER_TOKENS"):
+            os.environ.pop(name, None)
+        self.app = harness_app(CODEX_SPEC, CodexBackend(), CodexSessionStore())
+
+    def topic(self, tid, *, chat="oc_t", status="done", tokens=300_000, window=1_000_000):
+        ctx = make_context(self.root)
+        ctx.state_dir.mkdir(parents=True, exist_ok=True)
+        tdir = ctx.state_dir / "topics" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        ctx = dataclasses.replace(
+            ctx, topic_id=tid, history_path=tdir / "history.jsonl", session_path=tdir / "codex_session_id"
+        )
+        write_topic(ctx, {"topic_id": tid, "topic_number": 7, "harness_id": "codex", "model": "gpt-6-astra"})
+        upsert_job_record(
+            ctx.state_dir, "u1-1", job_id=1, topic_id=tid, chat_id=chat, status=status,
+            session_id=SID_1, context_tokens=tokens, context_window=window,
+        )
+        write_session_id(ctx.session_path, SID_1)
+        return ctx, tdir
+
+    def settle(self, ctx, tid, *, chat="oc_t", compaction=None):
+        rev, sid = self.app.sessions.capture_session(ctx)
+        self.assertEqual(sid, SID_1)
+        job = BridgeReplyJob(job_id=2, user_text="接着做", chat_id=chat, message_id="u2", topic_id=tid, timeout=0)
+        return session_recovery.settle_session(
+            ctx, job, self.app.sessions, self.app.runtime, rev, sid,
+            compaction=self.app.compaction if compaction is None else compaction, harness_name="codex",
+        )
+
+    def test_ordinary_topic_past_300k_keeps_its_session_by_default(self):
+        tid = "a1" * 16
+        ctx, tdir = self.topic(tid)
+        _, sid = self.settle(ctx, tid)
+        self.assertEqual(sid, SID_1)
+        self.assertFalse((tdir / "handoff" / session_recovery.ROLLOVER_FILE).exists())
+        self.assertEqual(session_recovery.rollover_threshold(ctx.state_dir), 0)
+
+    def test_ordinary_topic_ignores_the_butler_compact_tokens(self):
+        tid = "a2" * 16
+        ctx, tdir = self.topic(tid)
+        write_json(ctx.state_dir / butler.SETTINGS_FILE, {"mode": "agent", "compact_tokens": 100_000})
+        _, sid = self.settle(ctx, tid)
+        self.assertEqual(sid, SID_1)
+        self.assertFalse((tdir / "handoff" / session_recovery.ROLLOVER_FILE).exists())
+
+    def test_ordinary_topic_rolls_over_when_the_variable_is_set(self):
+        tid = "a3" * 16
+        ctx, tdir = self.topic(tid)
+        os.environ[session_recovery.TOPIC_ROLLOVER_ENV] = "200000"
+        rev_before = self.app.sessions.capture_session(ctx)[0]
+        rev, sid = self.settle(ctx, tid)
+        self.assertIsNone(sid)
+        self.assertGreater(rev, rev_before)
+        marker = read_object(tdir / "handoff" / session_recovery.ROLLOVER_FILE)
+        self.assertEqual(marker["session_id"], SID_1)
+        self.assertEqual(marker["context_tokens"], 300_000)
+
+    def test_ordinary_topic_under_the_set_variable_keeps_its_session(self):
+        tid = "a4" * 16
+        ctx, tdir = self.topic(tid, tokens=150_000)
+        os.environ[session_recovery.TOPIC_ROLLOVER_ENV] = "200000"
+        _, sid = self.settle(ctx, tid)
+        self.assertEqual(sid, SID_1)
+        self.assertFalse((tdir / "handoff" / session_recovery.ROLLOVER_FILE).exists())
+
+    def test_a_turn_that_asked_a_question_never_rolls_over_before_its_answer(self):
+        # ``waiting_user``, then ``continued`` once answered: the answer goes on in the session that asked.
+        os.environ[session_recovery.TOPIC_ROLLOVER_ENV] = "200000"
+        for n, status in enumerate(("continued", "waiting_user")):
+            tid = f"a{5 + n}" * 16
+            ctx, tdir = self.topic(tid, status=status)
+            _, sid = self.settle(ctx, tid)
+            self.assertIsNotNone(sid, status)
+            self.assertFalse((tdir / "handoff" / session_recovery.ROLLOVER_FILE).exists(), status)
+
+    def test_zero_threshold_disables_the_window_share_too(self):
+        record = {"context_tokens": 900_000, "context_window": 1_000_000}
+        self.assertEqual(session_recovery._over_water(record, 0)[0], False)
+        self.assertEqual(session_recovery._over_water(record, -5)[0], False)
+
+    def test_unparsable_or_negative_variable_counts_as_zero(self):
+        for raw, want in (("abc", 0), ("", 0), ("-3", 0), (" 250000 ", 250_000), ("1.5e5", 0)):
+            self.assertEqual(
+                session_recovery.topic_rollover_tokens({session_recovery.TOPIC_ROLLOVER_ENV: raw}), want, raw
+            )
+
+    def test_butler_keeps_rolling_over_at_compact_tokens_regardless_of_the_variable(self):
+        chat = "oc_butler_roll"
+        ctx = make_context(self.root)
+        state = ctx.state_dir
+        state.mkdir(parents=True, exist_ok=True)
+        os.environ[butler.ENV] = "1"
+        write_json(state / butler.SETTINGS_FILE, {"mode": "agent", "compact_tokens": 200_000})
+        butler.configure_state(state)
+        butler.forget_mode()
+        self.addCleanup(butler.forget_mode)
+        self.addCleanup(butler.configure_state, None)
+        btid = butler.butler_topic_id(chat)
+        ctx, tdir = self.topic(btid, chat=chat)
+        no_compact = SimpleNamespace(request=lambda c: None, supported=lambda c: False)
+        self.assertEqual(session_recovery.rollover_threshold(state, is_butler=True), 200_000)
+        os.environ[session_recovery.TOPIC_ROLLOVER_ENV] = "0"
+        _, sid = self.settle(ctx, btid, chat=chat, compaction=no_compact)
+        self.assertIsNone(sid)
+        self.assertTrue((tdir / "handoff" / session_recovery.ROLLOVER_FILE).exists())
+
+    def test_butler_under_compact_tokens_keeps_its_session_even_with_a_low_variable(self):
+        chat = "oc_butler_keep"
+        ctx = make_context(self.root)
+        state = ctx.state_dir
+        state.mkdir(parents=True, exist_ok=True)
+        os.environ[butler.ENV] = "1"
+        write_json(state / butler.SETTINGS_FILE, {"mode": "agent", "compact_tokens": 500_000})
+        butler.configure_state(state)
+        butler.forget_mode()
+        self.addCleanup(butler.forget_mode)
+        self.addCleanup(butler.configure_state, None)
+        btid = butler.butler_topic_id(chat)
+        ctx, tdir = self.topic(btid, chat=chat)
+        os.environ[session_recovery.TOPIC_ROLLOVER_ENV] = "100000"
+        no_compact = SimpleNamespace(request=lambda c: None, supported=lambda c: False)
+        _, sid = self.settle(ctx, btid, chat=chat, compaction=no_compact)
+        self.assertEqual(sid, SID_1)
+        self.assertFalse((tdir / "handoff" / session_recovery.ROLLOVER_FILE).exists())
 
 
 class ManagerTransientPsTimeoutTests(unittest.TestCase):

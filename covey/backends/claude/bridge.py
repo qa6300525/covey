@@ -158,7 +158,9 @@ class ClaudeBackend(BackendRuntime):
             native_fork=True, rate_limit_retry=True, incomplete_retry=True, fault_retry=True, steer_reads=True, compaction=True,
             command_stop=True, turn_export=True, redaction=True, rewind=True, bridge_tools=True, read_only=True,
             # 协作 asks held to CONSULT in a fork (C8 on the installed CLI: tests/test_collab_c8.py).
-            collab=True), ctx)
+            collab=True,
+            # A stopped or rate-limited turn resumes in its own session (--resume after stdin closed and a SIGTERM, 2.1.332).
+            resume_interrupted=True), ctx)
 
     def model_catalog(self, ctx):
         return model_catalog(self, ctx, self.child_env(ctx))

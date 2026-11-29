@@ -1,8 +1,10 @@
 """Editable queued user inputs (core/queued_inputs.py + app/web_ops.py): Codex-style queued messages."""
 from __future__ import annotations
 
+import json
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 from covey.core import queued_inputs
 from test_web_sync import CHAT, TOPIC, WebCase
@@ -94,6 +96,157 @@ class QueuedInputsTest(WebCase):
         deleted_keys = {d["key"] for d in deleted if d["type"] == "turn"}
         self.assertTrue({f"{TOPIC}:2", f"{TOPIC}:3", f"{TOPIC}:4"}.issubset(deleted_keys))
         self.assertEqual(self.app.queued[-1][2], "修改后的第一句")
+
+
+class QueuedInputFailureTest(WebCase):
+    """A queued input that makes no task is never lost, never sent twice, and is not retried forever."""
+
+    def setUp(self):
+        super().setUp()
+        self.topic(status="done")
+        queued_inputs.enqueue_item(self.state, TOPIC, "q-a", "第一条", now=100.0)
+        queued_inputs.enqueue_item(self.state, TOPIC, "q-b", "第二条", now=101.0)
+        self.calls = 0
+        # No wait between the tries here; test_a_failed_item_waits_before_its_next_try has the waits.
+        waits = mock.patch.object(queued_inputs, "RETRY_SECONDS", (0, 0))
+        waits.start()
+        self.addCleanup(waits.stop)
+
+    def fail_with(self, outcome):
+        """enqueue_chat_job raises ``outcome`` (an exception) or returns it, counting the calls."""
+        def enqueue(ctx, content, chat, message, **fields):
+            self.calls += 1
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+        self.app.submission.enqueue_chat_job = enqueue
+
+    def succeed(self):
+        self.app.submission.enqueue_chat_job = self.app.enqueue
+
+    def drain(self):
+        return self.sync.ops.drain_queued_inputs(self.state, CHAT)
+
+    def history_rows(self, message):
+        path = self.state / "topics" / TOPIC / "history.jsonl"
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return [r for r in rows if r.get("message_id") == message]
+
+    def test_a_raise_puts_the_item_back_at_the_head_unchanged(self):
+        self.fail_with(RuntimeError("boom"))
+        self.assertEqual(self.drain(), [])
+        items = queued_inputs.list_items(self.state, TOPIC)
+        self.assertEqual([i["id"] for i in items], ["q-a", "q-b"])
+        head = items[0]
+        self.assertEqual((head["text"], head["created_at"], head["updated_at"]), ("第一条", 100.0, 100.0))
+        self.assertEqual((head["attempts"], head["last_error"]), (1, "RuntimeError"))
+        self.assertEqual(len([line for line in self.logs if "item=q-a failed (1/3)" in line]), 1)
+
+    def test_a_topic_mismatch_keeps_the_item(self):
+        self.app.submission.event_context = lambda base, event: SimpleNamespace(
+            state_dir=self.state, topic_id="other", history_path=self.state / "other.jsonl")
+        self.assertEqual(self.drain(), [])
+        self.assertEqual(self.app.queued, [])
+        head = queued_inputs.list_items(self.state, TOPIC)[0]
+        self.assertEqual((head["id"], head["attempts"], head["last_error"]), ("q-a", 1, "话题对不上"))
+
+    def test_success_after_a_failure_submits_once_with_one_history_row(self):
+        self.fail_with(RuntimeError("boom"))  # enqueue_chat_job failed after the history row was written.
+        self.drain()
+        self.assertEqual(len(self.history_rows("web-q-a")), 1)
+        self.assertEqual(queued_inputs.list_items(self.state, TOPIC)[0]["attempts"], 1)
+        self.succeed()
+        self.assertEqual(self.drain(), [TOPIC])
+        self.assertEqual(self.app.queued, [(TOPIC, "web-q-a", "第一条")])
+        self.assertEqual(len(self.history_rows("web-q-a")), 1)
+        self.assertEqual([i["id"] for i in queued_inputs.list_items(self.state, TOPIC)], ["q-b"])
+
+    def test_a_raise_after_the_task_was_registered_does_not_put_it_back(self):
+        def enqueue(ctx, content, chat, message, **fields):
+            self.jobs[TOPIC] = [SimpleNamespace(job_id=9, message_id=message)]
+            raise RuntimeError("card failed")
+        self.app.submission.enqueue_chat_job = enqueue
+        self.assertEqual(self.drain(), [TOPIC])
+        self.assertEqual([i["id"] for i in queued_inputs.list_items(self.state, TOPIC)], ["q-b"])
+
+    def test_three_failures_stop_the_auto_drain_but_keep_the_item(self):
+        self.fail_with(RuntimeError("boom"))
+        for _ in range(5):
+            self.drain()
+        self.assertEqual(self.calls, 3)
+        items = queued_inputs.list_items(self.state, TOPIC)
+        self.assertEqual([i["id"] for i in items], ["q-a", "q-b"])
+        self.assertTrue(queued_inputs.stuck(items[0]))
+        self.assertEqual(len([line for line in self.logs if "item=q-a failed" in line]), 3)
+        self.assertEqual(len([line for line in self.logs if "paused" in line]), 1)
+        self.assertEqual(len(self.history_rows("web-q-a")), 1)
+        # The page still shows it, without the new fields; an edit lets the auto-drain try it again.
+        self.assertEqual(set(queued_inputs.web_view(items)[0]), {"id", "text", "created_at", "updated_at"})
+        queued_inputs.update_item(self.state, TOPIC, "q-a", "第一条改过")
+        self.assertEqual(queued_inputs.attempts_of(queued_inputs.list_items(self.state, TOPIC)[0]), 0)
+        self.succeed()
+        self.assertEqual(self.drain(), [TOPIC])
+        self.assertEqual(self.app.queued, [(TOPIC, "web-q-a", "第一条改过")])
+
+    def test_a_failed_item_waits_before_its_next_try(self):
+        self.fail_with(RuntimeError("boom"))
+        with mock.patch.object(queued_inputs, "RETRY_SECONDS", (15, 60)):
+            for _ in range(4):
+                self.drain()
+            self.assertEqual(self.calls, 1)  # The passes right after the failure leave it alone.
+            head = queued_inputs.list_items(self.state, TOPIC)[0]
+            self.assertEqual((head["id"], head["attempts"]), ("q-a", 1))
+            failed = head["last_failed_at"]
+            self.assertTrue(queued_inputs.waiting(head, now=failed + 14))
+            self.assertFalse(queued_inputs.waiting(head, now=failed + 15))
+            self.assertIsNone(queued_inputs.pop_head(self.state, TOPIC, skip_stuck=True, now=failed + 14))
+            self.assertEqual(queued_inputs.pop_head(self.state, TOPIC, skip_stuck=True, now=failed + 15)["id"], "q-a")
+
+    def test_a_refused_submission_is_not_tried_again_by_itself(self):
+        self.fail_with(None)  # enqueue_chat_job made no task and has told the owner why.
+        for _ in range(4):
+            self.drain()
+        self.assertEqual(self.calls, 1)
+        items = queued_inputs.list_items(self.state, TOPIC)
+        self.assertEqual([i["id"] for i in items], ["q-a", "q-b"])
+        self.assertTrue(queued_inputs.stuck(items[0]))
+        self.assertEqual(len([line for line in self.logs if "paused" in line]), 1)
+
+    def test_a_failed_steer_puts_the_item_back_where_it_was(self):
+        queued_inputs.enqueue_item(self.state, TOPIC, "q-c", "第三条", now=102.0)
+        self.jobs[TOPIC] = [SimpleNamespace(job_id=7)]  # A turn runs: the auto-drain holds.
+
+        def broken(state, chat, row, payload):
+            raise ValueError("这个话题现在不能收话")
+        self.sync.ops.say = broken
+        before = queued_inputs.list_items(self.state, TOPIC)
+        self.web.op("queue_steer", 1, "op-s1", TOPIC, item_id="q-b")
+        self.sync.inbox_once()
+        self.assertNotEqual(self.web.acks[-1]["state"], "done")
+        self.assertEqual(queued_inputs.list_items(self.state, TOPIC), before)
+
+    def test_an_old_file_without_the_new_fields_reads_and_drains(self):
+        path = queued_inputs.queue_path(self.state, TOPIC)
+        path.write_text(json.dumps([{"id": "q-old", "text": "旧格式", "created_at": 5, "updated_at": 5}]), encoding="utf-8")
+        items = queued_inputs.list_items(self.state, TOPIC)
+        self.assertEqual(queued_inputs.attempts_of(items[0]), 0)
+        self.assertFalse(queued_inputs.stuck(items[0]))
+        self.assertEqual(self.drain(), [TOPIC])
+        self.assertEqual(self.app.queued, [(TOPIC, "web-q-old", "旧格式")])
+
+    def test_an_unreadable_file_is_set_aside_not_overwritten(self):
+        path = queued_inputs.queue_path(self.state, TOPIC)
+        path.write_text("[{broken", encoding="utf-8")
+        queued_inputs.take_corrupt()
+        self.assertEqual(queued_inputs.list_items(self.state, TOPIC), [])
+        kept = list(path.parent.glob("queued-inputs.json.corrupt-*"))
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0].read_text(encoding="utf-8"), "[{broken")
+        queued_inputs.enqueue_item(self.state, TOPIC, "q-new", "新的一条")
+        self.assertEqual([i["id"] for i in queued_inputs.list_items(self.state, TOPIC)], ["q-new"])
+        self.assertEqual(kept[0].read_text(encoding="utf-8"), "[{broken")
+        self.assertEqual(queued_inputs.take_corrupt(), kept)
+        self.assertEqual(queued_inputs.take_corrupt(), [])
 
 
 if __name__ == "__main__":

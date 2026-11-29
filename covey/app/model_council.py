@@ -331,7 +331,22 @@ def _local_topic_facts(state: Path, topic_id: str) -> str:
             pgoal = str(prec.get("goal") or "").strip()
             if pname:
                 lines.append(f"- 所属专项：{pname}" + (f" — 目标：{pgoal[:300]}" if pgoal else ""))
-            mems = [m for m in project_memory.entries(state, place.id) if not m.get("voided")]
+            # Same reader and filters as an ordinary member turn (app/project_context.py member_record, memory_rows):
+            # off with COVEY_PROJECTS / COVEY_PROJECT_MEMORY off, live rows without the style line, and a line from a
+            # topic with redaction on only for a topic with redaction on (core/memory.py items).
+            mems = []
+            try:
+                from types import SimpleNamespace
+                from covey.app import project_context
+
+                tctx = SimpleNamespace(state_dir=state, topic_id=topic_id,
+                                       history_path=state / "topics" / str(topic_id) / "history.jsonl")
+                found = project_context.member_record(tctx, SimpleNamespace(topic_id=topic_id))
+                if found is not None:
+                    marked = project_context.marked(state, topic_id)
+                    mems = [m for m in project_memory.live(state, found[1], style=False) if marked or not m.get("redacted")]
+            except Exception:  # noqa: BLE001 - the facts go on without the memory
+                mems = []
             if mems:
                 mem_lines = [f"  - {str(m.get('text') or '').strip()[:200]}" for m in mems[-6:] if str(m.get("text") or "").strip()]
                 if mem_lines:
@@ -584,7 +599,22 @@ def _run_council_bg(
     council_id = str(record["id"])
     rec_lock = threading.Lock()
     try:
-        history_excerpt = _topic_history_excerpt(state, topic_id)
+        # start_council appended this question to the history just before starting this thread, and the prompt carries it
+        # on its own: leave it out of the excerpt, but only when the last said line is that very message (a line that came
+        # in after it is never dropped).
+        last_said: dict[str, Any] = {}
+        hpath = state / "topics" / str(topic_id) / "history.jsonl"
+        if hpath.is_file():
+            for hline in history_lines(hpath):
+                try:
+                    hrow = json.loads(hline)
+                except ValueError:
+                    continue
+                if isinstance(hrow, dict) and hrow.get("role") in ("user", "assistant") and str(hrow.get("content") or "").strip():
+                    last_said = hrow
+        own_last = (last_said.get("role") == "user" and bool(record.get("message_id"))
+                    and last_said.get("message_id") == record.get("message_id"))
+        history_excerpt = _topic_history_excerpt(state, topic_id, exclude_last_user=own_last)
         user_prompt = str(record.get("prompt") or "")
         angle = str(record.get("angle") or "balanced")
         participants = list(record.get("participants") or ())
@@ -1541,6 +1571,10 @@ def _run_subagents_batch_bg(
             waiting = set(fut_map)
             part_no = 0
             handed = False
+            # The handoff's message id is its own job key: a batch id cut off at a "-" (a uuid's first 24 characters)
+            # made one the key drops the dash from, and its checkpoint question, saved under the message id, never
+            # found its delivered job (checkpoint_questions.result_delivered), so the question card was never sent.
+            handoff_id = job_key(f"web-subagent-handoff-{batch_id}", 0)
             while waiting:
                 done, waiting = wait_futures(waiting, return_when=FIRST_COMPLETED)
                 if waiting:
@@ -1556,7 +1590,7 @@ def _run_subagents_batch_bg(
                 try:
                     handed = _hand_over(
                         env, app, state, chat, topic_id, owner, user_prompt, finished, still_running,
-                        f"web-subagent-handoff-{batch_id}" + (f"-{part_no}" if handed else ""), handed, on_update,
+                        handoff_id + (f"-{part_no}" if handed else ""), handed, on_update,
                     ) or handed
                 except Exception as exc:  # noqa: BLE001 - one part's failure does not keep the others from being handed over
                     env.runtime.log(f"model subagent batch {batch_id} handoff {part_no} failed: {type(exc).__name__}: {exc}")

@@ -1,6 +1,7 @@
 """Tests for in-topic multi-model council persistence, two-round orchestration, synthesis handoff, and stop."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -9,6 +10,10 @@ from unittest.mock import patch
 
 from covey.app import model_council as app_mc
 from covey.core import model_council as core_mc
+from covey.core import project_memory, projects
+from covey.core.history_storage import append_history
+
+from support.records import write_topic
 
 
 class ModelCouncilTest(unittest.TestCase):
@@ -484,6 +489,30 @@ class ModelCouncilTest(unittest.TestCase):
             self.assertIn("其余受邀子 Agent 也已结束", second)
             self.assertNotIn("web/fast.tsx", second)
 
+    def test_handoff_message_id_is_its_own_job_key(self) -> None:
+        # The batch id is a web op id cut to 24 characters: of a uuid that ends at a dash. The handoff's checkpoint
+        # question is saved under the message id and found its job by key: a key without the dash never matched, and
+        # its question card was never sent (#1958, #2167).
+        from covey.core.harness import RunResult
+        from covey.core.jobs import job_key
+
+        class DoneBackend:
+            def run(self, request):
+                return RunResult("查完了。", None, False)
+
+        batch_id = "a770a157-eb07-48ab-be0d-cf0123456789"[:24]
+        with tempfile.TemporaryDirectory() as tmp:
+            made = _invited(Path(tmp), DoneBackend())
+            part = made.participant("Gemini 4 Carbon", "gemini-4-carbon")
+            rec = made.record(f"at-{batch_id}-1", part)
+            app_mc._run_subagents_batch_bg(
+                made.env, made.app, made.state, "oc_chat", made.topic_id, "交接", made.workdir, "ou_owner", batch_id,
+                rec["task"], [part], [rec], [app_mc.threading.Event()], None,
+            )
+            self.assertEqual([e["msg_id"] for e in made.enqueued], ["web-subagent-handoff-a770a157-eb07-48ab-be0d"])
+            msg_id = made.enqueued[0]["msg_id"]
+            self.assertEqual(job_key(msg_id, 0), msg_id)
+
     def test_stopped_subagents_wake_nobody(self) -> None:
         from covey.core.harness import JobCancelled
 
@@ -649,6 +678,102 @@ def _invited(root: Path, backend, *, harness: str = "claude", skip_permissions: 
 
     return SimpleNamespace(env=env, app=app, state=state, workdir=workdir, topic_id=topic_id, enqueued=enqueued,
                            participant=participant, record=record)
+
+
+PID, CHAT, TOPIC = "a1b2c3d4e5f6", "oc_chat", "ab" * 8
+MEMORY_ON = {projects.ENV: "1", projects.MEMORY_ENV: "1"}
+
+
+class CouncilFactsAndHistoryTest(unittest.TestCase):
+    """The facts an invited model gets carry the project's memory as an ordinary member turn reads it; the question is said once."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name) / "state"
+
+    def seed(self, *, redaction: bool = False) -> None:
+        with patch.dict(os.environ, MEMORY_ON):
+            projects.create(self.state, projects.new_record(chat_id=CHAT, name="迁移账单", goal="按年迁", project_id=PID))
+            write_topic(self.state, topic_id=TOPIC, chat_id=CHAT, project=projects.project_field(PID, projects.MEMBER),
+                        **({"redaction": True} if redaction else {}))
+            project_memory.add(self.state, PID, "先迁 2024 年", "decision", "owner_answer")
+            project_memory.add(self.state, PID, "接口叫 bill_v2", "fact", "lead")
+            gone, _ = project_memory.add(self.state, PID, "旧接口叫 bill_v1", "fact", "lead")
+            project_memory.delete(self.state, PID, gone["id"])
+            project_memory.add(self.state, PID, "客户名单 ACME", "fact", "lead", redacted=True)
+            project_memory.set_style(self.state, PID, "回答用表格")
+
+    def facts(self, env: dict) -> str:
+        with patch.dict(os.environ, env):
+            for key in MEMORY_ON:
+                if key not in env:
+                    os.environ.pop(key, None)
+            return app_mc._local_topic_facts(self.state, TOPIC)
+
+    def test_facts_carry_the_live_project_memory_and_not_a_deleted_line(self) -> None:
+        self.seed()
+        text = self.facts(MEMORY_ON)
+        self.assertIn("- 所属专项：迁移账单", text)
+        self.assertIn("- 专项共享记忆：", text)
+        self.assertIn("先迁 2024 年", text)
+        self.assertIn("接口叫 bill_v2", text)
+        self.assertLess(text.index("先迁 2024 年"), text.index("接口叫 bill_v2"))
+        self.assertNotIn("bill_v1", text)
+        self.assertNotIn("回答用表格", text)  # the style line is left out, as memory_rows does
+
+    def test_facts_carry_no_project_memory_with_the_switches_off(self) -> None:
+        self.seed()
+        for env in ({}, {projects.ENV: "1"}, {projects.MEMORY_ENV: "1"}):
+            with self.subTest(env=env), patch.object(project_memory, "live", side_effect=AssertionError("read")):
+                self.assertNotIn("专项共享记忆", self.facts(env))
+
+    def test_a_redacted_line_is_only_for_a_topic_with_redaction_on(self) -> None:
+        self.seed()
+        self.assertNotIn("ACME", self.facts(MEMORY_ON))
+        write_topic(self.state, topic_id=TOPIC, chat_id=CHAT, project=projects.project_field(PID, projects.MEMBER),
+                    redaction=True)
+        text = self.facts(MEMORY_ON)
+        self.assertIn("客户名单 ACME", text)
+        self.assertIn("先迁 2024 年", text)
+
+    def run_council(self, *, later: str = "") -> list[str]:
+        history = self.state / "topics" / TOPIC / "history.jsonl"
+        history.parent.mkdir(parents=True, exist_ok=True)
+        append_history(history, "assistant", "初版方案：直接覆盖目标文件")
+        question = "评审上面的覆盖写入方案"
+        append_history(history, "user", question, {"message_id": "web-q1", "chat_id": CHAT})
+        if later:
+            append_history(history, "user", later, {"message_id": "om_later", "chat_id": CHAT})
+        app = SimpleNamespace(submission=SimpleNamespace(
+            enqueue_chat_job=lambda *a, **k: SimpleNamespace(job_id=1)), harness=SimpleNamespace(context=SimpleNamespace()))
+        env = SimpleNamespace(state_dir=self.state, runtime=SimpleNamespace(owner_open_id="ou_owner", log=lambda msg: None,
+                                                                            jobs=SimpleNamespace(topic_jobs=lambda *a: [])))
+        rec = core_mc.make_council(council_id="mc-q1", topic_id=TOPIC, message_id="web-q1", prompt=question, rounds=1,
+                                   participants=[{"key": "codex:gpt", "harness": "codex", "harness_title": "Codex",
+                                                  "model": "gpt", "label": "GPT"}], angle="balanced")
+        core_mc.save_council(self.state, TOPIC, rec)
+        asked: list[str] = []
+
+        def fake_ask(_env, _state, harness, model, system, prompt, *, workdir=None, timeout=180):
+            asked.append(system + "\n" + prompt)
+            return True, "意见：加校验", ""
+
+        with patch.object(app_mc, "ask_council_model", side_effect=fake_ask):
+            app_mc._run_council_bg(env, app, self.state, CHAT, TOPIC, "方案", None, "ou_owner", rec,
+                                   app_mc.threading.Event(), None)
+        self.assertTrue(asked)
+        return asked
+
+    def test_the_question_is_said_once_in_the_council_prompt(self) -> None:
+        for text in self.run_council():
+            self.assertEqual(text.count("评审上面的覆盖写入方案"), 1)
+            self.assertIn("初版方案：直接覆盖目标文件", text)
+
+    def test_a_message_that_came_in_after_the_question_is_not_dropped(self) -> None:
+        for text in self.run_council(later="顺便看看回滚"):
+            self.assertIn("顺便看看回滚", text)
+            self.assertIn("初版方案：直接覆盖目标文件", text)
 
 
 if __name__ == "__main__":

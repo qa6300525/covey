@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as _dt
+import hashlib
 import time
 import uuid
 from collections.abc import Callable
@@ -21,24 +22,27 @@ from covey.app import (collab_channel, device_files, knowledge_turn, memory_turn
 from covey.core.statuses import ENDED
 from covey.app.leftovers import stop_task_leftovers
 from covey.app.butler import butler_turn
-from covey.app.prompts import (MEMORY_FIX_RULE, REMEMBER_RULE, bridge_rules, earlier_history, first_turn_message,
-                                        principles_block, context_full, resume_message, resume_reminders, workspace_block)
+from covey.app.prompts import (FULL_SHARE, MEMORY_FIX_RULE, REMEMBER_RULE, RESUME_RULES_SAME, bridge_rules, earlier_history,
+                                        first_turn_message, principles_block, context_full, resume_message, resume_reminders,
+                                        workspace_block)
 from covey.app.sessions import mark_system_rules, started_with_system_rules
 from covey.app.recovery_cards import paint_answered
 from covey.app.switch_handoff import capped
 from covey.cards.trace_view import BRIDGE_NOTE
 from covey.core.attachments import encoded_size, fit_images, native_image_attachments
 from covey.core import criteria, devices, model_health, subagents as core_subagents, turn_source, turn_words
+from covey.core import env as cenv
 from covey.core.checkpoint import (audit_recovery, checkpoint_note, checkpoint_rules, gist_note, images_note,
                                             read_checkpoint, release_user_wait)
 from covey.core.harness import (CONSULT, TOOL_LIMIT, BridgeContext, JobCancelled, RunCallbacks, RunInputs, RunRequest, RunResult,
                                          backend_capabilities, normalize_run_result)
 from covey.core.jobs import BridgeReplyJob as ReplyJob
-from covey.core.jobs import upsert_job_record
+from covey.core.jobs import job_key, topic_job_records, upsert_job_record
 from covey.core.locks import LOCK as TOPIC_LOCK
 from covey.core import memory
 from covey.core import principles as owner_principles
-from covey.core.butler import is_butler_topic, traits
+from covey.core.butler import is_butler_topic, is_lead, traits
+from covey.core.butler_tracks import track_of
 from covey.core.metrics import mark
 from covey.core.proxy import brief_history, owner_turn_note
 from covey.core.redaction import topic_redaction
@@ -48,6 +52,7 @@ from covey.core.session_guard import claim_native_session, finish_native_session
 from covey.core.history_storage import recent_history
 from covey.core.state import read_json, read_object, write_json
 from covey.core.topics import proxy_topic, read_topic, topic_file
+from covey.core.trace_store import load_trace
 
 MAX_IN_TURN_FAILOVERS = 2
 
@@ -112,6 +117,95 @@ def proxy_turn_note(ctx, job) -> str:
     except (OSError, ValueError, AttributeError):
         return ""
     return owner_turn_note(ctx.state_dir, contact, job.message_id) if contact else ""
+
+
+# An ordinary topic's resumed turn whose session has no system-level rules (Runs._with_rules): the stable part of its
+# reminder (workspace, memory, principles, the project's memory, the checkpoint contract) goes whole only when it changed,
+# every RESUME_RULES_ENV turns, or the session may have lost it; other turns carry one line (RESUME_RULES_SAME) for it.
+RESUME_RULES_ENV = "COVEY_RESUME_RULES_EVERY"
+DEFAULT_RESUME_RULES_EVERY = 5
+# The previous turn ended so: its session holds what the turns before it were given.
+RESUME_RULES_KEPT = frozenset({"done", "continued", "waiting_user"})
+COMPACTION_STEP = "context_compaction"  # The process step a backend opens for a compaction within a turn.
+
+
+def resume_rules_every(environ=None) -> int:
+    """COVEY_RESUME_RULES_EVERY: the stable part goes whole at least every this many resumed turns; 1 is every turn
+    (as before); anything not a whole number of at least 1 is the default."""
+    raw = str(cenv.get(RESUME_RULES_ENV, "", environ) or "").strip()
+    try:
+        every = int(raw)
+    except ValueError:
+        return DEFAULT_RESUME_RULES_EVERY
+    return every if every >= 1 else DEFAULT_RESUME_RULES_EVERY
+
+
+def ordinary_topic(ctx, job) -> str:
+    """The topic of ``job`` when it is an ordinary one, as app/session_recovery.py settle_session tells them; '' for no
+    topic, a 代答 one, a project's lead, the butler's and its tracks."""
+    topic_id = str(getattr(job, "topic_id", "") or ctx.topic_id or "")
+    chat_id = str(getattr(job, "chat_id", "") or "")
+    if not topic_id or proxy_topic(ctx) or is_lead(topic_id, chat_id) or track_of(topic_id, chat_id) is not None:
+        return ""
+    return "" if is_butler_topic(topic_id, chat_id) else topic_id
+
+
+def _job_number(record) -> int:
+    try:
+        return int(record.get("job_id") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _compacted(state_dir, record) -> bool:
+    """Whether the turn of ``record`` had its session compacted (a COMPACTION_STEP in its process snapshot: Claude Code
+    and pi report one; Codex reports none). A snapshot that cannot be read counts as compacted."""
+    try:
+        steps = (load_trace(Path(state_dir), record) or {}).get("steps") or {}
+    except Exception:  # noqa: BLE001 - when unsure, the rules go whole
+        return True
+    rows = steps.values() if isinstance(steps, dict) else steps
+    return any(isinstance(step, dict) and step.get("name") == COMPACTION_STEP for step in rows)
+
+
+def _shrunk(previous, before) -> bool:
+    """Whether the token counts alone say the session of ``previous`` (a turn's record) may have been compacted, for a
+    backend that reports no compaction step (Codex): it ended past FULL_SHARE of its window, where the Harness
+    compacts by itself, or with less context than ``before``, the turn before it in the same session. Counts that
+    are not known say nothing."""
+    tokens, window = previous.get("context_tokens"), previous.get("context_window")
+    if type(tokens) is not int or tokens <= 0:
+        return False
+    if type(window) is int and window > 0 and tokens >= FULL_SHARE * window:
+        return True
+    earlier = (before or {}).get("context_tokens")
+    return type(earlier) is int and earlier > tokens
+
+
+def resume_rules_whole(ctx, job, topic_id: str, digest: str) -> bool:
+    """Whether ``job``'s resumed turn in ordinary topic ``topic_id`` sends the stable part whole: no earlier turn sent it
+    whole in the session ``job`` resumes, it changed since (``digest``), RESUME_RULES_ENV turns have passed, or the
+    previous turn (the topic's latest earlier one with a status) did not end in RESUME_RULES_KEPT, was in another
+    session, had its session compacted or looks compacted from its token counts (``_shrunk``)."""
+    session = str(getattr(job, "session_id", "") or "")
+    number = _job_number({"job_id": getattr(job, "job_id", 0)})
+    earlier = sorted((r for r in topic_job_records(ctx.state_dir, topic_id)
+                      if r.get("status") and 0 < _job_number(r) < number), key=_job_number)
+    if not session or not earlier:
+        return True
+    previous = earlier[-1]
+    if previous.get("status") not in RESUME_RULES_KEPT or str(previous.get("session_id") or "") != session:
+        return True
+    if _compacted(ctx.state_dir, previous):
+        return True
+    before = next((r for r in reversed(earlier[:-1]) if str(r.get("session_id") or "") == session), None)
+    if _shrunk(previous, before):
+        return True
+    whole = next((r for r in reversed(earlier) if r.get("rules_whole") is True), None)
+    if whole is None or whole.get("rules_digest") != digest or str(whole.get("session_id") or "") != session:
+        return True
+    turns = 1 + sum(1 for r in earlier if _job_number(r) > _job_number(whole))
+    return turns >= resume_rules_every()
 
 
 @dataclasses.dataclass
@@ -687,14 +781,41 @@ class Runs:
             remember = knowledge_turn.remembers(ctx, job, owner_turn=owner)
             memory_text = memory_turn.block(ctx, job, owner_turn=owner)
             memory_fix = memory_turn.fix_rule(ctx, job, owner)
+            workspace = workspace_block(ctx.workspace_name, ctx.workdir, ctx.device, ctx.remote_workdir)
+            checkpoint = self.checkpoint_rules(ctx, job, resumed=True)
+            # An ordinary topic sends the stable part whole only when it changed, every few turns, or the session may
+            # have lost it (resume_rules_whole); the butler's family and the rest send it every turn, as before.
+            whole = self._rules_whole(ctx, job, (workspace, memory_text, principles, project, checkpoint))
+            if whole:
+                stable = ("\n\n" + workspace + ("\n\n" + memory_text if memory_text else "")
+                          + ("\n\n" + principles if principles else "")
+                          + ("\n\n" + project if project else "")
+                          + ("\n\n" + knowledge_text if knowledge_text else "")
+                          + "\n\n" + checkpoint)
+            else:
+                stable = "\n\n" + RESUME_RULES_SAME + ("\n\n" + knowledge_text if knowledge_text else "")
             prompt += "\n\n" + resume_reminders() + (
-                "\n\n" + workspace_block(ctx.workspace_name, ctx.workdir, ctx.device, ctx.remote_workdir) + ("\n\n" + memory_text if memory_text else "")
-                + ("\n\n" + principles if principles else "")
-                + ("\n\n" + project if project else "")
-                + ("\n\n" + knowledge_text if knowledge_text else "")
-                + "\n\n" + self.checkpoint_rules(ctx, job, resumed=True) + ("\n\n" + REMEMBER_RULE if remember else "")
+                stable + ("\n\n" + REMEMBER_RULE if remember else "")
                 + ("\n\n" + MEMORY_FIX_RULE if memory_fix else ""))
         return prompt
+
+    def _rules_whole(self, ctx: BridgeContext, job: ReplyJob, parts) -> bool:
+        """Whether a resumed turn sends the stable ``parts`` of its reminder whole; an ordinary topic's turn records
+        their digest and the answer in its job record (``rules_digest``, ``rules_whole``). Nothing raises into the turn."""
+        topic_id = ordinary_topic(ctx, job)
+        if not topic_id:
+            return True
+        digest = hashlib.sha256("\n\n".join(part for part in parts if part).encode("utf-8")).hexdigest()
+        try:
+            whole = resume_rules_whole(ctx, job, topic_id, digest)
+        except Exception as exc:  # noqa: BLE001 - when unsure, the rules go whole
+            self.runtime.log(f"resume rules check failed: {type(exc).__name__}")
+            whole = True
+        try:
+            upsert_job_record(ctx.state_dir, job_key(job.message_id, job.job_id), rules_digest=digest, rules_whole=whole)
+        except Exception as exc:  # noqa: BLE001 - the record only shortens later turns
+            self.runtime.log(f"resume rules not recorded: {type(exc).__name__}")
+        return whole
 
     def _checkpoint_note(self, ctx: BridgeContext, job: ReplyJob) -> str:
         """The checkpoint file and the previous status; continuing an answered task closes its card. None in a 代答

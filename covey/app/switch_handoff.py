@@ -173,8 +173,10 @@ def settled(ctx, revision):
     if marker.exists():
         return True
     try:
+        # A stopped or rate-limited turn that kept its session (``session_kept``, app/sessions.py keeps) counts too.
         found = any(int(r.get("binding_revision") or 0) == revision and r.get("session_id")
-                    and r.get("native_resume_allowed") is True for r in topic_job_records(ctx.state_dir, ctx.topic_id))
+                    and (r.get("native_resume_allowed") is True or r.get("session_kept") is True)
+                    for r in topic_job_records(ctx.state_dir, ctx.topic_id))
     except (OSError, ValueError, TypeError):
         return False
     if found:

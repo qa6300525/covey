@@ -71,7 +71,7 @@
 - **说法**：`worded` 按 `WORDING` 改 Bridge 自己写的文字（“本话题” → “私聊里”），模型的回答和主人原话不动。
 - **快照**：存到 `topics/<id>/main-snapshot.json`，下一轮只列变了的行；新会话、压缩过、上一轮没正常结束时带全量。检查点有 `steps` 时写第几步和本步用时。看板撤下的话题不进前三组。
 - **MCP 配置**：不改 `runs/` 协议。`butler_turn` 算出 `mcp_config(...)` 放进 `ctx.options["mcp_config"]`；`backends/claude/runtime.py` 据此加 `--mcp-config`、`--allowedTools mcp__bridge`，并设 `ENABLE_TOOL_SEARCH=false`，让工具随会话加载（否则模型会发出不带参数的调用）。不加 `--strict-mcp-config`。所有后端都不走系统级，规则和原则都在 `RunRequest.prompt` 里。
-- **压缩**：`/compact` 带 `COMPACT_INSTRUCTIONS`：摘要约 2000 token 以内，只留待办、话题、未决问题和偏好。话题没有自动阈值，靠 CLI 自己在窗口将满时压缩；只在普通话题接着做的那一轮，上一轮的上下文已超过后端报告的窗口的 60% 时，往消息里加一行“先把检查点的 completed 和 next_step 更新到最新”（`app/prompts.py` 的 `context_full`）。管家有压缩，专项负责人的会话超限就重建，都不加；不知道窗口多大的不加。
+- **压缩**：`/compact` 带 `COMPACT_INSTRUCTIONS`：摘要约 2000 token 以内，只留待办、话题、未决问题和偏好。话题没有自动阈值，靠 CLI 自己在窗口将满时压缩（Bridge 不按管家的 `compact_tokens` 给普通话题换会话；只有设了 `COVEY_TOPIC_ROLLOVER_TOKENS` 时，普通话题上一轮超过它才在下一轮前换新会话，见 `app/session_recovery.py` 的 `settle_session`）；只在普通话题接着做的那一轮，上一轮的上下文已超过后端报告的窗口的 60% 时，往消息里加一行“先把检查点的 completed 和 next_step 更新到最新”（`app/prompts.py` 的 `context_full`）。管家有压缩，专项负责人的会话超限就重建，都不加；不知道窗口多大的不加。
 - **空闲压缩**（`app/idle_compaction.py`）：任务进程退出后等 `IDLE_SECONDS`（90 秒）；那时这一轮是 `done`、话题里没有任务、请求没标 `failed`，就起一个只压缩的任务进程（`covey_runner.py --compact-only`），标记写在 `<state>/main-thread/compacting/<话题>/`，不建任务、不出卡。成了写 `compacted.json`，没成标 `failed`、下一轮开头先压。压缩中主人发来新消息时，新一轮停掉它、放回请求。上下文到阈值 `FALLBACK`（1.5）倍的、`failed` 的，在下一轮开头压缩。Bridge 启动时清理遗留标记。
 - **已下线的前台话题**：`main-thread.json` 的 `desk_topics` 读到 `true` 也按 `false`；以前开的前台话题由 `core/migrate.py` 的 `desk-retire` 冻结（topic.json 加 `retired: "desk"`），引用它旧卡的消息交给管家，旧卡上的按钮只回一句 `RETIRED_TEXT`。
 
@@ -176,7 +176,7 @@
 
 - **存储**（`core/principles.py`，只用标准库）：`<state>/principles.json`，`{"version": 1, "owner": [...], "workspaces": {"<工作区>": [...]}}`；每条 `{"id": "p" + 6 位十六进制, "text", "at", "source"}`。一条最多 `TEXT_LIMIT`（200）字，每组最多 `GROUP_LIMIT`（30）条，满了拒绝。写入在 `shared_file_lock` 下整体替换，读不加锁；文件坏了当空的读，下次写前改名 `principles.json.bad-<epoch>`。
 - **工具**：`principle_save` 的 `scope` 是 `owner` 或 `workspace`（要已登记的工作区）；正文相同的返回已有 id。`principle_delete`、`principles_list` 用 `delete`、`entries`。
-- **注入**（`app/runs.py` 的 `Runs.principles`，块由 `app/prompts.py` 的 `principles_block` 写）：新会话在 `bridge_rules` 里，续接的在 `_with_rules` 补的提醒里，所以新原则下一轮就生效。总长约 `PRINCIPLES_CHARS`（2000）字，超了从旧的截。代答话题不带。原则块开头是 `PRINCIPLES_HEAD`。
+- **注入**（`app/runs.py` 的 `Runs.principles`，块由 `app/prompts.py` 的 `principles_block` 写）：新会话在 `bridge_rules` 里，续接的在 `_with_rules` 补的提醒里，所以新原则下一轮就生效（普通话题这块没变时，续接轮按 `COVEY_RESUME_RULES_EVERY` 隔几轮才整块重发，中间只有一行“和前面给过的一样”）。总长约 `PRINCIPLES_CHARS`（2000）字，超了从旧的截。代答话题不带。原则块开头是 `PRINCIPLES_HEAD`。
 
 ## 知识库的细节
 
@@ -192,7 +192,7 @@
 
 - **一个读口**（`core/memory.py`，只用标准库；每轮的接线 `app/memory_turn.py`，块由 `app/prompts.py` 的 `memory_block` 写）：编号是 `M` 加两三位数，取自条目 id 的哈希，同一条每轮不变。
   - 各范围有字数上限（全局 1200、工作区 800、话题 800；专项分三段各自限额，长期约定 1000、当前决定 1000、待核对参考 800，用不完的让给别段放不下的，新问答挤不掉另两段，见[专项记忆与资料库](projects.md#专项记忆与资料库)），主人标了“常驻”的原则先带、不管放不放得下（`core/principles.py` 的 `pin`，每组最多 8 条；记忆关着时原则块 `principles_block` 也这样），其余“你说的”排在前面，同一类里新的先带，放不下的整条不带，末尾说“另有 N 条放不下”。同一个选法 `core/memory.py` 的 `fill` 按范围给出用了多少、放不下哪几条，设置卡「记忆」照它写“快满了”“放不下 N 条”。
-  - 新会话的规则和续接会话的提醒都整块带，开着时代替原来分开的原则块、知识条目块和专项记忆块。每轮带了哪几条记进任务记录的 `memory_ids`。
+  - 新会话的规则和续接会话的提醒都整块带，开着时代替原来分开的原则块、知识条目块和专项记忆块；普通话题续接时这一块没变就不是每轮重发（`COVEY_RESUME_RULES_EVERY`），但每轮带了哪几条照样记进任务记录的 `memory_ids`（它们还在会话里起作用）。
 - **标出处**：原则、知识条目算“你说的”；专项记忆来源 `owner`、`owner_answer`、`owner_fix` 算“你说的”，`lead` 和其他算“它总结的”；话题记忆只有主人的话。专项的条目按 `core/memory.py` 的 `describe` 读来源（`asserted_by`、`recorded_by`、`origin`，等级只由 `core/turn_source.py` 的 `provenance` 算）和层，另标这一轮带它的那段（长期约定、当前决定、待核对参考），带着专项记忆的版本和上一轮之后作废的几条（`project_view`，负责人的状态包也这样读）。块后面跟五句规则（`MEMORY_RULES`）：谁说了算的顺序；“它总结的”默认照做、和主人的话冲突时让路；“它总结的”不能成为多问主人的理由；和 Harness 自己记的冲突以这里为准；主人已经同意的事不再问。有专项的条目时再跟两句（`MEMORY_LAYER_RULES`）：三段各是什么、当前决定只管那道题问的范围，待核对参考不能单独作为替主人答题的依据。来自开了脱敏的话题的条目只带给开了脱敏的话题。
 - **纠正落地**：触发词是“以后、每次、别再、不要再、记住、再也不要、从现在起”，规则段是 `MEMORY_FIX_RULE`；检查点里 `memory: [{quote, text}]` 至多 3 条，另可写 `memory_void: [{id, quote}]`。
   - 一轮结束后 Bridge（`app/memory_collect.py`）核对：`quote` 必须是主人这一轮原话里的一段；`memory_void` 的编号必须是这一轮带过的、“它总结的”的专项记忆，才作废；新条目按最窄范围记成“你说的”：话题属于专项就记专项，不属于就记这个话题。`COVEY_KNOWLEDGE=1` 且这一轮本来就记知识条目时，“记住”“记一下”归知识条目。

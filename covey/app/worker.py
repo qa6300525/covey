@@ -18,6 +18,7 @@ from typing import Any
 
 from covey.core.diff import capture_job_diff_snapshot
 from covey.core.harness import CONSULT, LEAD, LOOK, READ, TOOL_LIMIT, JobCancelled, backend_capabilities, normalize_run_result
+from covey.core.result import KEPT
 from covey.core.saved_results import reruns_after_withdrawal, observe_verified_reply
 from covey.app import devices as device_turns
 from covey.core.jobs import (DEVICE_LOST_STATUS, RECALLED, SIGTERM_STATUS, context_for_job, job_key, quick_held,
@@ -39,6 +40,8 @@ from covey.app.turn_settle import TurnResult, settle_turn
 PROGRESS_START = "正在处理本轮消息"
 STOPPED_NOTE = "已保存的结果和记录保留在本话题。"  # After "任务 #N 已停止。" (stopped_sentence).
 RECALLED_NOTE = "你撤回了这条消息，任务随之停下。" + STOPPED_NOTE  # A stop by the recall (app/source_watch.py).
+# After STOPPED_NOTE when the stopped turn's session was kept (app/sessions.py keeps): the next message resumes it.
+STOPPED_KEPT_NOTE = KEPT
 
 
 def format_received_progress_event(event: str, received_at: float) -> str:
@@ -284,6 +287,7 @@ def _run_turn(job, ctx, *, harness, runtime, cards, sessions, runs, record_job_s
     snapshot = None
     activity = None
     settling = False  # The backend finished: a SIGTERM no longer interrupts the turn (``finished_before``).
+    result = None  # The backend's result, once it returned: a stopped turn's outcome says whether its session is kept.
     try:
         if job.cancel_event.is_set():
             raise JobCancelled("任务已在执行前停止")
@@ -336,6 +340,12 @@ def _run_turn(job, ctx, *, harness, runtime, cards, sessions, runs, record_job_s
                     sessions.finalize_session_from_worker(
                         ctx, job, session_id, None, revision, allow_resume=True, clear_pointer=False
                     )
+                elif (turn.status == "cancelled"
+                      and sessions.keeps(ctx, job, getattr(result, "outcome", None), session_id, job.session_id) is True
+                      and sessions.keep_session_from_worker(ctx, job, session_id, job.session_id, revision) is True):
+                    # The owner stopped the turn: its session stays where the Harness resumes it (resume_interrupted).
+                    turn.session_kept = True
+                    turn.final_text += worded(STOPPED_KEPT_NOTE, job)
                 else:
                     sessions.finalize_session_from_worker(ctx, job, session_id, job.session_id, revision, allow_resume=False)
             except Exception as exc:

@@ -56,6 +56,19 @@ NOTICE = {
                            "带上本话题最近的对话；被停止的后台任务不会自动重跑。"),
     "cancelled": "以下是停止前最后一条完整回复。需要继续时，在本话题发一条消息：会开一个新会话，带上本话题最近的对话。",
 }
+# The same when the turn's native session was kept (app/sessions.py keeps: the owner's stop or a rate limit on a Harness
+# that resumes such a session): the next message resumes it instead of starting a new one.
+KEPT = ("在本话题再发一条消息会接着原来的会话继续，之前读过的内容都在；"
+        "被打断的命令不会自动重跑，需要时让模型先核对。")
+RECOVERY_KEPT = {
+    "rate_limited": ("本轮没有产出回复。\n\n**怎么继续**\n"
+                     "- 限流一般几分钟内恢复。稍后在本话题直接发一条消息（例如“继续”）：会接着原来的会话继续，"
+                     "之前读过的内容都在；被打断的命令不会自动重跑，需要时让模型先核对。\n"
+                     "- 着急或额度已用完时，点任务卡上的“🔁 换配置”，换一个模型接着做。"),
+}
+NOTICE_KEPT = {
+    "cancelled": "以下是停止前最后一条完整回复。需要继续时，" + KEPT,
+}
 # The job record's status line after a turn that ended without a full reply, by error code; INCOMPLETE_STATUS
 # for the others (app/turn_settle.py _settle_status; app/auto_retry.py KINDS says it again once a retry is off).
 STATUS_MESSAGES = {
@@ -242,14 +255,20 @@ class ExecutionOutcome:
         label = {"cancelled": "本轮任务已停止", "timed_out": "本轮任务已超时"}.get(self.status, "本轮任务未全部完成")
         return label + "。" + (detail or DETAILS.get(self.error_code, ""))
 
-    def notice(self):
+    def notice(self, *, kept=False):
+        """The line before a saved reply of a turn that did not complete; ``kept``: its native session was kept."""
         if self.status == "completed":
             return ""
-        return self.summary() + NOTICE.get(self.error_code, "以下保留主任务在本轮正常生成的公开回复，原生会话不可续接。")
+        words = (NOTICE_KEPT if kept and self.error_code in NOTICE_KEPT else NOTICE).get(
+            self.error_code, "以下保留主任务在本轮正常生成的公开回复，原生会话不可续接。")
+        return self.summary() + words
 
-    def failure_reply(self, detail=""):
-        """The task card's text when the run produced no reply that may be sent; ``detail`` as in summary."""
+    def failure_reply(self, detail="", *, kept=False):
+        """The task card's text when the run produced no reply that may be sent; ``detail`` as in summary; ``kept``:
+        the turn's native session was kept (app/sessions.py keeps)."""
         if self.policy_event is not None:
             return self.summary(detail) + POLICY_RECOVERY
+        if kept and self.error_code in RECOVERY_KEPT:
+            return self.summary(detail) + RECOVERY_KEPT[self.error_code]
         fallback = RECOVERY_UNTOUCHED if self.session_untouched else RECOVERY_DEFAULT
         return self.summary(detail) + RECOVERY.get(self.error_code, fallback)

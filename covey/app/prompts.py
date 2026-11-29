@@ -55,6 +55,9 @@ RESUME_HEAD = (
     "要确认之前，先把用户要的方案和决策背景写完整，不要缩成一句提问。",
 )
 RESUME_REMINDERS = "\n".join((*RESUME_HEAD, SEARCH_RULE, LANGUAGE_RULE))
+# An ordinary topic's resumed turn that does not repeat the workspace, memory, principles and checkpoint contract it was
+# given earlier in its session (app/runs.py resume_rules_whole): this line stands in for them.
+RESUME_RULES_SAME = "工作区、记忆、原则和检查点约定和本会话前面给过的一样，继续照办；这一轮不再重复。"
 
 
 # A topic's resumed turn whose previous turn left the model's context over FULL_SHARE of its window (the CLI compacts

@@ -129,6 +129,9 @@ class HarnessCapabilities:
     # server, no hook and no saved session, its whole process group killed at the limit. The small model's questions go
     # there where no Claude Code is enabled (app/track_judge.py ``tools``); Claude Code's own one-shot is app/track_judge.py's.
     ask_once: bool = False
+    # A turn the owner stopped or a rate limit ended leaves its native session resumable: the Harness itself tidies the
+    # tool calls that never finished (app/sessions.py keeps).
+    resume_interrupted: bool = False
 
 
 class AskFailed(Exception):
@@ -165,9 +168,9 @@ def backend_capabilities(backend, ctx):
 # file snapshots) or runs the hub's relay, none of which exist there.
 # bridge_tools: the butler's tools are a process on this machine, its state directory too. collab: no device ran C8, and
 # its session store is the device's (app/collab_checks.py refuses a topic on a device). ask_once: its private home and
-# directory are this machine's.
+# directory are this machine's. resume_interrupted: no device turn was tried resuming after a stop.
 DEVICE_OFF = ("native_fork", "compaction", "turn_export", "redaction", "rewind", "command_stop", "bridge_tools", "collab",
-              "ask_once")
+              "ask_once", "resume_interrupted")
 
 
 def for_device(capabilities, ctx):

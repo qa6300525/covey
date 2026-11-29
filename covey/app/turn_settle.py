@@ -28,6 +28,9 @@ class TurnResult:
     final_text: str = ""
     allow_resume: bool = False
     session_finalized: bool = False
+    # The turn did not complete, yet its native session stays resumable (app/sessions.py keeps): the owner stopped it or a
+    # rate limit ended it. ``allow_resume`` stays False: that needs a verified reply.
+    session_kept: bool = False
     verified_delivery: Any = None
     verified_outcome: Any = None
     outcome: Any = None  # The backend's ExecutionOutcome as settled, when it gave one.
@@ -104,8 +107,10 @@ def _authorize_public_reply(turn, result, ctx, job, outcome, reply, *, sessions,
         observe_verified_reply(ctx, job, candidate.backend, candidate)
     # Keep the native identity blocked until the exact current candidate
     # has passed the persistent generation and authorization checks.
+    # A stopped turn with its last complete reply may keep its session (app/sessions.py keeps): its pointer stays too.
+    keep = not turn.allow_resume and sessions.keeps(ctx, job, outcome, session_id, new_session_id) is True
     protected = sessions.finalize_session_from_worker(ctx, job, session_id, new_session_id, revision, allow_resume=False,
-                                                     clear_pointer=not turn.allow_resume)
+                                                     clear_pointer=not (turn.allow_resume or keep))
     if not protected:
         outcome = replace(outcome, protection_confirmed=False, resume_allowed=False)
     authorized = authorize_verified_reply(ctx, job, candidate.backend, candidate, outcome)
@@ -122,6 +127,11 @@ def _authorize_public_reply(turn, result, ctx, job, outcome, reply, *, sessions,
                 observe_verified_reply(ctx, job, candidate.backend, None)
                 raise ValueError("原生会话保护未确认")
             sessions.record_session_from_worker(ctx, session_id, new_session_id, revision)
+        elif keep:
+            if sessions.keep_session_from_worker(ctx, job, session_id, new_session_id, revision) is True:
+                turn.session_kept = True
+            else:  # Not kept after all: blocked as before, its pointer cleared.
+                sessions.finalize_session_from_worker(ctx, job, session_id, new_session_id, revision, allow_resume=False)
         turn.verified_delivery, turn.verified_outcome = candidate, outcome
         reply = candidate.text
         turn.session_finalized = True
@@ -148,6 +158,11 @@ def _finalize_without_public_reply(turn, result, ctx, job, reply, claimed_roots,
         )
         turn.session_finalized = True
         return
+    if (not turn.allow_resume and sessions.keeps(ctx, job, outcome, session_id, new_session_id) is True
+            and sessions.keep_session_from_worker(ctx, job, session_id, new_session_id, revision) is True):
+        # A rate limit ended the turn: its session stays for the next one (resume_interrupted); else blocked below.
+        turn.session_kept = turn.session_finalized = True
+        return
     if turn.allow_resume and job.native_question_deferred:
         if len(claimed_roots) != 1 or not sessions.finalize_session_from_worker(ctx, job, session_id, new_session_id, revision, allow_resume=False):
             raise ValueError("原生问答会话保护未确认")
@@ -167,7 +182,10 @@ def _settle_status(turn, result, job, outcome, reply, is_error):
     """Set ``turn``'s reply, status and final text from how the turn ended."""
     main = traits_of(job)  # The Bridge's own texts below say the butler's words (worded).
     if outcome is not None and result.public_reply is None:
-        reply = worded(outcome.failure_reply(result.failure_detail), main)
+        # The kept wording only where the session was kept: an outcome is asked as before otherwise.
+        kept = getattr(turn, "session_kept", False) is True
+        reply = worded(outcome.failure_reply(result.failure_detail, kept=True) if kept
+                       else outcome.failure_reply(result.failure_detail), main)
     if result.public_reply is not None and turn.verified_delivery is None:
         reply = "本轮未完成，公开回复仅已保全，尚未满足发送条件。原生会话不可续接。"
     turn.outcome = outcome

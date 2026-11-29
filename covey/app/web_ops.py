@@ -1159,16 +1159,27 @@ class Ops:
             raise ValueError("缺少话题或队列编号")
         if not projects.lead_record(state, topic, chat):
             self.topic(state, chat, topic)
-        item = queued_inputs.remove_item(state, topic, item_id)
-        if item is None:
+        taken = queued_inputs.take_item(state, topic, item_id)
+        if taken is None:
             raise ValueError("这条排队消息已经发出或被移出了")
-        result = self.say(state, chat, row, {"text": item["text"]})
+        index, item = taken
+        try:
+            result = self.say(state, chat, row, {"text": item["text"]})
+        except BaseException:
+            # Not said: it goes back where it was, unchanged, and the page shows the op failed.
+            queued_inputs.put_back(state, topic, item, index)
+            if self.on_touch is not None:
+                self.on_touch(topic)
+            raise
         if self.on_touch is not None:
             self.on_touch(topic)
         return result
 
     def drain_queued_inputs(self, state: Path, chat: str) -> list[str]:
-        """Pop and submit the head queued input for any topic whose previous turn ended normally."""
+        """Pop and submit the head queued input for any topic whose previous turn ended normally. One that makes no task
+        goes back to the head with its failure counted and is tried again after a wait (queued_inputs.RETRY_SECONDS); after
+        queued_inputs.MAX_ATTEMPTS, or once the submission refused it outright, the topic waits for the owner."""
+        from covey.core.history_storage import recent_history
         from covey.core.statuses import RUNNING
         drained: list[str] = []
         for topic in queued_inputs.topics_with_queue(state):
@@ -1187,22 +1198,47 @@ class Ops:
                     continue
                 if st == "cancelled" and str(latest.get("cancel_requested_by") or "") in look.OWNER_STOPS:
                     continue
-            item = queued_inputs.pop_head(state, topic)
+            # Taken off under the queue's lock, so 立即发送 and this never both send it; put back at the head, unchanged
+            # but for its failure count, when no task came of it. A stuck head (MAX_ATTEMPTS) is left to the owner.
+            item = queued_inputs.pop_head(state, topic, skip_stuck=True)
             if not item:
                 continue
+            message = PREFIX + str(item["id"])
+            error, refused = "", False
             try:
+                if any(str(r.get("message_id") or "") == message for r in records):
+                    continue  # Its task was made before (a removal that failed): never sent twice.
                 lead = projects.lead_record(state, topic, chat)
                 app = self.lead_app(state, lead) if lead else self.topic(state, chat, topic)[0]
-                message = PREFIX + str(item["id"])
                 owner = self.runtime.owner_open_id or ""
                 remember_topic_message(state, topic, chat, message)
                 where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": message})
                 if where.topic_id != topic:
-                    continue
-                text = str(item["text"])
-                append_history(where.history_path, "user", text, {"message_id": message, "chat_id": chat, **({"sender_id": owner} if owner else {})})
-                app.submission.enqueue_chat_job(where, text, chat, message, prompt_content=text, sender_id=owner)
-                drained.append(topic)
+                    error = "话题对不上"
+                else:
+                    text = str(item["text"])
+                    # A try before may have written its row and then failed to make the task: one row, not two.
+                    if not any(str(h.get("message_id") or "") == message for h in recent_history(where.history_path, limit=40)):
+                        append_history(where.history_path, "user", text, {"message_id": message, "chat_id": chat, **({"sender_id": owner} if owner else {})})
+                    if app.submission.enqueue_chat_job(where, text, chat, message, prompt_content=text, sender_id=owner) is None:
+                        # Refused outright, and the submission has told the owner why: not tried again by itself.
+                        error, refused = "排不上这一轮", True
             except Exception as exc:  # noqa: BLE001 - isolate per-topic drain errors
-                self.runtime.log(f"queued input drain topic={topic[:12]} failed: {type(exc).__name__}")
+                error = type(exc).__name__
+                # Raised after the task was registered: it was made, so it is not put back.
+                if any(str(getattr(j, "message_id", "") or "") == message for j in self.runtime.jobs.topic_jobs(topic, chat)):
+                    error = ""
+            if not error:
+                drained.append(topic)
+                continue
+            try:
+                back = queued_inputs.put_back(state, topic, item, 0, error=error, final=refused)
+            except Exception as exc:  # noqa: BLE001 - the item is logged, never silently dropped
+                self.runtime.log(f"queued input drain topic={topic[:12]} item={item['id']} lost: {error}; put back failed: {type(exc).__name__}")
+                continue
+            attempts = queued_inputs.attempts_of(back or item)
+            gave_up = "; auto-drain paused for it" if queued_inputs.stuck(back) else ""
+            self.runtime.log(f"queued input drain topic={topic[:12]} item={item['id']} failed ({attempts}/{queued_inputs.MAX_ATTEMPTS}): {error}{gave_up}")
+        for kept in queued_inputs.take_corrupt():
+            self.runtime.log(f"queued inputs file unreadable, set aside as {kept.name} (topic={kept.parent.name[:12]})")
         return drained

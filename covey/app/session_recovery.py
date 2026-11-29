@@ -1,11 +1,14 @@
 """Session recovery, trajectory-rewind digest, and high-water context rollover for topics.
 
 Handles three gaps in native session continuity:
-1. High-water context rollover (``settle_session``): when an ordinary topic (or the butler on a
-   Harness without native ``/compact``) ends a turn past ``ROLLOVER_TOKENS`` (or ``ROLLOVER_SHARE``
-   of ``context_window``), drop the session pointer and record ``<topic>/handoff/rollover.json`` so
-   the next turn starts a clean native session carrying a fork summary (when supported), a local
-   checkpoint/gist digest, and the full ``transcript-r<revision>.md`` path.
+1. High-water context rollover (``settle_session``): ordinary topics are left to the Harness's own
+   compaction by default; only the butler on a Harness without native ``/compact`` (threshold: its
+   ``compact_tokens``) or an ordinary topic with ``COVEY_TOPIC_ROLLOVER_TOKENS`` set to a positive
+   number rolls over. When the previous turn ended ``done`` past that threshold (or
+   ``ROLLOVER_SHARE`` of ``context_window``), drop the session pointer and record
+   ``<topic>/handoff/rollover.json`` so the next turn starts a clean native session carrying a fork
+   summary (when supported), a local checkpoint/gist digest, and the full
+   ``transcript-r<revision>.md`` path. Leads, tracks and 代答 topics never roll over here.
 2. Mid-topic session reset recovery (``recover_turn``): when ``session_id`` was cleared after a stop
    or failure on a topic with more history than ``recent_history`` keeps (12 rows / 6 rounds), write
    the full ``transcript-r<revision>.md`` and attach a structured checkpoint + ``topic_gist`` digest
@@ -31,6 +34,7 @@ from covey.app.switch_handoff import (
     write_transcript,
 )
 from covey.core import butler, butler_settings, butler_tracks, devices, topic_gist
+from covey.core import env as cenv
 from covey.core.checkpoint import checkpoint_delivery, read_checkpoint
 from covey.core.history_storage import history_lines, recent_rounds
 from covey.core.jobs import topic_job_records
@@ -46,10 +50,30 @@ ROLLOVER_SHARE = 0.82
 ROLLOVER_FILE = "rollover.json"
 REWOUND_FILE = "rewound.json"
 MAX_DIGEST_CHECKPOINTS = 5
+# Ordinary topics leave compaction to the Harness unless this is set to a positive token count.
+TOPIC_ROLLOVER_ENV = "COVEY_TOPIC_ROLLOVER_TOKENS"
+# Only a turn that ended ``done`` counts for the high-water check. One that asked the owner a question
+# (``waiting_user``, ``continued`` once it is answered) never does: the answer must reach the session that asked,
+# not a new one that has only a summary of the question.
+ROLLOVER_STATUSES = frozenset({"done"})
+
+
+def topic_rollover_tokens(environ=None) -> int:
+    """COVEY_TOPIC_ROLLOVER_TOKENS: the token ceiling at which an ordinary topic rolls over to a new session;
+    0 (the default, and anything not a whole number) never does, leaving compaction to the Harness."""
+    raw = str(cenv.get(TOPIC_ROLLOVER_ENV, "", environ) or "").strip()
+    try:
+        tokens = int(raw)
+    except ValueError:
+        return 0
+    return max(0, tokens)
 
 
 def rollover_threshold(state_dir: Path, *, is_butler: bool = False) -> int:
-    """Configured token ceiling for automatic session rollover (uses ``compact_tokens``; <=0 disables)."""
+    """Token ceiling for automatic session rollover; <=0 disables. The butler uses its ``compact_tokens``, an
+    ordinary topic ``topic_rollover_tokens`` (0 by default: not the butler's setting)."""
+    if not is_butler:
+        return topic_rollover_tokens()
     try:
         configured = int(butler_settings.load(state_dir).compact_tokens)
     except (OSError, ValueError, TypeError):
@@ -96,8 +120,9 @@ def settle_session(
     harness_name: str = "",
     now: float | None = None,
 ) -> tuple[int, str | None]:
-    """Drop ``session_id`` before the turn starts when the previous turn exceeded high-water context limits
-    on a topic that has no native ``/compact`` coverage, recording ``handoff/rollover.json`` for ``recover_turn``."""
+    """Drop ``session_id`` before the turn starts when the previous turn ended ``done`` past the
+    high-water limit (``rollover_threshold``: the butler without native ``/compact`` coverage, or an ordinary topic
+    with COVEY_TOPIC_ROLLOVER_TOKENS set), recording ``handoff/rollover.json`` for ``recover_turn``."""
     topic_id = str(getattr(job, "topic_id", "") or ctx.topic_id or "")
     chat_id = str(getattr(job, "chat_id", "") or "")
     if not session_id or not topic_id or proxy_topic(ctx):
@@ -108,7 +133,7 @@ def settle_session(
     if is_main and compaction is not None and compaction.supported(ctx):
         return revision, session_id
     last = _previous_done_turn(ctx.state_dir, topic_id, int(getattr(job, "job_id", 0) or 0))
-    if last is None or last.get("status") != "done":
+    if last is None or last.get("status") not in ROLLOVER_STATUSES:
         return revision, session_id
     threshold = rollover_threshold(ctx.state_dir, is_butler=is_main)
     over, tokens, window = _over_water(last, threshold)
@@ -181,7 +206,9 @@ def _marker_settled(ctx, marker_at: float) -> bool:
     """Whether any turn of the topic finished with a resumable native session after ``marker_at``."""
     try:
         for rec in topic_job_records(ctx.state_dir, ctx.topic_id):
-            if not rec.get("session_id") or rec.get("native_resume_allowed") is not True:
+            # A stopped or rate-limited turn that kept its session (app/sessions.py keeps) counts too.
+            if not rec.get("session_id") or (rec.get("native_resume_allowed") is not True
+                                             and rec.get("session_kept") is not True):
                 continue
             ended = (rec.get("timings") or {}).get("execution_finished") or epoch_seconds(str(rec.get("updated_at") or ""))
             if isinstance(ended, (int, float)) and ended >= marker_at:
