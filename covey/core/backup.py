@@ -14,6 +14,7 @@ import stat
 import tarfile
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 
 from covey.core import search_index, sqlite_cache, web_backup
@@ -101,7 +102,6 @@ CREDENTIALS = (".key", ".pem")
 # built again from the turns and checkpoints). A database's -wal, -shm and -journal never go in: what it holds goes in
 # whole, from its backup API (``_sqlite_bytes``).
 CACHE_DBS = frozenset({sqlite_cache.DB_FILENAME, search_index.DB_FILENAME})
-SQLITE_SUFFIXES = (".sqlite3", ".sqlite", ".db")
 SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 SQLITE_MAGIC = b"SQLite format 3\x00"
 
@@ -173,7 +173,7 @@ def backed_up_name(name):
         return False
     if name.endswith(CREDENTIALS) or name in CACHE_DBS:
         return False
-    return not any(name.endswith(suffix + side) for suffix in SQLITE_SUFFIXES for side in SQLITE_SIDECARS)
+    return not name.endswith(SQLITE_SIDECARS)
 
 
 def backup_paths(state):
@@ -191,25 +191,20 @@ def backup_paths(state):
 
 
 def _sqlite_bytes(path):
-    """A consistent copy of the SQLite database ``path``, from its backup API (what its file and WAL say together at one
-    moment, a writer or not); None when it cannot be read as one."""
-    try:
-        source = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
-    except sqlite3.Error:
-        return None
-    try:
-        with tempfile.TemporaryDirectory() as folder:
-            copy = Path(folder) / "copy.sqlite3"
-            target = sqlite3.connect(copy)
-            try:
-                source.backup(target)
-            finally:
-                target.close()
-            return copy.read_bytes()
-    except (sqlite3.Error, OSError):
-        return None
-    finally:
-        source.close()
+    """Snapshot committed pages, including WAL. Fail the backup if a stable copy cannot be obtained."""
+    deadline = time.monotonic() + 60
+
+    def check_deadline(status, remaining, total):
+        if remaining or status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f'SQLite backup timed out: {path.name}')
+
+    with tempfile.TemporaryDirectory() as folder:
+        copy = Path(folder) / 'copy.sqlite3'
+        with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True)) as source, \
+                closing(sqlite3.connect(copy)) as target:
+            source.backup(target, pages=256, progress=check_deadline, sleep=0.05)
+        return copy.read_bytes()
 
 
 def _backup_bytes(path):
@@ -220,11 +215,11 @@ def _backup_bytes(path):
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode):
             return None
-        if path.suffix in SQLITE_SUFFIXES:
-            with path.open("rb") as handle:
-                if handle.read(len(SQLITE_MAGIC)) == SQLITE_MAGIC:
-                    return _sqlite_bytes(path)
-        data = path.read_bytes()
+        with path.open('rb') as handle:
+            prefix = handle.read(len(SQLITE_MAGIC))
+            if prefix == SQLITE_MAGIC:
+                return _sqlite_bytes(path)
+            data = prefix + handle.read()
     except FileNotFoundError:
         return None
     return data[:data.rfind(b"\n") + 1] if path.suffix == ".jsonl" else data

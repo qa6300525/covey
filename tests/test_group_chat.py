@@ -242,6 +242,21 @@ class GroupMessageTests(GroupFixture, UnifiedCase):
             with self.assertRaises(RuntimeError):
                 self.app.init_target(self.ctx)
 
+    def test_only_a_transient_failure_of_the_same_profile_uses_the_saved_binding(self):
+        import subprocess
+        binding = self.ctx.state_dir / 'bot-identity.json'
+        self.app.expected_app_id = 'cli_app'
+        cases = [(self.ctx.profile, RuntimeError('access denied')),
+                 (self.ctx.profile, ValueError('unreadable CLI output')),
+                 ('a-different-profile', subprocess.TimeoutExpired(['auth'], 30))]
+        for profile, failure in cases:
+            with self.subTest(profile=profile, failure=type(failure).__name__):
+                before = json.dumps({'app_id': 'cli_app', 'owner': 'owner', 'profile': profile})
+                binding.write_text(before)
+                with mock.patch('covey.app.unified.run_json', side_effect=failure), self.assertRaises(type(failure)):
+                    self.app.init_target(self.ctx)
+                self.assertEqual(binding.read_text(), before)
+
     def test_the_old_switch_texts_are_tasks_and_leave_the_group_on(self):
         self.activate('group')
         self.send(group_event('o1', '@Covey 任务'))

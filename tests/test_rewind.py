@@ -198,6 +198,36 @@ class TurnTest(unittest.TestCase):
 
 
 class HistoryTest(unittest.TestCase):
+    def test_cut_keeps_the_prefix_byte_for_byte(self):
+        from covey.core.history_storage import cut_history
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'history.jsonl'
+            prefix = b'{"note":"a"}\r\n\xff\n'
+            path.write_bytes(prefix + b'{"role":"user","content":"edit"}\n')
+            cut_history(path, 1, role='user')
+            self.assertEqual(path.read_bytes(), prefix)
+
+    def test_runner_append_waits_for_the_bridge_history_write_lock(self):
+        import sys
+        from covey.core.locks import shared_file_lock
+        from support import REPO
+        code = ('import sys; from pathlib import Path; from covey.core.history_storage import append_history; '
+                'print("ready", flush=True); append_history(Path(sys.argv[1]), "assistant", "done")')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'history.jsonl'
+            with shared_file_lock(path):
+                proc = subprocess.Popen([sys.executable, '-B', '-c', code, str(path)], cwd=REPO,
+                                        stdout=subprocess.PIPE, text=True)
+                try:
+                    self.assertEqual(proc.stdout.readline().strip(), 'ready')
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        proc.wait(timeout=0.3)
+                finally:
+                    self.addCleanup(proc.stdout.close)
+                    self.addCleanup(proc.wait, 5)
+            self.assertEqual(proc.wait(5), 0)
+            self.assertEqual(json.loads(path.read_bytes())['content'], 'done')
+
     def test_the_last_round_leaves_the_history_and_comes_back(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "history.jsonl"

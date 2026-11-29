@@ -713,6 +713,39 @@ class BackupListTest(unittest.TestCase):
             self.addCleanup(restored.close)
             self.assertEqual(restored.execute("SELECT count(*) FROM notes").fetchone()[0], 50)
 
+    def test_bad_database_aborts_backup_without_rotating_the_last_good_copy(self):
+        import sqlite3
+        from covey.core import backup
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            (state / 'knowledge').mkdir()
+            good = backup.back_up(state, keep=1, now=1)
+            (state / 'knowledge' / 'notes.sqlite3').write_bytes(b'SQLite format 3\0' + b'X' * 512)
+            with self.assertRaises(sqlite3.DatabaseError):
+                backup.back_up(state, keep=1, now=2)
+            self.assertEqual(list(good.parent.glob('*.tar.gz')), [good])
+            self.assertEqual(backup.last_backup(json.loads((state / 'maintenance-status.json').read_text())), 1)
+
+    def test_extensionless_database_and_uri_characters_use_the_committed_wal(self):
+        import sqlite3
+        from contextlib import closing
+        from covey.core import backup
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder) / 'state'
+            (state / 'knowledge').mkdir(parents=True)
+            db = state / 'knowledge' / 'notes?#1'
+            with closing(sqlite3.connect(db)) as writer:
+                writer.execute('PRAGMA journal_mode=WAL')
+                writer.execute('CREATE TABLE records(n)')
+                writer.execute('INSERT INTO records VALUES (42)')
+                writer.commit()
+                archive = backup.create_backup(state)
+            self.assertEqual(set(backup.verify_backup(archive)), {'knowledge/notes?#1'})
+            restored = Path(folder) / 'restore'
+            backup.restore_backup(archive, restored)
+            with closing(sqlite3.connect(restored / 'knowledge' / db.name)) as reader:
+                self.assertEqual(reader.execute('SELECT n FROM records').fetchall(), [(42,)])
+
     def test_the_owners_records_go_into_a_backup_and_a_projects_library_files_do_not(self):
         from covey.core import backup
         with tempfile.TemporaryDirectory() as tmp:

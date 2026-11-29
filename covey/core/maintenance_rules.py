@@ -19,7 +19,7 @@ from covey.core.checkpoint import artifact_key, upload_ledger
 from covey.core.history_storage import HISTORY_LOCK
 from covey.core.jobs import (FINISHED_UNREAD_FIELDS, job_file, read_job_record, slim_finished_job_record,
                                       upsert_job_record)
-from covey.core.locks import LOCK, remove_unused_lock
+from covey.core.locks import LOCK, remove_unused_lock, shared_file_lock
 from covey.core.maintenance_report import mib, stale_lines, tree_bytes
 from covey.core.process import paths_in_use
 from covey.core import project_library, project_memory
@@ -168,7 +168,7 @@ def _while_idle(idle, step=None, *args):
 
 
 def _archive(path):
-    with HISTORY_LOCK:
+    with HISTORY_LOCK, shared_file_lock(path):
         if path.is_file():
             archive_file(path)
 

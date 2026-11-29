@@ -6,16 +6,15 @@ from __future__ import annotations
 import datetime as _dt
 import functools
 import gzip
-import json
 import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from covey.core import fast_json
-from covey.core.locks import resource_lock
+from covey.core.locks import resource_lock, shared_file_lock
 from covey.core.logs import append_private_text
-from covey.core.state import write_private_text
+from covey.core.state import atomic_write_bytes, write_private_text
 
 
 class MaintenanceGate:
@@ -57,7 +56,7 @@ HISTORY_LOCK = MaintenanceGate()
 def history_locked(fn):
     @functools.wraps(fn)
     def wrapped(path, *args, **kwargs):
-        with HISTORY_LOCK.shared(), resource_lock('history', Path(path).absolute()):
+        with HISTORY_LOCK.shared(), resource_lock('history', Path(path).absolute()), shared_file_lock(path):
             return fn(path, *args, **kwargs)
     return wrapped
 
@@ -113,7 +112,7 @@ def history_lines(path: Path, newest_first=False):
 CHAT_ROLES = ("user", "assistant")
 
 
-def _chat_row(line: str) -> dict[str, Any] | None:
+def _chat_row(line: str | bytes) -> dict[str, Any] | None:
     try:
         row = fast_json.loads(line)
     except ValueError:
@@ -135,7 +134,7 @@ def cut_history(path: Path, seq: int, *, role: str = "") -> tuple[list[dict[str,
     Before (app/web_local_ops.py edit_resend, T86 体检第 3 条) the cut read the archive and the main file without the lock,
     wrote both back into the main file with the archive left in place (its rows read twice from then on), dropped the
     rows of other kinds and put an empty line between every two."""
-    with HISTORY_LOCK.shared(), resource_lock('history', path.absolute()):
+    with HISTORY_LOCK.shared(), resource_lock('history', path.absolute()), shared_file_lock(path):
         kept: list[dict[str, Any]] = []
         for part in history_files(path)[:-1]:
             opener = gzip.open if part.suffix == '.gz' else open
@@ -144,7 +143,8 @@ def cut_history(path: Path, seq: int, *, role: str = "") -> tuple[list[dict[str,
         if seq <= len(kept):
             raise ValueError("要改的消息已经归档，不能回退到那里")
         try:
-            lines = path.read_text(encoding='utf-8', errors='replace').splitlines(keepends=True)
+            with path.open('rb') as handle:
+                lines = handle.readlines()
         except FileNotFoundError:
             lines = []
         count, cut, target, after = len(kept), None, None, 0
@@ -163,7 +163,7 @@ def cut_history(path: Path, seq: int, *, role: str = "") -> tuple[list[dict[str,
             raise ValueError("找不到要修改的历史消息（可能已被更新或回退）")
         if role and target.get("role") != role:
             raise NotThatRole(f"the row is {target.get('role')}'s, not {role}'s")
-        write_private_text(path, "".join(line if line.endswith("\n") else line + "\n" for line in lines[:cut]))
+        atomic_write_bytes(path, b''.join(lines[:cut]))
         return kept, target, after
 
 
