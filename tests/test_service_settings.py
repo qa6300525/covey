@@ -186,14 +186,16 @@ class ManagerEnvironmentTests(unittest.TestCase):
         # T86 体检第 4B 条: it was read from /proc only, so on macOS ``unset`` never knew the Manager would pass a setting on.
         import subprocess
         import sys
-        from covey.core.process import process_identity
         from covey.core.state import write_json
 
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
-                                 env={**os.environ, "COVEY_PROBE_MANAGER": "on"})
+        child = subprocess.Popen([sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(30)"],
+                                 env={"COVEY_PROBE_MANAGER": "on"}, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.stdout.close)
         self.addCleanup(lambda: (child.kill(), child.wait()))
-        with tempfile.TemporaryDirectory() as root:
-            write_json(Path(root) / "manager.json", {"process": process_identity(child.pid)})
+        self.assertEqual(child.stdout.readline().strip(), 'ready')
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(manager, 'is_owned', return_value=True):
+            # Ownership is checked separately. This test exercises the real read of our own child's environment.
+            write_json(Path(root) / "manager.json", {"process": {"pid": child.pid}})
             found = manager.manager_environment(Path(root)) or {}
         self.assertEqual(found.get("COVEY_PROBE_MANAGER"), "on")
 
