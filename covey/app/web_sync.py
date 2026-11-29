@@ -42,7 +42,7 @@ from typing import Any
 from covey.app import web_images
 from covey.app.web_collect import Collector, Shared
 from covey.app.web_ops import Ops
-from covey.app.web_push_client import Client, Stuck, WebError, Worker
+from covey.app.web_push_client import TIMEOUT, Client, Stuck, WebError, Worker
 from covey.core import avatars, queued_inputs, store, web_sync
 from covey.core.state import read_object, write_json
 
@@ -56,6 +56,10 @@ STUCK_SECONDS = 60  # A step with no progress in this long is left behind (an NF
 # The quick look's own limit: what runs, asks or just ended waits no longer than this for a read stuck on the network disk
 # (2026-11-23 T673: an open of a running topic's topic.json held its thread over 2 minutes while other processes read the file in 5 ms).
 HOT_STUCK_SECONDS = 15
+# A step waiting on the page's answer (``posting``: /sync/upsert) is not stuck before its request could time out: left behind at
+# 15 s of a 20 s request, its POST still went out and the new thread sent the same batch again (T86 体检第 6 条, 31 times).
+POSTING = "posting"
+POST_STUCK_SECONDS = TIMEOUT + 5
 HOT_WAIT = 5.0  # Seconds a quick look waits for a store's lock (core/store.py bounded) before it gives its step up: another thread's scan may be stuck.
 HOT_GAP = 0.25  # The least time between two quick looks, however often this process writes a record.
 HOT_PUSH_SECONDS = 0.5  # Faster quick-look cadence while any topic/subagent is actively running.
@@ -150,19 +154,24 @@ class WebSync:
         (none while MAX_LEFT left-behind ones are still stuck). With ``again``, a step that returned something (the inbox's new operations)
         is followed by the next at once: the page's next click is waiting. With ``wake`` (an Event), setting it ends the wait between two
         steps that went well early, HOT_GAP after the last at the least. ``where()``: what a step left behind was at, for its log line."""
-        limit = STUCK_SECONDS if stuck is None else stuck
+        base = STUCK_SECONDS if stuck is None else stuck
+
+        def allowance() -> float:
+            """``base``, or POST_STUCK_SECONDS while the step waits on the page's answer."""
+            return max(base, POST_STUCK_SECONDS) if where is not None and where() == POSTING else base
         worker, left = Worker(f"web-{label}-step"), []
         while not self.runtime.shutdown.is_set():
             backing = False
             try:
-                got = worker.call(step, limit, moved)
+                got = worker.call(step, allowance, moved)
                 if self.down.pop(label, 0):
                     self.runtime.log(f"web sync {label} recovered")
                 wait = 0 if again and got else seconds()
             except Stuck:
                 left = [each for each in (*left, worker) if each.thread.is_alive()]
                 at = f", at: {where() or 'its end'}" if where is not None else ""
-                self.runtime.log(f"web sync {label} stuck: a step has not moved in {limit} s{at}; left behind ({len(left)} so far)")
+                limit = allowance()
+                self.runtime.log(f"web sync {label} stuck: a step has not moved in {limit:g} s{at}; left behind ({len(left)} so far)")
                 began = time.monotonic()
                 while len(left) >= MAX_LEFT and time.monotonic() - began < LEFT_WAIT and not self.runtime.shutdown.wait(
                         min(limit, LEFT_WAIT)):
@@ -264,7 +273,7 @@ class WebSync:
             self.busy = 0
         if collector is not self.collector:
             return 0  # Left behind while it looked: what it read is old.
-        collector.mark("posting")
+        collector.mark(POSTING)
         # Keep avatar allocation outside the read-only Collector and finish its lock before any HTTP call.
         # Feishu and the web share this ledger, including collision handling and assignments already made.
         for each in items:

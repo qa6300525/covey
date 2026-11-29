@@ -574,16 +574,16 @@ def parse_settings(words, unset=False):
 
 def manager_environment(root):
     """The environment a service's Bridge starts from besides its manifest (service_environment): that of the running
-    Manager, read from /proc, else this process's own (a Manager ensure_manager would start inherits it); None when the
-    running Manager's cannot be read."""
+    Manager (core/procfs.py pid_environ: /proc, or on macOS what ``ps -E`` reads; before, a Mac never had it and
+    ``set KEY`` with no value never said the Manager would still pass it on), else this process's own (a Manager
+    ensure_manager would start inherits it); None when the running Manager's cannot be read."""
     identity = (read_json(root / "manager.json", None) or {}).get("process")
     if not is_owned(identity):
         return dict(os.environ)
     try:
-        raw = (Path("/proc") / str(int(identity["pid"])) / "environ").read_bytes()
-    except (OSError, ValueError, KeyError, TypeError):
+        return procfs.pid_environ(int(identity["pid"]))
+    except (ValueError, KeyError, TypeError):
         return None
-    return dict(item.split("=", 1) for item in raw.decode("utf-8", "replace").split("\0") if "=" in item)
 
 
 def restart_refusals(state):

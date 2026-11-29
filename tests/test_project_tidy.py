@@ -423,6 +423,21 @@ class ProposalTest(TidyCase):
         self.assertIn("已建专项「DataLab Prompt 优化」", text(self.patched()))
         self.assertEqual(proposals.prefs(self.state)["accepted_in_row"], 1)
 
+    def test_in_feishu_quiet_mode_create_still_gathers_the_topics_and_starts_the_lead(self):
+        # T86 体检第 2 条: with COVEY_FEISHU_QUIET=1 the project card is never sent, and the card step waited for it: the members
+        # and the lead's start receipt after it never came (424 "project step not done … step=card" on the live Bridge).
+        from covey.core import placement
+
+        self.propose(self.pair)
+        record, message = self.card_and_record()
+        with mock.patch.dict(os.environ, {placement.FEISHU_QUIET_ENV: "1"}):
+            self.assertEqual(self.click({"kind": cards.CREATE_KIND, "proposal": record["id"]}, message), "tidy_create")
+            made = projects.read_record(self.state, upgrades.project_id("tidy", record["id"]))
+            self.assertEqual(sorted(made["steps"]), sorted(upgrades.GATHER_STEPS))
+        self.assertEqual(made["threads"], self.pair)
+        start = [read_object(path) for path in project_lead.inbox_dir(self.state, made["id"]).glob("*.json")]
+        self.assertEqual([each["kind"] for each in start], ["start"])
+
     def test_rename_then_create_keeps_the_owners_name_out_of_reach_of_the_tidy(self):
         self.propose(self.pair)
         record, message = self.card_and_record()

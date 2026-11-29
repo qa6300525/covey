@@ -512,6 +512,39 @@ class StuckTest(WebCase):
         self.assertFalse(threads[0].is_alive())
         self.assertFalse(threads[1].is_alive())
 
+    def test_a_step_waiting_on_the_pages_answer_is_given_the_requests_own_time(self):
+        # T86 体检第 6 条: the quick look's 15 s was shorter than the request's 20 s; a POST left behind at "posting" still went out
+        # and the new thread sent the same batch again (31 "push stuck … at: posting" on the live Bridge).
+        threads, at = [], {"now": ""}
+
+        def step():
+            threads.append(threading.current_thread())
+            if len(threads) == 1:
+                at["now"] = "posting"
+                time.sleep(0.6)  # The page answers after the quick look's limit, before the request's.
+                at["now"] = ""
+            else:
+                self.runtime.shutdown.set()
+        with mock.patch.object(app_web, "POST_STUCK_SECONDS", 3.0, create=True):
+            self.sync.loop("push", step, lambda: 0.01, lambda: None, stuck=0.2, where=lambda: at["now"])
+        self.assertFalse([line for line in self.logs if "web sync push stuck" in line])
+        self.assertIs(threads[0], threads[1])  # No second thread posting the same batch.
+
+    def test_a_step_stuck_elsewhere_is_still_left_behind_at_the_quick_looks_limit(self):
+        release, threads = threading.Event(), []
+
+        def step():
+            threads.append(threading.current_thread())
+            if len(threads) == 1:
+                release.wait(10)
+            else:
+                self.runtime.shutdown.set()
+        with mock.patch.object(app_web, "POST_STUCK_SECONDS", 3.0, create=True):
+            self.sync.loop("push", step, lambda: 0.01, lambda: None, stuck=0.2, where=lambda: "board")
+        release.set()
+        threads[0].join(5)
+        self.assertEqual(len([line for line in self.logs if "web sync push stuck" in line and "at: board" in line]), 1)
+
     def test_no_new_thread_while_too_many_are_still_stuck(self):
         release, starts = threading.Event(), []
 
