@@ -10,7 +10,7 @@ import ProjectGraph from './ProjectGraph';
 import ProjectRail from './ProjectRail';
 import ProjectReport from './ProjectReport';
 import { ToneBar } from './ProjectsPage';
-import { Head } from './Shell';
+import { Head } from './Head';
 import { setProjectRail, useUi } from './store';
 import { DurValue, Pill, Tile, useTick } from './ui';
 import { haltWords, isHalted, leadOf, metrics, ownTopics, projectNote, projectPill, toneCounts, type ProjectMetrics } from './projectData';

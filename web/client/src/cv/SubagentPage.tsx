@@ -5,7 +5,7 @@ import type { SubagentToolCall, SubagentTurnView } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { newOpId, useSnapshot, useSubagent } from '@client/src/hooks/use-workbench';
 import { shortTime } from '@client/src/lib/workbench-format';
-import { Head } from './Shell';
+import { Head } from './Head';
 import { useBack } from './navBack';
 import { Md } from './Md';
 import { fmtDur, fmtTok, hhmm } from './lib';

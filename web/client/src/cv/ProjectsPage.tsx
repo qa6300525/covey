@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { ChevronRight, Sparkles } from 'lucide-react';
 import type { SnapshotProject, SnapshotTopic } from '@shared/api.interface';
 import { useSnapshot, useTidy } from '@client/src/hooks/use-workbench';
-import { Head } from './Shell';
+import { Head } from './Head';
 import { Dot, Pill, useTick } from './ui';
 import { STATES, TONE_KEYS } from './look.gen';
 import { byRecent, fmtDur, isRunningTone, isWaiting, pref, setPref, shortWhen, toneOf, TONE_RANK, type ToneKey } from './lib';

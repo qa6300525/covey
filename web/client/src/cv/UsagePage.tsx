@@ -3,7 +3,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import type { ResourceQuota, UsageDay, UsageHarness, UsageResponse } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { newOpId, useUsage } from '@client/src/hooks/use-workbench';
-import { Head } from './Shell';
+import { Head } from './Head';
 import { fmtTok, hhmm, pref, setPref } from './lib';
 import { UsageBars } from './UsageBars';
 import { useOutboxOp } from './sendOp';

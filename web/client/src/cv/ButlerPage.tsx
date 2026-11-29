@@ -2,7 +2,7 @@ import React from 'react';
 import { useSnapshot } from '@client/src/hooks/use-workbench';
 import { useLaunchBox } from './launch';
 import { Conversation } from './Conversation';
-import { Head } from './Shell';
+import { Head } from './Head';
 import { MemberMenu } from './MemberMenu';
 import { Pill } from './ui';
 import { engineText, isRunning, isWaiting, toneOf } from './lib';

@@ -2,7 +2,7 @@ import React, { useEffect } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useSettings } from '@client/src/hooks/use-workbench';
 import { errorText } from '@client/src/lib/workbench-format';
-import { Head } from './Shell';
+import { Head } from './Head';
 import { pickWorkspace, summaryTags, useLaunchBox } from './launch';
 import { Composer } from './Composer';
 import { LaunchNote, LaunchPanel } from './LaunchPanel';

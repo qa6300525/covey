@@ -1,6 +1,6 @@
 /* Covey 工作台基础样式（合并原 covey / layout-a / night / reading / v2 / sidebar，去除退役选择器与重复覆盖） */
-@font-face{font-family:"Inter";src:url(./fonts/inter-latin-wght-normal.woff2) format("woff2");font-weight:100 900;font-display:block}
-@font-face{font-family:"JetBrains Mono";src:url(./fonts/jetbrains-mono-latin-wght-normal.woff2) format("woff2");font-weight:100 800;font-display:block}
+@font-face{font-family:"Inter";src:url(./fonts/inter-latin-wght-normal.woff2) format("woff2");font-weight:100 900;font-display:swap}
+@font-face{font-family:"JetBrains Mono";src:url(./fonts/jetbrains-mono-latin-wght-normal.woff2) format("woff2");font-weight:100 800;font-display:swap}
 @keyframes spin{to{transform:rotate(360deg)}}
 @keyframes flow{to{stroke-dashoffset:-20}}
 @keyframes comet{from{stroke-dashoffset:7}to{stroke-dashoffset:-193}}
@@ -372,6 +372,8 @@
 }
 .cv{position:fixed;inset:0;height:100dvh;overflow:hidden;color-scheme:dark}
 .cv.light{color-scheme:light}
+/* 挂到 body 上的配色层（cv/ThemeLayer.tsx）：只带变量和字体，不像外壳那样铺满一屏；里面的提示框、看大图自己是 fixed */
+.cv.cv-layer{position:static;inset:auto;width:0;height:0;overflow:visible;background:transparent}
 .cv .side{overflow:hidden}
 .cv .side.mini{width:56px;align-items:center;padding:0 6px}
 .cv .side.mini .brand{padding:0}
