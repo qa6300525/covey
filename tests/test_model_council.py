@@ -56,6 +56,74 @@ class ModelCouncilTest(unittest.TestCase):
             view_wait = core_mc.web_view(loaded, synth_job={"status": "waiting_user", "updated_at": 1055.0})
             self.assertEqual(view_wait["status"], "done")
 
+    def test_outbox_settles_synthesis_from_the_job_record_and_never_revives_a_stopped_council(self):
+        from covey.app.unified import OUTBOX_STEPS
+        from support.records import write_job
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            topic = 'topic1'
+            ctx = SimpleNamespace(state_dir=state)
+            runtime = SimpleNamespace(log=lambda _: None)
+            gateway = SimpleNamespace(runtime=runtime)
+            step = next((f for f in OUTBOX_STEPS if f.__name__ == 'settle_syntheses'), None)
+            self.assertIsNotNone(step)
+            for i, (status, end) in enumerate([('done', 'done'), ('continued', 'done'), ('failed', 'failed'),
+                                               ('cancelled', 'stopped'), ('interrupted', 'failed')], 1):
+                with self.subTest(status=status):
+                    cid = f'mc-test-{i}'
+                    rec = dict(id=cid, topic_key=topic, entries=[], status='synthesizing', stage='synthesizing', synth_job_id=str(i))
+                    core_mc.save_council(state, topic, rec)
+                    mid = 'web-council-synth-' + cid
+                    write_job(state, mid, topic_id=topic, job_id=i, message_id=mid, status='running')
+                    app_mc.watch_synthesis(state, topic, cid)
+                    step(gateway, ctx)
+                    self.assertEqual(core_mc.load_council(state, topic, cid)['status'], 'synthesizing')
+                    write_job(state, mid, status='waiting_user' if status=='continued' else status)
+                    if status == 'continued':
+                        step(gateway, ctx)
+                        self.assertEqual(core_mc.load_council(state, topic, cid)['status'], 'synthesizing')
+                        write_job(state, mid, status=status)
+                    step(gateway, ctx)
+                    saved = core_mc.load_council(state, topic, cid)
+                    self.assertEqual((saved['status'], saved['stage']), (end, end))
+                    self.assertGreater(saved['ended_at'], 0)
+                    core_mc.save_council(state, topic, rec)  # An earlier writer's late snapshot.
+                    self.assertEqual(core_mc.load_council(state, topic, cid), saved)
+
+    def test_cold_start_reconciles_the_old_synthesis_and_interrupts_only_orphan_invites(self):
+        from covey.app.job_dispatch import JobDispatch
+        from covey.core import subagents
+        from support.records import write_job
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as tmp:
+            state, topic = Path(tmp), 'topic1'
+            ctx = SimpleNamespace(state_dir=state)
+            gateway = SimpleNamespace(topics=None, apps={}, close_retired_jobs=Mock(), release_started_launches=Mock(),
+                                      runtime=SimpleNamespace(log=Mock(), in_runner=False))
+            cid = 'mc-old'
+            core_mc.save_council(state, topic, dict(id=cid, topic_key=topic, status='synthesizing', synth_job_id='15'))
+            mid = 'council-synth-' + cid  # Before the web-prefixed message ids.
+            write_job(state, mid, topic_id=topic, job_id=15, message_id=mid, status='continued')
+            for sid, status, source in [('orphan', 'running', 'invited'), ('live', 'preparing', 'invited'),
+                                        ('native', 'running', 'rollout'), ('finished', 'completed', 'invited')]:
+                row = dict(thread_id=sid, topic_id=topic, source=source, status=status, conclusion='kept')
+                subagents._write_json_atomic(state/'subagents'/f'{sid}.json', row)
+                subagents._write_json_atomic(state/'subagents'/f'{sid}.turns.json', {'turns': [dict(role='agent', status='running', body='partial')]})
+            with patch.dict(app_mc._SUBAGENT_STOPS, {'live': app_mc.threading.Event()}), \
+                    patch('covey.app.job_dispatch.recover_worktree_launches'), patch('covey.app.detached.adopt_runners'), \
+                    patch('covey.app.detached.queue_stranded'), patch('covey.app.detached.end_stranded'):
+                JobDispatch.notify_stale_jobs(gateway, ctx)
+                before = (state/'subagents/orphan.json').read_bytes()
+                JobDispatch.notify_stale_jobs(gateway, ctx)
+                self.assertEqual((state/'subagents/orphan.json').read_bytes(), before)
+            self.assertEqual(core_mc.load_council(state, topic, cid)['status'], 'done')
+            rows = {r['thread_id']: r for r in subagents.list_persisted(state)}
+            self.assertEqual({k:v['status'] for k,v in rows.items()},
+                             dict(orphan='interrupted', live='preparing', native='running', finished='completed'))
+            self.assertEqual(rows['orphan']['conclusion'], 'kept')
+            turn, = subagents.load_invited_turns(state, 'orphan')
+            self.assertEqual((turn['status'], turn['body']), ('stopped','partial'))
+
     def test_extract_gateway_text(self) -> None:
         self.assertEqual(app_mc._extract_gateway_text('{"output_text": "hello world"}'), "hello world")
         nested = '{"output": [{"type": "message", "content": [{"type": "output_text", "text": "part 1"}, {"type": "output_text", "text": "part 2"}]}]}'
@@ -129,6 +197,13 @@ class ModelCouncilTest(unittest.TestCase):
             self.assertEqual(saved["status"], "synthesizing")
             self.assertEqual(saved["synth_job_id"], "9001")
             self.assertGreaterEqual(len(touches), 5)
+            # The actual enqueue path registered the watch. The runner finalizes the job independently.
+            from support.records import write_job
+            from covey.app.unified import settle_syntheses
+            mid = enqueued[0]['msg_id']
+            write_job(state, mid, topic_id=topic_id, job_id=9001, message_id=mid, status='done')
+            settle_syntheses(env, SimpleNamespace(state_dir=state))
+            self.assertEqual(core_mc.load_council(state, topic_id, 'mc-test2')['status'], 'done')
 
     def test_stop_council_marks_stopped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

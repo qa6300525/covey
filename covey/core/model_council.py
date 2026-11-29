@@ -8,7 +8,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from covey.core.state import ensure_private_dir, read_object, write_json
+from covey.core.locks import resource_lock
+from covey.core.state import ensure_private_dir, epoch_seconds, read_json, read_object, write_json
 
 FOLDER = "councils"
 MAX_PARTICIPANTS = 3
@@ -45,7 +46,11 @@ def _clip(text: Any, limit: int = ENTRY_BODY_CHARS) -> str:
 def save_council(state_dir: Path | str, topic_id: str, record: dict[str, Any]) -> Path:
     path = council_path(state_dir, topic_id, str(record.get("id") or ""))
     ensure_private_dir(path.parent)
-    write_json(path, record, ensure_ascii=False)
+    with resource_lock('record', path.absolute()):
+        current = read_json(path, {})
+        # A late worker flush or an owner stop can race the Bridge settling the synthesis.
+        if current.get('status') not in ('done', 'stopped', 'failed'):
+            write_json(path, record, ensure_ascii=False)
     return path
 
 
@@ -171,6 +176,44 @@ def make_council(
     }
 
 
+SYNTHESIS_END = {'done': 'done', 'continued': 'done', 'failed': 'failed', 'interrupted': 'failed', 'cancelled': 'stopped'}
+
+
+def settle_synthesis(state_dir, topic_id, council_id, *, cold=False) -> bool:
+    """Settle from the matching job on disk. Return True while the Bridge still needs to watch it."""
+    from covey.core.jobs import find_job_record, job_file
+
+    record = read_json(council_path(state_dir, topic_id, council_id), {})
+    if record.get('status') != 'synthesizing':
+        return False
+    number = str(record.get('synth_job_id') or '')
+    for prefix in ('web-council-synth-', 'council-synth-'):
+        key = prefix + council_id
+        job = read_json(job_file(state_dir, key), {})
+        if (job and job.get('topic_id') == topic_id and job.get('message_id') == key
+                and (not number or number == str(job.get('job_id')))):
+            break
+    else:
+        # Only a cold Bridge knows there is no old thread still enqueuing this synthesis.
+        # Historical syntheses carry the job number. Resolve it within the council's own topic.
+        candidate = find_job_record(Path(state_dir), number) if number.isdecimal() else None
+        job = candidate if candidate and candidate.get('topic_id') == topic_id else None
+        if not job and not cold:
+            return True
+
+    status = SYNTHESIS_END.get(job.get('status')) if job else 'failed'
+    if not status:
+        return True
+    ended = (epoch_seconds(job.get('updated_at')) if job else None) or time.time()
+    record.update(status=status, stage=status, ended_at=ended, updated_at=ended)
+    if job:
+        record['synth_job_id'] = str(job['job_id'])
+    else:
+        record['error'] = 'Bridge 重启后找不到这场讨论的汇总任务'
+    save_council(state_dir, topic_id, record)
+    return False
+
+
 def web_view(record: dict[str, Any], *, synth_job: dict[str, Any] | None = None) -> dict[str, Any]:
     """Build a compact, UI-ready view of a council record for topic.data.councils."""
     status = str(record.get("status") or "running")
@@ -178,12 +221,11 @@ def web_view(record: dict[str, Any], *, synth_job: dict[str, Any] | None = None)
     ended_at = record.get("ended_at")
     if status == "synthesizing" and isinstance(synth_job, dict):
         jstatus = str(synth_job.get("status") or "")
-        if jstatus in ("done", "continued", "waiting_user", "failed", "interrupted"):
-            status, stage = "done", "done"
-            ended_at = ended_at or synth_job.get("updated_at") or record.get("updated_at")
-        elif jstatus in ("cancelled",):
-            status, stage = "stopped", "stopped"
-            ended_at = ended_at or synth_job.get("updated_at") or record.get("updated_at")
+        # The old card also shows a synthesis that paused to ask the owner as finished for display.
+        shown = 'done' if jstatus == 'waiting_user' else SYNTHESIS_END.get(jstatus)
+        if shown:
+            status = stage = shown
+            ended_at = ended_at or synth_job.get('updated_at') or record.get('updated_at')
 
     entries = []
     for e in record.get("entries") or ():

@@ -71,10 +71,58 @@ _TOPIC_SUBAGENTS: dict[str, set[str]] = {}
 # A topic's batches whose thread has not ended: from the start until its last handover went to the main model (or there
 # was none to make). _TOPIC_SUBAGENTS is emptied as each subagent ends, up to HANDOFF_GRACE before its handover.
 _TOPIC_BATCHES: dict[str, int] = {}
+# Only synthesizing councils are polled. The Bridge rebuilds this set once on cold start.
+_SYNTHESIS: set[tuple[Path, str, str]] = set()
 # Seconds stop_group waits after each signal when the owner stops a subagent (as backends/claude/process.py close).
 STOP_GRACE = 3
 # A failed subagent's ``end_reason`` (data contract v37): the error codes the page has words for, others are "error".
 END_REASONS = frozenset({"timeout", "rate_limited", "quota_exhausted", "server_fault", "authentication_error", "region_blocked"})
+
+
+def watch_synthesis(state: Path, topic: str, council: str) -> None:
+    with _LOCK:
+        _SYNTHESIS.add((state, topic, council))
+
+
+def settle_pending(gateway, ctx) -> None:
+    """Poll just the handed-off syntheses, including jobs that exited before their first runner started."""
+    if getattr(gateway.runtime, 'in_runner', False):
+        return
+    with _LOCK:
+        pending = [entry for entry in _SYNTHESIS if entry[0] == ctx.state_dir]
+    for entry in pending:
+        try:
+            active = store_mc.settle_synthesis(*entry)
+        except (OSError, ValueError) as exc:
+            gateway.runtime.log(f'council synthesis poll failed id={entry[2]}: {type(exc).__name__}')
+            continue
+        if not active:
+            with _LOCK:
+                _SYNTHESIS.discard(entry)
+
+
+def recover_on_start(gateway, ctx) -> None:
+    """After job adoption, reconcile disk-only invites and rebuild the live Bridge's synthesis watches."""
+    if getattr(gateway.runtime, 'in_runner', False):
+        return
+    state = Path(ctx.state_dir)
+    with _LOCK:
+        live = set(_SUBAGENT_STOPS)
+    core_subagents.interrupt_orphan_invites(state, live, gateway.runtime.log)
+    for path in (state / 'topics').glob('*/councils/*.json'):
+        data = read_object(path)
+        if data.get('status') != 'synthesizing' or data.get('id') != path.stem:
+            continue
+        topic, council = path.parent.parent.name, path.stem
+        with _LOCK:
+            cold = council not in _STOP_EVENTS
+        try:
+            active = store_mc.settle_synthesis(state, topic, council, cold=cold)
+        except (OSError, ValueError) as exc:
+            gateway.runtime.log(f'council recovery failed id={council}: {type(exc).__name__}')
+            active = True  # A transient read failure can be retried by the outbox.
+        if active:
+            watch_synthesis(state, topic, council)
 
 
 def live_subagents(topic_id: str) -> int:
@@ -789,12 +837,14 @@ def _run_council_bg(
                 record["synth_job_id"] = str(queued.job_id)
                 record["updated_at"] = time.time()
             else:
-                record["status"] = "done"
-                record["stage"] = "done"
+                record["status"] = "failed"
+                record["stage"] = "failed"
                 record["ended_at"] = time.time()
                 record["updated_at"] = record["ended_at"]
                 record["error"] = "主模型汇总排队失败，可直接在上方查看各模型原始意见"
             store_mc.save_council(state, topic_id, record)
+        if queued is not None:
+            watch_synthesis(state, topic_id, council_id)
         _notify_sync(on_update)
     except Exception as exc:  # noqa: BLE001 - isolate background failures
         env.runtime.log(f"model council {council_id} failed: {type(exc).__name__}")
@@ -1177,13 +1227,15 @@ def _run_one_invited_subagent(
 
     def finish_steps(failed: bool) -> str:
         """Fill gaps in streamed progress from this Codex run before recording any terminal outcome."""
-        note_session()
         parsed = None
-        if harness == "codex" and record.get("rollout_path"):
-            try:
-                parsed = core_subagents.parse_rollout(record["rollout_path"])
-            except Exception as exc:  # An optional replay must still let us persist the backend's actual outcome.
-                env.runtime.log(f"invited subagent {sub_id} rollout unreadable: {type(exc).__name__}")
+        try:
+            note_session()
+            if harness == 'codex' and record.get('rollout_path'):
+                parsed = core_subagents.parse_rollout(record['rollout_path'])
+        except (OSError, ValueError) as exc:
+            env.runtime.log(f'invited subagent {sub_id} rollout unreadable: {type(exc).__name__}')
+        except Exception as exc:  # Terminal recovery boundary. A faulty optional parser must let the card settle.
+            env.runtime.log(f'invited subagent {sub_id} replay failed: {type(exc).__name__}')
         with state_lock:
             if parsed:
                 last = next((turn for turn in reversed(parsed["turns"]) if turn.get("role") == "agent"), {})

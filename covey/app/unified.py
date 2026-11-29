@@ -102,8 +102,13 @@ def fold_questions(gateway, ctx):
     fold_older_questions(ctx, [app.questions for app in gateway.apps.values()])
 
 
+def settle_syntheses(gateway, ctx):
+    from covey.app.model_council import settle_pending
+    settle_pending(gateway, ctx)
+
+
 # What the outbox loop does each round after resuming saved deliveries (app/outbox.py run).
-OUTBOX_STEPS = (auto_retry.tick, policy_retry.tick, limit_notice.tick, fold_questions, save_record_indexes)
+OUTBOX_STEPS = (auto_retry.tick, policy_retry.tick, limit_notice.tick, fold_questions, save_record_indexes, settle_syntheses)
 
 
 class UnifiedBridgeApp(CardRouting, JobDispatch):

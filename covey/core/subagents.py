@@ -198,6 +198,43 @@ def save_invited_subagent(
     return rec
 
 
+def interrupt_orphan_invites(state_dir: Path, live: set[str], log) -> None:
+    """Close the former Bridge's invitations after its successor acquires the instance lock."""
+    folder = _subagents_dir(state_dir)
+    now = int(time.time())
+    for path in folder.glob('*.json'):
+        if path.name.endswith('.turns.json') or path.stem in live or path.is_symlink():
+            continue
+        with _LOCK:
+            rec = _read_json(path)
+            if (not rec or rec.get('source') != 'invited' or rec.get('status') not in ACTIVE_STATUSES
+                    or path.stem != _safe_id(rec.get('thread_id', ''))):
+                continue
+            rec.update(status='interrupted', ended_at=now, last_activity_at=now, file_mtime_ns=time.time_ns())
+            if not rec.get('conclusion'):
+                rec['conclusion'] = 'Bridge 重启时受邀子 Agent 已中断'
+            try:
+                turns = load_invited_turns(state_dir, rec['thread_id'])
+                changed = False
+                for turn in turns:
+                    if turn.get('role') == 'agent' and turn.get('status') in ACTIVE_STATUSES:
+                        turn.update(status='stopped', ended_at=now)
+                        for call in turn.get('tool_calls') or []:
+                            if call.get('status') == 'running':
+                                call.update(status='failed', error=True)
+                        changed = True
+                for step in rec.get('recent_steps') or []:
+                    if step.get('status') == 'running':
+                        step['status'] = 'failed'
+                if changed:
+                    _write_json_atomic(folder / (path.stem + '.turns.json'), {'turns': turns})
+                _write_json_atomic(path, rec)
+            except OSError as exc:
+                log(f'invited subagent recovery failed id={path.stem}: {type(exc).__name__}')
+                continue
+        invalidate_topic_cache(state_dir, rec.get('topic_id'))
+
+
 def load_invited_turns(state_dir: Path | str, thread_id: str) -> list[dict[str, Any]]:
     """Read persisted conversation turns for an invited subagent, or [] when absent."""
     tid = str(thread_id or "").strip()

@@ -123,6 +123,9 @@ class JobDispatch:
         detached.queue_stranded(self, ctx, app)
         # The ends (after_job) of turns whose task runner exited while no Bridge watched it: a deploy's, a restart's gap.
         detached.end_stranded(self, ctx)
+        # Only the state directory's owning Bridge reaches this startup hook, before its workers start.
+        from covey.app.model_council import recover_on_start
+        recover_on_start(self, ctx)
 
     def release_started_launches(self, ctx):
         """A restart between 开始任务's acknowledgement and its follow-up left a bound topic's
