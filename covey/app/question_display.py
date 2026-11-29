@@ -57,12 +57,12 @@ def owner_started(state_dir, job) -> bool:
     in the topic ("om_…") or by his answer to its question ("answer-<token>", one the lead did not answer for him,
     app/triage.py), an automatic retry followed back to where its chain began (app/relay_targets.py origin_message). A
     turn the lead handed on (project_topic_start, project_topic_send: "main-…"), a wake-up or anything else the Bridge
-    made up is not. Never raises."""
+    made up is not. An unreadable origin keeps the request private."""
     from covey.app.relay_targets import origin_message
 
     try:
         message = origin_message(state_dir, job)
-    except Exception:  # noqa: BLE001 - as the lead's: nothing of the owner's is quoted
+    except (OSError, ValueError):  # as the lead's: nothing of the owner's is quoted
         return False
     if message.startswith("om_"):
         return True
@@ -172,7 +172,7 @@ class QuestionDisplay:
 
         try:
             return relay_target(ctx.state_dir, job) or target
-        except Exception:  # noqa: BLE001 - the block as for a turn the owner started
+        except (OSError, ValueError):  # the block as for a turn the owner started
             return target
 
     def member_speaker(self, ctx, record, job=None):
@@ -422,7 +422,7 @@ class QuestionDisplay:
         from covey.app.answer_cards import asked
         try:
             return asked(ctx.state_dir, job, profile=ctx.profile, log=log, doing="waiting") or {}
-        except Exception:  # noqa: BLE001 - the card without it
+        except (OSError, ValueError):  # the card without it
             return {}
 
     # The standalone question card: its address survives task completion and restart.

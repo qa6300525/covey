@@ -430,9 +430,10 @@ def abandon_worktree_launch(app, ctx, path, reason, created=None):
 def _form_status(path):
     """The status of the launch form at ``path``, None when it cannot be read as one."""
     try:
-        return read_json(path).get('status')
-    except Exception:  # noqa: BLE001 - recover_worktree_launches reads it again and logs why
+        form = read_json(path)
+    except (OSError, ValueError):  # recover_worktree_launches reads it again and logs why
         return None
+    return form.get('status') if isinstance(form, dict) else None
 
 
 def recover_worktree_launches(topics, ctx):

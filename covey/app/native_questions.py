@@ -5,6 +5,7 @@ is registered here too (``defer_question``); checkpoint_questions.py shows it af
 
 from __future__ import annotations
 
+import logging
 import hashlib
 import json
 import time
@@ -250,5 +251,6 @@ class NativeQuestions:
                     self.questions.display.commit_display(ctx, path, True)
             upsert_job_record(ctx.state_dir, job.message_id, question_delivery_ok=True)
             return "原生问题控件已重新投递；仍由原任务等待回答，没有重新执行。"
-        except Exception:
+        except Exception as exc:  # Unconfirmed delivery: leave the question pending and never submit an answer here.
+            logging.getLogger(__name__).warning("native question retry failed: %s", type(exc).__name__)
             return "原生问题已失效或投递状态未确认；没有发送答案或重新执行任务。"

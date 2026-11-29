@@ -11,6 +11,7 @@ the Bridge uses (``PARTS``) are built, and their modules imported, on first use,
 """
 from __future__ import annotations
 
+import logging
 import contextlib
 import os
 from pathlib import Path
@@ -91,8 +92,8 @@ def warm_records(state_dir):
         try:
             for folder in (state_dir / "jobs", state_dir / "questions"):
                 directory_store(folder).warm()
-        except Exception:  # noqa: BLE001 - only a head start
-            pass
+        except Exception as exc:  # A later foreground query can warm the store again.
+            logging.getLogger(__name__).warning("bridge record warmup failed: %s", type(exc).__name__)
     threading.Thread(target=warm, daemon=True, name=background.RECORDS).start()
 
 

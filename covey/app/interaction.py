@@ -200,7 +200,7 @@ class Interaction:
                         data=data,
                         model=str(getattr(ctx, "model", "") or ""),
                     )
-                except Exception:  # noqa: BLE001 - observability never interrupts a turn
+                except (OSError, ValueError):  # observability never interrupts a turn
                     pass
             urgent = (data.get("urgent") is not False if kind == "progress_note"
                       else data.get("status") in {"failed", "errored", "completed"})

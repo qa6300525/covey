@@ -1,6 +1,7 @@
 """Lightweight per-model availability probing (gateway HTTP ping or minimal CLI turn) into core/model_health.py."""
 from __future__ import annotations
 
+import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
@@ -222,7 +223,8 @@ def probe_many(topics, state_dir, targets: list[tuple[str, str]], *, max_workers
             pair = futures[fut]
             try:
                 results[pair] = fut.result()
-            except Exception as exc:  # noqa: BLE001 - isolate probe failures per model
+            except Exception as exc:  # isolate probe failures per model
+                logging.getLogger(__name__).warning("model probe worker failed: %s", type(exc).__name__)
                 results[pair] = {
                     "ok": False,
                     "harness": pair[0],

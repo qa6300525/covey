@@ -4,6 +4,7 @@ cards for the upload) and the line or "你问" block atop it, through app/saved_
 Feishu's audit refuses even masked goes as a file of the same saved text, with one line why (``refused_as_file``)."""
 from __future__ import annotations
 
+import logging
 import dataclasses
 
 from covey.app import answer_cards, revisit_hint, saved_send
@@ -86,7 +87,8 @@ class AnswerParts:
         trace = getattr(self.job, "tool_trace", None)
         try:
             return trace.snapshot() if trace is not None else None
-        except Exception:  # noqa: BLE001 - the line goes without its figures
+        except Exception as exc:  # the line goes without its figures
+            logging.getLogger(__name__).warning("answer process snapshot failed: %s", type(exc).__name__)
             return None
 
     def answer_tail(self):

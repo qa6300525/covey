@@ -99,5 +99,5 @@ def block(ctx, job, *, owner_turn) -> str:
         found = recent(ctx.state_dir, chat, ctx.workspace_name, topic_id, limit,
                        redacted=_redacted(ctx.state_dir, topic_id))
         return workspace_gists_block(ctx.workspace_name, lines(ctx.state_dir, found))
-    except Exception:  # noqa: BLE001 - the turn goes on without it
+    except (OSError, ValueError):  # the turn goes on without it
         return ""

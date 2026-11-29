@@ -12,6 +12,7 @@ never a refused retry.
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from covey.core.harness import backend_capabilities
@@ -34,7 +35,8 @@ def collect(harness, ctx, record):
     """``{"items", "more", "files"}`` of ``record``'s turn (and the dead turns before it that were carried on), or None."""
     try:
         return _collect(harness, ctx, record)
-    except Exception:  # noqa: BLE001 - no block, never a refused retry
+    except Exception as exc:  # no block, never a refused retry
+        logging.getLogger(__name__).warning("backend subagent report failed: %s", type(exc).__name__)
         return None
 
 

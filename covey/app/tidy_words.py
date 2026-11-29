@@ -3,6 +3,7 @@ topics, the 整理专项 card's rows (docs/projects.md 整理专项). Takes no r
 that asks Feishu, so the tests stand in for it here."""
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 
@@ -32,7 +33,8 @@ class TopicWords:
             found = sorter.material(state, chat, topic, now)
             try:
                 link = self.link(state, topic, profile=getattr(ctx, "profile", None)) if label else ""
-            except Exception:  # noqa: BLE001 - a T number without its link, as before
+            except Exception as exc:  # a T number without its link, as before
+                logging.getLogger(__name__).warning("proposal topic link failed: %s", type(exc).__name__)
                 link = ""
             essence = str(topic_gist.read(state, topic).get("essence") or found.gist.get("essence") or "")
             rows.append({"label": label, "title": title, "link": link, "essence": essence,
@@ -51,7 +53,8 @@ class TopicWords:
                 label, title = "未编号话题", title or (cut(said[0], 24) if said else "")
             try:
                 link = self.link(state, topic, profile=getattr(ctx, "profile", None))
-            except Exception:  # noqa: BLE001 - a T number without its link
+            except Exception as exc:  # a T number without its link
+                logging.getLogger(__name__).warning("project member link failed: %s", type(exc).__name__)
                 link = ""
             found.append({"key": topic, "label": label, "title": title or "", "link": link or ""})
         return found

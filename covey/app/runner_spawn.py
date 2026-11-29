@@ -173,7 +173,7 @@ def _abandon(process) -> None:
     signal_group(process, signal.SIGKILL)
     try:
         process.wait(timeout=5)
-    except Exception:  # noqa: BLE001 - its reaper may hold it; it was killed either way
+    except (OSError, subprocess.TimeoutExpired):  # its reaper may hold it; it was killed either way
         pass
 
 

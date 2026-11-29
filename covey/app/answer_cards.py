@@ -376,10 +376,7 @@ def asked_questions(state_dir, message_id) -> list:
     token = message_id.removeprefix("answer-") if message_id.startswith("answer-") else ""
     if not token or "/" in token or token.startswith("."):
         return []
-    try:
-        questions = read_object(Path(state_dir) / "questions" / (token + ".json")).get("questions")
-    except Exception:  # noqa: BLE001 - read back from the words alone
-        return []
+    questions = read_object(Path(state_dir) / "questions" / (token + ".json")).get("questions")
     return [str(q.get("question") or "") for q in questions if isinstance(q, dict)] if isinstance(questions, list) else []
 
 

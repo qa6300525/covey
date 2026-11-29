@@ -57,7 +57,7 @@ def block(ctx, job, *, owner_turn) -> str:
         kept, left = build(ctx, job, owner_turn)
         topic_id = getattr(job, "topic_id", "") or ctx.topic_id
         return memory_block(kept, left, project_context.memory_view(ctx, job, redacted=redacted(ctx, topic_id)))
-    except Exception:  # noqa: BLE001 - the turn goes on without it
+    except (OSError, ValueError):  # the turn goes on without it
         return ""
 
 
@@ -92,5 +92,5 @@ def fix_rule(ctx, job, owner_turn) -> bool:
             return False
         takes = knowledge_turn.remembers(ctx, job, owner_turn=owner_turn)
         return triggered(getattr(job, "user_text", ""), knowledge_takes=takes)
-    except Exception:  # noqa: BLE001
+    except (OSError, ValueError):
         return False

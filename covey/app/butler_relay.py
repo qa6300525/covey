@@ -344,5 +344,5 @@ def _unsent(state_dir, job, outcome, exc, log):
     try:
         key = job_key(str(job_field(job, "message_id")), job_field(job, "job_id"))
         record_unsent(state_dir, relay_path(state_dir, key), key, job, outcome, type(exc).__name__, log)
-    except Exception:  # noqa: BLE001 - the log line above says it failed
+    except (OSError, ValueError):  # the log line above says it failed
         pass

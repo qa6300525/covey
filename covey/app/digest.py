@@ -577,7 +577,7 @@ class Digest:
     def url(self, ctx, topic, card="") -> str:
         try:
             return link_for(ctx.state_dir, topic, card=card, profile=getattr(ctx, "profile", None))
-        except Exception:  # noqa: BLE001 - a block that opens nothing, as a topic without a link
+        except (OSError, ValueError):  # a block that opens nothing, as a topic without a link
             return ""
 
     def projects_view(self, ctx, chat, view):

@@ -419,7 +419,7 @@ class Projects:
         message = projects.card_message(projects.read_record(self.env.state_dir, record["id"]))
         try:
             where = place_of(self.env.state_dir, record["lead_topic_id"], message, self.env.profile) if message else {}
-        except Exception:  # noqa: BLE001 - the line without its link
+        except (OSError, ValueError):  # the line without its link
             return ""
         return message_link(record.get("chat_id"), where["position"]) if where.get("position") else ""
 

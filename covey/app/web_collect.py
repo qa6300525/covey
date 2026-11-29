@@ -3,6 +3,7 @@ the page is sent. Reading only: it sends nothing and holds no lock (rule 1, AGEN
 
 from __future__ import annotations
 
+import logging
 import hashlib
 import itertools
 import json
@@ -203,7 +204,8 @@ class Collector:
                 from covey.app.launch_models import available_models
                 from covey.app.web_launch import base_app
                 self.menu_models = available_models(self.env.topics, base_app(self.env)[1])
-            except Exception:  # noqa: BLE001 - a push never fails for it
+            except Exception as exc:  # a push never fails for it
+                logging.getLogger(__name__).warning("launch menu collection failed: %s", type(exc).__name__)
                 self.menu_models = {}
         return self.menu_models
 
@@ -713,7 +715,7 @@ class Collector:
             try:
                 parent_sids = core_subagents.topic_session_ids(state, topic, records)
                 sub_cards, sub_turns_map = core_subagents.sync_topic_subagents(state, topic, parent_sids)
-            except Exception:  # noqa: BLE001 - never block topic sync
+            except (OSError, ValueError):  # never block topic sync
                 sub_cards, sub_turns_map = [], {}
         if sub_cards:
             body["subagents"] = sub_cards
@@ -732,13 +734,13 @@ class Collector:
                         core_council.web_view(c, synth_job=by_job.get(str(c.get("synth_job_id") or "")))
                         for c in raw_councils
                     ]
-            except Exception:  # noqa: BLE001 - never block topic sync
+            except (OSError, ValueError):  # never block topic sync
                 pass
             try:
                 raw_queued = core_queued.list_items(state, topic)
                 if raw_queued:
                     body["queued_inputs"] = core_queued.web_view(raw_queued)
-            except Exception:  # noqa: BLE001 - never block topic sync
+            except (OSError, ValueError):  # never block topic sync
                 pass
         out = [web_sync.item("topic", topic, body)]
         out += [web_sync.item("turn", f"{topic}:{turn['seq']}", turn) for turn in turns]
@@ -1288,7 +1290,7 @@ class Collector:
                 memory = [self.memory_row(row, pid, carried, number) for row in entries if not row["deleted"]]
                 library = [self.library_row(state, row, number) for row in project_library.entries(state, pid) if not row.get("purged")]
                 version = view["version"]
-            except Exception:  # noqa: BLE001 - the rest of the project is still worth pushing
+            except (OSError, ValueError):  # the rest of the project is still worth pushing
                 memory, library, version = [], [], ""
             item = web_sync.item("project", pid, {
                 "title": str(record.get("name") or ""), "goal": project_lead.lead_goal(record), "status": word, "status_reason": why,
@@ -1453,7 +1455,7 @@ def start_link(state, topic, card) -> str:
         raise LookupError(message_id)
     try:
         return topic_links.link_for(state, topic, card=str(card or ""), fetch=unread)
-    except Exception:  # noqa: BLE001 - no link, the words say where the card is
+    except (OSError, ValueError):  # no link, the words say where the card is
         return ""
 
 

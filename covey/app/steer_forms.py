@@ -4,6 +4,7 @@ merge_target) and the forms closed when the task ends (close_steer_forms, close_
 part of app/steering.py's Steering."""
 from __future__ import annotations
 
+import logging
 import hashlib
 from types import SimpleNamespace
 
@@ -165,7 +166,8 @@ class SteerForms:
                         job, raw, text=text, notice=f"⚠️ 没有发出：{exc}。内容已保留，可直接再次提交。")):
                     raise ValueError(f"补充没有发出：{exc}；可在原卡片再次提交") from None
                 return
-            except Exception:  # noqa: BLE001 - an unconfirmed delivery shows its receipt below
+            except Exception as exc:  # an unconfirmed delivery shows its receipt below
+                logging.getLogger(__name__).warning("steer form delivery failed: %s", type(exc).__name__)
                 saved = read_delivery(path)
                 if saved is None:
                     raise

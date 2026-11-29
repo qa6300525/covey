@@ -22,6 +22,7 @@ with no automatic retry planned; docs/butler.md 结论回到顶层): what its ca
   or a card clicked after the task went on by another way says what became of it and starts nothing new."""
 from __future__ import annotations
 
+import logging
 import copy
 import time
 from pathlib import Path
@@ -234,5 +235,6 @@ def switched(state_dir, messenger, profile, form, to="") -> bool:
             return False
         return redraw(state_dir, messenger, profile, topic, chat, number,
                       clicked={"action": failure.SWITCH_MODEL, "to": str(to or ""), "at": time.time()})
-    except Exception:  # noqa: BLE001 - the card keeps its buttons; a click on them says the topic was switched (STALE)
+    except Exception as exc:  # the card keeps its buttons; a click on them says the topic was switched (STALE)
+        logging.getLogger(__name__).warning("stopped relay redraw failed: %s", type(exc).__name__)
         return False

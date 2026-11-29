@@ -3,6 +3,7 @@ a saved result or question is app/redelivery.py Redelivery, a part of TaskContro
 
 from __future__ import annotations
 
+import logging
 import dataclasses
 import functools
 import signal
@@ -539,7 +540,8 @@ class TaskControls(Redelivery):
                 _, outcome = load_authorized_reply(ctx, {**record, "execution_status": "done"}, self.harness.spec.name, chat_id)
                 if outcome.status != "completed" or not outcome.resume_allowed:
                     raise ValueError("normal question completion is not authorized")
-            except Exception:
+            except Exception as exc:  # Fail closed: no saved question may authorize work after a check fails.
+                logging.getLogger(__name__).warning("saved question verification failed: %s", type(exc).__name__)
                 return "保存的回复或问答权限未通过核对；不会重新执行任务。"
             kind = decided.after
         if kind in RETRY_REFUSALS:

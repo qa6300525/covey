@@ -38,6 +38,7 @@ One log line per call, never with the owner's text: ``track judge route=… targ
 """
 from __future__ import annotations
 
+import logging
 import dataclasses
 import json
 import os
@@ -262,7 +263,8 @@ def warm(backend, ctx, environ=None) -> bool:
                 or judge_gateway.configured(environ) is not None or native(backend, ctx):
             return False
         return track_standby.warm(*standby_target(backend, ctx), spares=hedge(environ) - 1)
-    except Exception:  # noqa: BLE001  A standby that cannot start is a one-shot later.
+    except Exception as exc:  # An unavailable standby falls back to a one-shot judge.
+        logging.getLogger(__name__).warning("judge standby warmup failed: %s", type(exc).__name__)
         return False
 
 

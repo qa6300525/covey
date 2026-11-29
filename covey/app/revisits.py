@@ -78,12 +78,12 @@ def ordinary(state_dir, topic_id, chat_id) -> bool:
 
 def drop_for_project(state_dir, topic_id, log=None) -> bool:
     """The topic's revisit removed because it is a project's now (``ordinary`` says no): whether there was one. Called outside the
-    topic's lock; the record's own lock is a leaf (core/revisits.py change). Never raises."""
+    topic's lock; the record's own lock is a leaf (core/revisits.py change). Unreadable records remain for the next sweep."""
     try:
         if not records.enabled() or not state_dir or not records.read(state_dir, topic_id):
             return False
         records.change(state_dir, topic_id, lambda data: None)
-    except Exception:  # noqa: BLE001 - the join does not depend on it; the thread's look removes it later
+    except (OSError, ValueError):  # the join does not depend on it; the thread's look removes it later
         return False
     if log is not None:
         log(f"revisit dropped topic={str(topic_id)[-8:]}: the topic joined a project")
@@ -92,7 +92,7 @@ def drop_for_project(state_dir, topic_id, log=None) -> bool:
 
 def purge(state_dir, record, log=None) -> bool:
     """``record`` (core/revisits.py) removed when its topic is not an ordinary topic any more: a project's, the butler's, 代答's, which
-    nothing reads it for (``settle`` and ``ordinary``). Whether it was. Never raises."""
+    nothing reads it for (``settle`` and ``ordinary``). Whether it was. Unreadable records remain for the next sweep."""
     topic, chat = str(record.get("topic_id") or ""), str(record.get("chat_id") or "")
     removed = []
 
@@ -105,7 +105,7 @@ def purge(state_dir, record, log=None) -> bool:
         if ordinary(state_dir, topic, chat):
             return False
         records.change(state_dir, topic, edit)
-    except Exception:  # noqa: BLE001
+    except (OSError, ValueError):  # An unreadable revisit remains available to the next sweep.
         return False
     if removed and log is not None:
         log(f"revisit removed topic={topic[-8:]}: not an ordinary topic")

@@ -16,6 +16,7 @@ The stops route's 看原因 (a turn that ended) is the same kind of read-only lo
 """
 from __future__ import annotations
 
+import logging
 import json
 import os
 import threading
@@ -263,8 +264,8 @@ class StuckCheck:
             self.runtime.log(f"stuck look failed job=#{record.get('job_id')}: {type(exc).__name__}")
             try:
                 self.reply(ctx, chat, "这次没看成（读进程或记录时出错），任务本身没有动。", "stuck-look-failed", event_id)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # The failure receipt is best effort. Always release the look slot below.
+                logging.getLogger(__name__).warning("stuck check receipt failed: %s", type(exc).__name__)
         finally:
             with self.lock:
                 self.looking.discard(key)

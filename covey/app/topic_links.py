@@ -16,6 +16,7 @@ relay's call it (app/butler_reply.py, app/butler_relay.py).
 """
 from __future__ import annotations
 
+import logging
 import re
 import time
 from pathlib import Path
@@ -135,7 +136,8 @@ def _where(state_dir, topic_id, message_id, profile, fetch) -> dict:
         return known
     try:
         where = _read_message(message_id, profile, fetch)
-    except Exception:  # noqa: BLE001 - no link, the T number stays plain
+    except Exception as exc:  # no link, the T number stays plain
+        logging.getLogger(__name__).warning("message position lookup failed: %s", type(exc).__name__)
         return {}
     if not (where["thread_id"] or where["position"]):
         return {}
@@ -156,7 +158,7 @@ def topic_thread_link(state_dir, topic_id, *, at=(), profile=None, fetch=None) -
     """(the applink, how) that opens ``topic_id``'s thread, the thread of its root message (topic.json ``root_id``):
     at the first of ``at`` (messages of one turn: its card, its answer) that is in that thread ("thread_at"), else at
     the thread itself ("thread"); with no thread of the root to be read, the root's place in the chat ("chat");
-    ("", "") when neither can be read. Never raises."""
+    ("", "") when neither can be read."""
     try:
         topic = read_object(Path(state_dir) / "topics" / str(topic_id) / "topic.json")
         chat = str(topic.get("chat_id") or "")
@@ -177,7 +179,7 @@ def topic_thread_link(state_dir, topic_id, *, at=(), profile=None, fetch=None) -
         if thread:
             return thread_link(chat, thread), "thread"
         return (message_link(chat, root["position"]), "chat") if root.get("position") else ("", "")
-    except Exception:  # noqa: BLE001 - no link; the caller says so
+    except (OSError, ValueError):  # no link; the caller says so
         return "", ""
 
 
@@ -207,7 +209,7 @@ def linkify(text, state_dir, chat_id, *, profile=None, fetch=None, skip=(), card
     links already there; ``skip``: topic ids left plain (the card's own topic); ``cards``: {topic id: the card its
     T number opens} (a relay's own turn), any other opens at its topic's newest card (``link_for``). The messages of up to FETCHES topics
     are read at once, in parallel, for at most BUDGET seconds (a status list of eleven T numbers added six seconds
-    one by one). Never raises."""
+    one by one)."""
     if not text or "T" not in text:
         return text
     try:
@@ -241,18 +243,18 @@ def linkify(text, state_dir, chat_id, *, profile=None, fetch=None, skip=(), card
             return f"{match.group(1) or ''}[{label}]({url}){match.group(3) or ''}"
 
         return "".join(part if is_code else _NUMBER.sub(replace, part) for is_code, part in parts)
-    except Exception:  # noqa: BLE001 - a card without links rather than no card
+    except (OSError, ValueError):  # a card without links rather than no card
         return text
 
 
 def links_for(state_dir, topics, *, cards=None, profile=None, fetch=None) -> dict:
     """{topic id: the link that opens it} for ``topics`` (``link_for``, at ``cards``' card of each when given), read in
-    parallel within BUDGET; a topic not done in time, or one that cannot be told, is not in it. Never raises."""
+    parallel within BUDGET; a topic not done in time, or one that cannot be told, is not in it."""
     wanted = [topic for topic in dict.fromkeys(str(t) for t in topics or ()) if topic][:FETCHES]
     try:
         return {topic: url for topic, url in _links(state_dir, wanted, profile, fetch, cards or {}).items() if url} \
             if wanted else {}
-    except Exception:  # noqa: BLE001 - rows without links
+    except (OSError, ValueError):  # rows without links
         return {}
 
 

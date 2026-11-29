@@ -361,7 +361,7 @@ class ProjectCards:
 
         try:
             where = place_of(ctx.state_dir, str(record.get("lead_topic_id") or ""), message_id, ctx.profile)
-        except Exception:  # noqa: BLE001 - the line without its link
+        except (OSError, ValueError):  # the line without its link
             return ""
         return message_link(record.get("chat_id"), where["position"]) if where.get("position") else ""
 

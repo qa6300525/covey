@@ -11,6 +11,7 @@ budget nobody named (模型原生默认), so its cards say which model and budge
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from covey.app.butler_env import arg_text
@@ -45,7 +46,8 @@ def _check_availability(topics, state_dir, harness: str, model: str, *, probe: b
     from covey.app import model_probe
     try:
         res = model_probe.probe_one(topics, state_dir, harness, model, timeout=PROBE_TIMEOUT)
-    except Exception:  # noqa: BLE001 - isolate probe failures
+    except Exception as exc:  # isolate probe failures
+        logging.getLogger(__name__).warning("model availability probe failed: %s", type(exc).__name__)
         return False, "server_fault", int(model_health.cooldown_duration("server_fault"))
     if res.get("ok"):
         return True, "", 0

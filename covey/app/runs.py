@@ -9,6 +9,7 @@ settled), and a checkpoint question the turn leaves behind.
 
 from __future__ import annotations
 
+import logging
 import dataclasses
 import datetime as _dt
 import hashlib
@@ -105,7 +106,8 @@ def log_backend_failure(log, job_id, data) -> None:
             log(f"backend stderr job=#{job_id} | {line}")
         if not lines:
             log(f"backend stderr job=#{job_id} | (nothing)")
-    except Exception:  # noqa: BLE001 - a diagnosis never decides the turn
+    except Exception as exc:  # a diagnosis never decides the turn
+        logging.getLogger(__name__).warning("backend diagnostic sink failed: %s", type(exc).__name__)
         return
 
 
@@ -162,7 +164,7 @@ def _compacted(state_dir, record) -> bool:
     and pi report one; Codex reports none). A snapshot that cannot be read counts as compacted."""
     try:
         steps = (load_trace(Path(state_dir), record) or {}).get("steps") or {}
-    except Exception:  # noqa: BLE001 - when unsure, the rules go whole
+    except (OSError, ValueError):  # when unsure, the rules go whole
         return True
     rows = steps.values() if isinstance(steps, dict) else steps
     return any(isinstance(step, dict) and step.get("name") == COMPACTION_STEP for step in rows)
@@ -445,7 +447,7 @@ class Runs:
             records = self.harness.topic_records(ctx, job.chat_id)
             sids = core_subagents.topic_session_ids(ctx.state_dir, topic_id, records)
             return core_subagents.prompt_block(ctx.state_dir, topic_id, sids)
-        except Exception:  # noqa: BLE001 - never block a turn
+        except (OSError, ValueError):  # never block a turn
             return ""
 
     def _stage_attachments(self, ctx: BridgeContext, job: ReplyJob, prompt: str, attachments):
@@ -651,7 +653,7 @@ class Runs:
                         ctx, self.harness.spec.name, claimed, job.bridge_run_id,
                         allow_resume=bool(claimed == session_id and untouched_prev),
                     )
-                except Exception:  # noqa: BLE001
+                except (OSError, ValueError):
                     pass
             ctx = dataclasses.replace(ctx, model=fb_model, effort=fb_effort)
             job.model = fb_model
@@ -682,8 +684,8 @@ class Runs:
             try:
                 self._bridge_note(ctx, job, f"bridge-failover-{failovers}",
                                   f"模型 {prev_model} {why}，已自动切换到 {fb_model} 重试（第 {failovers}/{MAX_IN_TURN_FAILOVERS} 次）")
-            except Exception:  # noqa: BLE001 - failover goes on without the card note
-                pass
+            except Exception as exc:  # failover goes on without the card note
+                logging.getLogger(__name__).warning("failover card update failed: %s", type(exc).__name__)
         if failovers > 0 and not result.is_error and initial_model:
             self._persist_failover_model(ctx, job, initial_model, ctx.model, ctx.effort)
         self._leave_checkpoint_question(ctx, job, result)

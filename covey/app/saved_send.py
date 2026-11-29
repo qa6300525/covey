@@ -117,7 +117,7 @@ def plan(ctx, job_id, status, reply, text, *, key, file, top, tail, head, bare, 
 def linked(ctx, chat_id, built):
     """``built`` with each T number in its Markdown a link to that topic (app/relay_send.py linked, app/topic_links.py:
     the owner taps "T44" to open it), its own topic's left plain; as it was when no link can be told (the owner,
-    2026-11-22: 说话提到 T638 的时候能直接点进去). Never raises; it reads messages, never under a record's lock."""
+    2026-11-22: 说话提到 T638 的时候能直接点进去). Reads messages outside record locks."""
     if not isinstance(built, dict) or not chat_id:
         return built
     try:
@@ -125,13 +125,13 @@ def linked(ctx, chat_id, built):
 
         own = str(getattr(ctx, "topic_id", "") or "")
         return link_card(ctx.state_dir, chat_id, built, "", profile=getattr(ctx, "profile", None), skip=(own,) if own else ())[0]
-    except Exception:  # noqa: BLE001 - the card as it is
+    except (OSError, ValueError):  # the card as it is
         return built
 
 
 def link_text(ctx, chat_id, text):
     """``text`` (card Markdown) with its T numbers links, as ``linked`` makes them in a card; as it was when none can be
-    told. Never raises."""
+    told."""
     if not chat_id:
         return text
     try:
@@ -139,7 +139,7 @@ def link_text(ctx, chat_id, text):
 
         own = str(getattr(ctx, "topic_id", "") or "")
         return link_card(ctx.state_dir, chat_id, None, text, profile=getattr(ctx, "profile", None), skip=(own,) if own else ())[1]
-    except Exception:  # noqa: BLE001 - the text as it is
+    except (OSError, ValueError):  # the text as it is
         return text
 
 
@@ -162,7 +162,7 @@ def kept(state_dir, key, send_key, text) -> Outgoing | None:
     by a release before the digest)."""
     try:
         found = read_object(answer_cards.record_path(state_dir, key)).get(OUTGOING)
-    except Exception:  # noqa: BLE001 - drawn again
+    except (OSError, ValueError):  # drawn again
         return None
     if not isinstance(found, dict) or found.get("key") != send_key:
         return None

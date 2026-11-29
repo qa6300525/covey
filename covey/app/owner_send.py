@@ -79,7 +79,7 @@ def turn_note(ctx, job) -> str:
             return ""
         lines = records.turn_lines(ctx.state_dir, topic)
         return "\n\n" + records.RULE + ("\n之前的代发草稿：\n" + "\n".join(lines) if lines else "")
-    except Exception:  # noqa: BLE001 - a turn never fails for its note
+    except (OSError, ValueError):  # a turn never fails for its note
         return ""
 
 

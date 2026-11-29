@@ -353,13 +353,13 @@ def _created(env, request, topic_id, job_key, token, mid, project=False) -> str:
 def relayed(state_dir, target, outcome, state, message_id="", reason="") -> None:
     """The relay of ``target`` (app/relay_targets.py) ended in ``state``, "sent" (``message_id`` the conclusion) or
     "skipped"; leaves the note the refresh thread settles the card with (B8). Called in the task runner: only a note, no
-    Feishu call. Does nothing with the switch off. Never raises."""
+    Feishu call. An unreadable dispatch record keeps its previous state."""
     if not enabled():
         return
     try:
         records.mark_relayed(state_dir, str((target or {}).get("token") or ""), outcome=outcome, state=state,
                              message_id=message_id, reason=reason)
-    except Exception:  # noqa: BLE001 - the relay went out; the card settles on its own
+    except (OSError, ValueError):  # the relay went out; the card settles on its own
         return
 
 
@@ -499,7 +499,7 @@ class DispatchCards:
 
         try:
             where = place_of(ctx.state_dir, str(record.get("topic_id") or ""), message_id, ctx.profile)
-        except Exception:  # noqa: BLE001 - the line without its link
+        except (OSError, ValueError):  # the line without its link
             return ""
         return message_link(record.get("chat_id"), where["position"]) if where.get("position") else ""
 

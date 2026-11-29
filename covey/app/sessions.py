@@ -14,6 +14,7 @@ unreadable or lost mark means the rules must travel in the message.
 
 from __future__ import annotations
 
+import logging
 import hashlib
 import json
 from pathlib import Path
@@ -130,7 +131,8 @@ class Sessions:
             try:
                 confirmed = finish_native_session(ctx, self.harness.spec.name, sid, job.bridge_run_id,
                                                   allow_resume and not multiple_roots)
-            except Exception:
+            except Exception as exc:  # Unknown protection status must still seal every claim and clear the pointer.
+                logging.getLogger(__name__).warning("native session protection failed: %s", type(exc).__name__)
                 confirmed = False
             protected = protected and confirmed
         if (not allow_resume or not protected) and clear_pointer and claims:
@@ -146,7 +148,8 @@ class Sessions:
         try:
             if not backend_capabilities(getattr(self.harness, "backend", None), ctx).resume_interrupted:
                 return False
-        except Exception:  # noqa: BLE001 - a Harness that cannot say keeps nothing
+        except Exception as exc:  # a Harness that cannot say keeps nothing
+            logging.getLogger(__name__).warning("backend resume capabilities failed: %s", type(exc).__name__)
             return False
         if job.interrupted or job.native_question_deferred:
             return False

@@ -22,6 +22,7 @@ Handles three gaps in native session continuity:
 """
 from __future__ import annotations
 
+import logging
 import dataclasses
 import json
 import time
@@ -282,7 +283,7 @@ def build_local_digest(
             gist_lines = [str(x).lstrip("- ").strip() for x in gist_text.splitlines()[:4] if str(x).strip()]
             if gist_lines:
                 bullets.append("话题要点：" + "；".join(gist_lines))
-    except Exception:  # noqa: BLE001
+    except (OSError, ValueError):
         pass
     try:
         records = [
@@ -377,8 +378,8 @@ def _summarize_rollover(ctx, info: dict, *, harness, topics, cancel, ready, note
     if note is not None:
         try:
             note(f"上下文已达 {info.get('context_tokens')} token，正在提炼交接摘要开启轻装新会话…")
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # A missing progress note does not invalidate the session summary.
+            logging.getLogger(__name__).warning("rollover progress callback failed: %s", type(exc).__name__)
     started = time.monotonic()
     try:
         text, outcome = summarize(target, sid, SUMMARY_PROMPT, redact=redact, cancel=cancel, run_id=f"rollover-{sid[:8]}")
@@ -393,8 +394,8 @@ def _summarize_rollover(ctx, info: dict, *, harness, topics, cancel, ready, note
         if note is not None:
             try:
                 note(f"已提炼上下文摘要（{len(text)} 字），切换至轻装新会话继续。")
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # A missing progress note does not invalidate the session summary.
+                logging.getLogger(__name__).warning("rollover completion callback failed: %s", type(exc).__name__)
     if log is not None:
         log(
             f"rollover summary topic={ctx.topic_id[:12]} sid={sid[:12]} "

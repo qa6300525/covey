@@ -80,7 +80,7 @@ def quick_hold(ctx, job) -> int:
         return 0
     try:
         where = placement.plan(ctx.state_dir, job)
-    except Exception:  # noqa: BLE001 - its card at once, as before
+    except (OSError, ValueError):  # its card at once, as before
         return 0
     if where.role not in (placement.TOPIC_ROLE, placement.MEMBER_ROLE) or where.row.answer != placement.THREAD:
         return 0

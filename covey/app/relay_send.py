@@ -101,12 +101,12 @@ def linked(state_dir, chat_id, built, text, profile=None, cards=None, skip=()):
 
 def topic_url(state_dir, topic, card="", profile=None) -> str:
     """The link that opens ``topic`` at ``card`` (app/topic_links.py link_for), the relay's "进话题 ›"; '' when it cannot
-    be told. Never raises."""
+    be told."""
     from covey.app.topic_links import link_for
 
     try:
         return link_for(state_dir, topic, card=card, profile=profile)
-    except Exception:  # noqa: BLE001 - the card without that link
+    except (OSError, ValueError):  # the card without that link
         return ""
 
 
@@ -302,7 +302,7 @@ def others_at_work(state_dir, job, chat) -> bool:
             topic = record.get("topic_id")
             if record.get("key") != mine and topic and topic not in (own_topic, butler_topic):
                 return True
-    except Exception:  # noqa: BLE001 - none known: at once
+    except (OSError, ValueError):  # none known: at once
         return False
     return False
 
@@ -316,7 +316,7 @@ def file_count(state_dir, job) -> int:
     try:
         record = find_job_record(Path(state_dir), str(job_field(job, "message_id"))) or {}
         return len(drive_paths(record)) if record else 0
-    except Exception:  # noqa: BLE001 - the row without the count
+    except (OSError, ValueError):  # the row without the count
         return 0
 
 

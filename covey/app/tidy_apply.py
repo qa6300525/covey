@@ -196,7 +196,7 @@ class Applier:
         label, _ = label_title(state, topic)
         try:
             config = butler_topics.config_line(self.env, record["plan"]) if record.get("plan") else ()
-        except Exception:  # noqa: BLE001 - the line without the configuration
+        except (OSError, ValueError, KeyError):  # the line without the configuration
             config = ()
         built = topic_card(record.get("title") or "", label=label, config=config, joined=joined)
         handle = file_card(path, record, shared=False)

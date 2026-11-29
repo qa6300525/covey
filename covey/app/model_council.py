@@ -5,6 +5,7 @@ or Claude plan mode). Progress is persisted per model to <state>/topics/<topic>/
 """
 from __future__ import annotations
 
+import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait as wait_futures, FIRST_COMPLETED
 import dataclasses
 import json
@@ -385,7 +386,7 @@ def _local_topic_facts(state: Path, topic_id: str) -> str:
                 if found is not None:
                     marked = project_context.marked(state, topic_id)
                     mems = [m for m in project_memory.live(state, found[1], style=False) if marked or not m.get("redacted")]
-            except Exception:  # noqa: BLE001 - the facts go on without the memory
+            except (OSError, ValueError):  # the facts go on without the memory
                 mems = []
             if mems:
                 mem_lines = [f"  - {str(m.get('text') or '').strip()[:200]}" for m in mems[-6:] if str(m.get("text") or "").strip()]
@@ -572,8 +573,8 @@ def _notify_sync(on_update) -> None:
     if on_update is not None:
         try:
             on_update()
-        except Exception:  # noqa: BLE001 - never break council execution on sync wakeup
-            pass
+        except Exception as exc:  # never break council execution on sync wakeup
+            logging.getLogger(__name__).warning("council sync wakeup failed: %s", type(exc).__name__)
 
 
 def _run_round(
@@ -603,12 +604,13 @@ def _run_round(
         return str(part["key"]), ok, text, code, round(time.monotonic() - t0, 1)
 
     with ThreadPoolExecutor(max_workers=min(3, len(tasks))) as pool:
-        futs = [pool.submit(_one, part, sys_p, usr_p) for part, sys_p, usr_p in tasks]
+        futs = {pool.submit(_one, part, sys_p, usr_p): part["key"] for part, sys_p, usr_p in tasks}
         for fut in as_completed(futs):
             try:
                 key, ok, text, code, secs = fut.result()
-            except Exception as exc:  # noqa: BLE001
-                continue
+            except Exception as exc:  # Isolate one failed participant and settle its entry with its siblings.
+                key, ok, text, code, secs = futs[fut], False, "", "error", 0.0
+                env.runtime.log(f"council round {rnd} participant failed: {type(exc).__name__}")
             now = time.time()
             with rec_lock:
                 if stop_event.is_set() and not ok:
@@ -795,7 +797,7 @@ def _run_council_bg(
             store_mc.save_council(state, topic_id, record)
         _notify_sync(on_update)
     except Exception as exc:  # noqa: BLE001 - isolate background failures
-        env.runtime.log(f"model council {council_id} failed: {type(exc).__name__}: {exc}")
+        env.runtime.log(f"model council {council_id} failed: {type(exc).__name__}")
         with rec_lock:
             record["status"] = "failed"
             record["stage"] = "failed"
@@ -1044,7 +1046,7 @@ def _session_record(harness: str, workdir: Path | None, session_id: str) -> str:
             path = ClaudeSessionStore().locate(workdir, sid)
         else:
             path = None
-    except Exception:  # noqa: BLE001 - a record that cannot be found is no record
+    except OSError:  # a record that cannot be found is no record
         path = None
     return str(path) if path is not None else ""
 
@@ -1333,8 +1335,8 @@ def _run_one_invited_subagent(
         if stop_event.is_set() and ctrl is not None:
             try:
                 ctrl.close()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # The stop flag already owns cancellation; backend controls may reject close.
+                logging.getLogger(__name__).warning("subagent late control close failed: %s", type(exc).__name__)
 
     def on_process(proc: Any) -> None:
         with _LOCK:
@@ -1351,8 +1353,8 @@ def _run_one_invited_subagent(
                         req_id,
                         "当前在后台子 Agent 模式运行，无法向用户弹窗提问；请直接结合代码与日志做最合理的工程判断并继续完成任务。",
                     )
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # A backend may already have retired this question; leave the read-only turn running.
+                    logging.getLogger(__name__).warning("subagent question rejection failed: %s", type(exc).__name__)
             return
         try:
             force_now = False
@@ -1424,8 +1426,8 @@ def _run_one_invited_subagent(
                     if tot > 0 or out > 0:
                         record["tokens"] = {"input": inp, "output": out, "cache_read": cread, "total": tot}
             flush(force=force_now)
-        except Exception:  # noqa: BLE001 - never let telemetry or non-progress events crash the backend turn
-            pass
+        except Exception as exc:  # never let telemetry or non-progress events crash the backend turn
+            logging.getLogger(__name__).warning("subagent event callback failed: %s", type(exc).__name__)
 
     callbacks = RunCallbacks(
         event=on_event,
@@ -1447,8 +1449,8 @@ def _run_one_invited_subagent(
             return
         try:
             steer(WRAP_UP_WORDS.format(minutes=max(1, int(WRAP_UP_LEAD) // 60)), f"wrapup-{run_uuid}")
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # An uncertain steer is never replayed; the original run deadline stands.
+            logging.getLogger(__name__).warning("subagent wrap-up steer failed: %s", type(exc).__name__)
 
     wrap_timer = None
     if eff_timeout - WRAP_UP_LEAD > 0:
@@ -1527,7 +1529,7 @@ def _run_one_invited_subagent(
             agent_turn["ended_at"] = now_ts
         flush(force=True)
     except Exception as exc:  # noqa: BLE001 - isolate background subagent errors
-        env.runtime.log(f"invited subagent {sub_id} failed: {type(exc).__name__}: {exc}")
+        env.runtime.log(f"invited subagent {sub_id} failed: {type(exc).__name__}")
         now_ts = int(time.time())
         finish_steps(failed=True)
         with state_lock:
@@ -1644,9 +1646,9 @@ def _run_subagents_batch_bg(
                         handoff_id + (f"-{part_no}" if handed else ""), handed, on_update,
                     ) or handed
                 except Exception as exc:  # noqa: BLE001 - one part's failure does not keep the others from being handed over
-                    env.runtime.log(f"model subagent batch {batch_id} handoff {part_no} failed: {type(exc).__name__}: {exc}")
+                    env.runtime.log(f"model subagent batch {batch_id} handoff {part_no} failed: {type(exc).__name__}")
     except Exception as exc:  # noqa: BLE001 - isolate background batch handoff errors
-        env.runtime.log(f"model subagent batch {batch_id} handoff failed: {type(exc).__name__}: {exc}")
+        env.runtime.log(f"model subagent batch {batch_id} handoff failed: {type(exc).__name__}")
     finally:
         # Its handovers are made (a turn of their own, or into one that runs): what the owner queued meanwhile may go
         # now, behind them (app/web_ops.py drain_queued_inputs). Also when all were stopped and there was none.
@@ -1894,8 +1896,8 @@ def _halt_one_subagent(state: Path, topic_id: str, sub_id: str) -> bool:
     if ctrl is not None:
         try:
             ctrl.close()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # Still signal the process group when closing its backend control fails.
+            logging.getLogger(__name__).warning("subagent control close failed: %s", type(exc).__name__)
     if proc is not None:
         # Off the caller's thread (a web op stopping several): SIGTERM to the run's group, SIGKILL after STOP_GRACE.
         # The backend stops it too once it sees the stop event; this is for one that does not.

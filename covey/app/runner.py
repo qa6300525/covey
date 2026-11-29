@@ -7,6 +7,7 @@ directory protocol is in core/run_dir.py, app/runner_spawn.py and app/runner_ipc
 """
 from __future__ import annotations
 
+import logging
 import argparse
 import dataclasses
 import os
@@ -47,8 +48,8 @@ def warm_records(state_dir):
         try:
             for folder in (jobs_dir(state_dir), state_dir / "questions"):
                 directory_store(folder).catch_up()
-        except Exception:  # noqa: BLE001 - only a head start
-            pass
+        except Exception as exc:  # A later foreground query can warm the store again.
+            logging.getLogger(__name__).warning("runner record warmup failed: %s", type(exc).__name__)
     thread = threading.Thread(target=warm, daemon=True, name=RECORDS)
     try:
         thread.start()
@@ -68,8 +69,8 @@ def warm_parts(gateway, stop, delay=PARTS_DELAY):
         return
     try:
         gateway.menu  # Any part: the first use builds them all.
-    except Exception:  # noqa: BLE001 - only a head start
-        pass
+    except Exception as exc:  # A forwarded click can still build the components on demand.
+        logging.getLogger(__name__).warning("runner component warmup failed: %s", type(exc).__name__)
 
 
 def _background(before: set) -> list:
