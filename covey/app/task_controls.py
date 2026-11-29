@@ -565,8 +565,10 @@ class TaskControls(Redelivery):
         refusal (app/policy_retry.py; {"of", "category", "model", "name"}): the same request on that model, as a new
         turn, not 检查并继续: no recovery context, the refused turn left out of the recent conversation."""
         self.runtime.refuse_new_job()  # Not in a task runner (its retries are bot_only): before anything is written.
-        history = recent_history(ctx.history_path)
         kind = auto_retry.kind_of(record) if automatic else ""
+        if automatic and not kind:
+            return "自动重试记录缺少有效类型，请手动检查并继续。"
+        history = recent_history(ctx.history_path)
         counts = auto_retry.chain_counts(record, automatic)
         try:
             model, effort = strict_recorded_model_settings(record, native_default_model=self.harness.spec.native_default_model)

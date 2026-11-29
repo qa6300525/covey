@@ -686,8 +686,14 @@ class RetryAndRecoveryTest(Case):
         job = controls.runtime.enqueue_reply_job.call_args.args[0]
         return controls, job
 
+    def test_automatic_requeue_requires_a_recognized_kind(self):
+        controls = self.controls()
+        result = controls.requeue(self.ctx, CHAT, 'auto-retry-7-1', self.record(), automatic=1)
+        self.assertIn('重试记录缺少有效类型', result)
+        controls.runtime.enqueue_reply_job.assert_not_called()
+
     def test_a_retry_holds_its_card_and_reacts_on_the_owners_message(self):
-        controls, job = self.requeue(self.record())
+        controls, job = self.requeue(self.record(auto_retry_kind='rate_limited'))
         controls.cards.create_streaming_reply.assert_not_called()
         self.assertIsNone(job.progress)
         self.assertTrue(job.card_deferred)
@@ -702,7 +708,7 @@ class RetryAndRecoveryTest(Case):
         self.assertEqual(controls.messenger.react.call_args.args[1:], ("om_1", butler_reactions.DONE))
 
     def test_a_retry_of_a_turn_with_a_card_gets_one_at_once(self):
-        controls, job = self.requeue(self.record(card_message_id="om_card"))
+        controls, job = self.requeue(self.record(card_message_id="om_card", auto_retry_kind='rate_limited'))
         controls.cards.create_streaming_reply.assert_called_once()
         self.assertFalse(job.card_deferred)
 
