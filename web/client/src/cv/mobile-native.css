@@ -29,6 +29,46 @@ body {
   height: var(--vvh, 100%);
 }
 
+/* 底部标签栏占的高度只在这里定：输入框和各页滚动区的下边距都用 --tabbar，不各写各的数。
+   键盘弹出时标签栏收起，是 0。手机版式跟脚本的判断走（.cv.m，宽度 <1024px），不再另按 767px 分 */
+.cv.m {
+  --tabbar: 60px;
+  --safe-top: env(safe-area-inset-top);
+}
+
+/* 顶上有“显示的是旧数据”那一条时，刘海的留白由它来留，下面的顶栏不再留一遍 */
+.cv.m.has-stale {
+  --safe-top: 0px;
+}
+
+.cv.m .stale-bar {
+  padding-top: calc(5px + env(safe-area-inset-top));
+}
+
+.cv.m.kb-open {
+  --tabbar: 0px;
+}
+
+.cv.m :is(.scroll, .a-scroll, .nb-scroll, .sad-scroll) {
+  padding-bottom: calc(24px + var(--tabbar));
+}
+
+.cv.m .page.rpt-page {
+  padding-bottom: calc(24px + var(--tabbar));
+}
+
+.cv.m .gwrap {
+  margin-bottom: var(--tabbar);
+}
+
+.cv.m .st-in {
+  padding-bottom: calc(36px + var(--tabbar));
+}
+
+.cv.m .lx-page-in {
+  padding-bottom: calc(30px + var(--tabbar));
+}
+
 .cv.m .app {
   height: 100%;
 }
@@ -67,8 +107,8 @@ body {
 /* ---------- 1. 手机端轻毛玻璃顶栏 + 安全区 ---------- */
 .cv.m .mtop {
   height: auto;
-  min-height: calc(48px + env(safe-area-inset-top));
-  padding: env(safe-area-inset-top) 8px 0;
+  min-height: calc(48px + var(--safe-top));
+  padding: var(--safe-top) 8px 0;
   gap: 6px;
   background: var(--craft-hd-bg);
   backdrop-filter: blur(10px);
@@ -80,11 +120,11 @@ body {
 
 /* 飞书内置浏览器自带原生顶栏，收紧应用顶栏高度减少双顶栏压迫感 */
 .cv.m.in-feishu .mtop {
-  min-height: calc(44px + env(safe-area-inset-top));
+  min-height: calc(44px + var(--safe-top));
 }
 
 .cv.m .mtop.open {
-  padding-top: calc(8px + env(safe-area-inset-top));
+  padding-top: calc(8px + var(--safe-top));
   padding-bottom: 10px;
 }
 
@@ -202,264 +242,258 @@ body {
 }
 
 /* ---------- 3. 底部 TabBar：轻盈高帧率切换 + 紧凑贴底 ---------- */
-@media (max-width: 767px) {
+.cv.m .nb-tabs {
+  height: auto;
+  min-height: 52px;
+  padding: 5px 4px 10px;
+  background: color-mix(in srgb, var(--s1) 96%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border-top: 1px solid var(--line);
+  box-shadow: 0 -2px 14px -8px rgb(0 0 0 / 12%);
+  transition: transform 0.18s var(--ease), opacity 0.14s var(--ease);
+}
+
+/* iOS 主屏幕 PWA 下 bottom:0 上方常由系统额外留出底部安全区；
+   用同色 ::after 向下无缝延展覆盖底缝，同时收紧内边距让图标自然贴近底部 */
+.cv.m .nb-tabs::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 60px;
+  background: var(--s1);
+  pointer-events: none;
+}
+
+@media (display-mode: standalone) {
   .cv.m .nb-tabs {
-    height: auto;
-    min-height: 52px;
-    padding: 5px 4px 10px;
-    background: color-mix(in srgb, var(--s1) 96%, transparent);
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
-    border-top: 1px solid var(--line);
-    box-shadow: 0 -2px 14px -8px rgb(0 0 0 / 12%);
-    transition: transform 0.18s var(--ease), opacity 0.14s var(--ease);
+    padding: 4px 4px 4px;
+  }
+}
+
+.cv.m .nb-tabs a,
+.cv.m .nb-tabs button {
+  gap: 2px;
+  min-height: 44px;
+  padding: 2px 0;
+  border-radius: 10px;
+  font-size: 10.5px;
+  font-weight: 500;
+  transition: transform 0.08s var(--ease);
+}
+
+.cv.m .nb-tabs a:active,
+.cv.m .nb-tabs button:active {
+  transform: scale(0.92);
+}
+
+.cv.m .nb-tabs svg {
+  width: 20px;
+  height: 20px;
+}
+
+.cv.m .nb-tabs .on {
+  color: var(--a1);
+  font-weight: 600;
+}
+
+.cv.m .nb-tabs em {
+  top: 3px;
+  left: calc(50% + 7px);
+  box-shadow: 0 0 0 2px var(--s1);
+}
+
+/* 软键盘弹出时平滑收起 TabBar，把视野还给对话与输入框 */
+.cv.m.kb-open .nb-tabs {
+  transform: translate3d(0, 110%, 0);
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* ---------- 4. 移动端对话区、紧凑输入区与「回到最新」不挡正文 ---------- */
+.cv.m .col {
+  padding: 0 14px;
+}
+
+.cv.m .a-ovwrap {
+  padding: 6px 12px 2px;
+}
+
+/* 「回到最新」挪到右下角小胶囊，不再盖住屏幕中央正文 */
+.cv.m .to-latest {
+  left: auto;
+  right: 12px;
+  bottom: 10px;
+  transform: none;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 16px;
+  font-size: 12px;
+}
+
+.cv.m .to-latest:hover {
+  transform: none;
+}
+
+.cv.m .to-latest:active {
+  transform: scale(0.94);
+}
+
+/* 收紧输入区上方配置栏与排队切换条的纵向间距 */
+.cv.m .mcfg {
+  margin: 2px 10px 2px;
+}
+
+.cv.m .mcqmode {
+  margin: 0 10px 4px;
+}
+
+/* 输入框底托：紧贴 TabBar 正上方，彻底避免留白或遮盖 */
+.cv.m .mcomp {
+  margin: 0 0 var(--tabbar);
+  padding: 6px 10px 8px;
+  gap: 6px;
+  background: color-mix(in srgb, var(--s1) 96%, transparent);
+  border-top: 1px solid var(--line);
+  transition: margin-bottom 0.18s var(--ease);
+}
+
+.cv.m.kb-open .mcomp {
+  margin-bottom: 0;
+  padding-bottom: 10px;
+}
+
+.cv.m .mcomp .in {
+  min-height: 40px;
+  border-radius: 20px;
+  background: var(--s2);
+  border: 1px solid var(--line2);
+  box-shadow: none;
+  font-size: 16px;
+  transition: border-color 0.14s var(--ease), background 0.14s var(--ease);
+}
+
+.cv.m .mcomp .in:focus-within {
+  background: var(--s1);
+  border-color: color-mix(in srgb, var(--a1) 55%, var(--line2));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--a1) 12%, transparent);
+}
+
+/* 移动端可输入元素 ≥16px，避免 iOS WebView 聚焦自动放大页面 */
+.cv.m .mcomp textarea,
+.cv.m .mcomp .cp-rich,
+.cv.m .qc .qa,
+.cv.m .um-edit-ta,
+.cv.m .search input {
+  font-size: 16px;
+  line-height: 1.45;
+}
+
+.cv.m .mcomp .pl,
+.cv.m .mcomp .send {
+  width: 38px;
+  height: 38px;
+  transition: transform 0.08s var(--ease), opacity 0.12s var(--ease);
+}
+
+.cv.m .mcomp .pl:active:not(:disabled),
+.cv.m .mcomp .send:active:not(:disabled) {
+  transform: scale(0.9);
+}
+
+/* 配置浮层改为圆角 Bottom Sheet 观感 */
+.cv.m .mcfg .cfg-pop {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 65;
+  max-height: 78%;
+  border-radius: 20px 20px 0 0;
+  border-bottom: 0;
+  padding: 14px 16px calc(16px + env(safe-area-inset-bottom));
+  box-shadow: 0 -16px 48px rgb(0 0 0 / 32%);
+  animation: m-sheet-up 0.22s var(--ease) both;
+}
+
+/* ---------- 5. 文件预览抽屉：移动端改底部上滑 Bottom Sheet ---------- */
+@keyframes m-sheet-up {
+  from {
+    transform: translate3d(0, 100%, 0);
   }
 
-  /* iOS 主屏幕 PWA 下 bottom:0 上方常由系统额外留出底部安全区；
-     用同色 ::after 向下无缝延展覆盖底缝，同时收紧内边距让图标自然贴近底部 */
-  .cv.m .nb-tabs::after {
-    content: "";
-    position: absolute;
-    left: 0;
-    right: 0;
-    top: 100%;
-    height: 60px;
-    background: var(--s1);
-    pointer-events: none;
+  to {
+    transform: translate3d(0, 0, 0);
   }
+}
 
-  @media (display-mode: standalone) {
-    .cv.m .nb-tabs {
-      padding: 4px 4px 4px;
-    }
+.cv.m .fp-backdrop {
+  align-items: flex-end;
+  justify-content: stretch;
+  background: rgb(10 12 18 / 46%);
+}
 
-    .cv.m .mcomp {
-      margin-bottom: 54px;
-    }
-  }
+.cv.m .fp-drawer {
+  width: 100%;
+  height: 88%;
+  border-left: 0;
+  border-top: 1px solid var(--line2);
+  border-radius: 20px 20px 0 0;
+  box-shadow: 0 -16px 48px rgb(0 0 0 / 34%);
+  padding-bottom: env(safe-area-inset-bottom);
+  overflow: hidden;
+  animation: m-sheet-up 0.24s var(--ease) both;
+}
 
-  .cv.m .nb-tabs a,
-  .cv.m .nb-tabs button {
-    gap: 2px;
-    min-height: 44px;
-    padding: 2px 0;
-    border-radius: 10px;
-    font-size: 10.5px;
-    font-weight: 500;
-    transition: transform 0.08s var(--ease);
-  }
+.cv.m .fp-drawer::before {
+  content: "";
+  display: block;
+  width: 38px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--line2);
+  margin: 8px auto 2px;
+  flex: none;
+}
 
-  .cv.m .nb-tabs a:active,
-  .cv.m .nb-tabs button:active {
-    transform: scale(0.92);
-  }
+.cv.m .fp-head {
+  padding: 8px 14px 10px;
+}
 
-  .cv.m .nb-tabs svg {
-    width: 20px;
-    height: 20px;
-  }
+.cv.m .fp-ib {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+}
 
-  .cv.m .nb-tabs .on {
-    color: var(--a1);
-    font-weight: 600;
-  }
+/* ---------- 6. 列表与卡片触控反馈 ---------- */
+.cv.m :is(.nb-act, .nb-trow, .nb-row, .opt, .a-sdirect) {
+  transition: transform 0.08s var(--ease), background 0.1s var(--ease);
+}
 
-  .cv.m .nb-tabs em {
-    top: 3px;
-    left: calc(50% + 7px);
-    box-shadow: 0 0 0 2px var(--s1);
-  }
+.cv.m :is(.nb-act, .nb-trow, .nb-row, .opt, .a-sdirect):active {
+  transform: scale(0.985);
+  background: var(--hover);
+}
 
-  /* 软键盘弹出时平滑收起 TabBar，把视野还给对话与输入框 */
-  .cv.m.kb-open .nb-tabs {
-    transform: translate3d(0, 110%, 0);
-    opacity: 0;
-    pointer-events: none;
-  }
+.cv.m .opt {
+  min-height: 42px;
+  height: auto;
+  padding: 8px 12px;
+  border-radius: 10px;
+}
 
-  /* ---------- 4. 移动端对话区、紧凑输入区与「回到最新」不挡正文 ---------- */
-  .cv.m .col {
-    padding: 0 14px;
-  }
+.cv.m .mseg {
+  margin: 8px 12px 4px;
+  border-radius: 11px;
+}
 
-  .cv.m .a-ovwrap {
-    padding: 6px 12px 2px;
-  }
-
-  /* 「回到最新」挪到右下角小胶囊，不再盖住屏幕中央正文 */
-  .cv.m .to-latest {
-    left: auto;
-    right: 12px;
-    bottom: 10px;
-    transform: none;
-    height: 32px;
-    padding: 0 11px;
-    border-radius: 16px;
-    font-size: 12px;
-  }
-
-  .cv.m .to-latest:hover {
-    transform: none;
-  }
-
-  .cv.m .to-latest:active {
-    transform: scale(0.94);
-  }
-
-  /* 收紧输入区上方配置栏与排队切换条的纵向间距 */
-  .cv.m .mcfg {
-    margin: 2px 10px 2px;
-  }
-
-  .cv.m .mcqmode {
-    margin: 0 10px 4px;
-  }
-
-  /* 输入框底托：紧贴 TabBar 正上方，彻底避免留白或遮盖 */
-  .cv.m .mcomp {
-    margin: 0 0 60px;
-    padding: 6px 10px 8px;
-    gap: 6px;
-    background: color-mix(in srgb, var(--s1) 96%, transparent);
-    border-top: 1px solid var(--line);
-    transition: margin-bottom 0.18s var(--ease);
-  }
-
-  .cv.m.kb-open .mcomp {
-    margin-bottom: 0;
-    padding-bottom: 10px;
-  }
-
-  .cv.m .mcomp .in {
-    min-height: 40px;
-    border-radius: 20px;
-    background: var(--s2);
-    border: 1px solid var(--line2);
-    box-shadow: none;
-    font-size: 16px;
-    transition: border-color 0.14s var(--ease), background 0.14s var(--ease);
-  }
-
-  .cv.m .mcomp .in:focus-within {
-    background: var(--s1);
-    border-color: color-mix(in srgb, var(--a1) 55%, var(--line2));
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--a1) 12%, transparent);
-  }
-
-  /* 移动端可输入元素 ≥16px，避免 iOS WebView 聚焦自动放大页面 */
-  .cv.m .mcomp textarea,
-  .cv.m .mcomp .cp-rich,
-  .cv.m .qc .qa,
-  .cv.m .um-edit-ta,
-  .cv.m .search input {
-    font-size: 16px;
-    line-height: 1.45;
-  }
-
-  .cv.m .mcomp .pl,
-  .cv.m .mcomp .send {
-    width: 38px;
-    height: 38px;
-    transition: transform 0.08s var(--ease), opacity 0.12s var(--ease);
-  }
-
-  .cv.m .mcomp .pl:active:not(:disabled),
-  .cv.m .mcomp .send:active:not(:disabled) {
-    transform: scale(0.9);
-  }
-
-  /* 配置浮层改为圆角 Bottom Sheet 观感 */
-  .cv.m .mcfg .cfg-pop {
-    position: fixed;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    z-index: 65;
-    max-height: 78%;
-    border-radius: 20px 20px 0 0;
-    border-bottom: 0;
-    padding: 14px 16px calc(16px + env(safe-area-inset-bottom));
-    box-shadow: 0 -16px 48px rgb(0 0 0 / 32%);
-    animation: m-sheet-up 0.22s var(--ease) both;
-  }
-
-  /* ---------- 5. 文件预览抽屉：移动端改底部上滑 Bottom Sheet ---------- */
-  @keyframes m-sheet-up {
-    from {
-      transform: translate3d(0, 100%, 0);
-    }
-
-    to {
-      transform: translate3d(0, 0, 0);
-    }
-  }
-
-  .cv.m .fp-backdrop {
-    align-items: flex-end;
-    justify-content: stretch;
-    background: rgb(10 12 18 / 46%);
-  }
-
-  .cv.m .fp-drawer {
-    width: 100%;
-    height: 88%;
-    border-left: 0;
-    border-top: 1px solid var(--line2);
-    border-radius: 20px 20px 0 0;
-    box-shadow: 0 -16px 48px rgb(0 0 0 / 34%);
-    padding-bottom: env(safe-area-inset-bottom);
-    overflow: hidden;
-    animation: m-sheet-up 0.24s var(--ease) both;
-  }
-
-  .cv.m .fp-drawer::before {
-    content: "";
-    display: block;
-    width: 38px;
-    height: 4px;
-    border-radius: 999px;
-    background: var(--line2);
-    margin: 8px auto 2px;
-    flex: none;
-  }
-
-  .cv.m .fp-head {
-    padding: 8px 14px 10px;
-  }
-
-  .cv.m .fp-ib {
-    width: 36px;
-    height: 36px;
-    border-radius: 10px;
-  }
-
-  /* ---------- 6. 列表与卡片触控反馈 ---------- */
-  .cv.m :is(.nb-act, .nb-trow, .nb-row, .opt, .a-sdirect) {
-    transition: transform 0.08s var(--ease), background 0.1s var(--ease);
-  }
-
-  .cv.m :is(.nb-act, .nb-trow, .nb-row, .opt, .a-sdirect):active {
-    transform: scale(0.985);
-    background: var(--hover);
-  }
-
-  .cv.m .opt {
-    min-height: 42px;
-    height: auto;
-    padding: 8px 12px;
-    border-radius: 10px;
-  }
-
-  .cv.m .mseg {
-    margin: 8px 12px 4px;
-    border-radius: 11px;
-  }
-
-  .cv.m .mseg a {
-    height: 32px;
-    border-radius: 8px;
-    font-weight: 500;
-  }
+.cv.m .mseg a {
+  height: 32px;
+  border-radius: 8px;
+  font-weight: 500;
 }
 
 /* ---------- 7. 话题页：顶栏下固定的状态行，点开是底部弹层（总览、步骤、记忆） ---------- */

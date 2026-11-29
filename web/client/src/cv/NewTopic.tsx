@@ -1,5 +1,7 @@
 import React, { useEffect } from 'react';
 import { useSearchParams } from 'react-router-dom';
+import { useSettings } from '@client/src/hooks/use-workbench';
+import { errorText } from '@client/src/lib/workbench-format';
 import { Head } from './Shell';
 import { pickWorkspace, summaryTags, useLaunchBox } from './launch';
 import { Composer } from './Composer';
@@ -12,6 +14,7 @@ const DRAFT_KEY = '__new_topic__';
 const NewTopicPage: React.FC = () => {
   const [params] = useSearchParams();
   const box = useLaunchBox();
+  const sq = useSettings();
   const wantedWs: string = (params.get('workspace') || '').trim();
   const appliedRef = React.useRef<string>('');
   useEffect(() => {
@@ -22,10 +25,20 @@ const NewTopicPage: React.FC = () => {
     }
   }, [box, wantedWs]);
   if (!box) {
+    // 选项跟着设置一起来：还在读、没读到、Covey 真的没推，分开说（以前三种都写“更新 Covey 后就能用”）
     return (
       <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
         <Head title="新话题" />
-        <p className="t3" style={{ padding: 24 }}>Covey 还没推开新话题的选项，更新 Covey 后这里就能用。</p>
+        {sq.data === undefined && sq.isError ? (
+          <div style={{ padding: 24 }}>
+            <p className="t3" role="alert">开新话题的选项没读到：{errorText(sq.error)}</p>
+            <button type="button" className="btn" style={{ marginTop: 10 }} onClick={() => void sq.refetch()}>重试</button>
+          </div>
+        ) : sq.data === undefined ? (
+          <p className="t3" style={{ padding: 24 }}>读取中…</p>
+        ) : (
+          <p className="t3" style={{ padding: 24 }}>Covey 还没推开新话题的选项，更新 Covey 后这里就能用。</p>
+        )}
       </div>
     );
   }

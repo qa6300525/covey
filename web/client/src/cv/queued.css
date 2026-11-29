@@ -205,3 +205,19 @@
   background: var(--a1);
   color: #fff;
 }
+
+/* 手机上三个按钮放大、拉开，免得点错（原来 24px 挨在一起） */
+.cv.m .qt-acts {
+  gap: 6px;
+}
+
+.cv.m .qt-act {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+}
+
+.cv.m .qt-act svg {
+  width: 15px;
+  height: 15px;
+}

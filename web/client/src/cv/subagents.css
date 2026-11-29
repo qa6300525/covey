@@ -50,7 +50,11 @@
 .cv .sa-art span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cv .sa-art.go{border:0;cursor:pointer;text-decoration:none;text-align:left}
 .cv .sa-art.go:hover{background:var(--hover);color:var(--t1)}
-.cv .sa-foot{display:flex;justify-content:flex-end;padding-top:2px}
+.cv .sa-task.more{cursor:pointer}
+.cv .sa-task.open{display:block;overflow:visible;white-space:pre-wrap;overflow-wrap:anywhere}
+.cv .sa-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-top:2px}
+.cv .sa-ids{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.cv .sa-ids .sa-copy{border-color:transparent;background:transparent;color:var(--t3)}
 .cv .sa-open{display:inline-flex;align-items:center;gap:4px;font-size:12px;font-weight:500;color:var(--accent-t);text-decoration:none;padding:3px 8px;border-radius:6px}
 .cv .sa-open:hover{background:var(--hover)}
 .cv .sa-open svg{width:12px;height:12px}
@@ -87,6 +91,8 @@
 .cv .sad-tc-det{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--t3)}
 .cv .sad-tc-err{margin-left:auto;flex:none;font-size:11px;color:var(--st-stopped)}
 .cv .sad-tc-out{margin:0;padding:8px 12px;border-top:1px solid var(--line);background:var(--bg);color:var(--t2);font-size:11.5px;line-height:1.5;max-height:300px;overflow:auto;white-space:pre-wrap;word-break:break-word;font-family:var(--mono,monospace)}
+.cv .sad-note{font-size:12px;color:var(--t3);text-align:center;margin:0}
+.cv .sad-latest{position:sticky;bottom:8px;align-self:center;z-index:2}
 @media (max-width:767px){
   .cv .sad-scroll{padding:10px 12px 32px}
 }

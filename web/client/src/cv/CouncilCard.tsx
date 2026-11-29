@@ -14,6 +14,7 @@ import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { newOpId } from '@client/src/hooks/use-workbench';
 import { Md } from './Md';
 import { fmtDur } from './lib';
+import { ConfirmButton } from './ui';
 import { sendAndWait } from './sendOp';
 import { ANGLE_LABEL } from './CouncilPicker';
 import './council.css';
@@ -183,16 +184,10 @@ export const CouncilCard: React.FC<{
           <span className="mc-card-expand">{open ? '收起' : '展开原始讨论'}</span>
         </button>
         {live && council.status === 'running' ? (
-          <button
-            type="button"
-            className="btn sm"
-            onClick={() => void onStop()}
-            disabled={stopping}
-            title="停止受邀模型的剩余评审"
-          >
+          <ConfirmButton className="btn sm" confirm="确认停止" onConfirm={() => void onStop()} disabled={stopping} title="停止受邀模型的剩余评审。停了接不回来，要再点一下">
             <Square style={{ width: 11, height: 11 }} />
             {stopping ? '停止中…' : '停止'}
-          </button>
+          </ConfirmButton>
         ) : null}
       </div>
 

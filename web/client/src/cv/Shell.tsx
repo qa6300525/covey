@@ -9,7 +9,7 @@ import type { SnapshotProject, SnapshotResponse, SnapshotTopic } from '@shared/a
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { prefetchRoom, prefetchTurns, useArchiveTopic, useRenameTopic, useSettings, useSnapshot, useWarmup } from '@client/src/hooks/use-workbench';
 import { ageMs, errorText } from '@client/src/lib/workbench-format';
-import { byRecent, isRunning, isWaiting, pref, setPref, toneOf, toneWord, topicNumberOf, type ToneKey } from './lib';
+import { byRecent, hhmm, isRunning, isWaiting, pref, setPref, staleWords, toneOf, toneWord, topicNumberOf, type ToneKey } from './lib';
 import { Avatar, Dot, useTick } from './ui';
 import { RoleAvatar, TopicBadge } from './RoleAvatar';
 import { MarqueeTitle } from './MarqueeTitle';
@@ -1217,19 +1217,30 @@ function useMobileNativeShell(desktop: boolean, palette: UiState['palette'], lig
     let lastOrient: boolean = window.innerWidth > window.innerHeight;
     let focusOn = false;
     let blurTimer = 0;
+    // 焦点还在输入框、键盘却已经收了（Android 按返回键收键盘不会让输入框失焦）：
+    // 这次聚焦期间量到过可视区变矮、现在又回来了，就算键盘收了，标签栏回来。再点输入框键盘弹出，可视区又变矮，照常收起
+    let sawShrunk = false;
+    let folded = false;
 
     const sync = (): void => {
       const vv: VisualViewport | null = window.visualViewport;
       const curH: number = vv ? vv.height : window.innerHeight;
       const orient: boolean = window.innerWidth > window.innerHeight;
-      if (orient !== lastOrient) {
+      const turned: boolean = orient !== lastOrient;
+      if (turned) {
         lastOrient = orient;
         maxH = curH;
       } else if (curH > maxH) {
         maxH = curH;
       }
       const shrunk: boolean = maxH - curH > 130;
-      setKbOpen(shrunk || focusOn);
+      if (shrunk) {
+        sawShrunk = true;
+        folded = false;
+      } else if (focusOn && sawShrunk && !turned) {
+        folded = true;
+      }
+      setKbOpen(shrunk || (focusOn && !folded));
       if (vv && shrunk) {
         document.documentElement.style.setProperty('--vvh', `${Math.round(curH)}px`);
         document.documentElement.style.setProperty('--vvt', `${Math.max(0, Math.round(vv.offsetTop))}px`);
@@ -1242,6 +1253,8 @@ function useMobileNativeShell(desktop: boolean, palette: UiState['palette'], lig
       if (!isEditableEl(e.target)) return;
       window.clearTimeout(blurTimer);
       focusOn = true;
+      sawShrunk = false;
+      folded = false;
       sync();
     };
     const onFocusOut = (): void => {
@@ -1274,12 +1287,32 @@ function useMobileNativeShell(desktop: boolean, palette: UiState['palette'], lig
   return { inFeishu, kbOpen };
 }
 
+/**
+ * 同步停了（超过 3 分钟没收到 Covey 的推送）或连不上服务器时，每一页顶上都说一句：现在看到的是旧数据。
+ * 以前只有侧栏的小点（手机上在抽屉里）和看板页头说，别的页看不出来。灰字，不用橙色（docs/ui.md 第 7 节）
+ */
+const StaleBar: React.FC<{ words: string; onRetry: () => void }> = ({ words, onRetry }) => (
+  <div className="stale-bar" role="status">
+    <span>{words}</span>
+    <button type="button" onClick={onRetry}>刷新</button>
+  </div>
+);
+
 const Shell: React.FC = () => {
   const desktop: boolean = useIsDesktop();
   const ui = useUi();
   const { inFeishu, kbOpen } = useMobileNativeShell(desktop, ui.palette, ui.light);
-  const { isLoading, isError, error, refetch, data } = useSnapshot();
+  const { isLoading, isError, error, refetch, data, fetchStatus } = useSnapshot();
   const loc = useLocation();
+  const staleNow: number = useTick(15000);
+  // 没网时请求是挂起的（不算出错）；有旧数据就接着显示，顶上说明
+  const down: boolean = !!data && (isError || fetchStatus === 'paused');
+  const behind: string = data?.synced_at ? staleWords(data.synced_at, staleNow * 1000) : '';
+  const shownAt: string = data?.synced_at ? hhmm(Date.parse(data.synced_at) / 1000) : '';
+  // 看板页头自己写着“N 分钟没同步”，那一页只在连不上时出这一条
+  const staleWordsLine: string = down
+    ? `连不上服务器，显示的是${shownAt ? ` ${shownAt} 的` : '旧'}数据`
+    : behind && loc.pathname !== '/' ? `Covey ${behind}，显示的是${shownAt ? ` ${shownAt} 的` : '旧'}数据` : '';
   const [drawerReady, setDrawerReady] = useState<boolean>(false);
   useWarmup();
   useEffect(() => setMenu(false), [loc.pathname]);
@@ -1294,18 +1327,33 @@ const Shell: React.FC = () => {
     return () => window.clearTimeout(id);
   }, [desktop, ui.menu]);
   useMatch('/');
-  const cls: string = `cv${ui.light ? ' light' : ''} pal-${ui.palette} bmode-${ui.badgeStyle}${desktop ? '' : ' m'}${inFeishu ? ' in-feishu' : ''}${kbOpen ? ' kb-open' : ''}`;
-  if (isLoading) {
+  const cls: string = `cv${ui.light ? ' light' : ''} pal-${ui.palette} bmode-${ui.badgeStyle}${desktop ? '' : ' m'}${inFeishu ? ' in-feishu' : ''}${kbOpen ? ' kb-open' : ''}${staleWordsLine ? ' has-stale' : ''}`;
+  // 数据还没到：在取，或没网时请求挂着（这时不算“在载入”，以前会落到各页自己的空白上）
+  if (isLoading || (!data && !isError)) {
     return (
       <div className={cls} data-testid="first-load">
         <div className="app">
-          <div className="side" style={{ gap: 12, paddingTop: 16 }}>
-            <Skeleton className="h-6 w-24" />
-            <Skeleton className="h-8 w-full" />
-            <Skeleton className="h-7 w-full" />
-            <Skeleton className="h-7 w-3/4" />
-          </div>
-          <div className="main" />
+          {desktop ? (
+            <>
+              <div className="side" style={{ gap: 12, paddingTop: 16 }}>
+                <Skeleton className="h-6 w-24" />
+                <Skeleton className="h-8 w-full" />
+                <Skeleton className="h-7 w-full" />
+                <Skeleton className="h-7 w-3/4" />
+              </div>
+              <div className="main" />
+            </>
+          ) : (
+            // 手机没有侧栏：骨架也是单栏（顶栏一行、几行内容），载入后不整页换版式
+            <div className="main" style={{ padding: '14px 14px 0', display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <Skeleton className="h-7 w-32" />
+              <Skeleton className="h-24 w-full" />
+              <Skeleton className="h-10 w-full" />
+              <Skeleton className="h-10 w-full" />
+              <Skeleton className="h-10 w-3/4" />
+            </div>
+          )}
+          {fetchStatus === 'paused' ? <p className="first-note" role="status">没有网络，连上后会自动载入。</p> : null}
         </div>
       </div>
     );
@@ -1327,6 +1375,7 @@ const Shell: React.FC = () => {
       <div className="app">
         {desktop ? <Sidebar mini={ui.collapsed} /> : null}
         <main className="main">
+          {staleWordsLine ? <StaleBar words={staleWordsLine} onRetry={() => void refetch()} /> : null}
           <Outlet />
         </main>
         {!desktop && (drawerReady || ui.menu) ? (

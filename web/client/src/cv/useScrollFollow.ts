@@ -263,6 +263,24 @@ export function useScrollFollow({
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  // 往上补更早的轮次（Conversation.tsx）：补之前记下眼前最上面那条，补完把它放回原处。
+  // 这次滚动是程序的（ownTop），不改跟随，也不收起话题页的总览。浏览器自己做了滚动锚定时差值是 0，不会挪两次
+  const held = useRef<{ seq: number; offset: number } | null>(null);
+  const holdPlace = useCallback((): void => {
+    const el: HTMLDivElement | null = box.current;
+    held.current = el ? topVisible(el) : null;
+  }, []);
+  const restorePlace = useCallback((): void => {
+    const el: HTMLDivElement | null = box.current;
+    const h = held.current;
+    held.current = null;
+    if (!el || !h) return;
+    const node: Element | null = el.querySelector(`[data-seq="${h.seq}"]`);
+    if (!node) return;
+    const before: number = el.scrollTop;
+    el.scrollTop += node.getBoundingClientRect().top - el.getBoundingClientRect().top - h.offset;
+    fs.current = F.pulled(fs.current, before, el.scrollTop);
+  }, []);
   const jumpToSeq = (seq: number): void => {
     setJump((j) => ({ seq, id: (j?.id ?? 0) + 1, at: location.key }));
   };
@@ -283,5 +301,7 @@ export function useScrollFollow({
     /** 要让对话画出来的那一条：链接或刻度指着的，或后退回来要回去的 */
     revealSeq: wantSeq ?? restoreSeq,
     unfollowAndSync,
+    holdPlace,
+    restorePlace,
   };
 }

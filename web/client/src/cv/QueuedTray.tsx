@@ -6,6 +6,7 @@ import type { QueuedInputView } from '@shared/api.interface';
 import { newOpId, SNAPSHOT_KEY, turnsKey } from '@client/src/hooks/use-workbench';
 import { sendOp, type OpResult } from './sendOp';
 import { opWords } from './opWords';
+import { ConfirmButton } from './ui';
 import './queued.css';
 
 export interface QueuedTrayProps {
@@ -215,16 +216,16 @@ export const QueuedTray: React.FC<QueuedTrayProps> = ({
                     >
                       <CornerDownRight />
                     </button>
-                    <button
-                      type="button"
+                    <ConfirmButton
                       className="qt-act danger"
+                      confirm="确认删除"
                       disabled={isBusy}
-                      onClick={() => removeOne(it)}
-                      title="移出队列（不发送）"
-                      aria-label="删除"
+                      onConfirm={() => removeOne(it)}
+                      title="移出队列（不发送）。删了收不回来，要再点一下"
+                      label="删除"
                     >
                       <X />
-                    </button>
+                    </ConfirmButton>
                   </div>
                 </>
               )}

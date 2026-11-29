@@ -6,12 +6,13 @@ import type {
   ActivityItem, FeedItem, OutboxStatus, QuestionView, SnapshotProject, SnapshotResponse, SnapshotTopic, StatsResponse, UsageDay,
 } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { newOpId, postOutboxQuiet, prefetchTurns, useSendOutbox, useSettings, useSnapshot, useStats, useTidy, useUsage } from '@client/src/hooks/use-workbench';
-import { fetchOutboxStatus } from '@client/src/api/workbench';
+import { newOpId, prefetchTurns, useSendOutbox, useSettings, useSnapshot, useStats, useTidy, useUsage } from '@client/src/hooks/use-workbench';
+import { fetchOutboxStatus, postOutbox } from '@client/src/api/workbench';
+import { toast } from 'sonner';
 import { errorText, oneLineText } from '@client/src/lib/workbench-format';
 import { cleanLabel, isRec, quickAnswerable } from './Question';
 import { Head, SyncDot } from './Shell';
-import { ConclusionBand, Dot, Pill, RollNum, Spark, StateBar, StepCells, TodoBar, useTick } from './ui';
+import { ConclusionBand, ConfirmButton, Dot, Pill, RollNum, Spark, StateBar, StepCells, TodoBar, useTick } from './ui';
 import { byNumberDesc, byRecent, fmtTok, hhmm, pref, setPref, staleWords, toneOf, waitText, type ToneKey } from './lib';
 import { BRAND, STATES } from './look.gen';
 import { TidyPanel } from './Tidy';
@@ -128,9 +129,16 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
             waitDone ? null : (
               <>
                 {quick ? null : <button type="button" className="btn sm pri" onClick={open}>{butler ? '打开大厅回答' : '去回答'}</button>}
-                <button type="button" className="btn sm" disabled={waitOp.busy} onClick={dismissWaiting} title="不需要处理这道题：从要你处理里撤下">
-                  不处理
-                </button>
+                {q ? (
+                  <button type="button" className="btn sm" disabled={waitOp.busy} onClick={dismissWaiting} title="不需要处理这道题：从要你处理里撤下">
+                    不处理
+                  </button>
+                ) : (
+                  // 没带题目的“等你”：能做的只有停掉这个话题，照实叫停止，并且要再点一下
+                  <ConfirmButton className="btn sm" confirm="确认停止" disabled={waitOp.busy} onConfirm={dismissWaiting} title="这个话题在等你，但没有带题目：停掉它，从要你处理里撤下">
+                    停止
+                  </ConfirmButton>
+                )}
                 {quick ? <button type="button" className="btn sm" onClick={open}>{butler ? '打开大厅' : '打开话题'}</button> : null}
               </>
             )
@@ -227,7 +235,15 @@ const ResultRow: React.FC<{ t: SnapshotTopic }> = ({ t }) => {
           <button
             type="button"
             className="btn sm nb-right"
-            onClick={(e: React.MouseEvent) => { e.stopPropagation(); postOutboxQuiet({ op_id: newOpId(), kind: 'seen', topic_key: t.key, payload: {} }); setSeen(true); }}
+            onClick={(e: React.MouseEvent) => {
+              e.stopPropagation();
+              setSeen(true);
+              // 没记上就改回来并说一声（以前失败了也显示已记为看过）
+              postOutbox({ op_id: newOpId(), kind: 'seen', topic_key: t.key, payload: {} }).catch((err: unknown) => {
+                setSeen(false);
+                toast.error(`没记上：${errorText(err)}`);
+              });
+            }}
           >
             记为看过
           </button>

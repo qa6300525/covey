@@ -44,8 +44,7 @@
 .cv .pm-right{margin-left:auto;display:inline-flex;align-items:center;gap:10px;flex:none}
 @media (max-width:767px){
   .cv .a-pempty{padding:48px 24px;text-align:center;color:var(--t3);font-size:13px;line-height:1.7}
-  .cv .gwrap{margin-bottom:calc(58px + env(safe-area-inset-bottom))}
-  .cv .page.rpt-page{padding-left:10px;padding-right:10px;padding-bottom:calc(24px + 58px + env(safe-area-inset-bottom))}
+  .cv .page.rpt-page{padding-left:10px;padding-right:10px}
   .cv .rpt-page .rt-card,.cv .rpt-page .rpt-pva{padding:12px 12px 10px}
   .cv .rtiles .tile{height:92px}
   .cv .rtiles .tile .sp{left:0;right:0;width:100%;height:14px}

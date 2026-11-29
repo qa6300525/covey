@@ -143,7 +143,8 @@ export function useQuestionForm(topicKey: string, question: QuestionView | null,
   const fire = (f: () => void): void => {
     setAskedFor(token);
     f();
-    setState({ token, choices: {}, nudged: false });
+    // 选过的、写过的留着：没发出去或没办成时接着改、再交，不用全部重选。办成后这张题收起，换下一张时按 token 清掉
+    setState({ ...cur, nudged: false });
   };
   const value = (q: QuestionItem): AnswerValue => {
     const c: Choice = choice(q);

@@ -26,7 +26,7 @@ import { BADGE_STYLES, PALETTES } from './palettes';
 import { TopicBadge } from './RoleAvatar';
 import { setBadgeStyle, setPalette, useUi } from './store';
 import { ago } from './topicText';
-import { useTick } from './ui';
+import { ConfirmButton, useTick } from './ui';
 import { CustomSelect, parseOptionHealth } from './CustomSelect';
 import { sortModels } from './modelSort';
 import { pickKind } from './launch';
@@ -40,9 +40,12 @@ interface Phase {
   phase: 'saving' | 'done' | 'failed' | 'late';
   message: string;
 }
+/** 一次保存的结果：late 是等满了还没回音（操作还在发件箱里） */
+type OpEnd = 'done' | 'failed' | 'late';
 interface Ops {
   st: Record<string, Phase>;
-  run: (id: string, payload: Record<string, unknown>) => Promise<void>;
+  /** keep：没办成的提示一直留着（表单用：输入还在，人可能没在看）；不给就是 8 秒后收起 */
+  run: (id: string, payload: Record<string, unknown>, keep?: boolean) => Promise<OpEnd>;
 }
 const sleep = (ms: number): Promise<void> => new Promise<void>((r) => window.setTimeout(r, ms));
 
@@ -57,13 +60,14 @@ function useOps(): Ops {
     };
   }, []);
   const run = useCallback(
-    async (id: string, payload: Record<string, unknown>): Promise<void> => {
+    async (id: string, payload: Record<string, unknown>, keep = false): Promise<OpEnd> => {
       const put = (p: Phase): void => {
         if (alive.current) setSt((s: Record<string, Phase>) => ({ ...s, [id]: p }));
       };
       const refetch = (): Promise<unknown> => qc.refetchQueries({ queryKey: SETTINGS_KEY });
       // 失败的提示 8 秒后收起（还是这一条才收）
       const fade = (message: string): void => {
+        if (keep) return;
         window.setTimeout(() => {
           if (alive.current) setSt((s: Record<string, Phase>) => (s[id]?.phase === 'failed' && s[id].message === message ? { ...s, [id]: { phase: 'done', message: '' } } : s));
         }, 8000);
@@ -76,7 +80,7 @@ function useOps(): Ops {
         const message = opWords('unsent', errorText(e));
         put({ phase: 'failed', message });
         fade(message);
-        return;
+        return 'failed';
       }
       // Covey 每半秒取一次发件，回执前已经推了新快照：先密后疏地问，done 就立刻重拉快照，拉到了才算保存完（格子在这之前显示“保存中”）
       for (let i = 0; i < 70; i += 1) {
@@ -93,7 +97,7 @@ function useOps(): Ops {
             put({ phase: r.state, message });
             window.setTimeout(() => void refetch(), 2000);
             if (r.state === 'failed') fade(message);
-            return;
+            return r.state;
           }
         } catch {
           /* 取不到就接着等 */
@@ -101,6 +105,7 @@ function useOps(): Ops {
       }
       put({ phase: 'late', message: opWords('timeout') });
       window.setTimeout(() => void refetch(), 2000);
+      return 'late';
     },
     [qc],
   );
@@ -328,7 +333,7 @@ const Trusted: React.FC<{ items: { key: string; text: string }[]; ops: Ops }> = 
         <div key={t.key} className="st-r st-tr">
           <div className="st-c">
             <div className="st-ro"><span className="st-val">{t.text}</span>
-              <button type="button" className="st-link" disabled={ops.st[`untrust:${t.key}`]?.phase === 'saving'} onClick={() => void ops.run(`untrust:${t.key}`, { what: 'untrust', key: t.key })}>移除</button>
+              <ConfirmButton className="st-link" confirm="确认移除" disabled={ops.st[`untrust:${t.key}`]?.phase === 'saving'} onConfirm={() => void ops.run(`untrust:${t.key}`, { what: 'untrust', key: t.key })}>移除</ConfirmButton>
             </div>
             <Receipt s={ops.st[`untrust:${t.key}`]} />
           </div>
@@ -448,8 +453,10 @@ const WorkspaceAdd: React.FC<{ p: SettingsWorkspacePage; ops: Ops }> = ({ p, ops
   const missing: number = p.missing ?? 0;
   const add = (): void => {
     if (!path.trim()) return;
-    void ops.run('ws:add', { what: 'workspace_add', path: path.trim() });
-    setPath('');
+    // 办成了才清空：没办成时路径还在框里，改一改再交（以前一提交就清空，失败要重打）
+    void ops.run('ws:add', { what: 'workspace_add', path: path.trim() }, true).then((r: OpEnd) => {
+      if (r === 'done') setPath('');
+    });
   };
   return (
     <>
@@ -464,7 +471,7 @@ const WorkspaceAdd: React.FC<{ p: SettingsWorkspacePage; ops: Ops }> = ({ p, ops
         {missing > 0 ? (
           <div className="st-addr st-prune">
             <span className="st-why">有 {missing} 个目录确认不存在</span>
-            <button type="button" className="btn" disabled={ps?.phase === 'saving'} onClick={() => void ops.run('ws:prune', { what: 'workspace_prune' })}>移除不存在的（{missing}）</button>
+            <ConfirmButton className="btn" confirm={`确认移除 ${missing} 个`} disabled={ps?.phase === 'saving'} onConfirm={() => void ops.run('ws:prune', { what: 'workspace_prune' })}>移除不存在的（{missing}）</ConfirmButton>
           </div>
         ) : null}
       </div>
@@ -755,10 +762,12 @@ const NodeAdd: React.FC<{ can: boolean; ops: Ops }> = ({ can, ops }) => {
   const ok: boolean = can && nameOk && !!ssh.trim() && !busy;
   const send = (): void => {
     if (!ok) return;
-    void ops.run('node:add', { what: 'node_add', name, title: title.trim(), ssh: ssh.trim() });
-    setName('');
-    setTitle('');
-    setSsh('');
+    void ops.run('node:add', { what: 'node_add', name, title: title.trim(), ssh: ssh.trim() }, true).then((r: OpEnd) => {
+      if (r !== 'done') return;
+      setName('');
+      setTitle('');
+      setSsh('');
+    });
   };
   return (
     <>
@@ -844,9 +853,15 @@ const ProxyTab: React.FC<{ p: SettingsProxyPage; ops: Ops; feishu: string }> = (
         summary={p.summary}
         feishu={feishu}
         extra={
-          <button type="button" className={`btn${p.enabled ? '' : ' pri'}`} disabled={s?.phase === 'saving'} onClick={() => void ops.run('proxy:toggle', { what: 'proxy', op: p.enabled ? 'disable' : 'enable' })}>
-            {p.enabled ? '关闭代答' : '开启代答'}
-          </button>
+          p.enabled ? (
+            <ConfirmButton className="btn" confirm="确认关闭" disabled={s?.phase === 'saving'} onConfirm={() => void ops.run('proxy:toggle', { what: 'proxy', op: 'disable' })} title="关掉以后不再替你回复，要再点一下">
+              关闭代答
+            </ConfirmButton>
+          ) : (
+            <button type="button" className="btn pri" disabled={s?.phase === 'saving'} onClick={() => void ops.run('proxy:toggle', { what: 'proxy', op: 'enable' })}>
+              开启代答
+            </button>
+          )
         }
       />
       <Receipt s={s} />
@@ -963,13 +978,21 @@ const SettingsPage: React.FC = () => {
       <Head title="设置" />
       <div className="st-wrap">
         <div className={`st-in${tab === 'config' ? ' wide' : ''}`}>
-          {q.isLoading ? <p className="st-faint">读取中…</p> : snap ? (
+          {snap ? (
             <>
               <nav className="st-tabs" aria-label="设置分页">
                 {snap.data.tabs.map((t) => <NavLink key={t.key} to={`/settings/${t.key}`} className={({ isActive }) => (isActive ? 'on' : '')}>{t.label}</NavLink>)}
               </nav>
               <Body data={snap.data} tab={tab ?? ''} ops={ops} />
             </>
+          ) : q.isError ? (
+            // 没读到（网络、服务器）：照实说原因，给重试。不是“需要部署新版 Covey”
+            <div className="st-empty">
+              <p role="alert">设置没读到：{errorText(q.error)}</p>
+              <button type="button" className="btn" onClick={() => void q.refetch()}>重试</button>
+            </div>
+          ) : q.data === undefined ? (
+            <p className="st-faint">读取中…</p>
           ) : (
             <div className="st-empty">
               <p>Covey 还没推送设置（需要部署新版 Covey）</p>

@@ -70,7 +70,12 @@ export const TopicHead: React.FC<{
     archiveMut.mutate(
       { key: t.key, archived: next },
       {
-        onSuccess: () => toast.message(next ? '已归档此会话' : '已取消归档，恢复到工作区'),
+        onSuccess: () => toast.message(next ? '已归档此会话' : '已取消归档，恢复到工作区', {
+          action: {
+            label: '撤销',
+            onClick: () => archiveMut.mutate({ key: t.key, archived: !next }, { onError: (err: Error) => toast.error(errorText(err)) }),
+          },
+        }),
         onError: (err: Error) => toast.error(errorText(err)),
       },
     );

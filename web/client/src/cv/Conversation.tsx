@@ -38,9 +38,14 @@ import { useStopController } from './useStopController';
 /** 没有协作时用同一个空数组（免得每次重算对话的分组） */
 const NO_COLLABS: CollabView[] = [];
 const NO_ROWS: RoomTurn[] = [];
-/** 手机端首屏只先渲染最近若干轮，避免切入大厅或长话题时同步解析上百条 Markdown 卡顿 */
-const MOBILE_INIT_GROUPS = 14;
-const MOBILE_MORE_STEP = 25;
+/** 先只画最近若干轮，更早的滚到顶附近再补：一次画完长话题要同步解析上百条 Markdown。手机屏小、机器慢，先画得少些 */
+const INIT_GROUPS_MOBILE = 14;
+const INIT_GROUPS_DESKTOP = 30;
+const MORE_STEP = 25;
+/** 一轮的记号：先用你说的那句（回答来了它也不变），没有再用回答 */
+const groupKey = (g: Group): string => g.owner[0]?.key ?? g.agent?.key ?? '';
+/** 两组依赖逐项相同 */
+const sameDeps = (a: readonly unknown[], b: readonly unknown[]): boolean => a.length === b.length && a.every((x: unknown, i: number) => x === b[i]);
 
 /** 一轮开始的时刻（秒）：会议和子 Agent 按它挂到对应的轮次 */
 const groupTime = (g: Group): number =>
@@ -250,10 +255,17 @@ export const Conversation: React.FC<{
     return keptRows.current;
   }, [inRoom, turns, collabs, topicKey]);
   const groups: Group[] = useMemo(() => groupTurns(rows), [rows]);
-  const [mobileLimit, setMobileLimit] = useState<number>(MOBILE_INIT_GROUPS);
-  useEffect(() => {
-    setMobileLimit(MOBILE_INIT_GROUPS);
-  }, [topicKey]);
+  // 从哪一轮开始画：记的是那一轮的 key，不是“最近 N 轮”。新的一轮来了不会把眼前最上面那轮挤掉；'' 是全部画出来
+  const [shownFrom, setShownFrom] = useState<{ topic: string; key: string } | null>(null);
+  const initGroups: number = desktop ? INIT_GROUPS_DESKTOP : INIT_GROUPS_MOBILE;
+  const fromIdx: number = useMemo(() => {
+    if (shownFrom && shownFrom.topic === topicKey) {
+      if (!shownFrom.key) return 0;
+      const i: number = groups.findIndex((g: Group) => groupKey(g) === shownFrom.key);
+      if (i >= 0) return i;
+    }
+    return Math.max(0, groups.length - initGroups);
+  }, [shownFrom, topicKey, groups, initGroups]);
   const marks: Mark[] = useMemo(() => (desktop && loaded ? chatMarks(groups) : []), [desktop, loaded, groups]);
   const lastAgentSeq: number | null = [...groups].reverse().find((g: Group) => g.agent && g.agent.role !== 'event')?.agent?.seq ?? null;
   const topicWho: string = harnessName(topic?.harness ?? '') || 'Covey';
@@ -343,6 +355,8 @@ export const Conversation: React.FC<{
     jumpToSeq,
     revealSeq,
     unfollowAndSync,
+    holdPlace,
+    restorePlace,
   } = useScrollFollow({
     topicKey,
     loaded,
@@ -352,12 +366,43 @@ export const Conversation: React.FC<{
     onUserScroll,
     onScrollSideEffect: () => clearSelRef.current(),
   });
-  const jumpGroup = useMemo(() => desktop || revealSeq === null ? -1 : groups.findIndex(
+  const jumpGroup = useMemo(() => revealSeq === null ? -1 : groups.findIndex(
     (g) => g.agent?.seq === revealSeq || g.owner.some((o) => o.seq === revealSeq),
-  ), [desktop, groups, revealSeq]);
-  const historyStart = desktop ? 0 : Math.max(0, groups.length - mobileLimit);
-  const hiddenGroups = jumpGroup < 0 ? historyStart : Math.min(jumpGroup, historyStart);
+  ), [groups, revealSeq]);
+  const hiddenGroups = jumpGroup < 0 ? fromIdx : Math.min(jumpGroup, fromIdx);
   const visibleGroups = hiddenGroups ? groups.slice(hiddenGroups) : groups;
+  // 载入后把“从哪一轮开始画”定下来；链接或刻度跳到更早的一轮时，从那一轮起都留着
+  const firstShownKey: string = hiddenGroups ? groupKey(groups[hiddenGroups]) : '';
+  useEffect(() => {
+    if (!loaded || !groups.length) return;
+    if (shownFrom?.topic === topicKey && shownFrom.key === firstShownKey) return;
+    setShownFrom({ topic: topicKey, key: firstShownKey });
+  }, [loaded, groups.length, shownFrom, topicKey, firstShownKey]);
+  /** 往上补更早的若干轮：先记下眼前最上面那条，画完把它放回原处，看着的内容不动 */
+  const loadEarlier = (): void => {
+    if (!hiddenGroups) return;
+    holdPlace();
+    const to: number = Math.max(0, hiddenGroups - MORE_STEP);
+    setShownFrom({ topic: topicKey, key: to ? groupKey(groups[to]) : '' });
+  };
+  const loadEarlierRef = useRef(loadEarlier);
+  loadEarlierRef.current = loadEarlier;
+  useLayoutEffect(() => {
+    restorePlace();
+  }, [hiddenGroups, restorePlace]);
+  // 滚到顶附近自动补（按钮留着：键盘操作，或浏览器没有 IntersectionObserver 时用）。每补一次重新看一遍：补完还在眼前就接着补
+  const earlier = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const mark: HTMLDivElement | null = earlier.current;
+    const root: HTMLDivElement | null = box.current;
+    if (!mark || !root || !loaded || !hiddenGroups || typeof IntersectionObserver === 'undefined') return undefined;
+    const io = new IntersectionObserver((hits: IntersectionObserverEntry[]) => {
+      if (hits.some((h: IntersectionObserverEntry) => h.isIntersecting)) loadEarlierRef.current();
+    }, { root, rootMargin: '240px 0px 0px 0px' });
+    io.observe(mark);
+    return () => io.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded, hiddenGroups, topicKey]);
   const prevPendingCount = useRef<number>(pending.length);
   const prevFormLocked = useRef<boolean>(form.locked);
   useLayoutEffect(() => {
@@ -417,6 +462,22 @@ export const Conversation: React.FC<{
   const onEditTurn = useCallback((seq: number, nextText: string): void => {
     void handleEditResend(seq, nextText);
   }, [handleEditResend]);
+
+  // 挂在某一轮上的会议卡、子 Agent 卡和停住原因：每次重画都新造的话，那一轮的“没变不重画”就失效了。
+  // 按轮记着上一次的节点，依赖逐项没变就原样用
+  const slots = useRef<Map<string, { deps: readonly unknown[]; node: React.ReactNode }>>(new Map());
+  const slotTopic = useRef<string>(topicKey);
+  if (slotTopic.current !== topicKey) {
+    slotTopic.current = topicKey;
+    slots.current = new Map();
+  }
+  const slot = (key: string, deps: readonly unknown[], make: () => React.ReactNode): React.ReactNode => {
+    const hit = slots.current.get(key);
+    if (hit && sameDeps(hit.deps, deps)) return hit.node;
+    const node: React.ReactNode = make();
+    slots.current.set(key, { deps, node });
+    return node;
+  };
 
   const turnTopic = (key: string): SnapshotTopic | undefined => topicByKey.get(key);
   const roomLast: Map<string, string> = useMemo(() => {
@@ -558,12 +619,8 @@ export const Conversation: React.FC<{
             {!loaded && !turns.length ? <p className="t3" style={{ textAlign: 'center', padding: 24 }}>载入对话…</p> : null}
             {loaded && !turns.length && !pending.length ? <p className="t3" style={{ textAlign: 'center', padding: 24 }}>还没有对话。</p> : null}
             {hiddenGroups > 0 ? (
-              <div style={{ display: 'flex', justifyContent: 'center', margin: '6px 0 12px' }}>
-                <button
-                  type="button"
-                  className="btn sm"
-                  onClick={() => setMobileLimit(groups.length - hiddenGroups + MOBILE_MORE_STEP)}
-                >
+              <div ref={earlier} style={{ display: 'flex', justifyContent: 'center', margin: '6px 0 12px' }}>
+                <button type="button" className="btn sm" onClick={loadEarlier}>
                   展开更早对话（还有 {hiddenGroups} 轮）
                 </button>
               </div>
@@ -590,48 +647,48 @@ export const Conversation: React.FC<{
                   </div>
                 );
               }
+              const gk: string = g.owner[0]?.key ?? g.agent?.key ?? `o${gi}`;
+              const councilHits: CouncilView[] | undefined = groupCouncils.get(gi);
+              const subHits: SubagentCard[] | undefined = groupSubagents.get(gi);
+              const parentRunning: boolean = running && gi === groups.length - 1;
+              const failAgent: TurnView | null = g.agent && g.agent.status === 'failed' ? g.agent : null;
+              const actionable: boolean = !!failAgent && failAgent.seq === lastAgentSeq && !running && !asking;
+              const pressing: boolean = !topic || stopPressing(topic);
+              const canSwitch: boolean = topic?.kind === 'topic';
               return (
                 <React.Fragment key={g.agent?.key ?? `o${gi}`}>
                   {mode === 'topic' ? (
                     <ChatRound
                       owner={g.owner}
                       agent={g.agent}
-                      between={(() => {
-                        const hits = groupCouncils.get(gi);
-                        if (!hits || !hits.length) return undefined;
-                        return (
-                          <div className="mc-inline-slot">
-                            {hits.map((c: CouncilView) => (
-                              <CouncilCard key={c.id} council={c} topicKey={topicKey} />
-                            ))}
-                          </div>
-                        );
-                      })()}
-                      after={(() => {
-                        const hits = groupSubagents.get(gi);
-                        if (!hits) return undefined;
-                        return (
-                          <SubagentCards
-                            key={`sa-${g.owner[0]?.key ?? g.agent?.key ?? gi}`}
-                            topicKey={topicKey}
-                            subagents={hits}
-                            parentRunning={running && gi === groups.length - 1}
-                          />
-                        );
-                      })()}
+                      between={councilHits?.length ? slot(`c:${gk}`, [topicKey, ...councilHits], () => (
+                        <div className="mc-inline-slot">
+                          {councilHits.map((c: CouncilView) => (
+                            <CouncilCard key={c.id} council={c} topicKey={topicKey} />
+                          ))}
+                        </div>
+                      )) : undefined}
+                      after={subHits ? slot(`s:${gk}`, [topicKey, parentRunning, ...subHits], () => (
+                        <SubagentCards
+                          key={`sa-${gk}`}
+                          topicKey={topicKey}
+                          subagents={subHits}
+                          parentRunning={parentRunning}
+                        />
+                      )) : undefined}
                       hl={hl}
                       who={topicWho}
                       avatar={topicAvatar}
-                      fail={g.agent && g.agent.status === 'failed' ? (
+                      fail={failAgent ? slot(`f:${gk}`, [topicKey, failAgent, actionable, pressing, canSwitch], () => (
                         <FailBox
-                          failure={g.agent.failure}
-                          turn={g.agent}
+                          failure={failAgent.failure}
+                          turn={failAgent}
                           topicKey={topicKey}
-                          actionable={g.agent.seq === lastAgentSeq && !running && !asking}
-                          pressing={!topic || stopPressing(topic)}
-                          canSwitch={topic?.kind === 'topic'}
+                          actionable={actionable}
+                          pressing={pressing}
+                          canSwitch={canSwitch}
                         />
-                      ) : undefined}
+                      )) : undefined}
                       hideBody={!!g.agent && stopWords(g.agent)}
                       topicKey={topicKey}
                       onEditResend={canEditResend ? onEditTurn : undefined}

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Link, Navigate, useLocation, useParams } from 'react-router-dom';
+import { Link, useLocation, useParams } from 'react-router-dom';
 import { PanelRight, Play } from 'lucide-react';
 import type { SnapshotProject, SnapshotTopic } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
@@ -178,7 +178,21 @@ const ProjectPage: React.FC = () => {
   const { data: rep } = useReport(key);
   const p: SnapshotProject | undefined = snap?.projects.find((x: SnapshotProject) => x.key === key);
   if (!snap) return null;
-  if (!p) return <Navigate to="/" replace />;
+  if (!p) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+        <Head title="专项" back="/projects" />
+        <div style={{ padding: 24 }}>
+          <p className="t2" style={{ margin: 0 }}>没找到这个专项。</p>
+          <p className="t3" style={{ margin: '6px 0 14px', fontSize: 13 }}>它可能已经结束，或者合并到别的专项里了；刚建的要等下一次同步才出现。</p>
+          <span style={{ display: 'inline-flex', gap: 8 }}>
+            <Link to="/projects" className="btn sm pri">看全部专项</Link>
+            <Link to="/" className="btn sm">去看板</Link>
+          </span>
+        </div>
+      </div>
+    );
+  }
   const rest: string = loc.pathname.slice(`/projects/${encodeURIComponent(key)}`.length);
   const asked: View = rest.startsWith('/graph') ? 'graph' : rest.startsWith('/report') ? 'report' : rest.startsWith('/rail') ? 'rail' : 'chat';
   const base: string = `/projects/${encodeURIComponent(key)}`;

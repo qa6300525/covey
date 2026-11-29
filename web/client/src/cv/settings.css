@@ -157,7 +157,7 @@
 .cv .st-diff .st-faint,.cv .st-plus,.cv .st-minus{white-space:nowrap}
 .cv .st-empty{display:flex;flex-direction:column;align-items:center;gap:12px;padding:36px 16px;border:1px solid var(--line);border-radius:12px;background:var(--s1);text-align:center;color:var(--t2);font-size:13.5px}
 @media (max-width:767px){
-  .cv .st-in{padding:10px 12px 96px}
+  .cv .st-in{padding:10px 12px 36px}
   .cv .st-r{grid-template-columns:1fr;gap:4px}
   .cv .st-l{padding-top:0;font-size:12.5px;color:var(--t3)}
   .cv .st-r.st-tr,.cv .st-r.st-sw-r{grid-template-columns:none}

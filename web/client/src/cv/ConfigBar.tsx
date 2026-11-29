@@ -150,16 +150,20 @@ export const ConfigBar: React.FC<{
     setPhase('idle');
     setMessage('');
     if (closeAfter) setOpen(false);
-    toast.message(what);
+    // 界面先换过去，但话照实说：先是“正在换”，Covey 办成了这一条才变成“已切换”，没办成变成原因并换回去
+    const tip: string | number = toast.loading(what.replace(/^已切换至 /u, '正在切换至 ').replace(/^已更新/u, '正在更新'));
     void (async (): Promise<void> => {
       const r: OpResult = await sendOp({ op_id: newOpId(), kind: 'switch', topic_key: topicKey, payload: { ...payload } });
       if (r.phase !== 'done') {
-        if (alive.current) {
+        // 等满了还没回音：操作还在发件箱里，不算没办成，界面不换回去
+        if (r.phase !== 'timeout' && alive.current) {
           setOptimistic(null);
         }
-        toast.error(opWords(r.phase, r.message));
+        if (r.phase === 'timeout') toast.message(opWords(r.phase, r.message), { id: tip });
+        else toast.error(opWords(r.phase, r.message), { id: tip });
         return;
       }
+      toast.success(what, { id: tip });
       void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
       void qc.invalidateQueries({ queryKey: turnsKey(topicKey) });
     })();

@@ -204,3 +204,50 @@ export const Avatar: React.FC<{ size?: number }> = ({ size }) => {
     </span>
   );
 };
+
+/**
+ * 会丢东西、收不回来的操作（停止、删除、移除、作废）：点第一下只把字换成 confirm，再点一下才执行；
+ * 4 秒没点、焦点离开就恢复原样。能撤销的操作不用它，给“撤销”。
+ */
+export const ConfirmButton: React.FC<{
+  className?: string;
+  children: React.ReactNode;
+  /** 点了第一下后换成的字，如“确认停止” */
+  confirm: string;
+  onConfirm: () => void;
+  disabled?: boolean;
+  title?: string;
+  label?: string;
+}> = ({ className = 'btn sm', children, confirm, onConfirm, disabled, title, label }) => {
+  const [armed, setArmed] = useState<boolean>(false);
+  const armedAt = useRef<number>(0);
+  useEffect(() => {
+    if (!armed) return undefined;
+    const id: number = window.setTimeout(() => setArmed(false), 4000);
+    return () => window.clearTimeout(id);
+  }, [armed]);
+  return (
+    <button
+      type="button"
+      className={`${className}${armed ? ' cf-armed' : ''}`}
+      disabled={disabled}
+      title={armed ? '再点一下才执行' : title}
+      aria-label={armed ? confirm : label}
+      onBlur={() => setArmed(false)}
+      onClick={(e: React.MouseEvent) => {
+        e.stopPropagation();
+        if (!armed) {
+          armedAt.current = Date.now();
+          setArmed(true);
+          return;
+        }
+        // 连着点的两下（手抖、双击）不算确认
+        if (Date.now() - armedAt.current < 350) return;
+        setArmed(false);
+        onConfirm();
+      }}
+    >
+      {armed ? confirm : children}
+    </button>
+  );
+};

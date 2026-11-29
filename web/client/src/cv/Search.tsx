@@ -4,7 +4,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { ArrowRight } from 'lucide-react';
 import type { SearchHit, SnapshotTopic } from '@shared/api.interface';
 import { prefetchTurns, useSearch, useSnapshot } from '@client/src/hooks/use-workbench';
-import { shortTime } from '@client/src/lib/workbench-format';
+import { errorText, shortTime } from '@client/src/lib/workbench-format';
 import { Head } from './Shell';
 import { Dot } from './ui';
 import { toneOf, toneWord, topicNumberOf } from './lib';
@@ -26,7 +26,10 @@ const hitPath = (h: SearchHit): string => {
 const SearchPage: React.FC = () => {
   const [params] = useSearchParams();
   const term: string = (params.get('q') ?? '').trim();
-  const { data, isFetching } = useSearch(term);
+  const { data, isFetching, isPlaceholderData, isError, error, refetch } = useSearch(term);
+  // 换了词、新结果还没回来：下面还是上一个词的结果，标出来并变淡，不当成这个词的
+  const old: boolean = isPlaceholderData && isFetching;
+  const failed: boolean = isError && !isFetching;
   const { data: snap } = useSnapshot();
   const nav = useNavigate();
   const qc = useQueryClient();
@@ -55,9 +58,15 @@ const SearchPage: React.FC = () => {
   };
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
-      <Head title="搜索" sub={term ? `“${term}” · ${isFetching && !data ? '搜索中…' : `${total} 条`}` : undefined} back={undefined} />
+      <Head title="搜索" sub={term ? `“${term}” · ${failed ? '没搜成' : old || (isFetching && !data) ? '搜索中…' : `${total} 条`}` : undefined} back={undefined} />
       <div className="scroll">
-        <div className="col" style={{ paddingTop: 12 }}>
+        <div className="col" style={{ paddingTop: 12, opacity: old ? 0.45 : undefined, transition: 'opacity .15s' }} aria-busy={old || undefined}>
+          {failed ? (
+            <div style={{ padding: 24, textAlign: 'center' }}>
+              <p className="t3" role="alert" style={{ margin: '0 0 10px' }}>没搜成：{errorText(error)}</p>
+              <button type="button" className="btn sm" onClick={() => void refetch()}>重试</button>
+            </div>
+          ) : null}
           {!term ? <p className="t3" style={{ padding: 24, textAlign: 'center' }}>输入关键词搜索话题标题和对话内容；输入 T 号（如 T514）回车直接打开那个话题。</p> : null}
           {direct ? (
             <Link
@@ -74,7 +83,7 @@ const SearchPage: React.FC = () => {
               <span className="a-sdk">回车</span>
             </Link>
           ) : null}
-          {data && !total && !isFetching ? <p className="t3" style={{ padding: 24, textAlign: 'center' }}>没有找到。</p> : null}
+          {data && !total && !isFetching && !failed ? <p className="t3" style={{ padding: 24, textAlign: 'center' }}>没有找到。</p> : null}
           {topicHits.length ? <h3 className="a-ssec">话题<em>{topicHits.length}</em></h3> : null}
           {topicHits.map((h: SearchHit, i: number) => (
             <Link key={`t:${h.topic_key}:${i}`} to={hitPath(h)} className="old a-shit" onMouseEnter={() => prefetchTurns(qc, h.topic_key)} onTouchStart={() => prefetchTurns(qc, h.topic_key)}>

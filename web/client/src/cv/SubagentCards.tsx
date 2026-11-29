@@ -6,9 +6,9 @@ import { newOpId } from '@client/src/hooks/use-workbench';
 import { shortTime } from '@client/src/lib/workbench-format';
 import { openFilePreview, parseLocalTextPath, type FileTarget } from './filePreview';
 import { Md } from './Md';
-import { fmtTok } from './lib';
+import { fmtDur, fmtTok } from './lib';
 import { sendAndWait } from './sendOp';
-import { useTick } from './ui';
+import { ConfirmButton, useTick } from './ui';
 import './subagents.css';
 
 // 状态词照 docs/ui.md 第 3 节：在做、做完、停住了（没做成）、已停止（被停掉的）
@@ -63,8 +63,44 @@ const Conclusion: React.FC<{ body: string }> = ({ body }) => {
   );
 };
 
+/** 任务原文：先露两行；放不下的点一下展开全文（原来全文只在鼠标悬停时出，手机上看不了） */
+const TaskLine: React.FC<{ task: string }> = ({ task }) => {
+  const ref = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState<boolean>(false);
+  const [more, setMore] = useState<boolean>(false);
+  useLayoutEffect(() => {
+    const el: HTMLDivElement | null = ref.current;
+    if (!el || open) return undefined;
+    const measure = (): void => setMore(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [task, open]);
+  if (!more) return <div ref={ref} className="sa-task">{task}</div>;
+  return (
+    <div
+      ref={ref}
+      className={`sa-task more${open ? ' open' : ''}`}
+      role="button"
+      tabIndex={0}
+      aria-expanded={open}
+      title={open ? '点一下收起' : '点一下看全文'}
+      onClick={() => setOpen(!open)}
+      onKeyDown={(e: React.KeyboardEvent) => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        e.preventDefault();
+        setOpen(!open);
+      }}
+    >
+      {task}
+    </div>
+  );
+};
+
 /** 涉及的产物：本机路径点开预览（和正文里的路径一样），网址新标签打开，其余只显示 */
-const ArtifactChip: React.FC<{ art: string }> = ({ art }) => {
+export const ArtifactChip: React.FC<{ art: string }> = ({ art }) => {
   const local: FileTarget | null = parseLocalTextPath(art);
   if (local) {
     return (
@@ -123,6 +159,8 @@ const SubagentItem: React.FC<{
   const idleMin: number = active && card.last_activity_at && now > card.last_activity_at
     ? Math.floor((now - card.last_activity_at) / 60)
     : 0;
+  // 结束了的写一共用了多久（在做的看“活动”那一项）
+  const usedSec: number = !active && card.ended_at && card.started_at && card.ended_at > card.started_at ? card.ended_at - card.started_at : 0;
   const onStopSubagent = async (): Promise<void> => {
     if (!topicKey || stopping) return;
     setStopping(true);
@@ -147,32 +185,23 @@ const SubagentItem: React.FC<{
           {idleMin >= 10 ? <span className="sa-pill st-wait">已 {idleMin} 分钟无活动</span> : null}
           <span className={`sa-pill ${meta.cls}`}>{meta.label}</span>
           {canStopInvited ? (
-            <button
-              type="button"
-              className="sa-stop"
-              disabled={stopping}
-              onClick={() => void onStopSubagent()}
-              title="停止这个受邀子 Agent"
-            >
+            <ConfirmButton className="sa-stop" confirm="确认停止" disabled={stopping} onConfirm={() => void onStopSubagent()} title="停止这个受邀子 Agent。停了接不回来，要再点一下">
               <Square />
               <span>{stopping ? '停止中…' : '停止'}</span>
-            </button>
+            </ConfirmButton>
           ) : null}
         </span>
       </div>
       {active && !parentRunning ? (
         <div className="sa-detach">主对话这一轮已结束，子 Agent 仍在后台跟踪中</div>
       ) : null}
-      {card.task ? <div className="sa-task" title={card.task}>{card.task}</div> : null}
+      {card.task ? <TaskLine task={card.task} /> : null}
       <div className="sa-meta">
         {card.started_at ? <span>开始 {shortTime(card.started_at)}</span> : null}
-        {card.last_activity_at ? <span>活动 {shortTime(card.last_activity_at)}</span> : null}
+        {card.last_activity_at && (active || !usedSec) ? <span>活动 {shortTime(card.last_activity_at)}</span> : null}
+        {usedSec > 0 ? <span>用时 {fmtDur(usedSec, false)}</span> : null}
         {card.step_count ? <span>{card.step_count} 步</span> : null}
         {card.tokens.total ? <span>{fmtTok(card.tokens.total)} tok</span> : null}
-        <CopyChip value={card.thread_id} label={card.thread_id.slice(0, 8)} title={`点击复制线程 ID：${card.thread_id}`} />
-        {card.rollout_path ? (
-          <CopyChip value={card.rollout_path} label="记录路径" title={`点击复制会话记录路径：${card.rollout_path}`} />
-        ) : null}
       </div>
       {card.recent_steps.length ? (
         <div className="sa-steps">
@@ -191,8 +220,16 @@ const SubagentItem: React.FC<{
           {card.artifacts.map((art: string) => <ArtifactChip key={art} art={art} />)}
         </div>
       ) : null}
+      {/* 线程 ID 和记录路径是排查时才用的，放到最下面一行，不和开始时间、步数抢位置 */}
       <div className="sa-foot">
-        <Link to={`/subagents/${encodeURIComponent(card.thread_id)}`} className="sa-open">
+        <span className="sa-ids">
+          <CopyChip value={card.thread_id} label={card.thread_id.slice(0, 8)} title={`点击复制线程 ID：${card.thread_id}`} />
+          {card.rollout_path ? (
+            <CopyChip value={card.rollout_path} label="记录路径" title={`点击复制会话记录路径：${card.rollout_path}`} />
+          ) : null}
+        </span>
+        {/* 带上是从哪个话题点进来的：详情页还在载入或出错时，返回键也回这个话题 */}
+        <Link to={`/subagents/${encodeURIComponent(card.thread_id)}`} state={topicKey ? { parent: topicKey } : undefined} className="sa-open">
           查看完整对话 <ExternalLink aria-hidden="true" />
         </Link>
       </div>
