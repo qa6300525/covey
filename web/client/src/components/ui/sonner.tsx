@@ -13,7 +13,10 @@ import {
 import { useTheme } from 'next-themes';
 import { Toaster as Sonner, type ToasterProps } from 'sonner';
 
-function Toaster({ className, style, icons, ...props }: ToasterProps) {
+const SAFE_TOP_DESKTOP = 'calc(var(--vvt, 0px) + max(24px, calc(env(safe-area-inset-top, 0px) + 8px)))';
+const SAFE_TOP_MOBILE = 'calc(var(--vvt, 0px) + max(16px, calc(env(safe-area-inset-top, 0px) + 8px)))';
+
+function Toaster({ className, style, icons, offset, mobileOffset, ...props }: ToasterProps) {
   const { theme = 'system' } = useTheme();
 
   return (
@@ -21,6 +24,8 @@ function Toaster({ className, style, icons, ...props }: ToasterProps) {
       theme={theme as ToasterProps['theme']}
       className={cn('toaster group', className)}
       position="top-center"
+      offset={offset ?? { top: SAFE_TOP_DESKTOP }}
+      mobileOffset={mobileOffset ?? { top: SAFE_TOP_MOBILE }}
       icons={{
         success: (
           <CircleCheckIcon
