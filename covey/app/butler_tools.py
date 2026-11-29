@@ -22,6 +22,7 @@ import os
 import re
 import select
 import socket
+import threading
 import time
 from pathlib import Path
 
@@ -35,7 +36,9 @@ from covey.app.overview import UNSET_PHASES
 from covey.core import butler_requests, butler, butler_settings, devices, principles, turn_words
 from covey.core.checkpoint import (checkpoint_delivery, checkpoint_steps, current_step, read_checkpoint,
                                             step_words)
-from covey.core.jobs import job_path, read_job_record
+from covey.core.collab import is_channel
+from covey.core.jobs import job_path, jobs_dir, read_job_record, topic_job_records
+from covey.core.store import directory_store, one_scan
 from covey.core.locks import resource_lock
 from covey.core.metrics import step_age
 from covey.core.loops import every
@@ -68,6 +71,7 @@ class ButlerTools:
 
     def __init__(self, env, handlers):
         self.env, self.handlers = env, dict(handlers)
+        self.opening = None  # Owned by the single tick thread. One in flight, others stay unclaimed on disk.
 
     def threads(self):
         """Its worker, unless the deployment rules the butler out (app/unified.py worker_targets): the owner
@@ -159,8 +163,24 @@ class ButlerTools:
 
     def tick(self):
         for request in butler_requests.pending(self.env.state_dir):
-            if butler_requests.claim(self.env.state_dir, request.id):
+            # Only pure reads can overtake an opening. In particular mutating project tools keep their order.
+            if self.opening and self.opening.is_alive() and request.tool not in ('topic_read', 'topics_list', 'workspaces_list'):
+                continue
+            if not butler_requests.claim(self.env.state_dir, request.id):
+                continue
+            opens = request.tool in ('topic_start', 'project_topic_start') or (
+                request.tool == 'models_health' and request.args.get('probe'))
+            if opens and request.tool in self.handlers:
+                self.opening = threading.Thread(target=self._finish_opening, args=(request,), name='main-tools-probe', daemon=True)
+                self.opening.start()
+            else:
                 butler_requests.answer(self.env.state_dir, request.id, self.execute(request))
+
+    def _finish_opening(self, request):
+        try:
+            butler_requests.answer(self.env.state_dir, request.id, self.execute(request))
+        except Exception as exc:  # Thread boundary: a failed answer write stays claimed for restart recovery.
+            self.env.runtime.log(f'main tool answer failed name={request.tool} id={request.id}: {type(exc).__name__}')
 
     def execute(self, request) -> dict:
         started = time.monotonic()
@@ -226,22 +246,21 @@ def title(env, topic_id):
     return topic_title(Path(env.state_dir), topic_id) or "（没有标题）"
 
 
-def resolve(env, chat, ref, records=None):
-    """(topic_id, its records) of the owner's topic ``ref`` names (T12, 412, a topic id); ValueError otherwise."""
+def resolve(env, chat, ref):
+    """(topic id, its jobs oldest first) for a T number or id in this chat. Only fetch that topic's jobs."""
     ref = str(ref or "").strip()
-    records = topic_jobs(env.state_dir, chat) if records is None else records
     match = re.fullmatch(r"[Tt]?(\d+)", ref)
     if match:
         wanted = int(match.group(1))
-        for topic_id in records:
-            if number(env, topic_id) == wanted:
-                return topic_id, records[topic_id]
-        raise ValueError(f"主人的私聊里没有话题 T{wanted}")
-    if ref in records:
-        return ref, records[ref]
-    if re.fullmatch("[0-9a-f]{16,128}", ref) and topic_data(env, ref).get("chat_id") == chat \
-            and not butler.is_butler_topic(ref, chat):
-        return ref, []
+        ids = directory_store(jobs_dir(env.state_dir)).values('topic_id', chat_id=chat)
+        ref = next((topic for topic in sorted(t for t in ids if isinstance(t, str))
+                    if not butler.is_butler_topic(topic, chat) and not is_channel(topic) and number(env, topic) == wanted), '')
+        if not ref:
+            raise ValueError(f"主人的私聊里没有话题 T{wanted}")
+    if ref and not butler.is_butler_topic(ref, chat) and not is_channel(ref):
+        records = topic_job_records(env.state_dir, ref, chat_id=chat)
+        if records or (re.fullmatch("[0-9a-f]{16,128}", ref) and topic_data(env, ref).get("chat_id") == chat):
+            return ref, sorted(records, key=job_number)
     raise ValueError(f"找不到话题“{ref[:40]}”：写 T 号（如 T412）或 topic_id")
 
 
@@ -297,10 +316,13 @@ def topics_list(env, request):
     limit = args.get("limit") if type(args.get("limit")) is int else LIMIT
     limit = max(1, min(MAX_LIMIT, limit))
     query = str(args.get("query") or "").strip().lower()
-    now, questions = time.time(), topic_questions(env.state_dir, chat)
-    records = topic_jobs(env.state_dir, chat)
+    now = time.time()
     state = Path(env.state_dir)
-    read = board_read.read(state, chat, now, keep=pins.kept(state, chat) if pins.laid() else ())
+    with one_scan():
+        questions = topic_questions(state, chat)
+        records = topic_jobs(state, chat, columns=('topic_id', 'job_id', 'status', 'updated_at', 'created_at',
+                            'workspace_name', 'harness_id', 'phase', 'user_text', 'final_text', 'status_message'))
+        read = board_read.read(state, chat, now, keep=pins.kept(state, chat) if pins.laid() else (), summary=True)
     unseen = pins.board_results(state, chat, now, read)[0]
     rows = []
     for topic_id in (set(records) | set(questions)):
@@ -431,7 +453,7 @@ def topic_read(env, request):
         elif record.get("status_message"):
             lines.append("  状态：" + cut(record["status_message"], TEXT_CHARS))
         lines += checkpoint_lines(record)
-    asked = topic_questions(env.state_dir, chat).get(topic_id, [])
+    asked = topic_questions(env.state_dir, chat, topic=topic_id).get(topic_id, [])
     for question in asked:
         lines += ["", *question_lines(question)]
     return reply(True, "\n".join(lines), topic_id=topic_id, pending_questions=len(asked))

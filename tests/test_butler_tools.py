@@ -225,6 +225,39 @@ class LoopTest(unittest.TestCase):
         self.assertTrue(any("failed: RuntimeError: boom" in line for line in self.logs))
         self.assertIn("ok=False", self.logs[1])
 
+    def test_a_read_can_finish_during_a_start_but_a_second_write_waits(self):
+        butler_job(self.state)
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+
+        def open_topic(env, request):
+            calls.append(request.id)
+            entered.set()
+            release.wait(3)
+            return reply(True, 'opened')
+
+        self.tools.handlers.update(project_topic_start=open_topic, topic_send=self.handler)
+        slow = self.request(tool='project_topic_start')
+        self.tools.request_chat = lambda request: CHAT
+        write = self.request(tool='topic_send')
+        query = self.request()
+        try:
+            self.tools.tick()
+            self.assertTrue(entered.wait(2))
+            self.assertTrue(self.answer(query)['ok'])
+            self.assertFalse((butler_requests.folder(self.state) / f'{slow}.answer.json').exists())
+            self.assertFalse((butler_requests.folder(self.state) / f'{write}.taken').exists())
+            self.tools.tick()
+        finally:
+            release.set()
+        deadline = time.monotonic() + 3
+        while not (butler_requests.folder(self.state) / f'{write}.answer.json').exists() and time.monotonic() < deadline:
+            self.tools.tick()
+            time.sleep(0.01)
+        self.assertTrue(self.answer(write)['ok'])
+        self.assertEqual(self.answer(slow)['text'], 'opened')
+        self.assertEqual(calls, [slow])
+
     def test_orphans_are_answered_uncertain_and_not_run(self):
         butler_job(self.state)
         request_id = self.request()
@@ -349,6 +382,23 @@ class HandlerTest(unittest.TestCase):
         self.assertIn("第一轮", self.call("topic_read", topic="c3" * 16, turns=5)["text"])
         with self.assertRaisesRegex(ValueError, "T9"):
             self.call("topic_read", topic="T9")
+
+    def test_read_and_list_leave_unrelated_execution_details_in_the_store(self):
+        import copy
+        self.seed()
+        other = 'ab' * 16
+        self.topic(other, 7, '其他话题', jobs=[(7, {'status': 'done', 'execution_details': ['marker']})])
+        deep = copy.deepcopy
+
+        def guard(value):
+            if isinstance(value, dict) and 'execution_details' in value:
+                self.fail('copied an unrelated full job')
+            return deep(value)
+
+        with mock.patch('covey.core.store.copy.deepcopy', side_effect=guard):
+            for tool, args in [('topic_read', {'topic': 'T1'}), ('topics_list', {'group': 'all'})]:
+                with self.subTest(tool=tool):
+                    self.assertTrue(self.call(tool, **args)['ok'])
 
     def test_another_chats_topic_is_not_found(self):
         self.topic("e5" * 16, 5, "别人的", chat="oc_other", jobs=[(1, {"status": "done"})])

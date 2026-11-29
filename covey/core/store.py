@@ -172,7 +172,7 @@ class JsonDirectoryStore:
     def fingerprints(self):
         return self.cache[0]
 
-    def query(self, where=None, *, log=None, narrow=None, **filters):
+    def query(self, where=None, *, log=None, narrow=None, columns=None, **filters):
         """(path, a copy of the record) per record matching the indexed ``filters`` and, when given,
         ``where(record)``. A filter's value is one value, or a set (frozenset) of them: any of those
         (status=RUNNING). ``where`` sees the cached record (it must not change it), so only the
@@ -193,8 +193,22 @@ class JsonDirectoryStore:
                     missing = [path for path in missing if path.name not in records and path.name in self.fields]
                 self._fetch(missing)
             rows, _ = self._rows(filters, narrow)
-        return [(self.directory / name, copy.deepcopy(record)) for name, record in rows
+        def detached(record):
+            # Project before copying: omitted traces and nested step histories never get traversed.
+            if columns is not None:
+                record = {key: record[key] for key in columns if key in record}
+            return copy.deepcopy(record)
+
+        return [(self.directory / name, detached(record)) for name, record in rows
                 if where is None or self._accepts(where, name, record, log)]
+
+    def values(self, field, **filters):
+        """Distinct nonempty indexed values in the filtered records, from the index alone."""
+        if field not in INDEXED:
+            raise ValueError('values requires an indexed field')
+        self._look(time.monotonic())
+        with self._held():
+            return {value for name in self._selected(filters) if (value := self.fields[name].get(field))}
 
     def _rows(self, filters, narrow):
         """((name, the cached record) of each record ``filters`` and ``narrow`` select, in name order; the paths of those
