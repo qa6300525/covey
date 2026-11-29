@@ -10,6 +10,7 @@ import RoutesComponent from './app.tsx';
 import './index.css';
 import { createPortal } from 'react-dom';
 import { Toaster } from '@client/src/components/ui/sonner';
+import { ThemeLayer } from '@client/src/cv/ThemeLayer';
 
 // 防御 Chrome 翻译或第三方浏览器插件外部改写 DOM 节点导致 React 抛出 NotFoundError (insertBefore / removeChild) 整页白屏（React #11538）
 if (typeof Node === 'function' && Node.prototype) {
@@ -46,7 +47,8 @@ const MainApp = () => {
           )}
         >
           <RoutesComponent />
-          {createPortal(<Toaster />, document.body)}
+          {/* 套上配色层：浅色主题下提示框不再是黑底（T86 体检 #20a） */}
+          {createPortal(<ThemeLayer><Toaster /></ThemeLayer>, document.body)}
         </ErrorBoundary>
       </AppContainer>
     </BrowserRouter>

@@ -16,6 +16,7 @@ import { RichText, type EditHandle, type Trigger } from './RichText';
 import { mentionAt } from './room';
 import { mentionToken, plainMentions } from './mention';
 import type { MentionAttrs } from './mention';
+import { ThemeLayer } from './ThemeLayer';
 import './composer.css';
 
 /** 对话题说一句（发件箱 say）：先进“刚发出”的气泡，结果跟着发件行走。输入框和「继续」这类按钮共用。v20：可带附件（已传完的） */
@@ -169,19 +170,21 @@ const DraftLightbox: React.FC<{ items: Attachment[]; at: number; onAt: (i: numbe
     return () => window.removeEventListener('keydown', key, true);
   }, [at, n, onAt, onClose]);
   return createPortal(
-    <div className="lbx" role="dialog" aria-modal="true" aria-label="看大图" onClick={onClose}>
-      <div className="lbx-top" onClick={(e: React.MouseEvent) => e.stopPropagation()}>
-        <span className="lbx-n">{n > 1 ? `${at + 1} / ${n}` : ''}</span>
-        <span className="lbx-note">{a.name}{blobOf(a.key) ? '' : '（刷新过页面，只剩小图）'}</span>
-        {url && blobOf(a.key) ? (
-          <a className="lbx-btn" href={url} target="_blank" rel="noreferrer" title="新标签页打开"><ExternalLink /></a>
-        ) : null}
-        <button type="button" className="lbx-btn" onClick={onClose} title="关闭（Esc）" aria-label="关闭"><X /></button>
+    <ThemeLayer>
+      <div className="lbx" role="dialog" aria-modal="true" aria-label="看大图" onClick={onClose}>
+        <div className="lbx-top" onClick={(e: React.MouseEvent) => e.stopPropagation()}>
+          <span className="lbx-n">{n > 1 ? `${at + 1} / ${n}` : ''}</span>
+          <span className="lbx-note">{a.name}{blobOf(a.key) ? '' : '（刷新过页面，只剩小图）'}</span>
+          {url && blobOf(a.key) ? (
+            <a className="lbx-btn" href={url} target="_blank" rel="noreferrer" title="新标签页打开"><ExternalLink /></a>
+          ) : null}
+          <button type="button" className="lbx-btn" onClick={onClose} title="关闭（Esc）" aria-label="关闭"><X /></button>
+        </div>
+        <div className="lbx-stage">
+          {url ? <img src={url} alt={a.name} onClick={(e: React.MouseEvent) => e.stopPropagation()} /> : <span className="lbx-gone">没有预览</span>}
+        </div>
       </div>
-      <div className="lbx-stage">
-        {url ? <img src={url} alt={a.name} onClick={(e: React.MouseEvent) => e.stopPropagation()} /> : <span className="lbx-gone">没有预览</span>}
-      </div>
-    </div>,
+    </ThemeLayer>,
     document.body,
   );
 };

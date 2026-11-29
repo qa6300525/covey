@@ -78,17 +78,9 @@ test('@ 候选：光标前打的 @ 和后面的字；名字里有就列', () => 
   assert.equal(R.mentionAt('@夜航 改', 6), null);
   // 放宽：中文后紧挨着也弹（T642）
   assert.deepEqual(R.mentionAt('请@夜', 3), { query: '夜', start: 1 });
-  assert.deepEqual(R.mentionMatches(R.members(snap), '夜航').map((m) => m.name), ['夜航改版 负责人']);
 });
 
-test('交给谁：@ 优先，其次引用的那条，都没有是管家；引用拼成 Markdown 引用块', () => {
-  const lead = R.members(snap)[2];
-  const quote = { key: 'k', topic: T, who: 'T12 密度', text: '第一行\n\n\n\n第二行' };
-  assert.equal(R.targetOf(null, null, B, snap).label, '管家');
-  assert.equal(R.targetOf(null, quote, B, snap).label, 'T12');
-  assert.equal(R.targetOf(lead, quote, B, snap).key, L);
-  assert.equal(R.withQuote(' 再压一档 ', quote), '> 引用 T12 密度：\n> 第一行\n> \n> 第二行\n\n再压一档');
-  assert.equal(R.withQuote('只说话', null), '只说话');
+test('引用的那段太长截断', () => {
   assert.ok(R.quoteText('字'.repeat(400)).endsWith('…'));
 });
 

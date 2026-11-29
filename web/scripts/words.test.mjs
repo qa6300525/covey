@@ -47,10 +47,9 @@ test('发件状态一套说法：发送中 → 已发出等 Covey → 回执 / �
   const late = O.opWords('timeout');
   assert.doesNotMatch(late, /失败|没办成|没开看板/u);
   assert.match(late, /发件箱/u);
-  // 一分钟的等法：头三次 0.7 秒，之后 1.5 秒
-  let ms = 0;
-  for (let i = 0; i < O.OP_TRIES; i += 1) ms += O.opDelay(i);
-  assert.ok(ms >= O.OP_WAIT_MS && ms < O.OP_WAIT_MS + 1500, `等了 ${ms} 毫秒`);
+  // 出错后再问前隔多久：头三次 0.7 秒，之后 1.5 秒（等回执用长轮询，见 sendOp.ts 的 waitOutbox）
+  assert.deepEqual([0, 1, 2, 3, 9].map(O.opDelay), [700, 700, 700, 1500, 1500]);
+  assert.equal(O.OP_WAIT_MS, 60000);
 });
 
 test('回执不露开关名（整理专项没开时 Covey 写的 COVEY_PROJECT_TIDY）；「不管了」不再说“只记在这台设备上”', () => {

@@ -1,20 +1,23 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link, Outlet, useLocation, useNavigate, useMatch } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { Archive, ArchiveRestore, ArrowLeft, Bot, ChevronDown, ChevronRight, FolderOpen, LayoutDashboard, ListTree, Menu, Palette, PanelLeft, Pencil, Plus, Search, Settings, Share2, Sparkles } from 'lucide-react';
+import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, FolderOpen, LayoutDashboard, ListTree, Palette, PanelLeft, Pencil, Plus, Search, Settings, Share2, Sparkles } from 'lucide-react';
 import { toast } from 'sonner';
 import { Skeleton } from '@/components/ui/skeleton';
 import type { SnapshotProject, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { prefetchRoom, prefetchTurns, useArchiveTopic, useRenameTopic, useSettings, useSnapshot, useWarmup } from '@client/src/hooks/use-workbench';
-import { ageMs, errorText } from '@client/src/lib/workbench-format';
+import { errorText } from '@client/src/lib/workbench-format';
 import { byRecent, hhmm, isRunning, isWaiting, pref, setPref, staleWords, toneOf, toneWord, topicNumberOf, type ToneKey } from './lib';
 import { Avatar, Dot, useTick } from './ui';
 import { RoleAvatar, TopicBadge } from './RoleAvatar';
 import { MarqueeTitle } from './MarqueeTitle';
 import { FilePreviewDrawer } from './FilePreviewDrawer';
+// 页面头 Head 在 ./Head（T86 体检 #21a：各页引它不再拖上整个外壳）
+import { SyncDot } from './Head';
+import { themeClass } from './ThemeLayer';
 import { setBadgeStyle, setCollapsed, setMenu, setPalette, useUi, type UiState } from './store';
-import { notePath, useBack } from './navBack';
+import { notePath } from './navBack';
 import { BADGE_STYLES, PALETTES, paletteMeta } from './palettes';
 import { listTone } from './topicText';
 import { askNumbers, asks, askSum, haltWords, isHalted, stoppedSet, type Asks } from './projectData';
@@ -24,6 +27,8 @@ import './unify.css';
 import './craft.css';
 import './themes.css';
 import './mobile-native.css';
+// 侧栏底下的设置链接（.sidelink）的样式在 settings.css：以前设置页、换配置面板顺带引进来；按路由拆包后落在看板时它没到，外壳自己引
+import './settings.css';
 
 
 /** 侧栏话题行右下角画状态点的状态：要你处理、告诉你一声和在做的；做完、空闲、排队、已停止不画（灰点不带信息） */
@@ -476,17 +481,16 @@ const SideSearch: React.FC<{ mini: boolean }> = ({ mini }) => {
   );
 };
 
-export const SyncDot: React.FC<{ at: string | null | undefined }> = ({ at }) => {
-  useTick(15000);
-  const age: number | null = ageMs(at);
-  const fresh: boolean = age !== null && age <= 180000;
-  return <i className="sync" title={at ? `最后同步 ${at}` : '还没同步'} style={fresh ? undefined : { background: 'var(--stop)', animation: 'none' }} />;
-};
-
 const SIDE_MIN = 196;
 const SIDE_MAX = 480;
 const SIDE_DEF = 240;
 const clampSide = (w: number): number => Math.max(SIDE_MIN, Math.min(SIDE_MAX, Math.round(w)));
+/** 侧栏宽度：主人拖过就是拖到的宽度，没拖过是 SIDE_DEF。真侧栏和冷启动骨架都用它（T86 体检 S-5：骨架以前没写宽度，
+ * 落到样式表里的 248px，真侧栏一出来是 240px，首屏跳 8px） */
+const savedSideW = (): number => {
+  const raw: number = Number(pref('side_width', String(SIDE_DEF)));
+  return Number.isFinite(raw) && raw >= SIDE_MIN ? clampSide(raw) : SIDE_DEF;
+};
 
 /** 侧栏本体。快照从外面给：手机抽屉关着时外面一直给同一份，这里整块不重画 */
 const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open = true }: { data: SnapshotResponse; mini: boolean; drawer?: boolean; open?: boolean }) {
@@ -495,10 +499,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
   const now: number = useTick(60000);
   const [shown, setShown] = useState<number>(LOOSE_PAGE);
   const scroller = React.useRef<HTMLDivElement>(null);
-  const [sideW, setSideW] = useState<number>(() => {
-    const raw: number = Number(pref('side_width', String(SIDE_DEF)));
-    return Number.isFinite(raw) && raw >= SIDE_MIN ? clampSide(raw) : SIDE_DEF;
-  });
+  const [sideW, setSideW] = useState<number>(savedSideW);
   const [resizing, setResizing] = useState<boolean>(false);
   const startResize = (e: React.PointerEvent<HTMLDivElement>): void => {
     if (mini || drawer) return;
@@ -1033,75 +1034,6 @@ const TabBar: React.FC = () => {
   );
 };
 
-/** 页面头：电脑一行标题；手机是顶栏（汉堡或返回）。expand：手机上点标题区把副标题（专项的目标）展开成几行，再点收起 */
-export const Head: React.FC<{
-  title: React.ReactNode;
-  docTitle?: string;
-  sub?: React.ReactNode;
-  badge?: React.ReactNode;
-  right?: React.ReactNode;
-  back?: string;
-  tags?: React.ReactNode;
-  expand?: boolean;
-}> = ({ title, docTitle, sub, badge, right, back, tags, expand }) => {
-  const desktop: boolean = useIsDesktop();
-  const goBack = useBack(back ?? '/');
-  const [full, setFull] = useState<boolean>(false);
-  useEffect(() => {
-    const raw: string = (docTitle ?? (typeof title === 'string' ? title : '')).trim();
-    document.title = raw && raw !== 'Covey' ? `${raw} · Covey` : 'Covey';
-    return () => {
-      document.title = 'Covey';
-    };
-  }, [title, docTitle]);
-  if (desktop) {
-    return (
-      <div className="hd">
-        <div className="ttl">
-          <div className="l1">
-            {tags}
-            {typeof title === 'string' ? <MarqueeTitle text={title} as="h1" /> : <h1>{title}</h1>}
-            {badge}
-          </div>
-          {sub ? <div className="goal">{sub}</div> : null}
-        </div>
-        <span className="sp" />
-        {right}
-      </div>
-    );
-  }
-  const canExpand: boolean = !!expand && !!sub;
-  return (
-    <div className={`mtop${canExpand && full ? ' open' : ''}`}>
-      {back ? (
-        <a className="ib" role="button" aria-label="返回" onClick={goBack}>
-          <ArrowLeft />
-        </a>
-      ) : (
-        <a className="ib" role="button" aria-label="菜单" onClick={() => setMenu(true)}>
-          <Menu />
-        </a>
-      )}
-      <div
-        className={`tt${canExpand ? ' tap' : ''}`}
-        role={canExpand ? 'button' : undefined}
-        aria-expanded={canExpand ? full : undefined}
-        onClick={canExpand ? () => setFull(!full) : undefined}
-      >
-        <h1>{title}</h1>
-        {sub ? (
-          <span className="ms">
-            <span className="mst">{sub}</span>
-            {canExpand ? <ChevronDown className="msc" /> : null}
-          </span>
-        ) : null}
-      </div>
-      {badge}
-      {right}
-    </div>
-  );
-};
-
 /** 侧栏底栏快捷配色按钮：不跳页即可实时切换 6 套精选配色与 3 种 T 号风格 */
 const QuickThemePicker: React.FC = () => {
   const ui = useUi();
@@ -1326,7 +1258,7 @@ const Shell: React.FC = () => {
     return () => window.clearTimeout(id);
   }, [desktop, ui.menu]);
   useMatch('/');
-  const cls: string = `cv${ui.light ? ' light' : ''} pal-${ui.palette} bmode-${ui.badgeStyle}${desktop ? '' : ' m'}${inFeishu ? ' in-feishu' : ''}${kbOpen ? ' kb-open' : ''}${staleWordsLine ? ' has-stale' : ''}`;
+  const cls: string = `${themeClass(ui)}${desktop ? '' : ' m'}${inFeishu ? ' in-feishu' : ''}${kbOpen ? ' kb-open' : ''}${staleWordsLine ? ' has-stale' : ''}`;
   // 数据还没到：在取，或没网时请求挂着（这时不算“在载入”，以前会落到各页自己的空白上）
   if (isLoading || (!data && !isError)) {
     return (
@@ -1334,12 +1266,18 @@ const Shell: React.FC = () => {
         <div className="app">
           {desktop ? (
             <>
-              <div className="side" style={{ gap: 12, paddingTop: 16 }}>
-                <Skeleton className="h-6 w-24" />
-                <Skeleton className="h-8 w-full" />
-                <Skeleton className="h-7 w-full" />
-                <Skeleton className="h-7 w-3/4" />
-              </div>
+              {ui.collapsed ? (
+                <div className="side mini" style={{ gap: 12, paddingTop: 16 }}>
+                  <Skeleton className="h-8 w-8" />
+                </div>
+              ) : (
+                <div className="side" style={{ gap: 12, paddingTop: 16, width: savedSideW() }}>
+                  <Skeleton className="h-6 w-24" />
+                  <Skeleton className="h-8 w-full" />
+                  <Skeleton className="h-7 w-full" />
+                  <Skeleton className="h-7 w-3/4" />
+                </div>
+              )}
               <div className="main" />
             </>
           ) : (
@@ -1393,3 +1331,4 @@ const Shell: React.FC = () => {
 
 export default Shell;
 export { Plus };
+

@@ -10,7 +10,7 @@ import ProjectGraph from './ProjectGraph';
 import ProjectRail from './ProjectRail';
 import ProjectReport from './ProjectReport';
 import { ToneBar } from './ProjectsPage';
-import { Head } from './Shell';
+import { Head } from './Head';
 import { setProjectRail, useUi } from './store';
 import { DurValue, Pill, Tile, useTick } from './ui';
 import { haltWords, isHalted, leadOf, metrics, ownTopics, projectNote, projectPill, toneCounts, type ProjectMetrics } from './projectData';
@@ -42,47 +42,6 @@ const ProjectTabs: React.FC<{ base: string; view: View; mobile?: boolean; rail?:
       {items.map(([v, path, label]) => (
         <Link key={v} to={`${base}${path}`} className={view === v ? 'on' : ''}>{label}</Link>
       ))}
-    </div>
-  );
-};
-
-/** 电脑：专项头部的五块磁贴（手机是 MetricLine 一行） */
-export const MetricStrip: React.FC<{ m: ProjectMetrics; topics: SnapshotTopic[] }> = ({ m, topics }) => {
-  const now: number = useTick(30000);
-  const waiting: number = topics.filter(isWaiting).length;
-  const run: number = topics.filter(isRunning).length;
-  return (
-    <div className="strip">
-      <div className="tiles" style={{ gridTemplateColumns: 'repeat(5,1fr)' }}>
-        <div className="tile">
-          <div className="k">话题</div>
-          <div className="v">{topics.length}</div>
-          <div className="seg">
-            {topics.map((t: SnapshotTopic) => (
-              <i key={t.key} className={`tone-${listTone(t)}`} style={{ flex: 1, background: 'var(--c)' }} />
-            ))}
-          </div>
-        </div>
-        <div className="tile" title="专项开张到现在过了多久（日历时间，不管有没有话题在干活）">
-          <div className="k">开张至今</div>
-          <div className="v">{m.startedAt ? <DurValue sec={Math.max(60, now - m.startedAt)} /> : '—'}</div>
-        </div>
-        <div className="tile" title="专项里每个话题实际在跑的时间加起来；几个话题同时跑会各算各的，所以可能比“开张至今”还长">
-          <div className="k">各话题干活合计</div>
-          <div className="v">{m.work ? <DurValue sec={m.work} /> : '—'}</div>
-        </div>
-        <div className={`tile${waiting ? ' c-wait' : ''}`}>
-          <div className="k">等你</div>
-          {/* 有话题在等你时先说几个（和看板一致）；没有时说你平时多久回 */}
-          <div className="v">{!waiting && m.avgWait !== null ? <DurValue sec={m.avgWait} /> : waiting}</div>
-          <div className="sub">{!waiting && m.avgWait !== null ? '现在没有 · 平均' : '个话题'}</div>
-        </div>
-        <div className="tile">
-          <div className="k">token</div>
-          <div className="v">{m.tokens ? fmtTok(m.tokens) : '—'}</div>
-          <div className="sub">{m.cachePct !== null ? `缓存命中 ${m.cachePct}%` : run ? `${run} 在做` : ''}</div>
-        </div>
-      </div>
     </div>
   );
 };

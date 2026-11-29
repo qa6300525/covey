@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, ExternalLink, ImageOff, X } from 'lucide-react';
 import { axiosForBackend } from '@lark-apaas/client-toolkit/utils/getAxiosForBackend';
 import type { TurnImage } from '@shared/api.interface';
+import { ThemeLayer } from './ThemeLayer';
 
 /** 一轮带的图片（Covey 数据约定 v19）：主人发的图（sent）、任务用 show_images 推给主人的图（shown）。
  *  图片只走本应用的 /api/images/:id（要登录、只有主人），页面拿不到本机路径，也没有公开直链。
@@ -173,44 +174,46 @@ export const Lightbox: React.FC<{ images: TurnImage[]; at: number; onAt: (i: num
     };
   }, [go, n, onClose]);
   return createPortal(
-    <div className="lbx" role="dialog" aria-modal="true" aria-label="看大图" onClick={onClose}>
-      <div className="lbx-top" onClick={(e: React.MouseEvent) => e.stopPropagation()}>
-        <span className="lbx-n">{n > 1 ? `${at + 1} / ${n}` : ''}</span>
-        <span className="lbx-note">{img.note || (img.w && img.h ? `${img.w} × ${img.h}` : '')}</span>
-        {got && typeof got === 'object' ? (
-          <a className="lbx-btn" href={got.url} target="_blank" rel="noreferrer" title="新标签页打开">
-            <ExternalLink />
-          </a>
+    <ThemeLayer>
+      <div className="lbx" role="dialog" aria-modal="true" aria-label="看大图" onClick={onClose}>
+        <div className="lbx-top" onClick={(e: React.MouseEvent) => e.stopPropagation()}>
+          <span className="lbx-n">{n > 1 ? `${at + 1} / ${n}` : ''}</span>
+          <span className="lbx-note">{img.note || (img.w && img.h ? `${img.w} × ${img.h}` : '')}</span>
+          {got && typeof got === 'object' ? (
+            <a className="lbx-btn" href={got.url} target="_blank" rel="noreferrer" title="新标签页打开">
+              <ExternalLink />
+            </a>
+          ) : null}
+          <button type="button" className="lbx-btn" onClick={onClose} title="关闭（Esc）" aria-label="关闭">
+            <X />
+          </button>
+        </div>
+        <div className="lbx-stage">
+          {gone ? (
+            <span className="lbx-gone" onClick={(e: React.MouseEvent) => e.stopPropagation()}><ImageOff />这张图已过期，网页上只留 90 天；飞书里还能看</span>
+          ) : got === 'failed' ? (
+            <span className="lbx-gone" onClick={(e: React.MouseEvent) => e.stopPropagation()}><ImageOff />没加载出来，稍后再点开试试</span>
+          ) : got && typeof got === 'object' ? (
+            <img key={img.id} src={got.url} alt={img.note || ''} onClick={(e: React.MouseEvent) => e.stopPropagation()} />
+          ) : (
+            <span className="lbx-gone">加载中…</span>
+          )}
+        </div>
+        {n > 1 ? (
+          <>
+            <button type="button" className="lbx-nav l" onClick={(e: React.MouseEvent) => { e.stopPropagation(); go(-1); }} aria-label="上一张"><ChevronLeft /></button>
+            <button type="button" className="lbx-nav r" onClick={(e: React.MouseEvent) => { e.stopPropagation(); go(1); }} aria-label="下一张"><ChevronRight /></button>
+            <div className="lbx-strip" onClick={(e: React.MouseEvent) => e.stopPropagation()}>
+              {images.map((x: TurnImage, i: number) => (
+                <button type="button" key={`${x.id}-${i}`} className={i === at ? 'on' : ''} onClick={() => onAt(i)} aria-label={`第 ${i + 1} 张`}>
+                  <StripThumb img={x} />
+                </button>
+              ))}
+            </div>
+          </>
         ) : null}
-        <button type="button" className="lbx-btn" onClick={onClose} title="关闭（Esc）" aria-label="关闭">
-          <X />
-        </button>
       </div>
-      <div className="lbx-stage">
-        {gone ? (
-          <span className="lbx-gone" onClick={(e: React.MouseEvent) => e.stopPropagation()}><ImageOff />这张图已过期，网页上只留 90 天；飞书里还能看</span>
-        ) : got === 'failed' ? (
-          <span className="lbx-gone" onClick={(e: React.MouseEvent) => e.stopPropagation()}><ImageOff />没加载出来，稍后再点开试试</span>
-        ) : got && typeof got === 'object' ? (
-          <img key={img.id} src={got.url} alt={img.note || ''} onClick={(e: React.MouseEvent) => e.stopPropagation()} />
-        ) : (
-          <span className="lbx-gone">加载中…</span>
-        )}
-      </div>
-      {n > 1 ? (
-        <>
-          <button type="button" className="lbx-nav l" onClick={(e: React.MouseEvent) => { e.stopPropagation(); go(-1); }} aria-label="上一张"><ChevronLeft /></button>
-          <button type="button" className="lbx-nav r" onClick={(e: React.MouseEvent) => { e.stopPropagation(); go(1); }} aria-label="下一张"><ChevronRight /></button>
-          <div className="lbx-strip" onClick={(e: React.MouseEvent) => e.stopPropagation()}>
-            {images.map((x: TurnImage, i: number) => (
-              <button type="button" key={`${x.id}-${i}`} className={i === at ? 'on' : ''} onClick={() => onAt(i)} aria-label={`第 ${i + 1} 张`}>
-                <StripThumb img={x} />
-              </button>
-            ))}
-          </div>
-        </>
-      ) : null}
-    </div>,
+    </ThemeLayer>,
     document.body,
   );
 };

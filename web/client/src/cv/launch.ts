@@ -36,8 +36,6 @@ function uniq(d: LaunchData, pick: (m: LaunchModel) => [string, string], keep: (
 export const harnessOptions = (d: LaunchData): SettingsOption[] => uniq(d, (m: LaunchModel) => [m.harness, m.harness_title]);
 export const providerOptions = (d: LaunchData, harness: string): SettingsOption[] =>
   uniq(d, (m: LaunchModel) => [m.provider, m.provider_title], (m: LaunchModel) => m.harness === harness);
-export const modelOptions = (d: LaunchData, harness: string, provider: string): SettingsOption[] =>
-  uniq(d, (m: LaunchModel) => [m.key, m.label], (m: LaunchModel) => m.harness === harness && m.provider === provider);
 
 /** 规则 2：换 Harness */
 export function pickHarness(d: LaunchData, sel: Sel, harness: string): Sel {

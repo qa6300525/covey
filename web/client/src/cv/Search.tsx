@@ -5,7 +5,7 @@ import { ArrowRight } from 'lucide-react';
 import type { SearchHit, SnapshotTopic } from '@shared/api.interface';
 import { prefetchTurns, useSearch, useSnapshot } from '@client/src/hooks/use-workbench';
 import { errorText, shortTime } from '@client/src/lib/workbench-format';
-import { Head } from './Shell';
+import { Head } from './Head';
 import { Dot } from './ui';
 import { toneOf, toneWord, topicNumberOf } from './lib';
 import { TopicBadge } from './RoleAvatar';

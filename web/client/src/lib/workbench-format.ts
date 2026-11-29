@@ -25,11 +25,6 @@ export function shortTime(v: number | string | null | undefined): string {
   return `${day} ${hm}`;
 }
 
-export function ageSeconds(v: string | null | undefined): number | null {
-  const d: Date | null = toDate(v);
-  return d ? Math.max(0, Math.round((Date.now() - d.getTime()) / 1000)) : null;
-}
-
 export function errorText(e: unknown): string {
   const err = e as { response?: { data?: { error?: { message?: string } } }; message?: string };
   return err?.response?.data?.error?.message ?? err?.message ?? '出错了';

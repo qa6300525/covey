@@ -11,7 +11,7 @@ import { fetchOutboxStatus, postOutbox } from '@client/src/api/workbench';
 import { toast } from 'sonner';
 import { errorText, oneLineText } from '@client/src/lib/workbench-format';
 import { cleanLabel, isRec, quickAnswerable } from './Question';
-import { Head, SyncDot } from './Shell';
+import { Head, SyncDot } from './Head';
 import { ConclusionBand, ConfirmButton, Dot, Pill, RollNum, Spark, StateBar, StepCells, TodoBar, useTick } from './ui';
 import { byNumberDesc, byRecent, fmtTok, hhmm, pref, setPref, staleWords, toneOf, waitText, type ToneKey } from './lib';
 import { BRAND, STATES } from './look.gen';

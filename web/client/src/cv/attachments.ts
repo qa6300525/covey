@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react';
 import { UPLOAD_MAX_BYTES, UPLOAD_MAX_FILES, UPLOAD_PART_BYTES, type SayFile } from '@shared/api.interface';
 import { uploadDone, uploadPart, uploadStart } from '@client/src/api/workbench';
 import { errorText } from '@client/src/lib/workbench-format';
+import { retryable } from './retryable';
 
 /** 输入框的一个附件（v20）：选好就开始传，传完才有 file（say 里带的编号） */
 export interface Attachment {
@@ -35,17 +36,16 @@ function base64Of(blob: Blob): Promise<string> {
   });
 }
 
+/** 出错了隔一会儿再试，最多再试 RETRIES 次；4xx（408、429 除外）不再试，直接报（T86 体检 #27b）。最后一次失败不再空等 */
 async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
-  let last: unknown;
-  for (let i = 0; i <= RETRIES; i += 1) {
+  for (let i = 0; ; i += 1) {
     try {
       return await fn();
     } catch (e) {
-      last = e;
+      if (i >= RETRIES || !retryable(e)) throw e;
       await new Promise<void>((r) => window.setTimeout(r, 600 * (i + 1)));
     }
   }
-  throw last;
 }
 
 /** 粘贴的截图没有名字（image.png），加上时刻免得几张同名 */
@@ -181,10 +181,15 @@ export function useAttachments(conv: string): {
       const name: string = nameOf(f);
       blobs.set(key, f);
       next.push({ key, name, mime: f.type || 'application/octet-stream', size: f.size, image, phase: 'uploading', progress: 0, at: Date.now() });
-      if (image) void thumbOf(f).then((thumb?: string) => thumb && blobs.has(key) && patch(conv, key, { thumb }));
-      void upload(conv, key, f, name);
     }
+    // 先放进列表再开始传（T86 体检 #27b）：以前先开传、后入列，upload 开头那次改状态找不到这一项，白写一遍存档；小图同理
     if (next.length) setList(conv, (cur: Attachment[]) => [...cur, ...next]);
+    for (const a of next) {
+      const f: File | undefined = blobs.get(a.key);
+      if (!f) continue;
+      if (a.image) void thumbOf(f).then((thumb?: string) => thumb && blobs.has(a.key) && patch(conv, a.key, { thumb }));
+      void upload(conv, a.key, f, a.name);
+    }
     return notes.join('；');
   };
   const remove = (key: string): void => {

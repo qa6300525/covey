@@ -22,7 +22,7 @@ import { postOutbox } from '@client/src/api/workbench';
 import { waitOutbox } from './sendOp';
 import { newOpId, SETTINGS_KEY, useSettings } from '@client/src/hooks/use-workbench';
 import { errorText } from '@client/src/lib/workbench-format';
-import { Head } from './Shell';
+import { Head } from './Head';
 import { BADGE_STYLES, PALETTES } from './palettes';
 import { TopicBadge } from './RoleAvatar';
 import { setBadgeStyle, setPalette, useUi } from './store';

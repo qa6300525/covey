@@ -266,9 +266,7 @@
 
 /* ---------- 3. 看板三栏自适应（彻底消除右侧栏裁切）与卡片精修 ---------- */
 
-.cv .side {
-  width: 248px;
-}
+/* 侧栏宽度不在这里定：真侧栏是行内宽度（拖过的宽度或 240px），骨架也照它（Shell.tsx savedSideW）；以前这里的 248px 让首屏跳 8px（T86 体检 S-5） */
 
 .cv .a-center {
   flex: 1;
@@ -310,10 +308,6 @@
 }
 
 @media (max-width: 1280px) {
-  .cv .side {
-    width: 228px;
-  }
-
   .cv .nb-rail {
     width: 248px;
     padding: 18px 14px;

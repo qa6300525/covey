@@ -7,7 +7,7 @@ import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { useArchiveTopic, useRenameTopic, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
 import { errorText, shortTime } from '@client/src/lib/workbench-format';
 import { Conversation } from './Conversation';
-import { Head } from './Shell';
+import { Head } from './Head';
 import { setTopicRail, useUi } from './store';
 import { MarqueeTitle } from './MarqueeTitle';
 import { Pill } from './ui';
