@@ -3,6 +3,7 @@ import { Bot, ChevronDown, ChevronRight, Circle, FileText, Globe, Lightbulb, Pen
 import type { LiveProcessEvent, StepView } from '@shared/api.interface';
 import { Md } from './Md';
 import { fmtDur, fmtShort, STEP_VERB } from './lib';
+import { batchOpen, pickedIn, stepKey, togglePick, toggleBatch } from './processFold';
 import { stepParts } from './Waterfall';
 import { useTick } from './ui';
 
@@ -205,10 +206,17 @@ function summarizeKinds(tools: StepView[]): string {
   return [...counts.entries()].map(([k, n]) => `${k} ${n}`).join(' · ');
 }
 
-const ToolBatch: React.FC<{ tools: StepView[]; live: boolean; defaultOpen: boolean }> = ({ tools, live, defaultOpen }) => {
+/** 一组工具调用：收起时只有标题一行（在做什么或几个工具、出错几个、用时），点开是每步一行，再点一步看它的详情。
+ * 展开和点开的那一步由 ProcessTimeline 记着（processFold.ts），这里不存状态。 */
+const ToolBatch: React.FC<{
+  tools: StepView[];
+  live: boolean;
+  open: boolean;
+  picked: string;
+  onToggle: () => void;
+  onPick: (key: string) => void;
+}> = ({ tools, live, open, picked, onToggle, onPick }) => {
   const now: number = useTick(live ? 1000 : 3600000);
-  const [open, setOpen] = useState<boolean>(defaultOpen);
-  const [picked, setPicked] = useState<string>('');
   const runningStep: StepView | undefined = [...tools].reverse().find((t) => t.status === 'running');
   const failedCount: number = tools.filter((t) => t.status === 'failed').length;
   const totalSec: number = tools.reduce((acc, t) => {
@@ -220,7 +228,7 @@ const ToolBatch: React.FC<{ tools: StepView[]; live: boolean; defaultOpen: boole
 
   return (
     <div className={`pt-tools${runningStep ? ' live' : ''}${open ? ' open' : ''}`}>
-      <button type="button" className="pt-tools-h" onClick={() => setOpen(!open)} aria-expanded={open}>
+      <button type="button" className="pt-tools-h" onClick={onToggle} aria-expanded={open}>
         {open ? <ChevronDown className="pt-chev" /> : <ChevronRight className="pt-chev" />}
         {runningStep ? <i className="pt-dot run" /> : failedCount ? <i className="pt-dot fail" /> : <Terminal className="pt-hic" />}
         {runningStep ? (
@@ -240,7 +248,7 @@ const ToolBatch: React.FC<{ tools: StepView[]; live: boolean; defaultOpen: boole
       {open ? (
         <div className="pt-tlist">
           {tools.map((s: StepView, idx: number) => {
-            const key = s.id || `${idx}-${s.started_at}`;
+            const key = stepKey(s, idx);
             const isRun = s.status === 'running';
             const isFail = s.status === 'failed';
             const dur = s.started_at ? Math.max(0, (s.ended_at ?? (isRun ? now : s.started_at)) - s.started_at) : 0;
@@ -251,7 +259,7 @@ const ToolBatch: React.FC<{ tools: StepView[]; live: boolean; defaultOpen: boole
                 <button
                   type="button"
                   className={`pt-trow${isRun ? ' live' : ''}${isFail ? ' fail' : ''}`}
-                  onClick={() => setPicked(showDetail ? '' : key)}
+                  onClick={() => onPick(key)}
                   aria-expanded={showDetail}
                 >
                   <span className="pt-tic">{ICON[s.kind] ?? ICON.other}</span>
@@ -301,21 +309,22 @@ const ReasoningFold: React.FC<{ items: string[] }> = ({ items }) => {
   );
 };
 
-/** 叙事式过程流：每个模型中间回复（content）在上，它触发的一组工具调用紧凑挂在下方，可一键展开 */
+/** 叙事式过程流：每个模型中间回复（content）在上，它触发的一组工具调用紧凑挂在下方，可一键展开。
+ * 工具调用默认都收起（在跑的、已结束的一轮一样），标题一行写着在做什么；主人点开的记在这里，快照刷新、新步骤进来不收回去。 */
 export const ProcessTimeline: React.FC<{
   steps: StepView[];
   liveEvents?: LiveProcessEvent[];
   live: boolean;
   fallbackBody?: string;
 }> = ({ steps, liveEvents, live, fallbackBody }) => {
+  const [opened, setOpened] = useState<ReadonlySet<string>>(() => new Set<string>());
+  const [picked, setPicked] = useState<ReadonlySet<string>>(() => new Set<string>());
   const groups = buildGroups(steps, liveEvents, fallbackBody);
   if (!groups.length) return null;
   return (
     <div className="pt-flow">
       {groups.map((g: NarrativeGroup, idx: number) => {
         const isLast = idx === groups.length - 1;
-        const hasRunning = g.tools.some((t) => t.status === 'running');
-        const defaultToolsOpen = hasRunning || (isLast && live && g.tools.length <= 5) || (!g.content && groups.length === 1);
         return (
           <div key={g.id} className={`pt-step${isLast && live ? ' cur' : ''}`}>
             {g.reasonings.length ? <ReasoningFold items={g.reasonings} /> : null}
@@ -325,7 +334,16 @@ export const ProcessTimeline: React.FC<{
                 <Md body={g.content} />
               </div>
             ) : null}
-            {g.tools.length ? <ToolBatch tools={g.tools} live={live} defaultOpen={defaultToolsOpen} /> : null}
+            {g.tools.length ? (
+              <ToolBatch
+                tools={g.tools}
+                live={live}
+                open={batchOpen(opened, g.tools)}
+                picked={pickedIn(picked, g.tools)}
+                onToggle={() => setOpened((prev: ReadonlySet<string>) => toggleBatch(prev, g.tools))}
+                onPick={(key: string) => setPicked((prev: ReadonlySet<string>) => togglePick(prev, g.tools, key))}
+              />
+            ) : null}
           </div>
         );
       })}
