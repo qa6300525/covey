@@ -61,7 +61,10 @@ CREATE TABLE IF NOT EXISTS turns (
   _updated_by user_profile DEFAULT (CASE WHEN current_setting('app.user_id', TRUE) = '' THEN NULL ELSE concat('(', current_setting('app.user_id', TRUE), ')')::user_profile END)
 );
 COMMENT ON TABLE turns IS 'Covey 推来的每一轮（你说的和它答的）';
-CREATE INDEX IF NOT EXISTS idx_turns_topic_key ON turns(topic_key);
+-- 快照给每个话题带最新一轮（lateral … order by seq desc limit 1）靠 (topic_key, seq) 倒着读一条；只有 topic_key 时每个话题的轮次都要全读出来再排序
+-- （T86 体检 #19a，PGlite 实测 90 个话题×500 轮：477 ms→24 ms）。自托管版 server/selfhost/schema.ts 一直是这个复合索引。
+-- 已经建好库的应用不会自动补（deploy.py 建过表就跳过这一步），要补单独执行这一句；旧的 idx_turns_topic_key 留着也不碍事
+CREATE INDEX IF NOT EXISTS idx_turns_topic_seq ON turns(topic_key, seq);
 
 CREATE TABLE IF NOT EXISTS questions (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
