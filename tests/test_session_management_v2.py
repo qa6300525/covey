@@ -435,7 +435,8 @@ class TopicRolloverThresholdTests(unittest.TestCase):
         self.env = mock.patch.dict(os.environ)
         self.env.start()
         self.addCleanup(self.env.stop)
-        for name in (session_recovery.TOPIC_ROLLOVER_ENV, "LARK_BRIDGE_TOPIC_ROLLOVER_TOKENS"):
+        for name in (session_recovery.TOPIC_ROLLOVER_ENV, "LARK_BRIDGE_TOPIC_ROLLOVER_TOKENS",
+                     session_recovery.NET_COMPACT_ENV, "LARK_BRIDGE_TOPIC_COMPACT_TOKENS"):
             os.environ.pop(name, None)
         self.app = harness_app(CODEX_SPEC, CodexBackend(), CodexSessionStore())
 
@@ -537,11 +538,58 @@ class TopicRolloverThresholdTests(unittest.TestCase):
         self.assertEqual(sid, SID_1)
         self.assertFalse((tdir / "handoff" / session_recovery.ROLLOVER_FILE).exists())
         self.assertEqual(asked, [(2, {"tokens": 850_000, "threshold": 820_000, "why": session_recovery.NET_WHY})])
-        # Under the share nothing is asked.
+        # Under the share and under net_compact_tokens nothing is asked.
         asked.clear()
-        ctx, tdir = self.topic("b9" * 16, tokens=600_000, window=1_000_000)
+        ctx, tdir = self.topic("b9" * 16, tokens=290_000, window=1_000_000)
         _, sid = self.settle(ctx, "b9" * 16, compaction=compaction)
         self.assertEqual((sid, asked), (SID_1, []))
+
+    def test_the_net_compacts_at_300k_whatever_the_window_where_the_harness_can_compact(self):
+        # T85 on Claude Code with a 1M window sat at 741K: 82% of it is 820K, so nothing compacted.
+        asked = []
+        compaction = SimpleNamespace(supported=lambda ctx: True,
+                                     set_requested=lambda ctx, job_id=0, **sizes: asked.append((job_id, sizes)))
+        why = session_recovery.net_tokens_why(300_000)
+        self.assertEqual(why, "上一轮结束时上下文超过 30 万 token，先压缩再接着做")
+        for n, (tokens, window) in enumerate(((300_000, 1_000_000), (741_000, 1_000_000), (310_000, 0))):
+            asked.clear()
+            tid = f"d{n}" * 16
+            ctx, tdir = self.topic(tid, tokens=tokens, window=window)  # A window the backend did not report too.
+            _, sid = self.settle(ctx, tid, compaction=compaction)
+            self.assertEqual(sid, SID_1, (tokens, window))
+            self.assertFalse((tdir / "handoff" / session_recovery.ROLLOVER_FILE).exists(), (tokens, window))
+            self.assertEqual(asked, [(2, {"tokens": tokens, "threshold": 300_000, "why": why})], (tokens, window))
+        # Past 82% of a small window first: that line and its words.
+        asked.clear()
+        ctx, tdir = self.topic("d5" * 16, tokens=170_000, window=200_000)
+        self.settle(ctx, "d5" * 16, compaction=compaction)
+        self.assertEqual(asked, [(2, {"tokens": 170_000, "threshold": 164_000, "why": session_recovery.NET_WHY})])
+        # After a question too.
+        asked.clear()
+        ctx, tdir = self.topic("d6" * 16, status="waiting_user", tokens=320_000, window=1_000_000)
+        self.settle(ctx, "d6" * 16, compaction=compaction)
+        self.assertEqual([sizes["threshold"] for _, sizes in asked], [300_000])
+
+    def test_the_300k_line_follows_its_variable_and_never_rolls_a_session_over(self):
+        asked = []
+        compaction = SimpleNamespace(supported=lambda ctx: True,
+                                     set_requested=lambda ctx, job_id=0, **sizes: asked.append((job_id, sizes)))
+        for n, (raw, want) in enumerate((("400000", []), ("0", []), ("-5", []), ("250000", [250_000]),
+                                         ("abc", [300_000]), ("", [300_000]))):
+            asked.clear()
+            os.environ[session_recovery.NET_COMPACT_ENV] = raw
+            tid = f"e{n}" * 16
+            ctx, tdir = self.topic(tid, tokens=320_000, window=1_000_000)
+            _, sid = self.settle(ctx, tid, compaction=compaction)
+            self.assertEqual(sid, SID_1, raw)
+            self.assertEqual([sizes["threshold"] for _, sizes in asked], want, raw)
+        os.environ.pop(session_recovery.NET_COMPACT_ENV)
+        # A Harness that cannot compact keeps its session under 82% of the window: the line is only for compaction.
+        tid = "e9" * 16
+        ctx, tdir = self.topic(tid, tokens=700_000, window=1_000_000)
+        _, sid = self.settle(ctx, tid, compaction=SimpleNamespace(supported=lambda ctx: False))
+        self.assertEqual(sid, SID_1)
+        self.assertFalse((tdir / "handoff" / session_recovery.ROLLOVER_FILE).exists())
 
     def test_the_net_reads_only_the_turn_that_left_this_session(self):
         # The previous turn's record is of another session (a switch back, a session replaced meanwhile): not this one's size.

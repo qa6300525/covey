@@ -12,7 +12,8 @@ Handles three gaps in native session continuity:
    The net under an ordinary topic left to its Harness (``near_window``): a turn that ended past
    ``ROLLOVER_SHARE`` of the model's window means the Harness did not compact, so the next turn compacts the
    session first where the Harness can (a compaction request, app/compaction.py: the session stays) and rolls
-   over where it cannot.
+   over where it cannot. Where it can, a turn that ended at ``net_compact_tokens`` (COVEY_TOPIC_COMPACT_TOKENS)
+   has the next one compact first too, whatever the window.
 2. Mid-topic session reset recovery (``recover_turn``): when ``session_id`` was cleared after a stop
    or failure on a topic with more history than ``recent_history`` keeps (12 rows / 6 rounds), write
    the full ``transcript-r<revision>.md`` and attach a structured checkpoint + ``topic_gist`` digest
@@ -66,6 +67,10 @@ ROLLOVER_STATUSES = frozenset({"done"})
 NET_STATUSES = frozenset({"done", "continued", "waiting_user"})
 # What the compaction's step says on the card when the net asked for it (backends/claude/compaction.py).
 NET_WHY = "上一轮结束时上下文接近模型窗口上限，先压缩再接着做"
+# Where the Harness compacts natively, the net also compacts a session whose previous turn ended at this many tokens,
+# whatever the window: at ROLLOVER_SHARE alone a 1M window waits for 820K, every model request of a turn carrying it.
+NET_COMPACT_ENV = "COVEY_TOPIC_COMPACT_TOKENS"
+DEFAULT_NET_COMPACT_TOKENS = 300_000
 
 
 def topic_rollover_tokens(environ=None) -> int:
@@ -77,6 +82,24 @@ def topic_rollover_tokens(environ=None) -> int:
     except ValueError:
         return 0
     return max(0, tokens)
+
+
+def net_compact_tokens(environ=None) -> int:
+    """COVEY_TOPIC_COMPACT_TOKENS: the context at which the net compacts an ordinary topic's session where its Harness
+    compacts natively, whatever the model's window. DEFAULT_NET_COMPACT_TOKENS when unset or not a whole number; 0 (or
+    less) leaves only ROLLOVER_SHARE of the window."""
+    raw = str(cenv.get(NET_COMPACT_ENV, "", environ) or "").strip()
+    try:
+        tokens = int(raw)
+    except ValueError:
+        return DEFAULT_NET_COMPACT_TOKENS
+    return max(0, tokens)
+
+
+def net_tokens_why(line: int) -> str:
+    """What the compaction's step says when the net asked for it at ``line`` tokens (not near the window)."""
+    amount = f"{line // 10_000} 万" if line % 10_000 == 0 else f"{line:,}"
+    return f"上一轮结束时上下文超过 {amount} token，先压缩再接着做"
 
 
 def rollover_threshold(state_dir: Path, *, is_butler: bool = False) -> int:
@@ -163,13 +186,19 @@ def settle_session(
             and str(last.get("session_id") or "") == session_id):
         # The net under an ordinary topic: its previous turn left this session near the model's window, so the
         # Harness did not compact it. Native compaction keeps the session; without it the session rolls over.
+        # Native compaction also comes at net_compact_tokens, whatever the window; a rollover only near the window.
         near, tokens, window = near_window(last)
-        if near and compaction is not None and compaction.supported(ctx):
-            try:
-                compaction.set_requested(ctx, int(getattr(job, "job_id", 0) or 0), tokens=tokens,
-                                         threshold=int(ROLLOVER_SHARE * window), why=NET_WHY)
-            except (OSError, ValueError) as exc:
-                runtime.log(f"session context net: compaction not requested job=#{job.job_id}: {type(exc).__name__}")
+        if compaction is not None and compaction.supported(ctx):
+            line = net_compact_tokens()
+            if near or (line and tokens >= line):
+                threshold, why = (int(ROLLOVER_SHARE * window), NET_WHY) if near else (line, net_tokens_why(line))
+                try:
+                    compaction.set_requested(ctx, int(getattr(job, "job_id", 0) or 0), tokens=tokens,
+                                             threshold=threshold, why=why)
+                    runtime.log(f"session context net: compaction requested job=#{job.job_id} "
+                                f"topic={topic_id[:12]} tokens={tokens} window={window or '-'} threshold={threshold}")
+                except (OSError, ValueError) as exc:
+                    runtime.log(f"session context net: compaction not requested job=#{job.job_id}: {type(exc).__name__}")
             return revision, session_id
         over, threshold = near, int(ROLLOVER_SHARE * window)
     if not over:
