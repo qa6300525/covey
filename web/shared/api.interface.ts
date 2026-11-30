@@ -7,7 +7,7 @@ export const TOPIC_STATES = ['等你', '在做', '做完', '已停止', '失败'
 export type TopicState = (typeof TOPIC_STATES)[number];
 
 /** memory_fix（v31）：三层记忆的纠正（改条件、只限当次、确认长期），见 MemoryFixPayload */
-export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'edit_resend', 'end', 'council', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh'] as const;
+export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'edit_resend', 'end', 'council', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh', 'project_join'] as const;
 export type OutboxKind = (typeof OUTBOX_KINDS)[number];
 export const isOutboxKind = (v: string): v is OutboxKind =>
   (OUTBOX_KINDS as readonly string[]).includes(v);
@@ -1248,7 +1248,7 @@ export interface SettingsData {
   asks?: SettingsAsks;
   tabs: SettingsTab[];
   feishu: string;
-  /** v34：这个 Covey 认的网页操作；有 project_finish、project_stop、memory_undo 才画收尾、停止和记忆的「不对」，有 revisit_cancel（v35）才画定时回看的「取消」 */
+  /** v34：这个 Covey 认的网页操作；有 project_finish、project_stop、memory_undo 才画收尾、停止和记忆的「不对」，有 revisit_cancel（v35）才画定时回看的「取消」，有 project_join（v38）才能把话题拖进专项、手机上才有「移到专项」 */
   ops?: string[];
   config?: SettingsConfigPage | SettingsError;
   workspace?: SettingsWorkspacePage | SettingsError;

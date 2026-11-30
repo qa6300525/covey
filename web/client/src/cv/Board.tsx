@@ -27,6 +27,7 @@ import { LONG_WAIT_MS, useOutboxOp } from './sendOp';
 import { LaterPanel, ProjectOps } from './V34Bits';
 import { OP_WAIT_MS, opWords } from './opWords';
 import { liveSubagents, liveSubagentsText, onlySubagents } from './subagentWords';
+import { useJoinDrop } from './ProjectJoin';
 
 const topicPath = (t: SnapshotTopic): string => `/topics/${encodeURIComponent(t.key)}`;
 const tno = (t: SnapshotTopic): string => (t.number ? `T${t.number}` : '');
@@ -264,17 +265,20 @@ interface ProjectView {
 }
 
 /** 专项（右栏是索引）：名字和一行计数；护栏停住的写红色“停住了 · 原因”（「继续」在上面要你处理的卡上）。描述和进度条在专项页，不在这里重复 */
-const ProjectCard: React.FC<{ x: ProjectView }> = ({ x }) => {
+const ProjectCard: React.FC<{ x: ProjectView; all: readonly SnapshotProject[] }> = ({ x, all }) => {
   const { p } = x;
   const parts: [ToneKey, number][] = (['waiting', 'stopped', 'stuck', 'result', 'running', 'done'] as ToneKey[]).map((k: ToneKey): [ToneKey, number] => [k, x.tones.filter((v: ToneKey) => v === k).length]);
+  // 从侧栏拖来的话题放在这张卡上就收进这个专项（v38 project_join）
+  const drop = useJoinDrop(p, all);
   return (
-    <Link to={`/projects/${encodeURIComponent(p.key)}`} className="nb-proj-card">
+    <Link to={`/projects/${encodeURIComponent(p.key)}`} className={`nb-proj-card${drop.cls}`} {...drop.props}>
       <b className="nb-clamp1" title={p.goal || p.title}>{p.title}</b>
       {isHalted(p) ? <span className="nb-pc tone-stopped nb-halt">{haltWords(p)}</span> : null}
       <span className="nb-meta">
         {p.counts.topics} 个话题
         {parts.filter(([, n]) => n > 0).map(([k, n]) => <span key={k} className={`nb-pc tone-${k}`}> · {n} {STATES[k].word}</span>)}
       </span>
+      {drop.hint}
     </Link>
   );
 };
@@ -485,7 +489,7 @@ const Board: React.FC = () => {
   const projects = views.length ? (
     <section className="nb-panel">
       <h3 className="nb-ph">专项<em>{views.length}</em>{tidyOn ? <TidyButton /> : null}</h3>
-      <div className="nb-plist">{views.slice(0, 8).map((x: ProjectView) => <ProjectCard key={x.p.key} x={x} />)}</div>
+      <div className="nb-plist">{views.slice(0, 8).map((x: ProjectView) => <ProjectCard key={x.p.key} x={x} all={snap.projects} />)}</div>
     </section>
   ) : (
     <section className="nb-panel">

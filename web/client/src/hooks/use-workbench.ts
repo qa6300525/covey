@@ -21,6 +21,7 @@ import type {
 import { fetchMe, fetchReport, fetchRoom, fetchSearch, fetchSettings, fetchStats, fetchSubagent, fetchTidy, fetchSnapshot, fetchTurns, fetchUsage, isActionBurstWindow, postOutbox, postTopicArchive, postTopicTitle } from '@client/src/api/workbench';
 import { mergeCollabs } from '@client/src/cv/collab';
 import { ASIDE_TURNS_MS, subagentPollMs, type TurnsUse } from '@client/src/cv/pollPlan';
+import { applyPendingJoins } from '@client/src/cv/joinPlan';
 
 /** 空闲时默认轮询间隔；运行中或刚发完指令 15s 内自动切换到高频丝滑轮询 */
 export const POLL_MS = 2500;
@@ -30,6 +31,9 @@ export const FAST_SNAPSHOT_MS = 1000;
 const KEEP_MS = 30 * 60 * 1000;
 
 export const SNAPSHOT_KEY = ['snapshot'] as const;
+
+/** 取快照：刚在网页上收进专项、Covey 新数据还没到的话题先挂到专项下（cv/joinPlan.ts），不闪回原处 */
+const fetchSnapshotJoined = async (): Promise<SnapshotResponse> => applyPendingJoins(await fetchSnapshot());
 export const turnsKey = (key: string): readonly unknown[] => ['turns', key];
 
 /** 当前登录的人（头像用）；取不到就是 null，页面画中性图标 */
@@ -39,7 +43,7 @@ export const useMe = () =>
 export const useSnapshot = () =>
   useQuery<SnapshotResponse>({
     queryKey: SNAPSHOT_KEY,
-    queryFn: fetchSnapshot,
+    queryFn: fetchSnapshotJoined,
     refetchInterval: (q) => {
       const d = q.state.data;
       const active = !!d && d.topics.some((t: SnapshotTopic) => t.state === '在做' || t.tone === 'running');
@@ -90,7 +94,7 @@ export function topicNumbers(snap: SnapshotResponse): ReadonlyMap<number, string
 export function useTopicKeyByNumber(): ReadonlyMap<number, string> {
   const { data } = useQuery<SnapshotResponse, Error, ReadonlyMap<number, string>>({
     queryKey: SNAPSHOT_KEY,
-    queryFn: fetchSnapshot,
+    queryFn: fetchSnapshotJoined,
     select: topicNumbers,
     enabled: false,
     gcTime: KEEP_MS,

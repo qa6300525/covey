@@ -16,6 +16,7 @@ import { liveSubagents, onlySubagents } from './subagentWords';
 import { MobileStatus, ProgressRail, TopicOverview } from './TopicOverview';
 import { TopicBadge } from './RoleAvatar';
 import { lastAgent, listTone, stopPressing } from './topicText';
+import { MoveToProjectButton, MoveToProjectSheet } from './ProjectJoin';
 
 /** 页头：T 号、标题、状态和轮次；右边一行小字（Harness · 模型 · 工作区 · 几号起）。token 总数这类挪进每轮的“过程” */
 export const TopicHead: React.FC<{
@@ -32,9 +33,12 @@ export const TopicHead: React.FC<{
   const renameMut = useRenameTopic();
   const [editing, setEditing] = useState<boolean>(false);
   const [draft, setDraft] = useState<string>('');
+  // 手机上「移到专项」的面板：画在页头外面（手机顶栏是毛玻璃，里面的固定定位会被它框住）
+  const [moving, setMoving] = useState<boolean>(false);
   const inpRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
     setEditing(false);
+    setMoving(false);
   }, [t?.key]);
   useEffect(() => {
     if (editing && inpRef.current) {
@@ -140,6 +144,7 @@ export const TopicHead: React.FC<{
     </>
   );
   return (
+    <>
     <Head
       title={titleNode}
       docTitle={t.number ? `T${t.number} ${t.title}` : t.title}
@@ -174,11 +179,14 @@ export const TopicHead: React.FC<{
         ) : (
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
             {renameBtn}
+            <MoveToProjectButton t={t} onOpen={() => setMoving(true)} />
             {archiveBtn}
           </span>
         )
       }
     />
+    {moving && !desktop ? <MoveToProjectSheet t={t} onClose={() => setMoving(false)} /> : null}
+    </>
   );
 };
 

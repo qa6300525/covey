@@ -58,7 +58,7 @@ import { WAKE_FALLBACK_MS } from './workbench.wake.logic';
 import { collabOf, turnCollabOf } from '@shared/collab';
 import { arr, asRows, missingTable, num, obj, oneLine, str, unescapeHtml } from './workbench.util';
 import {
-  answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectOpShape, recoverShape, revisitCancelShape, revisitOf,
+  answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectOpShape, recoverShape, revisitCancelShape, revisitOf,
 } from './workbench.v4';
 
 interface ProjectRow {
@@ -1269,6 +1269,13 @@ export class WorkbenchQueryService {
     if (kind === 'project_finish' || kind === 'project_stop') {
       // v34：专项的收尾、停止，同飞书专项卡、停住卡上的按钮；能不能做由 Covey 按专项记录和守卫定
       const bad: string | null = projectOpShape(kind, payload, str(req.topic_key), str(req.project_key));
+      if (bad) throw new BadRequestException(bad);
+      payload.project_key = str(req.project_key);
+      return;
+    }
+    if (kind === 'project_join') {
+      // v38：把普通话题收进专项，同管家、负责人收话题的 join_topic，归入记录写“主人收进”；能不能收由 Covey 按专项和话题的记录定
+      const bad: string | null = projectJoinShape(payload, str(req.topic_key), str(req.project_key));
       if (bad) throw new BadRequestException(bad);
       payload.project_key = str(req.project_key);
       return;

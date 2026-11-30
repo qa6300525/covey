@@ -257,6 +257,13 @@ export function projectOpShape(kind: string, payload: Record<string, unknown>, t
   return null;
 }
 
+/** v38：把普通话题收进专项（网页上拖到专项上，手机上「移到专项」）：topic_key 和 project_key 都要，payload 是空的；能不能收由 Covey 按记录定 */
+export function projectJoinShape(payload: Record<string, unknown>, topicKey: string, projectKey: string): string | null {
+  if (!topicKey || !projectKey) return 'project_join 要 topic_key 和 project_key';
+  if (Object.keys(payload).some((k: string) => k !== 'project_key')) return 'project_join 的 payload 要是空的';
+  return null;
+}
+
 /** v34：撤销刚记下的一条记忆（同答案卡上的「不对」）：要 topic_key，payload 是 job_id（任务号）和 entry_id */
 export function memoryUndoShape(payload: Record<string, unknown>, topicKey: string, projectKey: string): { job_id: string; entry_id: string } | { error: string } {
   if (!topicKey || projectKey) return { error: 'memory_undo 要 topic_key、不带 project_key' };

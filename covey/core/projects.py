@@ -232,8 +232,9 @@ def joined_at(record, topic_id):
 
 
 JOINS_KEPT = 30  # Entries of a record's ``joins``, the 归入记录 on the project's card.
-# Who took a topic in: the direct start, the judge, the 话题要点 rule, the lead's send, the butler's project_send.
-JOIN_BY = ("start", "tidy", "rule", "lead", "butler")
+# Who took a topic in: the direct start, the judge, the 话题要点 rule, the lead's send, the butler's project_send, the owner on the
+# web page (app/web_ops.py project_join).
+JOIN_BY = ("start", "tidy", "rule", "lead", "butler", "owner")
 
 
 def log_join(state_dir, project_id, topic_id, by, why="", now=None) -> dict:

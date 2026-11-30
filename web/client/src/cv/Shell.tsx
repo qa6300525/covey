@@ -21,6 +21,9 @@ import { notePath } from './navBack';
 import { BADGE_STYLES, PALETTES, paletteMeta } from './palettes';
 import { listTone } from './topicText';
 import { askNumbers, asks, askSum, byProjectStart, haltWords, isHalted, stoppedSet, type Asks } from './projectData';
+import { TopicDragOn, topicDragProps, useJoinDrop } from './ProjectJoin';
+import { joinable } from './joinPlan';
+import { canDo } from './v34';
 import './covey.css';
 import './tags.css';
 import './unify.css';
@@ -55,6 +58,7 @@ const TopicRow = React.memo(function TopicRow({
 }) {
   const qc = useQueryClient();
   const loc = useLocation();
+  const dragOn: boolean = React.useContext(TopicDragOn);
   const tn: ToneKey = stopped ? 'stopped' : listTone(t);
   const name: string = `${t.number ? `T${t.number} ` : ''}${t.title}`;
   const subs = t.subagents ?? [];
@@ -131,6 +135,7 @@ const TopicRow = React.memo(function TopicRow({
               aria-label={t.unseen ? `${name}（做完还没看）` : name}
               onMouseEnter={() => prefetchTurns(qc, t.key)}
               onTouchStart={() => prefetchTurns(qc, t.key)}
+              {...(dragOn && joinable(t) ? topicDragProps(t) : {})}
             >
               {/* 夜航 v2：一行一条不折行；T645：行首是话题头像（彩色 T 号，状态点在它右下角），标题左对齐成一条线，行尾不再写 T 号 */}
               <TopicLogo n={t.number} tone={tn} />
@@ -343,8 +348,10 @@ const ProjectGroup: React.FC<{
   };
   // 头像和专项名共用一个入口；状态点仍表示负责人在做或等你。
   const leadBusy: boolean = !!lead && (isRunning(lead) || isWaiting(lead));
+  // 从侧栏拖来的话题放在这一组上就收进这个专项（v38 project_join）；收进了就展开，看得到它（不记成偏好）
+  const drop = useJoinDrop(p, snap.projects, () => setOpen(true));
   return (
-    <div className={`a-grp${show ? ' open' : ''}`}>
+    <div className={`a-grp${show ? ' open' : ''}${drop.cls}`} {...drop.props}>
       <div className={`a-grph${onProject ? ' on' : ''}`}>
         <button type="button" className="a-chev" aria-label={show ? `收起 ${p.title}` : `展开 ${p.title}`} aria-expanded={show} onClick={toggle}>
           <ChevronRight />
@@ -358,6 +365,7 @@ const ProjectGroup: React.FC<{
         </Link>
         {cnt}
       </div>
+      {drop.hint}
       {show ? (
         <div className="a-grpb">
           {list.map((t: SnapshotTopic) => (
@@ -532,6 +540,8 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
     setPref('side_width', String(SIDE_DEF));
   };
   const settingsQuery = useSettings();
+  // 桌面上展开的侧栏里，普通话题能拖到专项上（v38，Covey 认 project_join 才开）；手机抽屉不开，不和滑动、侧栏手势抢
+  const dragOn: boolean = !mini && !drawer && canDo(settingsQuery.data?.data?.ops, 'project_join');
   const launchData = settingsQuery.data?.data?.launch;
   const launchOn: boolean = !!launchData;
   const [unOpen, setUnOpen] = useState<boolean>(false);
@@ -718,6 +728,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
     if (shouldClose) setMenu(false);
   };
   return (
+    <TopicDragOn.Provider value={dragOn}>
     <aside
       className={`side a-side${mini ? ' mini' : ''}${drawer ? ` drawer-side${open ? ' open' : ''}` : ''}${resizing ? ' resizing' : ''}`}
       aria-hidden={drawer && !open ? true : undefined}
@@ -931,6 +942,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
         />
       ) : null}
     </aside>
+    </TopicDragOn.Provider>
   );
 });
 

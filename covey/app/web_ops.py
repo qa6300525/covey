@@ -67,6 +67,11 @@ KINDS) as the owner's own and says (state, message) for the ack.
   back already says so, ``done``.
 - ``revisit_cancel`` (data contract v35): 取消 on a topic's 定时回看, ``payload.set_at`` the time it was asked for (core/revisits.py cancel);
   gone already says so, ``done``; one Covey is looking at now, or a newer one that replaced it, is ``failed`` and stays.
+- ``project_join`` (data contract v38): the owner takes an ordinary topic (``topic_key``) into the project ``project_key``, dragged onto it
+  on the page or 移到专项… on a phone, as app/project_members.py join_topic does it with ``by`` owner: its running turn goes on, a question it
+  waits on stays his, the lead gets the receipt 主人把话题「…」归进了这个专项 and the topic's cards say 已归进 · 移出. One the owner took out of
+  a project before (整理专项 keeps it out for good) he may take in himself. A lead's topic, one of another project, a project that is over
+  and the butler's are ``failed`` with the reason, nothing done; one already in that project is ``done``.
 The topic or project has to be the owner's private chat's, known and not over; anything else is ``failed`` with the reason.
 
 Rules (AGENTS.md): nothing is sent from under a record's lock; a write to a task is not replayed (the ledger, core/web_sync.py, keeps an
@@ -88,7 +93,7 @@ from covey.app import web_quota
 from covey.app.web_turns import STOP_AUTO_RETRY
 from covey.core import board_read, collab, collab_records, failure, look, project_memory, projects, queued_inputs, revisits, triage, turn_source, web_sync
 from covey.core.attachments import message_words
-from covey.core.butler import is_butler_root
+from covey.core.butler import is_butler_root, is_butler_topic
 from covey.core.history_storage import append_history
 from covey.core.jobs import JOB_STOP_ACTION_KIND, find_job_record, topic_job_records, upsert_job_record
 from covey.core.locks import topic_lock
@@ -109,6 +114,7 @@ RECOVER_ACTIONS = (failure.CONTINUE, failure.RETRY, failure.DIAGNOSE, failure.SP
 # The message id of the turn a ``recover`` starts: ``recover-<op_id>``, as a card click's is its event id. Not ``web-``: those are the
 # owner's own words (app/project_lead.py OWNER_PREFIXES, app/butler_asks.py, app/collab_flow.py), and a retry or a 看原因 says none.
 RECOVER_PREFIX = "recover-"
+WEB_JOIN_WHY = "在网页上收进来"  # Why on the 归入记录 and after the lead's receipt (主人把话题「…」归进了这个专项：在网页上收进来).
 # 收尾 from the page on a project that is on (no pause put to the owner): the lead's ``owner_choice`` receipt, as the pause card's.
 WEB_FINISH = ("主人在网页上选了收尾：这个专项不再开新的话题。请总结做完了什么、还有什么没做完，用 project_note 标 report 告诉主人，"
               "然后调 project_finish（还有话题在做时它会拒绝，等它们结束再收尾）。")
@@ -148,7 +154,7 @@ class Ops:
                        "edit_resend": self.edit_resend, "end": self.end,
                        "council": self.council, "council_stop": self.council_stop,
                        "queue_edit": self.queue_edit, "queue_remove": self.queue_remove, "queue_steer": self.queue_steer,
-                       "quota_refresh": self.quota_refresh}.get(kind)
+                       "quota_refresh": self.quota_refresh, "project_join": self.project_join}.get(kind)
             if handler is None:
                 raise ValueError(f"不认识的操作：{kind[:20]}")
             chat = self.runtime.access.owner_chat()
@@ -961,6 +967,42 @@ class Ops:
             project_lead.add_receipt(state, pid, "owner_choice",
                                      WEB_FINISH + (project_loop.CHOICE_CHECKLIST if turn_source.enabled() else ""))
         return f"已请负责人收尾专项「{name}」：它会总结做完了什么、还有什么没做完，再结束这个专项"
+
+    def project_join(self, state, chat, row, payload) -> str:
+        """主人把话题收进专项 from the page (data contract v38): ``topic_key`` an ordinary topic of his private chat taken into the project
+        ``project_key`` by app/project_members.py join_topic, ``by`` owner (its running turn goes on, a question it waits on stays his,
+        the lead gets a ``joined`` receipt, a project folded away opens again), then its cards marked 已归进 · 移出 as a join of
+        整理专项 marks them. A topic the owner took out of a project before is his to take in again (整理专项's ``never_auto`` keeps
+        only the automatic joins away). Refused, nothing done: a project that is over, the butler's or a lead's topic, a topic of
+        another project (moving between projects is not done from the page); one already in it says so, done."""
+        record = self.owned_project(state, chat, row, "把话题收进")
+        pid, name = str(record["id"]), str(record.get("name") or "专项")[:30]
+        topic = str(row.get("topic_key") or "")
+        if not TOPIC_ID.fullmatch(topic):
+            raise ValueError("没有话题编号")
+        if record.get("state") not in (projects.ACTIVE, projects.PAUSED):
+            raise ValueError(f"专项「{name}」已经{'做完' if record.get('state') == projects.DONE else '取消'}了，不能再收话题")
+        found = projects.topic_project(state, topic)
+        other = str((projects.read_record(state, found.id) or {}).get("name") or "另一个专项")[:30] if found is not None else ""
+        if found is not None and found.role == projects.LEAD:  # A lead is of the butler's family too (core/butler.py).
+            raise ValueError(f"这是专项「{other}」的负责人话题，不能收进专项")
+        if is_butler_topic(topic, chat):
+            raise ValueError("管家的对话不能收进专项")
+        self.topic(state, chat, topic)  # The owner's, known, not retired.
+        if read_object(topic_file(state, topic)).get("proxy"):
+            raise ValueError("代答话题不能收进专项")
+        if found is not None and found.id == pid:
+            return f"这个话题已经在专项「{name}」里了"
+        if found is not None:
+            raise ValueError(f"这个话题已经在专项「{other}」里，网页上不能在专项之间移动")
+        from covey.app.project_members import join_topic
+
+        join_topic(state, pid, topic, why=WEB_JOIN_WHY, by="owner", log=self.runtime.log)  # ValueError: the project ended meanwhile.
+        tidy = getattr(self.env, "tidy", None)
+        if tidy is not None:
+            tidy.show_joined(topic, pid)
+        self.runtime.log(f"web project_join topic={topic[-8:]} project={pid[:8]}")
+        return f"已收进专项「{name}」，负责人会看到"
 
     # -- 记忆的「不对」 (data contract v34) ------------------------------------------------------------------------------------
 

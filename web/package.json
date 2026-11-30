@@ -55,6 +55,7 @@
     "test:tick": "node --test scripts/tick.test.mjs",
     "test:retry": "node --test scripts/retryable.test.mjs",
     "test:routes": "node --test scripts/routes.test.mjs",
+    "test:join": "node --import ./scripts/alias.mjs --test scripts/join-plan.test.mjs",
     "test:collab": "node --import ./scripts/alias.mjs --test scripts/collab.test.mjs",
     "test:memory": "node --import ./scripts/alias.mjs --test scripts/memory.test.mjs",
     "test:mention": "node --import ./scripts/alias.mjs --test scripts/mention.test.mjs",

@@ -1,0 +1,16 @@
+/* 把话题收进专项（cv/ProjectJoin.tsx）：拖着话题时，能放的专项虚线框，悬在上面实线高亮；不能放的变淡，悬在上面写原因 */
+.cv .join-can{outline:1px dashed color-mix(in srgb,var(--a1) 55%,transparent);outline-offset:-1px;border-radius:7px}
+.cv .join-ok{outline:2px solid var(--a1);outline-offset:-2px;border-radius:7px;background:color-mix(in srgb,var(--a1) 12%,transparent)}
+.cv .join-dim{opacity:.55}
+.cv .join-no{outline:1px dashed var(--fail);outline-offset:-1px;border-radius:7px;cursor:not-allowed}
+.cv .join-hint{display:block;margin:2px 6px 4px 26px;font-size:12px;line-height:1.4;color:var(--a1);pointer-events:none}
+.cv .join-hint.no{color:var(--fail)}
+/* 手机「移到专项」的面板 */
+.cv .mj-list{display:flex;flex-direction:column;gap:2px;padding:2px 0 8px}
+.cv .mj-what{font-size:13px;color:var(--t2);padding:2px 4px 8px}
+.cv .mj-row{display:flex;align-items:center;gap:10px;min-height:48px;padding:6px 8px;border:0;border-radius:10px;background:none;color:var(--t1);text-align:left;font:inherit;cursor:pointer}
+.cv .mj-row:active:not(:disabled){background:var(--hover)}
+.cv .mj-row:disabled{opacity:.5;cursor:default}
+.cv .mj-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:15px}
+.cv .mj-why{flex:none;max-width:52%;font-size:12px;color:var(--t3);text-align:right}
+.cv .nb-proj-card .join-hint{margin:4px 0 0}
