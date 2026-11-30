@@ -440,7 +440,7 @@ class TopicRolloverThresholdTests(unittest.TestCase):
             os.environ.pop(name, None)
         self.app = harness_app(CODEX_SPEC, CodexBackend(), CodexSessionStore())
 
-    def topic(self, tid, *, chat="oc_t", status="done", tokens=300_000, window=1_000_000):
+    def topic(self, tid, *, chat="oc_t", status="done", tokens=300_000, window=1_000_000, **fields):
         ctx = make_context(self.root)
         ctx.state_dir.mkdir(parents=True, exist_ok=True)
         tdir = ctx.state_dir / "topics" / tid
@@ -451,7 +451,7 @@ class TopicRolloverThresholdTests(unittest.TestCase):
         write_topic(ctx, {"topic_id": tid, "topic_number": 7, "harness_id": "codex", "model": "gpt-6-astra"})
         upsert_job_record(
             ctx.state_dir, "u1-1", job_id=1, topic_id=tid, chat_id=chat, status=status,
-            session_id=SID_1, context_tokens=tokens, context_window=window,
+            session_id=SID_1, context_tokens=tokens, context_window=window, **fields,
         )
         write_session_id(ctx.session_path, SID_1)
         return ctx, tdir
@@ -569,6 +569,31 @@ class TopicRolloverThresholdTests(unittest.TestCase):
         ctx, tdir = self.topic("d6" * 16, status="waiting_user", tokens=320_000, window=1_000_000)
         self.settle(ctx, "d6" * 16, compaction=compaction)
         self.assertEqual([sizes["threshold"] for _, sizes in asked], [300_000])
+
+    def test_a_stopped_or_rate_limited_turn_that_kept_its_session_is_compacted_after_too(self):
+        # T85 #2298: stopped at 793,722 tokens (cancelled, session_kept, no window reported), #2315 went on in the same
+        # session without compacting, the stopped turn not being one of NET_STATUSES.
+        asked = []
+        compaction = SimpleNamespace(supported=lambda ctx: True,
+                                     set_requested=lambda ctx, job_id=0, **sizes: asked.append((job_id, sizes)))
+        why = session_recovery.net_tokens_why(300_000)
+        for n, (status, extra) in enumerate((("cancelled", {}), ("failed", {"failure_code": "rate_limited"}))):
+            asked.clear()
+            tid = f"f{n}" * 16
+            ctx, tdir = self.topic(tid, status=status, tokens=793_722, window=None, session_kept=True, **extra)
+            _, sid = self.settle(ctx, tid, compaction=compaction)
+            self.assertEqual(sid, SID_1, status)
+            self.assertEqual(asked, [(2, {"tokens": 793_722, "threshold": 300_000, "why": why})], status)
+        # Its session not kept (a stop that sealed it): nothing to compact.
+        asked.clear()
+        ctx, tdir = self.topic("f5" * 16, status="cancelled", tokens=793_722, window=None, session_kept=False)
+        self.settle(ctx, "f5" * 16, compaction=compaction)
+        self.assertEqual(asked, [])
+        # A Harness that cannot compact: a kept session near the window is resumed as it is, never rolled over.
+        ctx, tdir = self.topic("f6" * 16, status="cancelled", tokens=900_000, window=1_000_000, session_kept=True)
+        _, sid = self.settle(ctx, "f6" * 16, compaction=SimpleNamespace(supported=lambda ctx: False))
+        self.assertEqual(sid, SID_1)
+        self.assertFalse((tdir / "handoff" / session_recovery.ROLLOVER_FILE).exists())
 
     def test_the_300k_line_follows_its_variable_and_never_rolls_a_session_over(self):
         asked = []

@@ -65,6 +65,10 @@ ROLLOVER_STATUSES = frozenset({"done"})
 # The net under an ordinary topic left to its Harness's own compaction (``near_window``) holds after a question too:
 # left alone, a context this near the window overflows it in the next turn, answer or not.
 NET_STATUSES = frozenset({"done", "continued", "waiting_user"})
+# A turn the owner stopped or a rate limit ended whose session the next turn goes on in (``session_kept``, Claude Code's
+# resume_interrupted): its context goes on too, so native compaction looks at it as at a finished turn. Never a rollover:
+# the next turn resumes it.
+KEPT_STATUSES = frozenset({"cancelled", "failed", "interrupted"})
 # What the compaction's step says on the card when the net asked for it (backends/claude/compaction.py).
 NET_WHY = "上一轮结束时上下文接近模型窗口上限，先压缩再接着做"
 # Where the Harness compacts natively, the net also compacts a session whose previous turn ended at this many tokens,
@@ -182,11 +186,13 @@ def settle_session(
         return revision, session_id
     threshold = rollover_threshold(ctx.state_dir, is_butler=is_main)
     over, tokens, window = _over_water(last, threshold) if last.get("status") in ROLLOVER_STATUSES else (False, 0, 0)
-    if (not over and not is_main and last.get("status") in NET_STATUSES
+    kept = last.get("status") in KEPT_STATUSES and last.get("session_kept") is True
+    if (not over and not is_main and (last.get("status") in NET_STATUSES or kept)
             and str(last.get("session_id") or "") == session_id):
         # The net under an ordinary topic: its previous turn left this session near the model's window, so the
         # Harness did not compact it. Native compaction keeps the session; without it the session rolls over.
         # Native compaction also comes at net_compact_tokens, whatever the window; a rollover only near the window.
+        # A turn stopped or ended by a rate limit with its session kept counts for native compaction, never a rollover.
         near, tokens, window = near_window(last)
         if compaction is not None and compaction.supported(ctx):
             line = net_compact_tokens()
@@ -199,6 +205,8 @@ def settle_session(
                                 f"topic={topic_id[:12]} tokens={tokens} window={window or '-'} threshold={threshold}")
                 except (OSError, ValueError) as exc:
                     runtime.log(f"session context net: compaction not requested job=#{job.job_id}: {type(exc).__name__}")
+            return revision, session_id
+        if kept:
             return revision, session_id
         over, threshold = near, int(ROLLOVER_SHARE * window)
     if not over:
