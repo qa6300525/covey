@@ -1102,12 +1102,55 @@ class ClaudeCompactionTests(unittest.TestCase):
                 if compacts:
                     self.assertEqual(self.steps()[0]["detail"], "上一轮结束时上下文 35.2 万 token，超过 30.0 万")
 
+    def attempts(self):
+        path = self.root / "compact-attempts.txt"
+        return len(path.read_text().splitlines()) if path.exists() else 0
+
     def test_a_failed_compaction_leaves_the_turn_on_the_session_as_it_was(self):
         answer = self.run_turn("compact-error", compact_first=True)
         self.assertFalse(answer.is_error)
         self.assertEqual(answer.public_reply.text, "Complete answer")
         self.assertEqual(self.steps()[-1]["status"], "failed")
-        self.assertEqual(self.steps()[-1]["detail"], "按任务卡上的安排 · Claude Code 报告压缩失败，本轮按原上下文继续")
+        # Tried once more in a process of its own before the turn went on without it.
+        self.assertEqual(self.attempts(), 2)
+        self.assertEqual(len([p for p in self.processes if p is not None]), 3)
+        self.assertEqual(self.steps()[-1]["detail"],
+                         "按任务卡上的安排 · Claude Code 报告压缩失败，再试一次也没压成，本轮按原上下文继续")
+
+    def test_a_compaction_that_failed_once_is_tried_again_in_the_same_turn(self):
+        """Claude Code's occasional failure (2.1.332: summarization produced empty response, T86 #2321): the
+        second /compact in a new process compacts and the turn resumes the compacted session."""
+        for scenario, failure in (("compact-error-once", "Claude Code 报告压缩失败"),
+                                  ("compact-exit-once", "Claude Code 进程提前结束")):
+            with self.subTest(scenario=scenario):
+                self.events.clear()
+                self.processes.clear()
+                for name in ("compact-attempts.txt", "compact-failed-once"):
+                    (self.root / name).unlink(missing_ok=True)
+                answer = self.run_turn(scenario, compact_first=True)
+                self.assertFalse(answer.is_error)
+                self.assertEqual(answer.public_reply.text, "Complete answer")
+                self.assertEqual(self.attempts(), 2)
+                self.assertEqual(len([p for p in self.processes if p is not None]), 3)
+                steps = self.steps()
+                self.assertEqual([step["status"] for step in steps], ["running", "running", "done"])
+                self.assertEqual(steps[1]["detail"], f"按任务卡上的安排 · 第一次没压成（{failure}），再试一次")
+                self.assertEqual(steps[-1]["detail"], "按任务卡上的安排 · 压缩前 41.2 万 token → 摘要 9,800 token"
+                                                      f" · 第一次没压成（{failure}），再试一次压成了")
+                # The second request is the one counted; it is still not the context the next turn resumes with.
+                usage = [d for k, d in self.events if k == "token_usage"][-1]
+                self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (410002, 1900))
+                self.assertNotIn("context_tokens", usage)
+
+    def test_a_compaction_past_its_time_is_not_tried_again(self):
+        # Another 20 minutes would hold the turn twice as long; it runs on the session as it was.
+        with mock.patch("covey.backends.claude.compaction.COMPACT_SECONDS", 0):
+            answer = self.run_turn(compact_first=True)
+        self.assertFalse(answer.is_error)
+        self.assertEqual(answer.public_reply.text, "Complete answer")
+        self.assertEqual(len([p for p in self.processes if p is not None]), 2)
+        self.assertEqual(self.steps()[-1]["status"], "failed")
+        self.assertEqual(self.steps()[-1]["detail"], "按任务卡上的安排 · 超过 20 分钟仍未完成，本轮按原上下文继续")
 
     def test_compacting_alone_runs_one_process_and_shows_nothing(self):
         """compact_session (the butler's idle compaction, app/idle_compaction.py): /compact on the session with
@@ -1127,7 +1170,8 @@ class ClaudeCompactionTests(unittest.TestCase):
                 argv = json.loads((self.root / "compact-argv.json").read_text())
                 self.assertEqual(argv[argv.index("--resume") + 1], SID)
                 self.assertEqual((self.root / "compact-command.txt").read_text(), "/compact 短一点")
-                self.assertEqual(len([p for p in self.processes if p is not None]), 1)
+                # A failure is tried once more, as before a turn.
+                self.assertEqual(len([p for p in self.processes if p is not None]), 1 if expected else 2)
                 self.assertEqual(self.events, [])
 
     def test_a_new_session_has_nothing_to_compact(self):

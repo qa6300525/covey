@@ -11,6 +11,11 @@ and no text; the session keeps its ID. ``options["compact_instructions"]`` (the 
 follows the command as Claude Code's ``/compact <instructions>``: what the summary keeps and how long it runs.
 ``compact_only`` (backends/claude/runtime.py) is the same compaction with no turn after it and nothing on a card: the
 butler's while it is idle (app/idle_compaction.py, through the backend's ``compact_session``).
+
+A compaction that failed (``RETRIED``: Claude Code reported it failed, as with 2.1.332's ``summarization produced
+empty response``; it ended without a boundary; its process ended or broke) runs once more in a new process before the
+turn goes on without it: the failure is occasional, and the next turn would ask again only after this one ran on the
+whole context. One past ``COMPACT_SECONDS`` is not tried again.
 """
 
 from __future__ import annotations
@@ -30,6 +35,13 @@ STEP = "compact-before-turn"
 # A 1M-token session's summary is one long model request; past this the turn runs on the session as it is.
 COMPACT_SECONDS = 20 * 60
 EXIT_SECONDS = 15  # For the CLI to write the session and exit once its input closed, before it is stopped.
+ATTEMPTS = 2  # The first and one more when it failed in a way worth retrying (``RETRIED``).
+TIMED_OUT = "超过 20 分钟仍未完成"
+EXITED = "Claude Code 进程提前结束"
+FAILED = "Claude Code 报告压缩失败"
+BROKE = "Claude Code 进程出错"
+NOT_COMPACTED = "Claude Code 没有压缩"
+RETRIED = frozenset({EXITED, FAILED, BROKE, NOT_COMPACTED})
 TAIL_BYTES = 1 << 20
 TAIL_LIMIT = 64 << 20
 USAGE_FIELDS = (("inputTokens", "input_tokens"), ("cacheReadInputTokens", "cache_read_input_tokens"),
@@ -125,11 +137,63 @@ def request_usage(row):
     return totals if "output_tokens" in totals else None
 
 
+def compact_once(request, spawn, usage):
+    """One ``/compact`` of ``request.session_id`` in a claude process of its own: (``compact_boundary``
+    metadata, None) when it compacted, else (None, why not). A stop or the task's deadline raises."""
+    ctx, session_id = request.context, request.session_id
+    meta = outcome = process = None
+    try:
+        process = spawn()
+        process.initialize()
+        input_id = str(uuid.uuid4())
+        process.send({"type": "user", "uuid": input_id, "session_id": session_id, "parent_tool_use_id": None,
+                      "message": {"role": "user", "content": [{"type": "text", "text": command(ctx)}]}})
+        deadline = time.monotonic() + COMPACT_SECONDS
+        while True:
+            if time.monotonic() >= deadline:
+                outcome = TIMED_OUT
+                break
+            row = process.receive()
+            if row is None:
+                continue
+            if row.get("type") in {"bridge_error", "bridge_eof"}:
+                outcome = EXITED
+                break
+            if row.get("session_id") not in (None, session_id) or row.get("parent_tool_use_id") is not None:
+                continue
+            if row.get("type") == "system" and row.get("subtype") == "compact_boundary":
+                meta = row.get("compact_metadata") if isinstance(row.get("compact_metadata"), dict) else {}
+            elif row.get("type") == "result":
+                counts = request_usage(row)
+                if counts:
+                    usage.update("compact:" + input_id, counts, time.time(), context=False)
+                if row.get("is_error") or row.get("subtype") != "success":
+                    outcome = FAILED
+                break
+        if outcome is None:
+            # The CLI ends once its input closes; the session file is complete only then, not at the result.
+            process.end_input()
+            settle = time.monotonic() + EXIT_SECONDS
+            while time.monotonic() < settle:
+                row = process.receive()
+                if row is not None and row.get("type") in {"bridge_error", "bridge_eof"}:
+                    break
+    except (OSError, RuntimeError, ValueError):
+        outcome = BROKE
+    finally:
+        if process is not None:
+            process.close()
+        request.observers.process(None)
+    if outcome is None and meta is None:
+        outcome = NOT_COMPACTED
+    return (meta, None) if outcome is None else (None, outcome)
+
+
 def compact_before_turn(request, env, spawn, emit, flush, usage):
     """Compact ``request.session_id`` first when ``reason`` says so; whether it was compacted. ``spawn``
-    starts the claude process (``ClaudeProcess`` over ``stream_argv`` for the session). Its step shows on
-    the card; its model request counts in ``usage`` (the turn's). A stop or the task's deadline raises
-    as in the turn itself."""
+    starts the claude process (``ClaudeProcess`` over ``stream_argv`` for the session), once per attempt
+    (``compact_once``; a failure in ``RETRIED`` is tried once more). Its step shows on the card; its model
+    requests count in ``usage`` (the turn's). A stop or the task's deadline raises as in the turn itself."""
     ctx, session_id = request.context, request.session_id
     if device_of(ctx):
         return False  # The session file is on the device; ``reason`` would read this machine's and find none to compact.
@@ -145,52 +209,24 @@ def compact_before_turn(request, env, spawn, emit, flush, usage):
                "detail": head + (f" · 压缩前上下文 {short_count(tokens)} token" if trigger == "manual" and tokens else ""),
                "started_at": time.time()})
     flush()
-    meta = outcome = process = None
-    try:
-        process = spawn()
-        process.initialize()
-        input_id = str(uuid.uuid4())
-        process.send({"type": "user", "uuid": input_id, "session_id": session_id, "parent_tool_use_id": None,
-                      "message": {"role": "user", "content": [{"type": "text", "text": command(ctx)}]}})
-        deadline = time.monotonic() + COMPACT_SECONDS
-        while True:
-            if time.monotonic() >= deadline:
-                outcome = "超过 20 分钟仍未完成"
-                break
-            row = process.receive()
-            if row is None:
-                continue
-            if row.get("type") in {"bridge_error", "bridge_eof"}:
-                outcome = "Claude Code 进程提前结束"
-                break
-            if row.get("session_id") not in (None, session_id) or row.get("parent_tool_use_id") is not None:
-                continue
-            if row.get("type") == "system" and row.get("subtype") == "compact_boundary":
-                meta = row.get("compact_metadata") if isinstance(row.get("compact_metadata"), dict) else {}
-            elif row.get("type") == "result":
-                counts = request_usage(row)
-                if counts:
-                    usage.update("compact:" + input_id, counts, time.time(), context=False)
-                if row.get("is_error") or row.get("subtype") != "success":
-                    outcome = "Claude Code 报告压缩失败"
-                break
+    failures = []
+    for attempt in range(1, ATTEMPTS + 1):
+        meta, outcome = compact_once(request, spawn, usage)
         if outcome is None:
-            # The CLI ends once its input closes; the session file is complete only then, not at the result.
-            process.end_input()
-            settle = time.monotonic() + EXIT_SECONDS
-            while time.monotonic() < settle:
-                row = process.receive()
-                if row is not None and row.get("type") in {"bridge_error", "bridge_eof"}:
-                    break
-    except (OSError, RuntimeError, ValueError):
-        outcome = "Claude Code 进程出错"
-    finally:
-        if process is not None:
-            process.close()
-        request.observers.process(None)
-    done = meta is not None and outcome is None
-    steps.finish(STEP, done, time.time(), detail=head + " · " + (
-        compacted_sizes(meta) if done else (outcome or "Claude Code 没有压缩") + "，本轮按原上下文继续"))
+            break
+        failures.append(outcome)
+        if outcome not in RETRIED or attempt == ATTEMPTS:
+            break
+        steps.update(STEP, detail=f"{head} · 第一次没压成（{outcome}），再试一次")
+        flush()
+    done = meta is not None
+    if done:
+        tail = compacted_sizes(meta) + (f" · 第一次没压成（{failures[0]}），再试一次压成了" if failures else "")
+    elif len(failures) > 1:
+        tail = (f"{failures[0]}，再试一次也没压成" + ("" if failures[-1] == failures[0] else f"（{failures[-1]}）")
+                + "，本轮按原上下文继续")
+    else:
+        tail = failures[0] + "，本轮按原上下文继续"
+    steps.finish(STEP, done, time.time(), detail=head + " · " + tail)
     flush()
     return done
-
