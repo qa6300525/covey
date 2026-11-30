@@ -110,6 +110,18 @@ class ReadEventTests(UnifiedCase):
         with mock.patch.dict(os.environ, {PINNED_TOPICS_ENV: "yes"}):
             self.assertNotIn("topic-seen", dict(self.app.worker_targets()))
 
+    def test_sdk_drains_read_receipts_when_topic_tracking_is_off(self):
+        with mock.patch.dict(os.environ, {'COVEY_EVENT_TRANSPORT': 'sdk', PINNED_TOPICS_ENV: '0'}):
+            target = dict(self.app.worker_targets())['topic-seen']
+            with mock.patch.object(self.app.topic_seen, 'consume') as consume, mock.patch.object(self.app.topic_seen, 'handle') as handle:
+                target(self.ctx)
+                ctx, key, callback = consume.call_args.args
+                self.assertIs(ctx, self.ctx)
+                self.assertEqual(key, events.READ_EVENT_KEY)
+                callback({'reader_id': 'owner', 'message_ids': ['om_answer']}, ctx)
+                handle.assert_not_called()
+            self.assertFalse((self.state / SEEN_FILE).exists())
+
     def test_on_its_worker_consumes_the_read_event_and_stops_with_the_others(self):
         with mock.patch.dict(os.environ, {PINNED_TOPICS_ENV: "1"}):
             target = dict(self.app.worker_targets())["topic-seen"]

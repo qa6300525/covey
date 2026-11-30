@@ -46,6 +46,32 @@ def load_lark_oapi(test):
         test.addClassCleanup(loop.close)
 
 
+class MacNamedProfileTests(unittest.TestCase):
+    def test_named_profile_uses_only_its_app_keychain_item_and_caches_the_client(self):
+        from covey.feishu import sdk
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            config = home / '.lark-cli' / 'config.json'
+            config.parent.mkdir(mode=0o700)
+            config.write_text(json.dumps({'apps': [{'name': 'unit', 'appId': 'cli_unit', 'brand': 'feishu',
+                'appSecret': {'source': 'keychain', 'id': 'appsecret:cli_unit'}}]}))
+            config.chmod(0o600)
+            with mock.patch.object(sdk.Path, 'home', return_value=home), mock.patch.object(sys, 'platform', 'darwin'), \
+                    mock.patch.dict(os.environ, {'LARKSUITE_CLI_DATA_DIR': str(home)}), mock.patch.dict(sdk._clients, clear=True), \
+                    mock.patch.object(sdk, '_core', return_value=SimpleNamespace(FEISHU_DOMAIN='https://open.feishu.cn', LARK_DOMAIN='https://open.larksuite.com')), \
+                    mock.patch.object(sdk, '_Client') as build, mock.patch.object(sdk.subprocess, 'run') as read:
+                read.return_value = subprocess.CompletedProcess([], 0, b'unit-fixture\n', b'')
+                self.assertIs(sdk.client('unit'), sdk.client('unit'))
+                self.assertEqual(read.call_count, 1)
+                self.assertEqual(read.call_args.args[0], ['/usr/bin/security', 'find-generic-password', '-s', 'covey.feishu-sdk', '-a', 'cli_unit', '-w'])
+                build.assert_called_once_with('cli_unit', 'unit-fixture', 'https://open.feishu.cn')
+                sdk._clients.clear()
+                read.return_value = subprocess.CompletedProcess([], 44, b'', b'private diagnostic')
+                with self.assertRaises(ValueError) as error:
+                    sdk.client('unit')
+                self.assertNotIn('private diagnostic', str(error.exception))
+
+
 class FakeClient:
     """``lark_oapi.Client.request``: each response is ``(status, body)`` or an exception to raise."""
 

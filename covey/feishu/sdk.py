@@ -210,6 +210,31 @@ def lark_cli_direct(profile, log, environ=None, connect=socket.create_connection
     return True
 
 
+def _mac_app_secret(app_id):
+    """Read only this app's dedicated generic-password item from the service user's Keychain."""
+    try:
+        result = subprocess.run(['/usr/bin/security', 'find-generic-password', '-s', 'covey.feishu-sdk',
+                                 '-a', app_id, '-w'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=5, check=False)
+        if result.returncode == 0:
+            value = result.stdout.decode('utf-8').removesuffix('\n')
+            if value:
+                return value
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        pass
+    raise ValueError('SDK app Keychain item unavailable')
+
+
+def _file_app_secret(path, master):
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    data = _private_read(path)
+    try:
+        return AESGCM(_private_read(master)).decrypt(data[:12], data[12:], None).decode()
+    except InvalidTag:
+        raise ValueError('SDK credential unreadable') from None
+
+
 def client(profile):
     if not profile or profile == 'default':
         raise ValueError('SDK requires an explicitly named bot profile')
@@ -226,23 +251,18 @@ def client(profile):
         raise ValueError('SDK credential provider unsupported')
     folder = Path(os.environ.get('LARKSUITE_CLI_DATA_DIR', str(Path.home() / '.local/share'))) / 'lark-cli'
     path = folder / (re.sub(r'[^a-zA-Z0-9._-]', '_', ref['id']) + '.enc')
-    version = (app['appId'], app.get('brand'), config_path.stat().st_mtime_ns,
-               path.stat().st_mtime_ns, (folder / 'master.key').stat().st_mtime_ns)
+    master = folder / 'master.key'
+    native = sys.platform == 'darwin' and not path.is_file()
+    source = ('mac-app-keychain',) if native else (path.stat().st_mtime_ns, master.stat().st_mtime_ns)
+    version = (app['appId'], app.get('brand'), config_path.stat().st_mtime_ns, source)
     with _lock:
         if profile in _clients and _clients[profile][0] == version:
             return _clients[profile][1]
         core = _core()
-        from cryptography.exceptions import InvalidTag
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-        data = _private_read(path)
-        try:
-            secret = AESGCM(_private_read(folder / 'master.key')).decrypt(data[:12], data[12:], None).decode()
-        except InvalidTag:
-            # A rotated master key or a rewritten secret: the CLI still reads its own store.
-            raise ValueError('SDK credential unreadable') from None
         domain = {'feishu': core.FEISHU_DOMAIN, 'lark': core.LARK_DOMAIN}.get(app.get('brand'))
         if not domain:
             raise ValueError('SDK brand unsupported')
+        secret = _mac_app_secret(app['appId']) if native else _file_app_secret(path, master)
         value = _Client(app['appId'], secret, domain)
         _clients[profile] = (version, value)
         timing.mark('sdk_client')  # Built once per process: lark_oapi.core's import and the credential's decryption.
