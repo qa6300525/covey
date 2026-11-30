@@ -19,7 +19,7 @@ import { TidyPanel } from './Tidy';
 import { etaText, FALLBACK_FAILURE, listTone, progressNote, splitTitle } from './topicText';
 import { UsageBars } from './UsageBars';
 import { cachePct, shownDays, spanOf, weekWord } from './usageData';
-import { askNumbers, asks, askSum, haltWords, isHalted, type Asks } from './projectData';
+import { askNumbers, asks, askSum, byProjectStart, haltWords, isHalted, type Asks } from './projectData';
 import { DismissButton, EndButton, RecoverActions, useBoardOn } from './RecoverBits';
 import { canDo } from './v34';
 import { RoleAvatar, TopicBadge } from './RoleAvatar';
@@ -436,12 +436,9 @@ const Board: React.FC = () => {
     const own: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key);
     return { p, tones: own.map(listTone), last: Math.max(p.updated_at, ...own.map((t: SnapshotTopic) => t.updated_at)) };
   });
-  const rank = (x: ProjectView): number => {
-    if (isHalted(x.p)) return 0;
-    const hot: number = ['waiting', 'stopped', 'stuck', 'running', 'result'].findIndex((k: string) => x.tones.includes(k as ToneKey));
-    return hot < 0 ? (['做完', '收起', '已取消'].includes(x.p.status) ? 9 : 8) : hot + 1;
-  };
-  views.sort((x: ProjectView, y: ProjectView) => rank(x) - rank(y) || y.last - x.last || x.p.key.localeCompare(y.p.key));
+  // 专项按开的时间固定排（同侧栏、专项页，byProjectStart），话题有进展不挪位置；只按专项自己的状态把做完、收起、取消的放到后面
+  const ended = (x: ProjectView): number => (['做完', '收起', '已取消'].includes(x.p.status) ? 1 : 0);
+  views.sort((x: ProjectView, y: ProjectView) => ended(x) - ended(y) || byProjectStart(x.p, y.p));
   const feed: FeedItem[] = mergedFeed(st);
   // Covey 停推了（超过 3 分钟没同步）：右上和结论带都照实说，不再写“已同步”“都在掌握中”（T647 P1-C1）
   const stale: string = staleWords(snap.synced_at, now * 1000);

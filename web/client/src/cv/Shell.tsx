@@ -20,7 +20,7 @@ import { setBadgeStyle, setCollapsed, setMenu, setPalette, useUi, type UiState }
 import { notePath } from './navBack';
 import { BADGE_STYLES, PALETTES, paletteMeta } from './palettes';
 import { listTone } from './topicText';
-import { askNumbers, asks, askSum, haltWords, isHalted, stoppedSet, type Asks } from './projectData';
+import { askNumbers, asks, askSum, byProjectStart, haltWords, isHalted, stoppedSet, type Asks } from './projectData';
 import './covey.css';
 import './tags.css';
 import './unify.css';
@@ -617,9 +617,10 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
   });
   const quiet = (x: SideProject): boolean =>
     !x.waiting && !x.stopped && !x.running && !isHalted(x.p) && p2done(x.p.status, now - x.last > QUIET_DAYS * 86400);
-  const rank = (x: SideProject): number => (x.waiting || x.stopped || isHalted(x.p) ? 0 : x.running ? 1 : 2);
-  const live: SideProject[] = groups.filter((x: SideProject) => !quiet(x)).sort((a: SideProject, b: SideProject) => rank(a) - rank(b) || b.last - a.last || a.p.key.localeCompare(b.p.key));
-  const old: SideProject[] = groups.filter(quiet).sort((a: SideProject, b: SideProject) => b.last - a.last);
+  // 专项按开的时间固定排，话题有进展不挪位置（byProjectStart）；专项里的话题照旧按动静排（ProjectGroup）
+  const byStart = (a: SideProject, b: SideProject): number => byProjectStart(a.p, b.p);
+  const live: SideProject[] = groups.filter((x: SideProject) => !quiet(x)).sort(byStart);
+  const old: SideProject[] = groups.filter(quiet).sort(byStart);
   const hot = (t: SnapshotTopic): boolean => isWaiting(t) || isRunning(t) || qKeys.has(t.key) || stoppedKeys.has(t.key);
   const loose: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => !t.project_key || !ids.has(t.project_key)).sort(byRecent);
   const archivedTopics: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => !!t.archived).sort(byRecent);

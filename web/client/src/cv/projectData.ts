@@ -16,6 +16,11 @@ export function haltWords(p: Pick<SnapshotProject, 'status' | 'status_reason'>):
   return p.status_reason ? `停住了 · ${p.status_reason}` : '停住了';
 }
 
+/** 专项的固定顺序，侧栏、专项页、看板共用：新开的在前（started_at 是 Covey 记的开专项时间），同秒按 key；旧数据没有 started_at 的排最后。
+ * 不看话题的动静和专项状态：话题有进展、有题等你时专项不挪位置，那些靠角标和色条看；专项里的话题照旧按动静排 */
+type ProjectOrd = Pick<SnapshotProject, 'key' | 'started_at'>;
+export const byProjectStart = (a: ProjectOrd, b: ProjectOrd): number => (b.started_at ?? 0) - (a.started_at ?? 0) || a.key.localeCompare(b.key);
+
 /** 专项名下面那行灰字：目标；没写目标时用 Covey 给的一句状态说明（有问题等你回答、没有新的事）。
  * 停住的不用：原因已经在胶囊上（停住了 · token 用完了），你自己停的那句是内部的“主人停止”，不给人看 */
 export const projectNote = (p: Pick<SnapshotProject, 'goal' | 'status' | 'status_reason'>): string =>

@@ -130,3 +130,22 @@ test('不管了只在开着看板时画：话题带 board 才算开着', () => {
   assert.equal(L.boardOn([{ key: 'a' }, { key: 'b' }]), false);
   assert.equal(L.boardOn([{ key: 'a', board: '' }]), true);
 });
+
+test('专项顺序固定：按开专项的时间、新开的在前，话题有进展、状态变了都不挪；侧栏、专项页、看板都用它排', () => {
+  const a = project('pa', { started_at: NOW - 3 * 86400, updated_at: NOW - 10 });
+  const b = project('pb', { started_at: NOW - 86400, updated_at: NOW - 9000, status: '等你' });
+  const c = project('pc', { started_at: NOW - 2 * 86400, updated_at: NOW - 5, status: '停住', status_reason: 'token 用完了' });
+  const old = project('pz', { started_at: null });
+  const same = project('pd', { started_at: NOW - 86400 });
+  const keys = (list) => [...list].sort(P.byProjectStart).map((p) => p.key);
+  assert.deepEqual(keys([a, b, c, old, same]), ['pb', 'pd', 'pc', 'pa', 'pz']);
+  // 进展变了（updated_at、状态）顺序照旧
+  const moved = [{ ...a, updated_at: NOW, status: '等你' }, { ...b, updated_at: NOW - 99999, status: '在做' }, c, old, same];
+  assert.deepEqual(keys(moved), ['pb', 'pd', 'pc', 'pa', 'pz']);
+  // 三处排专项只用 byProjectStart，不再按“要紧程度、最近动静”（rank、last）排
+  for (const f of ['Shell.tsx', 'ProjectsPage.tsx', 'Board.tsx']) {
+    const src = readFileSync(join(CV, f), 'utf8');
+    assert.match(src, /byProjectStart\(/u, `${f} 没用 byProjectStart`);
+    assert.doesNotMatch(src, /\.sort\([^\n]*\b(?:rank|last)\b[^\n]*\)/u, `${f} 还在按 rank 或 last 排专项`);
+  }
+});
