@@ -11,14 +11,16 @@ def config_path():
     return data_home() / "resource-quota.json"
 
 
-def refresh(request):
+def refresh(request, skip):
+    """``skip``: resources the owner hid on the usage page; the collector does not fetch them."""
     try:
         config = json.loads(config_path().read_text())
     except FileNotFoundError:
         raise ValueError("此部署未配置资源额度") from None
     try:
         result = subprocess.run(
-            [sys.executable, config["collector"], "manual", "--state-dir", config["state_dir"]],
+            [sys.executable, config["collector"], "manual", "--state-dir", config["state_dir"],
+             *(arg for resource in skip for arg in ("--skip", resource))],
             capture_output=True, timeout=40, check=True,
         )
     except subprocess.SubprocessError:

@@ -163,7 +163,7 @@ class Ops:
             return FAILED, f"执行出错：{type(exc).__name__}"
 
     def quota_refresh(self, state, chat, row, payload):
-        return web_quota.refresh(self.fetch)
+        return web_quota.refresh(self.fetch, payload.get("skip", []))
 
     def topic(self, state, chat, key):
         """(app, ctx) of the owner's topic ``key``; ValueError when it is not one (unknown, another chat's, retired, the butler's)."""

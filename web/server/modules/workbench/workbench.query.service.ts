@@ -1224,8 +1224,12 @@ export class WorkbenchQueryService {
       return;
     }
     if (kind === 'quota_refresh') {
-      if (str(req.topic_key) || str(req.project_key) || Object.keys(payload).length) {
-        throw new BadRequestException('额度刷新不带话题、专项或参数');
+      const { skip, ...rest } = payload;
+      if (str(req.topic_key) || str(req.project_key) || Object.keys(rest).length) {
+        throw new BadRequestException('额度刷新不带话题、专项，参数只有 skip');
+      }
+      if (skip !== undefined && (!Array.isArray(skip) || skip.length > 20 || !skip.every(isId))) {
+        throw new BadRequestException('skip 要是资源 id 的列表');
       }
       return;
     }

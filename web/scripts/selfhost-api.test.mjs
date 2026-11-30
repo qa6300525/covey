@@ -287,6 +287,8 @@ test('额度启用后，主人能提交刷新并读到发布的额度', async ()
   const body = { op_id: 'quota-test', kind: 'quota_refresh', payload: {} };
   assert.equal((await api('/api/outbox', { method: 'POST', body })).status, 401);
   assert.equal((await api('/api/outbox', { method: 'POST', cookie, body: { ...body, payload: { source: 'codex' } } })).status, 400);
+  assert.equal((await api('/api/outbox', { method: 'POST', cookie, body: { ...body, payload: { skip: 'codex' } } })).status, 400);
+  assert.ok((await api('/api/outbox', { method: 'POST', cookie, body: { ...body, op_id: 'quota-skip', payload: { skip: ['claude_share'] } } })).ok);
   assert.ok((await api('/api/outbox', { method: 'POST', cookie, body })).ok);
   const inbox = await (await open('inbox', { key: SECOND_KEY })).json();
   assert.ok(inbox.items.some((item) => item.op_id === body.op_id && item.kind === body.kind));

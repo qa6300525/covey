@@ -124,12 +124,23 @@ const quotaDate = (date: Date): string => date.toLocaleString('zh-CN', {
   month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
 });
 
+/** 隐藏的资源（只记在这台设备的浏览器里）：不画，刷新时也让采集器跳过；默认隐藏 Claude Share */
+const HIDDEN_KEY = 'usage.quota.hidden';
+const readHidden = (): string[] => JSON.parse(pref(HIDDEN_KEY, '["claude_share"]')) as string[];
+
 function QuotaPanel({ resources, reload }: { resources: ResourceQuota[]; reload: () => void }) {
   const op = useOutboxOp();
+  const [hidden, setHidden] = useState<string[]>(readHidden);
+  const keepHidden = (next: string[]): void => {
+    setHidden(next);
+    setPref(HIDDEN_KEY, JSON.stringify(next));
+  };
   const refresh = async () => {
-    const result = await op.run({ op_id: newOpId(), kind: 'quota_refresh', payload: {} });
+    const result = await op.run({ op_id: newOpId(), kind: 'quota_refresh', payload: { skip: hidden } });
     if (result.phase === 'done') reload();
   };
+  const shown = resources.filter(resource => !hidden.includes(resource.id));
+  const off = resources.filter(resource => hidden.includes(resource.id));
   return (
     <section className="us-quota" aria-labelledby="resource-quota-title">
       <div className="us-quota-head">
@@ -140,9 +151,12 @@ function QuotaPanel({ resources, reload }: { resources: ResourceQuota[]; reload:
       {op.line && <p className="us-note" role="status">{op.line}</p>}
       {resources.length === 0 && <p className="us-note">点击「刷新额度」获取额度。</p>}
       <div className="us-quota-grid">
-        {resources.map(resource => (
+        {shown.map(resource => (
           <article key={resource.id}>
-            <h3>{resource.name}</h3>
+            <div className="us-quota-title">
+              <h3>{resource.name}</h3>
+              <button type="button" onClick={() => keepHidden([...hidden, resource.id])} title="隐藏后不显示、刷新时也不采集">隐藏</button>
+            </div>
             {resource.windows.map(window => (
               <div key={window.id} className="us-quota-window">
                 <span>{window.label}</span>
@@ -164,6 +178,15 @@ function QuotaPanel({ resources, reload }: { resources: ResourceQuota[]; reload:
           </article>
         ))}
       </div>
+      {off.length > 0 && (
+        <p className="us-note us-quota-off">
+          已隐藏：{off.map(resource => (
+            <button key={resource.id} type="button" onClick={() => keepHidden(hidden.filter(id => id !== resource.id))} title="恢复显示">
+              {resource.name}（显示）
+            </button>
+          ))}
+        </p>
+      )}
     </section>
   );
 }
