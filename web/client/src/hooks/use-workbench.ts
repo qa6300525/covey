@@ -18,10 +18,12 @@ import type {
   TurnView,
   TurnsResponse,
 } from '@shared/api.interface';
-import { fetchMe, fetchReport, fetchRoom, fetchSearch, fetchSettings, fetchStats, fetchSubagent, fetchTidy, fetchSnapshot, fetchTurns, fetchUsage, isActionBurstWindow, postOutbox, postTopicArchive, postTopicTitle } from '@client/src/api/workbench';
+import { fetchMe, fetchPeerSettings, fetchReport, fetchRoom, fetchSearch, fetchSettings, fetchStats, fetchSubagent, fetchTidy, fetchSnapshot, fetchTurns, fetchUsage, isActionBurstWindow, postOutbox, postTopicArchive, postTopicTitle } from '@client/src/api/workbench';
+import { isPeerTopic } from '@client/src/api/peer';
 import { mergeCollabs } from '@client/src/cv/collab';
 import { ASIDE_TURNS_MS, subagentPollMs, type TurnsUse } from '@client/src/cv/pollPlan';
 import { applyPendingJoins } from '@client/src/cv/joinPlan';
+import { askCounts, asks } from '@client/src/cv/projectData';
 
 /** 空闲时默认轮询间隔；运行中或刚发完指令 15s 内自动切换到高频丝滑轮询 */
 export const POLL_MS = 2500;
@@ -33,12 +35,13 @@ const KEEP_MS = 30 * 60 * 1000;
 export const SNAPSHOT_KEY = ['snapshot'] as const;
 
 /** 取快照：刚在网页上收进专项、Covey 新数据还没到的话题先挂到专项下（cv/joinPlan.ts），不闪回原处 */
-const fetchSnapshotJoined = async (): Promise<SnapshotResponse> => applyPendingJoins(await fetchSnapshot());
+const fetchSnapshotJoined = async (): Promise<SnapshotResponse> =>
+  applyPendingJoins(await fetchSnapshot((peerOnly) => askCounts(asks(peerOnly, Date.now() / 1000))));
 export const turnsKey = (key: string): readonly unknown[] => ['turns', key];
 
 /** 当前登录的人（头像用）；取不到就是 null，页面画中性图标 */
 export const useMe = () =>
-  useQuery<{ name: string | null }>({ queryKey: ['me'], queryFn: fetchMe, staleTime: Infinity, gcTime: Infinity, retry: 1 });
+  useQuery({ queryKey: ['me'], queryFn: fetchMe, staleTime: Infinity, gcTime: Infinity, retry: 1 });
 
 export const useSnapshot = () =>
   useQuery<SnapshotResponse>({
@@ -53,12 +56,12 @@ export const useSnapshot = () =>
     gcTime: KEEP_MS,
   });
 
-/** 编号 → 话题（正文里 T12 链到它） */
+/** 编号 → 话题（正文里 T12 链到它，避免数据机同号覆盖本机 T 号） */
 export function useTopicByNumber(): Map<number, SnapshotTopic> {
   const { data } = useSnapshot();
   return useMemo(() => {
     const m = new Map<number, SnapshotTopic>();
-    for (const t of data?.topics ?? []) if (t.number !== null && t.kind === 'topic') m.set(t.number, t);
+    for (const t of data?.topics ?? []) if (t.number !== null && t.kind === 'topic' && !isPeerTopic(t.key)) m.set(t.number, t);
     return m;
   }, [data]);
 }
@@ -75,7 +78,7 @@ export function topicNumbers(snap: SnapshotResponse): ReadonlyMap<number, string
   const pairs: [number, string][] = [];
   let sig = '';
   for (const t of snap.topics) {
-    if (t.number === null || t.kind !== 'topic') continue;
+    if (t.number === null || t.kind !== 'topic' || isPeerTopic(t.key)) continue;
     pairs.push([t.number, t.key]);
     sig += `${t.number}:${t.key}|`;
   }
@@ -227,6 +230,7 @@ export function useWarmup(): void {
     const t1: number = window.setTimeout(() => {
       if (data.butler_key) prefetchRoom(qc);
       void qc.prefetchQuery({ queryKey: SETTINGS_KEY, queryFn: fetchSettings, staleTime: 10000, gcTime: KEEP_MS });
+      void qc.prefetchQuery({ queryKey: PEER_SETTINGS_KEY, queryFn: fetchPeerSettings, staleTime: 10000, gcTime: KEEP_MS });
     }, 300);
     const t2: number = window.setTimeout(() => {
       void qc.prefetchQuery({ queryKey: ['stats'], queryFn: fetchStats, staleTime: 10000, gcTime: KEEP_MS });
@@ -373,6 +377,7 @@ export const useReport = (key: string) =>
   });
 
 export const SETTINGS_KEY = ['settings'] as const;
+export const PEER_SETTINGS_KEY = ['settings', 'peer'] as const;
 /** 看得见设置会变的地方开着时多久取一次 */
 export const SETTINGS_LIVE_MS = 10000;
 /** 别处读设置（开新话题的模型目录、斜杠命令、能做哪些操作、飞书链接）：挂上时离上次取过这么久才再取，不定时拉 */
@@ -396,6 +401,34 @@ export function useSettings(live = false) {
     if (live) void qc.prefetchQuery({ queryKey: SETTINGS_KEY, queryFn: fetchSettings, staleTime: SETTINGS_LIVE_MS, gcTime: KEEP_MS });
   }, [live, qc]);
   return q;
+}
+
+/** 数据机的设置快照（只用于开新话题/换配置的工作区和模型目录，不混入本机设置页） */
+export function usePeerSettings(live = false) {
+  const qc: QueryClient = useQueryClient();
+  const { data: me } = useMe();
+  const enabled: boolean = !!me?.peer;
+  const q = useQuery<SettingsResponse | null>({
+    queryKey: PEER_SETTINGS_KEY,
+    queryFn: fetchPeerSettings,
+    enabled,
+    refetchInterval: enabled && live ? SETTINGS_LIVE_MS : false,
+    staleTime: live ? SETTINGS_LIVE_MS : SETTINGS_STALE_MS,
+    gcTime: KEEP_MS,
+    placeholderData: keepPreviousData,
+  });
+  useEffect(() => {
+    if (enabled && live) void qc.prefetchQuery({ queryKey: PEER_SETTINGS_KEY, queryFn: fetchPeerSettings, staleTime: SETTINGS_LIVE_MS, gcTime: KEEP_MS });
+  }, [enabled, live, qc]);
+  return q;
+}
+
+/** 按话题归属取对应机器的设置（换配置、斜杠命令、@模型用） */
+export function useSettingsForTopic(topicKey?: string | null, live = false) {
+  const peer: boolean = isPeerTopic(topicKey);
+  const localQ = useSettings(live && !peer);
+  const peerQ = usePeerSettings(live && peer);
+  return peer ? peerQ : localQ;
 }
 
 export const TIDY_KEY = ['tidy'] as const;

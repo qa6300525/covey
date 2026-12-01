@@ -3,7 +3,7 @@ import { Activity, ChevronDown, ChevronUp, Loader2 } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import type { LaunchModel, ModelHealthBadge, SettingsOption } from '@shared/api.interface';
-import { newOpId, SETTINGS_KEY, useSettings } from '@client/src/hooks/use-workbench';
+import { newOpId, PEER_SETTINGS_KEY, SETTINGS_KEY, usePeerSettings, useSettings } from '@client/src/hooks/use-workbench';
 import { CustomSelect, HealthDot, type CustomSelectOption } from './CustomSelect';
 import { sortModels } from './modelSort';
 import {
@@ -25,7 +25,7 @@ import './picker.css';
 
 /** 面板只用到的那几样：开新话题的 LaunchBox 是，话题页换配置（v20）也拼得出。
  *  fixedPlace（v36，负责人的换配置）：不画工作区、运行方式两行，选择里照带原值（负责人留在它读的地方） */
-export type PanelBox = Pick<LaunchBox, 'data' | 'sel' | 'edit' | 'setRedaction'> & { fixedPlace?: boolean };
+export type PanelBox = Pick<LaunchBox, 'data' | 'sel' | 'edit' | 'setRedaction' | 'peerUrl'> & { fixedPlace?: boolean };
 
 function bestHealth(models: LaunchModel[]): ModelHealthBadge | undefined {
   if (models.some((x) => x.health?.state === 'healthy')) {
@@ -44,6 +44,7 @@ function bestHealth(models: LaunchModel[]): ModelHealthBadge | undefined {
 export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: React.ReactNode }> = ({ box, className, foot }) => {
   // 面板开着（挂着）时设置每 10 秒取一次：模型可用的小绿点、测一下的结果在里面
   useSettings(true);
+  usePeerSettings(!!box.peerUrl);
   const { data, sel } = box;
   const qc = useQueryClient();
   const [probing, setProbing] = useState<string>('');
@@ -91,14 +92,15 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
     const payload = keys.length === 1 ? { what: 'probe_model', model: keys[0] } : { what: 'probe_model', models: keys.slice(0, 6) };
     void (async (): Promise<void> => {
       try {
-        const r: OpResult = await sendOp({ op_id: newOpId(), kind: 'settings', payload }, undefined, undefined, 45000);
+        const r: OpResult = await sendOp({ op_id: newOpId(), kind: 'settings', payload }, undefined, undefined, 45000, box.peerUrl);
         if (r.phase === 'done') {
           toast.success(r.message || '探活完成');
         } else {
           toast.error(opWords(r.phase, r.message));
         }
-        void qc.invalidateQueries({ queryKey: SETTINGS_KEY });
-        window.setTimeout(() => void qc.invalidateQueries({ queryKey: SETTINGS_KEY }), 1500);
+        const key = box.peerUrl ? PEER_SETTINGS_KEY : SETTINGS_KEY;
+        void qc.invalidateQueries({ queryKey: key });
+        window.setTimeout(() => void qc.invalidateQueries({ queryKey: key }), 1500);
       } finally {
         setProbing('');
       }

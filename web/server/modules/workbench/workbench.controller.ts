@@ -57,9 +57,16 @@ export class WorkbenchController {
 
   /** 当前登录的人：页面左下角头像用。没有名字就是 null，页面画中性图标 */
   @Get('me')
-  me(@Req() req: Request): { name: string | null } {
+  me(@Req() req: Request): { name: string | null; peer?: { label: string; url: string } } {
     mustBeOwner(req);
     const name: string = String(req.userContext?.userName ?? '').trim();
+    const url = process.env.COVEY_WEB_PEER_URL?.trim();
+    if (url) {
+      if (!/^https:\/\/[a-z0-9-]+\.feishuapp\.com\/app\/app_[a-z0-9]+\/?$/.test(url)) {
+        throw new Error('COVEY_WEB_PEER_URL 须为妙搭线上工作台地址');
+      }
+      return { name: name || null, peer: { label: process.env.COVEY_WEB_PEER_NAME?.trim() || '数据机', url } };
+    }
     return { name: name || null };
   }
 

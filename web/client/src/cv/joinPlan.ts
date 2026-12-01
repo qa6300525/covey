@@ -1,6 +1,7 @@
 // 把话题收进专项（数据约定 v38，Covey 的 project_join）：纯函数，单测在 scripts/join-plan.test.mjs。
 // 桌面上把侧栏里的话题拖到专项上，手机上在话题页点「移到专项」再选专项；办成后快照里先把话题挂到专项下，等 Covey 推来新数据再以它为准。
 import type { SnapshotProject, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
+import { isPeerTopic } from '@client/src/api/peer';
 
 /** 拖话题时 dataTransfer 里的类型：放下时只认它 */
 export const TOPIC_DRAG_TYPE = 'application/x-covey-topic';
@@ -8,12 +9,13 @@ export const TOPIC_DRAG_TYPE = 'application/x-covey-topic';
 /** Covey 不再收话题的专项状态：做完、已取消（收起、停住的能收，收进来会重新展开） */
 const ENDED: ReadonlySet<string> = new Set<string>(['做完', '已取消']);
 
-/** 能拖起来、能出现在「移到专项」里的话题：普通话题、还没归专项、没归档、不是管家 */
+/** 能拖起来、能出现在「移到专项」里的话题：普通话题、还没归专项、没归档、不是管家、不是数据机话题 */
 export const joinable = (t: SnapshotTopic | undefined, butlerKey?: string | null): t is SnapshotTopic =>
-  !!t && t.kind === 'topic' && !t.project_key && !t.archived && t.key !== butlerKey;
+  !!t && t.kind === 'topic' && !t.project_key && !t.archived && t.key !== butlerKey && !isPeerTopic(t.key);
 
 /** 话题 t 放进专项 p 为什么不行（显示在专项上）；能放是 ''。最后由 Covey 按记录再判一次，它说不行时原样告诉你 */
 export function joinBlock(t: SnapshotTopic, p: SnapshotProject, projects: readonly SnapshotProject[] = []): string {
+  if (isPeerTopic(t.key)) return '数据机的话题不能收进本机专项';
   if (t.kind === 'lead') return '负责人话题不能收进专项';
   if (t.kind !== 'topic') return '管家的对话不能收进专项';
   if (t.project_key === p.key) return '已经在这个专项里';

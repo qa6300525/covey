@@ -4,7 +4,8 @@ import { ArrowUp, AtSign, Code2, ExternalLink, FileText, Maximize2, Minimize2, P
 import { toast } from 'sonner';
 import type { SayFile, SayPayload, SlashCommandItem } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { newOpId, useSendOutbox, useSettings } from '@client/src/hooks/use-workbench';
+import { newOpId, usePeerSettings, useSendOutbox, useSettingsForTopic } from '@client/src/hooks/use-workbench';
+import { peerUrlForTopic } from '@client/src/api/peer';
 import { addPending, getDraft, patchPending, setDraft } from '@client/src/lib/conv-store';
 import { errorText } from '@client/src/lib/workbench-format';
 import { blobOf, useAttachments, type Attachment } from './attachments';
@@ -236,9 +237,15 @@ export const Composer: React.FC<{
   const [own, setOwn] = useState<string>(() => getDraft(topicKey));
   const text: string = value ?? own;
   const desktop: boolean = useIsDesktop();
+  const box: LaunchBox | null = launch && !onSubmit ? launch : null;
+  const fresh: boolean = !!box && (launchOnly || box.mode === 'new');
+  const uploadPeerUrl: string | undefined = fresh ? box?.peerUrl : peerUrlForTopic(topicKey);
+  const attConv: string = fresh && box?.peerUrl ? `${topicKey}::peer` : topicKey;
   const say = useSay(topicKey);
-  const att = useAttachments(topicKey);
-  const settingsQ = useSettings();
+  const att = useAttachments(attConv, uploadPeerUrl);
+  const topicSettingsQ = useSettingsForTopic(topicKey);
+  const peerSettingsQ = usePeerSettings(false);
+  const settingsQ = fresh && box?.peerUrl ? peerSettingsQ : topicSettingsQ;
   const [slashTrig, setSlashTrig] = useState<SlashTrigger | null>(null);
   const [slashIdx, setSlashIdx] = useState<number>(0);
   const [big, setBig] = useState<boolean>(false);
@@ -313,8 +320,6 @@ export const Composer: React.FC<{
     else setOwn(v);
     setDraft(topicKey, v);
   };
-  const box: LaunchBox | null = launch && !onSubmit ? launch : null;
-  const fresh: boolean = !!box && (launchOnly || box.mode === 'new');
   const activeHarness: string = fresh
     ? (box?.data.models.find((m) => m.key === box.sel.model)?.harness ?? '')
     : (harness ?? '');

@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, ExternalLink, ImageOff, X } from 'lucide-react';
-import { axiosForBackend } from '@lark-apaas/client-toolkit/utils/getAxiosForBackend';
 import type { TurnImage } from '@shared/api.interface';
+import { fetchImageBlob } from '@client/src/api/workbench';
+import { peerUrlForImage } from '@client/src/api/peer';
 import { ThemeLayer } from './ThemeLayer';
 
 /** 一轮带的图片（Covey 数据约定 v19）：主人发的图（sent）、任务用 show_images 推给主人的图（shown）。
@@ -14,11 +15,12 @@ const KEPT = 300;
 const loaded = new Map<string, Promise<Got>>();
 
 function load(id: string, v: Size): Promise<Got> {
-  const key = `${id}:${v}`;
+  const scope: string = peerUrlForImage(id) ?? 'local';
+  const key = `${scope}:${id}:${v}`;
   let got: Promise<Got> | undefined = loaded.get(key);
   if (got) return got;
-  got = axiosForBackend({ url: `/api/images/${encodeURIComponent(id)}`, method: 'GET', params: { v }, responseType: 'blob' })
-    .then((res: { data: unknown }): Got => ({ url: URL.createObjectURL(res.data as Blob) }))
+  got = fetchImageBlob(id, v)
+    .then((blob: Blob): Got => ({ url: URL.createObjectURL(blob) }))
     .catch((err: { response?: { status?: number } }): Got => {
       if (err?.response?.status === 404) return 'gone';
       loaded.delete(key); // 网络出错：下次再取

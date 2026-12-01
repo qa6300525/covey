@@ -8,6 +8,7 @@ import type {
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { newOpId, prefetchTurns, useSendOutbox, useSettings, useSnapshot, useStats, useTidy, useUsage } from '@client/src/hooks/use-workbench';
 import { fetchOutboxStatus, postOutbox } from '@client/src/api/workbench';
+import { isPeerTopic } from '@client/src/api/peer';
 import { toast } from 'sonner';
 import { errorText, oneLineText } from '@client/src/lib/workbench-format';
 import { cleanLabel, isRec, quickAnswerable } from './Question';
@@ -147,7 +148,7 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
           ) : (
             <button type="button" className="btn sm pri" onClick={open}>打开话题</button>
           )}
-          <span className="nb-meta nb-proj">{p && t.kind === 'topic' ? p.title : ''}</span>
+          <span className="nb-meta nb-proj">{p && t.kind === 'topic' ? p.title : isPeerTopic(t.key) ? (t.workspace ?? '') : ''}</span>
         </div>
       )}
       {waitOp.line ? <div role={waitOp.phase === 'failed' || waitOp.phase === 'unsent' ? 'alert' : 'status'} className={`nb-meta${waitOp.phase === 'failed' || waitOp.phase === 'unsent' ? ' a-errt' : ''}`}>{waitOp.line}</div> : null}
@@ -199,6 +200,7 @@ const RunRow: React.FC<{ t: SnapshotTopic }> = ({ t }) => {
     : p?.phase || r?.plan_doing || (t.latest_role !== 'owner' ? oneLineText(t.latest, 80) : '') || '在做';
   const note: string = progressNote(p, now).text;
   const eta: string = etaText(p?.eta_seconds);
+  const wherePrefix: string = isPeerTopic(t.key) && t.workspace ? `${t.workspace} · ` : '';
   return (
     <div
       className="nb-trow tone-running"
@@ -213,7 +215,7 @@ const RunRow: React.FC<{ t: SnapshotTopic }> = ({ t }) => {
       <TopicBadge number={t.number} />
       <span className="nb-tt">
         <b>{t.title}</b>
-        <small>{note ? `${phase} · ${note}` : phase}</small>
+        <small>{wherePrefix}{note ? `${phase} · ${note}` : phase}</small>
       </span>
       <span className="nb-eta">{eta}</span>
       {total ? <StepCells done={done} total={total} /> : <span />}
@@ -227,13 +229,14 @@ const ResultRow: React.FC<{ t: SnapshotTopic }> = ({ t }) => {
   const nav = useNavigate();
   const [seen, setSeen] = useState<boolean>(false);
   const line: string = t.latest_role !== 'owner' ? oneLineText(t.latest, 90) : '';
+  const wherePrefix: string = isPeerTopic(t.key) && t.workspace ? `${t.workspace} · ` : '';
   return (
     <div className="nb-row nb-res" role="link" tabIndex={0} onClick={() => nav(topicPath(t))} onKeyDown={(e: React.KeyboardEvent) => { if (e.key === 'Enter') nav(topicPath(t)); }}>
       <div className="nb-rowh">
         <Pill tone="result" />
         <TopicBadge number={t.number} />
         <b className="nb-rowt">{t.title}</b>
-        <span className="nb-rowl nb-inl">{line}</span>
+        <span className="nb-rowl nb-inl">{wherePrefix}{line}</span>
         {seen ? (
           <span className="nb-meta nb-right">已记为看过</span>
         ) : (

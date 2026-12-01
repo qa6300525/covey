@@ -25,7 +25,7 @@ export const LONG_WAIT_MS = 8000;
  * 等满 ms、gone() 为真或 signal 中止时返回 null */
 export async function waitOutbox(
   opId: string,
-  { ms = OP_WAIT_MS, gone = () => false, signal }: { ms?: number; gone?: () => boolean; signal?: AbortSignal } = {},
+  { ms = OP_WAIT_MS, gone = () => false, signal, peer }: { ms?: number; gone?: () => boolean; signal?: AbortSignal; peer?: string } = {},
 ): Promise<OutboxStatus | null> {
   const deadline: number = Date.now() + ms;
   let slow = 0;
@@ -33,7 +33,7 @@ export async function waitOutbox(
     if (gone() || signal?.aborted) return null;
     const t0: number = Date.now();
     try {
-      const r: OutboxStatus = await fetchOutboxStatus(opId, { waitMs: Math.min(LONG_WAIT_MS, Math.max(1, deadline - t0)), signal });
+      const r: OutboxStatus = await fetchOutboxStatus(opId, { waitMs: Math.min(LONG_WAIT_MS, Math.max(1, deadline - t0)), signal, peer });
       if (r.state === 'done' || r.state === 'failed') return r;
       if (Date.now() - t0 >= 300) continue;
     } catch {
@@ -46,20 +46,20 @@ export async function waitOutbox(
 }
 
 /** 等 opId 的回执：问到 done/failed 就返回；等满 ms（默认 OP_WAIT_MS）是 timeout。gone() 为真就不等了 */
-export async function waitOp(opId: string, gone: () => boolean = () => false, ms: number = OP_WAIT_MS): Promise<OpResult> {
-  const r: OutboxStatus | null = await waitOutbox(opId, { ms, gone });
+export async function waitOp(opId: string, gone: () => boolean = () => false, ms: number = OP_WAIT_MS, peer?: string): Promise<OpResult> {
+  const r: OutboxStatus | null = await waitOutbox(opId, { ms, gone, peer });
   return r && (r.state === 'done' || r.state === 'failed') ? { phase: r.state, message: r.message || '' } : { phase: 'timeout', message: '' };
 }
 
 /** 发一条操作并等回执；onSent 在请求发出去以后调一次（界面从“发送中”换成“等 Covey”） */
-export async function sendOp(body: OutboxRequest, onSent?: () => void, gone?: () => boolean, ms?: number): Promise<OpResult> {
+export async function sendOp(body: OutboxRequest, onSent?: () => void, gone?: () => boolean, ms?: number, peer?: string): Promise<OpResult> {
   try {
-    await postOutbox(body);
+    await postOutbox(body, peer ? { peer } : undefined);
   } catch (e) {
     return { phase: 'unsent', message: errorText(e) };
   }
   onSent?.();
-  return waitOp(body.op_id, gone, ms);
+  return waitOp(body.op_id, gone, ms, peer);
 }
 
 /** 办好了：刷新这条操作碰到的话题、大厅和快照（Covey 回执前已推了新数据） */
