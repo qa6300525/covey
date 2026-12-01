@@ -174,7 +174,6 @@ class EndTest(ButlerCase):
         cards = mock.Mock()
         with mock.patch.object(worker, "TurnDelivery"), \
                 mock.patch.object(worker.auto_retry, "plan", return_value=None), \
-                mock.patch.object(worker.policy_retry, "at_stop", return_value=None), \
                 mock.patch.object(worker.butler_reply, "react_end"):
             worker._deliver_turn(job, self.ctx, turn, None, harness=mock.Mock(), runtime=mock.Mock(),
                                  messenger=mock.Mock(), cards=cards, artifacts=mock.Mock(), questions=mock.Mock(),
