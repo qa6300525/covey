@@ -612,6 +612,13 @@
 | `backends/pi/home.py` | Pi's private home for one turn, and how its models reach it |
 | `backends/pi/rpc.py` | One Pi turn over `pi --mode rpc`: a process per turn, JSONL both ways |
 
+### extensions/covey_maso
+
+| 文件 | 管什么 |
+| --- | --- |
+| `extensions/covey_maso/bridge.py` | MASO Cowork Desktop sessions used by ordinary Covey topics |
+| `extensions/covey_maso/manifest.py` |  |
+
 ### bin
 
 入口壳，只解析参数后调 `covey` 里的函数：`covey_app_console.py`、`covey_app_setup.py`、`covey_bridge.py`、`covey_butler_mcp.py`、`covey_devices.py`、`covey_doctor.py`、`covey_feishu_web.py`、`covey_install.py`、`covey_install_browser.py`、`covey_maintenance.py`、`covey_memguard.py`、`covey_pairing.py`、`covey_paths.py`、`covey_plugins.py`、`covey_runner.py`、`covey_service.py`、`covey_service_install.py`、`covey_tool_guard.py`、`covey_workspace_reader.py`、`covey_workspaces.py`。
