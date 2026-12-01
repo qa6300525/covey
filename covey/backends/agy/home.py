@@ -8,11 +8,12 @@ turn's, the owner's own servers (when the file reads as JSON) with the Bridge's 
 conversations and everything else agy or a command writes go through the links to where they always are; only a new
 file at the top of the home (or of those two directories) stays in the private one and goes with it.
 
-Each Bridge server waits for its tools longer than core/butler_requests.py waits for an answer (``TOOL_SECONDS``),
-and lists its tools eagerly (``tools.<name>.eager``): without it agy names an MCP tool in a file the model must read
-first, the way Claude Code's tool search did, under which a Bridge tool was once called with no arguments. The names
-are what the server answers to ``tools/list`` before the turn (``tool_names``); when it says nothing in time, the
-tools are still there, only not eager.
+Each Bridge server waits for its tools longer than core/butler_requests.py waits for an answer (``TOOL_SECONDS``).
+Its tools stay lazy (no ``tools.<name>.eager``): agy drops and disables any eager MCP tool whose schema exceeds its
+per-tool context budget (such as ``project_topic_start``, ``project_checklist`` and ``topic_start``), leaving the
+model unable to see or invoke it. When left lazy, agy exposes every Bridge tool under ``Lazy:``, writes its full JSON
+schema to ``<appDataDir>/mcp/<server>/<tool>.json``, and allows the model to read the schema and call it even under
+``READ_ONLY_SETTINGS``.
 """
 from __future__ import annotations
 
@@ -20,51 +21,21 @@ import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import tempfile
 
 from covey.core.state import ensure_private_dir
 
 TOOL_SECONDS = 150  # Above core/butler_requests.py's 120 seconds.
-LIST_SECONDS = 10  # How long the server may take to list its tools before the turn.
 GEMINI, CONFIG, MCP_FILE = ".gemini", "config", "mcp_config.json"
-PROTOCOL = "2025-06-18"
 
 
-def tool_names(server, env, timeout=LIST_SECONDS) -> list:
-    """The names a stdio MCP server ``server`` ({command, args, env}) lists, started with ``env`` and its own env on
-    top; [] when it does not answer in ``timeout`` or not as MCP. Its stdin is closed after the three messages, so it
-    ends."""
-    lines = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
-              "params": {"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "covey", "version": "1"}}},
-             {"jsonrpc": "2.0", "method": "notifications/initialized"},
-             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}]
-    try:
-        done = subprocess.run([server["command"], *(server.get("args") or ())],
-                              input="".join(json.dumps(line) + "\n" for line in lines),
-                              env={**env, **(server.get("env") or {})}, capture_output=True, text=True,
-                              timeout=timeout, start_new_session=True, check=False)
-    except (OSError, subprocess.SubprocessError, KeyError, TypeError):
-        return []
-    for row in done.stdout.splitlines():
-        try:
-            answer = json.loads(row)
-        except ValueError:
-            continue
-        if isinstance(answer, dict) and answer.get("id") == 2:
-            tools = (answer.get("result") or {}).get("tools") or []
-            return [tool["name"] for tool in tools if isinstance(tool, dict) and isinstance(tool.get("name"), str)]
-    return []
-
-
-def agy_servers(config, env) -> dict:
-    """``config`` (an --mcp-config: {"mcpServers": {name: {command, args, env}}}) as agy's mcp_config.json entries."""
+def agy_servers(config, env=None) -> dict:
+    """``config`` (an --mcp-config: {"mcpServers": {name: {command, args, env}}}) as agy's mcp_config.json entries.
+    Bridge tools are left lazy (no ``tools.<name>.eager``) so agy never drops large schemas under its eager budget."""
     servers = {}
     for name, server in ((config or {}).get("mcpServers") or {}).items():
-        eager = {tool: {"eager": True} for tool in tool_names(server, env)}
         servers[name] = {"command": server["command"], "args": list(server.get("args") or ()),
-                         "env": dict(server.get("env") or {}), "timeoutSeconds": TOOL_SECONDS,
-                         **({"tools": eager} if eager else {})}
+                         "env": dict(server.get("env") or {}), "timeoutSeconds": TOOL_SECONDS}
     return servers
 
 

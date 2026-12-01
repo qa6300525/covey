@@ -99,8 +99,9 @@ class AntigravityTests(unittest.TestCase):
 
     def test_the_butlers_turn_gets_the_bridge_tools_through_a_home_of_its_own(self):
         """T614: agy reads MCP servers from ~/.gemini/config/mcp_config.json alone. The butler's turn runs with a home
-        of its own: every entry a link to the real one but that file, which adds the Bridge's server (eager tools, a
-        wait above the server's own 120 seconds) to the owner's; the real file is left alone and the home goes."""
+        of its own: every entry a link to the real one but that file, which adds the Bridge's server (lazy tools so agy
+        does not drop oversized schemas under its eager budget, and a wait above the server's own 120 seconds) to the
+        owner's; the real file is left alone and the home goes."""
         from covey.core.butler import mcp_config
         real = self.root / ".gemini" / "config"
         real.mkdir(parents=True)
@@ -126,8 +127,22 @@ class AntigravityTests(unittest.TestCase):
                          (config["mcpServers"]["bridge"]["command"], config["mcpServers"]["bridge"]["args"],
                           config["mcpServers"]["bridge"]["env"]))
         self.assertEqual(bridge["timeoutSeconds"], 150)
-        self.assertIn("topic_start", bridge["tools"])
-        self.assertTrue(all(tool == {"eager": True} for tool in bridge["tools"].values()))
+        self.assertNotIn("tools", bridge)
+
+    def test_lead_turn_keeps_bridge_tools_lazy_without_eager_overrides(self):
+        """agy excludes and disables eager MCP tools whose schema exceeds its per-tool budget (e.g.
+        project_topic_start). Leaving Bridge tools lazy keeps every lead and butler tool enabled."""
+        from covey.backends.agy.home import agy_servers
+        from covey.core.butler import mcp_config
+        with mock.patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_COLLAB": "1", "COVEY_PROJECT_TRIAGE": "1"},
+                             clear=False):
+            config = mcp_config(Path(__file__).resolve().parents[1], self.root / "state", "lead-1-1", sys.executable,
+                                lead="proj12345678")
+        servers = agy_servers(config, dict(os.environ))
+        bridge = servers["bridge"]
+        self.assertEqual(bridge["timeoutSeconds"], 150)
+        self.assertNotIn("tools", bridge)
+        self.assertEqual(bridge["env"].get("COVEY_PROJECT_LEAD"), "proj12345678")
 
     def test_a_private_home_links_everything_but_the_mcp_file_and_says_when_the_owners_file_is_not_json(self):
         from covey.backends.agy.home import PrivateHome
