@@ -260,9 +260,9 @@ def turn_context_note(path) -> str:
 def split_turn(request: "RunRequest", context_file: str) -> tuple[str, str]:
     """A backend's system-level text and message for this turn. With the rules at system level (``user_message`` set)
     the turn's context (``prompt``) goes in ``context_file`` of the topic, the system level gets the rules and the line
-    naming that file, and the message is the owner's words alone; otherwise ('', ``prompt``)."""
+    naming that file, and the message is the owner's words alone; otherwise (``instructions``, ``prompt``)."""
     if request.user_message is None:
-        return "", request.prompt
+        return request.instructions, request.prompt
     path = request.context.session_path.parent / context_file
     write_private_text(path, request.prompt)
     return request.instructions + "\n\n" + turn_context_note(path), request.user_message

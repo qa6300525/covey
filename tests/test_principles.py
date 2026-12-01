@@ -258,15 +258,14 @@ class TurnTest(unittest.TestCase):
         self.assertIn(CHECKPOINT_RULES, self.app().runs.bridge_rules(self.ctx, self.job()))
 
     def test_every_harness_has_it_in_its_rules_and_its_message(self):
-        """Claude Code takes the rules at system level (owner 2026-12-01) and reads the principles in the turn's
-        context with the rest of what changes; the others read them in request.prompt: Codex (the turn's input),
-        dsh (stdin), Pi (the RPC prompt) pass that on."""
+        """Claude Code, Codex, dsh and Pi take the rules at system level (owner 2026-12-01) and read the principles in
+        the turn's context with the rest of what changes; Antigravity reads them in request.prompt."""
         self.save()
         for name in NAMES:
             with self.subTest(harness=name):
                 spec, backend, store = components(name)
                 system = backend_capabilities(backend, self.ctx).system_instructions
-                self.assertEqual(system, name == "claude")
+                self.assertEqual(system, name in ("claude", "codex", "dsh", "pi"))
                 runs = self.app(backend, spec, store).runs
                 self.assertIn(PRINCIPLES_HEAD + "\n" + BOTH, runs.bridge_rules(self.ctx, self.job()))
                 self.assertIn(WORKSPACE_ONLY, runs.bridge_rules(self.ctx, self.job(sender=OTHER)))
