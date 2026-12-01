@@ -11,13 +11,16 @@ topic and linking its thread (the owner, 23:35: 需要主人马上处理的图�
 own go to the top level only (no thread under the owner's message, D1).
 
 Each image is sent once a turn: its digest (path, size, modification time) is kept in the job record's
-``shown_images``, so the same file written again is a new image, and a restart sends none twice. Sends run on a
-CARD_UPDATES thread, which a task runner waits for before it exits (core/background.py); never under a lock."""
+``shown_images``, so the same file written again is a new image, and a restart sends none twice. The monitor tells
+each reading of the checkpoint, changed or not: a QR code refreshed into the same file leaves the checkpoint as it was
+(T1124, 2026-12-01: 8 refreshed codes, only the first sent). Sends run on a CARD_UPDATES thread, which a task runner
+waits for before it exits (core/background.py); never under a lock."""
 from __future__ import annotations
 
 import dataclasses
 import hashlib
 import threading
+import time
 from pathlib import Path
 
 from covey.app import device_files
@@ -33,6 +36,10 @@ SHOWN = "shown_images"  # The job record's digests of the images sent.
 MOST = 5  # Images taken from one reading of the checkpoint.
 MAX_BYTES = 10 * 1024 * 1024  # Feishu's limit for an image message.
 NOTE_CHARS = 200
+# A reading of an unchanged checkpoint takes a file written again once it has stood this long, or the reading before
+# saw it the same: one being written may be half there. A changed checkpoint was written after its images.
+SETTLE = 1.0
+DEVICE_EVERY = 10.0  # Seconds between two looks at a device's files while the checkpoint stays the same.
 
 
 def wanted(checkpoint) -> list[tuple[Path, str, bool]]:
@@ -68,16 +75,24 @@ def digest(path) -> str:
     return hashlib.sha256(f"{path}\0{stat.st_size}\0{stat.st_mtime_ns}".encode()).hexdigest()[:16]
 
 
-class TurnImages:
-    """The ``images`` of a task's TaskMonitor (core/longtask.py): told each checkpoint it reads, it sends the images
-    not sent yet."""
+def modified(path) -> float:
+    """When the image was last written: a device's as it said (``RemoteImage``), a file's here by its ``stat``."""
+    return path.mtime if isinstance(path, device_files.RemoteImage) else path.stat().st_mtime
 
-    def __init__(self, ctx, job, *, messenger, voice, log, link=None):
+
+class TurnImages:
+    """The ``images`` of a task's TaskMonitor (core/longtask.py): told each reading of the checkpoint, it sends the
+    images not sent yet."""
+
+    def __init__(self, ctx, job, *, messenger, voice, log, link=None, wall=time.time):
         self.ctx, self.job, self.messenger, self.voice, self.log = ctx, job, messenger, voice, log
         self.link = link  # (state_dir, topic_id) -> the applink of the topic's thread; None: app/topic_links.py.
+        self.wall = wall
         self.key = job_key(job.message_id, job.job_id)
         self.sent = None  # Read from the job record at the first checkpoint (``_sent``).
         self.lock = threading.Lock()
+        # The last reading: its checkpoint, the digests of the files it found, and when a device's were looked at.
+        self.last, self.seen, self.looked = None, set(), float("-inf")
 
     def _sent(self) -> set:
         """The digests sent this turn, the job record's ``shown_images`` read once (a restarted runner's too).
@@ -87,14 +102,27 @@ class TurnImages:
             self.sent = set(kept) if isinstance(kept, list) else set()
         return self.sent
 
-    def __call__(self, checkpoint) -> None:
+    def __call__(self, checkpoint, final=False) -> None:
         """Start sending the images ``checkpoint`` lists that were not sent; each is claimed first, so two
-        readings never send one twice. Never raises."""
+        readings never send one twice. A reading of the checkpoint as the last one left it takes a file only once it
+        has settled (SETTLE) and looks at a device's every DEVICE_EVERY seconds; ``final``, the reading as the turn
+        ends, takes them all. Never raises."""
         try:
+            now, fresh = self.wall(), final or checkpoint != self.last
+            self.last = checkpoint
+            device = bool(getattr(self.ctx, "device", ""))
+            if device and not fresh and now - self.looked < DEVICE_EVERY:
+                return
+            if device:
+                self.looked = now
             # On a device ``show_images`` names files of the device: looked at there, in one ``stat`` through the shim.
-            found = self.remote_wanted(checkpoint) if getattr(self.ctx, "device", "") else wanted(checkpoint)
+            found = self.remote_wanted(checkpoint) if device else wanted(checkpoint)
+            before, self.seen = self.seen, set()
             for path, note, urgent in found:
                 mark = digest(path)
+                self.seen.add(mark)
+                if not fresh and mark not in before and now - modified(path) < SETTLE:
+                    continue  # Maybe still being written: the next reading takes it if it is the same then.
                 with self.lock:
                     sent = self._sent()
                     if mark in sent:

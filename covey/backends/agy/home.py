@@ -17,16 +17,22 @@ schema to ``<appDataDir>/mcp/<server>/<tool>.json``, and allows the model to rea
 """
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import tempfile
 
+from covey.core.file_lock import open_lock
 from covey.core.state import ensure_private_dir
 
 TOOL_SECONDS = 150  # Above core/butler_requests.py's 120 seconds.
 GEMINI, CONFIG, MCP_FILE = ".gemini", "config", "mcp_config.json"
+# agy's own state (its conversations) under ~/.gemini: made in the real home when it is not there yet, so a first turn's
+# conversation goes through the link to where the next turn finds it, not into the private home that goes with the turn.
+STATE_DIR = "antigravity-cli"
 
 
 def agy_servers(config, env=None) -> dict:
@@ -50,22 +56,58 @@ def linked(source: Path, target: Path, keep: str) -> None:
             os.symlink(entry.path, target / entry.name)
 
 
+def home_name(key, home) -> str:
+    """The private home's name for ``key`` (a topic) over the real ``home``: the same at each of its turns."""
+    return "agy-home-" + hashlib.sha256(f"{key}\0{home}".encode()).hexdigest()[:16]
+
+
 class PrivateHome:
-    """``with PrivateHome(state_dir, home, config, env) as path``: the turn's HOME, removed on the way out. ``home`` is
-    the real one, ``config`` the turn's --mcp-config, ``env`` the turn's environment (the servers start with it).
+    """``with PrivateHome(state_dir, home, config, env, key) as path``: the turn's HOME, removed on the way out. ``home``
+    is the real one, ``config`` the turn's --mcp-config, ``env`` the turn's environment (the servers start with it),
+    ``key`` the topic whose turns share the name (``home_name``; "": a name of its own).
     ``note``: why the owner's own servers are not there, "" when they are (or there are none)."""
 
-    def __init__(self, state_dir, home, config, env):
+    def __init__(self, state_dir, home, config, env, key="", rules="", budget=None, *, name_home=None):
         self.state_dir, self.home, self.config, self.env = Path(state_dir), Path(home), config, env
+        self.name_home = Path(name_home) if name_home else self.home
+        self.key = str(key or "")
+        self.rules = str(rules or "")
+        self.budget = budget
         self.path = None
+        self.lock = None  # The descriptor that holds the topic's name while the turn runs.
         self.note = ""
+
+    def claim(self, tmp: Path):
+        """The topic's home, made empty, with its lock held; None without a key or when another turn holds it."""
+        if not self.key:
+            return None
+        name = home_name(self.key, self.name_home)
+        try:
+            lock = open_lock(tmp / f"{name}.lock")
+        except (OSError, ValueError):
+            return None
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            path = tmp / name
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)  # What a turn that was killed left; links are removed, never followed.
+            os.mkdir(path, 0o700)
+        except OSError:
+            os.close(lock)
+            return None
+        self.lock = lock
+        return path
 
     def __enter__(self) -> Path:
         tmp = self.state_dir / "tmp"
         ensure_private_dir(tmp)
-        self.path = Path(tempfile.mkdtemp(prefix="agy-home-", dir=str(tmp)))  # mkdtemp is 0700.
+        self.path = self.claim(tmp) or Path(tempfile.mkdtemp(prefix="agy-home-", dir=str(tmp)))  # mkdtemp is 0700.
         try:
             real = self.home / GEMINI
+            try:
+                (real / STATE_DIR).mkdir(parents=True, mode=0o700, exist_ok=True)
+            except OSError:
+                pass  # A home that cannot take it: agy makes it where it can, as before.
             linked(self.home, self.path, GEMINI)
             (self.path / GEMINI / CONFIG).mkdir(parents=True, mode=0o700)
             linked(real, self.path / GEMINI, CONFIG)
@@ -103,3 +145,6 @@ class PrivateHome:
         if self.path is not None:
             shutil.rmtree(self.path, ignore_errors=True)  # Links are removed, never followed.
             self.path = None
+        if self.lock is not None:  # After the removal: the next turn of the topic makes it again.
+            os.close(self.lock)
+            self.lock = None

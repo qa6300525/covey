@@ -13,7 +13,8 @@ from unittest import mock
 
 from support import FIXTURES
 from covey.app.unified import UnifiedBridgeApp
-from covey.backends.agy.bridge import (AntigravityEventAdapter, NOT_LOGGED_IN, models_from_listing, tool_inputs)
+from covey.backends.agy.bridge import (AntigravityEventAdapter, CONVERSATIONS, NOT_LOGGED_IN, models_from_listing, tool_inputs,
+                                      tool_summary)
 from covey.core.harness import RunCallbacks, RunInputs, RunRequest
 from covey.core.steer import SteerNotReady, SteerRefused
 
@@ -555,6 +556,49 @@ class AgyTurnHookTests(unittest.TestCase):
             self.assertEqual(run["cli"], str((self.root / f"acct-{index}" / ".gemini" / "antigravity-cli").resolve()))
             self.assertIn("bridge", run["mcp"]["mcpServers"])
         self.assertNotEqual(first["home"], second["home"])
+
+
+class AgyCacheAndSummaryTests(unittest.TestCase):
+    CONVERSATION = "0d6c1f9e-1b2a-4c3d-8e9f-0a1b2c3d4e5f"
+
+    def test_private_home_name_stays_stable_across_ephemeral_account_homes(self):
+        from covey.backends.agy.home import PrivateHome
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state, real_home = root / "state", root / "real_home"
+            acc1, acc2 = root / "agy-account-aaa", root / "agy-account-bbb"
+            for d in (state, real_home / ".gemini" / "config", acc1 / ".gemini" / "config", acc2 / ".gemini" / "config"):
+                d.mkdir(parents=True, exist_ok=True)
+            with PrivateHome(state, acc1, None, {}, key="topic-1", rules="r", name_home=real_home) as p1:
+                name1 = p1.name
+            with PrivateHome(state, acc2, None, {}, key="topic-1", rules="r", name_home=real_home) as p2:
+                name2 = p2.name
+            self.assertEqual(name1, name2)
+            self.assertTrue(name1.startswith("agy-home-"))
+            self.assertTrue((acc1 / ".gemini" / "antigravity-cli").is_dir())
+
+    def test_tool_summary_and_schedule_words(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / CONVERSATIONS).mkdir(parents=True)
+            db = sqlite3.connect(home / CONVERSATIONS / f"{self.CONVERSATION}.db")
+            db.execute("CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, step_payload blob)")
+            call = {"CommandLine": "make test", "WaitMsBeforeAsync": 5000, "toolSummary": "跑单测"}
+            db.execute("INSERT INTO steps VALUES (6, 132, ?)", (b"\x1a" + json.dumps(call, ensure_ascii=False).encode(),))
+            db.commit()
+            db.close()
+            adapter = AntigravityEventAdapter(lambda *a: None)
+            adapter.home, adapter.conversation = str(home), self.CONVERSATION
+            adapter.accept({"event": "step_update", "step_update": {
+                "step_index": 6, "state": "DONE", "step_type": "tool", "tool_name": "run_command",
+                "tool_info": {"name": "run_command", "parameters": {"CommandLine": "make test"}}}}, 1.0)
+            adapter.accept({"event": "step_update", "step_update": {
+                "step_index": 7, "state": "ACTIVE", "step_type": "tool", "tool_name": "schedule",
+                "tool_info": {"name": "schedule", "parameters": {"DurationSeconds": 180, "Prompt": "查看结果"}}}}, 2.0)
+            self.assertEqual(adapter.tools["step-6"]["detail"], "跑单测 · make test")
+            self.assertEqual((adapter.tools["step-7"]["name"], adapter.tools["step-7"]["detail"]),
+                             ("定时等待", "查看结果（3 分钟后）"))
 
 
 if __name__ == "__main__":

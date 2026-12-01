@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import tempfile
 import time
 import unittest
@@ -312,6 +313,26 @@ class CheckpointStepTest(unittest.TestCase):
         self.assertIn(self.CP.split("/")[-1].replace("_", "\\_"), titles["b"][1])  # Its command stays visible.
         self.assertEqual(titles["r"], ("写入文件", "/repo/notes.md"))
 
+    def test_a_write_riding_along_with_the_next_command_keeps_the_commands_title(self):
+        """T1129: the rules have a checkpoint write ride along with the next command, so a Codex turn at max effort does not
+        think one more round for it alone. That step is the command's (执行命令, the status line names what runs); a command
+        that only writes the checkpoint (a variable for its path, a mkdir, a verifying cat) still reads 更新检查点."""
+        from covey.backends.claude.events import ClaudeEventAdapter
+        trace = self.trace()
+        codex = CodexEventAdapter(trace.accept)
+        ride = "/bin/bash -lc " + shlex.quote(f"# 写检查点并跑测试\ncat > {self.CP}.tmp <<'EOF'\n{{}}\nEOF\n"
+                                               f"mv {self.CP}.tmp {self.CP} && python3 -B -m pytest -q tests")
+        alone = "/bin/bash -lc " + shlex.quote(f"mkdir -p /r\nCP={self.CP}\ncat > \"$CP\" <<'EOF'\n{{}}\nEOF\ncat \"$CP\"")
+        for key, command in (("ride", ride), ("alone", alone)):
+            codex.item("item/started", {"id": key, "type": "commandExecution", "command": command})
+        claude = ClaudeEventAdapter(trace.accept)
+        claude.accept({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "b", "name": "Bash",
+             "input": {"command": f"cat > {self.CP} <<'EOF'\n{{}}\nEOF\nnpm test", "description": "写检查点并跑测试"}}]}})
+        titles = self.titles(trace)
+        self.assertEqual((titles["ride"][0], titles["alone"][0], titles["b"][0]), ("执行命令", "更新检查点", "执行命令"))
+        self.assertIn("pytest", titles["ride"][1])
+
     def test_the_status_line_names_it_too(self):
         from covey.core.text import step_event, step_label
         trace = self.trace()
@@ -578,12 +599,34 @@ class OperationGroupsTest(unittest.TestCase):
                                   "public_progress": True})
         text = json.dumps(trace_panel(trace, True), ensure_ascii=False)
         self.assertIn("<font color='grey'>截图话题", text)
-        self.assertIn("timeout 125s python3 -B …/scripts/run.py --x 1", text)
+        self.assertIn("python3 -B …/scripts/run.py --x 1", text)  # Not its time limit either (T738).
         self.assertIn("https://code.example.com/a/b/c/d/e", text)
-        for gone in ("/data", "tail -", "cut -c", "bash -lc", "2&gt;&amp;1"):
+        for gone in ("/data", "tail -", "cut -c", "bash -lc", "2&gt;&amp;1", "timeout 125s"):
             self.assertNotIn(gone, text)
         # The step keeps the whole command: core/text.py command_kind reads its kind from it.
         self.assertIn("cut -c1-60", trace.steps["c"]["detail"])
+
+    def test_codex_and_agy_commands_read_as_what_they_are_for(self):
+        """T738 (2026-11-24): 执行过程 of Codex and Antigravity turns read "set -euo pipefail for v in http_proxy https_proxy…" one
+        under another. A comment a command begins with is its purpose (the bridge rules ask for one, app/prompts.py); without
+        one a step reads as what it runs, past its wrappers and setup lines."""
+        trace = task_trace()
+        trace.public_progress = True
+        codex = CodexEventAdapter(trace.accept)
+        boiler = "set -euo pipefail\nfor v in http_proxy https_proxy all_proxy; do unset \"$v\"; done\nS=state/pool-a\n"
+        rows = [{"id": "p", "type": "commandExecution",
+                 "command": "/bin/bash -lc '# 看 a 池 7 台机器的在线状态\n" + boiler + "python3 tools/check.py'"},
+                {"id": "b", "type": "commandExecution", "command": "/bin/bash -lc '" + boiler + "svc-cli rollout status --pool a'"}]
+        for row in rows:
+            codex.item("item/started", row)
+        trace.accept("tool", {"id": "a", "name": "bash", "status": "running", "started_at": 1000, "public_progress": True,
+                              "detail": "set -e\nfor v in http_proxy https_proxy; do\n  unset \"$v\"\ndone\nmake -C build test"})
+        self.assertTrue(trace.steps["p"]["detail"].startswith("看 a 池 7 台机器的在线状态 · /bin/bash"))
+        text = json.dumps(trace_panel(trace, True), ensure_ascii=False)
+        for said in ("看 a 池 7 台机器的在线状态", "svc-cli rollout status --pool a", "make -C build test"):
+            self.assertIn(said, text)
+        for gone in ("pipefail", "http\\\\_proxy", "http_proxy", "unset"):
+            self.assertNotIn(gone, text)
 
     def test_an_ended_turn_without_records_has_nothing_to_unfold(self):
         # T320: "执行过程 · 无执行记录 · 用时 6 秒" over an empty 查看过程记录.
@@ -681,7 +724,7 @@ class OperationGroupsTest(unittest.TestCase):
         trace.checkpoint = "/state/checkpoints/cp.json"
         trace.note("intro", "开始", received_at=999)
         trace.accept("tool", {"id": "cp", "name": "bash", "status": "done", "started_at": 1000, "ended_at": 1001,
-                              "exit_code": 0, "detail": "timeout 10s python3 - <<'PY' open('/state/checkpoints/cp.json') PY"})
+                              "exit_code": 0, "detail": "timeout 10s python3 - <<'PY'\nopen('/state/checkpoints/cp.json')\nPY"})
         trace.accept("tool", {"id": "cp2", "name": "bash", "status": "done", "started_at": 1001, "ended_at": 1001.5,
                               "detail": "Save evidence and checkpoint · cat > /state/checkpoints/cp.json"})
         for n in range(6):

@@ -4,7 +4,8 @@ import sys
 import unittest
 from pathlib import Path
 
-from covey.core.text import redact, safe_text, short_count, shown_command, tool_detail
+from covey.core.text import (command_core, command_purpose, only_names, redact, safe_text, short_count, shown_command,
+                             step_label, tool_detail, zi_count)
 
 
 class RedactTests(unittest.TestCase):
@@ -246,3 +247,22 @@ class ShortCountTests(unittest.TestCase):
         for value, expected in cases:
             with self.subTest(value=value):
                 self.assertEqual(short_count(value), expected)
+
+
+class CommandAndCheckpointWordsTests(unittest.TestCase):
+    PROXIES = "for v in http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY; do unset \"$v\"; done"
+    CP = "/state/checkpoints/om_1.json"
+
+    def test_command_core_and_purpose(self):
+        boiler = "set -euo pipefail\n" + self.PROXIES + "\nS=state/serving/pool-a\n.venv/bin/python tools/check.py --pool a"
+        self.assertEqual(command_core(boiler), ".venv/bin/python tools/check.py --pool a")
+        self.assertEqual(command_purpose("# 看 7 台机器的在线状态\n" + boiler), "看 7 台机器的在线状态")
+        self.assertEqual(step_label({"title": "执行命令", "detail": safe_text(boiler, None)}),
+                         "执行命令 · " + safe_text(".venv/bin/python tools/check.py --pool a", None))
+
+    def test_only_names_and_zi_count(self):
+        cp = self.CP
+        self.assertTrue(only_names(f"# 写检查点\ncat > {cp}.tmp <<'EOF'\n{{}}\nEOF\nmv {cp}.tmp {cp}", cp))
+        self.assertFalse(only_names(f"cat > {cp} <<'EOF'\n{{}}\nEOF\npytest -q tests", cp))
+        for text, size in (("测" * 600, 600), ("abcd", 2), ("a", 1), ("第一批 迁完\n- T153 (1a2b3c4d)", 14), ("⚠️", 1)):
+            self.assertEqual(zi_count(text), size, repr(text))

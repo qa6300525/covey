@@ -4,7 +4,7 @@ or reasoning bodies. cards/trace_view.py draws it."""
 import copy
 import time
 from covey.core.protocol import AGENT_ENDED, AGENT_LIVE, STEP_ENDED, STEP_TITLES
-from covey.core.text import safe_text
+from covey.core.text import only_names, safe_text
 from covey.core.ttft import SOURCES
 from covey.core.usage import non_negative_int, number, rate
 
@@ -304,8 +304,10 @@ class ToolTrace:
         name, detail = event["name"], str(event.get("detail") or "")
         title = STEP_TITLES.get(name, name)
         # The exact path only: in a command, or as a file tool's whole path (a change of several files keeps them).
-        # A command keeps its body: it may do more than write the checkpoint, and the owner should see that.
-        if checkpoint and name in CHECKPOINT_TOOLS and (checkpoint in detail if name == "bash" else detail == checkpoint):
+        # A command keeps its body: it may do more than write the checkpoint, and the owner should see that. One that runs
+        # more (the write rides along with the next command, T1129) keeps its own title too: the status line names what runs.
+        if checkpoint and name in CHECKPOINT_TOOLS and (checkpoint in detail and only_names(detail, checkpoint)
+                                                        if name == "bash" else detail == checkpoint):
             title, detail = CHECKPOINT_STEP, (detail if name == "bash" else "")
         step = {"title":title, "detail":safe_text(detail, None),
                 "status":event["status"], "started":previous["started"] if previous else event["started_at"]}
