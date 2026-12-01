@@ -461,13 +461,13 @@ class TwoStagePromptTest(unittest.TestCase):
 
     def test_the_harnesses_with_a_system_channel_get_the_rules_there_and_the_owners_words_as_the_message(self) -> None:
         # Owner 2026-12-01: Claude Code's rules are appended to its system prompt and the message is the owner's words
-        # alone; the same for Codex, Pi and dsh. agy has no system channel: its rules stay in the message.
+        # alone; the same for Codex, Pi, dsh and agy (owner 2026-12-02: agy's through the GEMINI.md of a home of its own).
         from covey.backends.agy.bridge import AntigravityBackend
         from covey.backends.codex.bridge import CodexBackend
         from covey.backends.dsh.bridge import DshBackend
         from covey.backends.pi.bridge import PiBackend
         for real, system in ((ClaudeBackend, True), (CodexBackend, True), (PiBackend, True), (DshBackend, True),
-                             (AntigravityBackend, False)):
+                             (AntigravityBackend, True)):
             with self.subTest(backend=real.__name__):
                 backend = InstructedBackend(note="unit sandbox note", sid=str(uuid.uuid4()))
                 backend.capabilities = real().capabilities

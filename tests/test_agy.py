@@ -39,12 +39,12 @@ class AntigravityTests(unittest.TestCase):
         self.ctx = dataclasses.replace(self.app.harnesses["agy"].context, backend_cmd=[sys.executable, "-I", str(FAKE)],
                                        model="gemini-3.8-pro-high", effort="high")
 
-    def run_agy(self, scenario, session=None, cancel=None, ctx=None):
+    def run_agy(self, scenario, session=None, cancel=None, ctx=None, **rules):
         os.environ["FAKE_AGY_SCENARIO"] = scenario
         events, replies, sessions = [], [], []
         result = self.backend.run(RunRequest(ctx or self.ctx, "做个任务", session_id=session, callbacks=RunCallbacks(
             event=lambda kind, data, control: events.append((kind, data)), session=sessions.append,
-            verified_reply=replies.append), inputs=RunInputs(cancel or threading.Event(), run_id=RUN)))
+            verified_reply=replies.append), inputs=RunInputs(cancel or threading.Event(), run_id=RUN), **rules))
         path = self.root / "record.json"
         record = json.loads(path.read_text()) if path.exists() else {}
         for leftover in (path, path.with_name("record.json.all"), path.with_name("record.json.empty_once")):
@@ -170,6 +170,34 @@ class AntigravityTests(unittest.TestCase):
     def test_any_other_turn_keeps_the_real_home(self):
         _result, _events, _replies, _sessions, record = self.run_agy("ok")
         self.assertEqual(Path(record["home"]), self.root)
+
+    def test_a_rules_session_puts_them_in_the_homes_gemini_md_and_sends_the_owners_words(self):
+        # app/runs.py: an ordinary topic's session with the rules at system level. agy has no system prompt flag and
+        # reads ~/.gemini/GEMINI.md into its system prompt on each process: the turn runs in a home of its own whose
+        # GEMINI.md is the owner's with the rules after it; the turn's context goes in a file of the topic.
+        from covey.backends.agy.bridge import CONTEXT_FILE
+        (self.root / ".gemini").mkdir()
+        (self.root / ".gemini" / "GEMINI.md").write_text("主人自己的规则\n")
+        context_file = self.ctx.session_path.parent / CONTEXT_FILE
+        for session in (None, SID):
+            with self.subTest(resumed=bool(session)):
+                result, *_rest, record = self.run_agy("ok", session=session, instructions="RULES",
+                                                      user_message="主人的原话")
+                self.assertFalse(result.is_error, result.text)
+                self.assertEqual(json.loads(record["stdin"])["message"]["content"], "主人的原话")
+                self.assertTrue(record["rules"].startswith("主人自己的规则\n\nRULES\n\n"))
+                self.assertIn(str(context_file), record["rules"])
+                self.assertEqual(context_file.read_text(), "做个任务")
+                self.assertEqual(Path(record["home"]).parent, self.root / "state" / "tmp")
+                self.assertFalse(Path(record["home"]).exists())
+        self.assertEqual((self.root / ".gemini" / "GEMINI.md").read_text(), "主人自己的规则\n")
+        self.assertTrue(self.backend.capabilities(self.ctx).system_instructions)
+        # Without rules at system level: the real home and its GEMINI.md, the whole prompt as the message.
+        context_file.unlink()
+        *_rest, record = self.run_agy("ok", session=SID)
+        self.assertEqual((Path(record["home"]), record["rules"]), (self.root, "主人自己的规则\n"))
+        self.assertEqual(json.loads(record["stdin"])["message"]["content"], "做个任务")
+        self.assertFalse(context_file.exists())
 
     def test_agys_own_default_model_and_budget_pass_no_flag(self):
         result, *_rest, record = self.run_agy("ok", ctx=dataclasses.replace(self.ctx, model="", effort=""))

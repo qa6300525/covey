@@ -1,10 +1,13 @@
-"""agy's private home for one turn that takes the Bridge's tools (``options["mcp_config"]``, the butler's).
+"""agy's private home for one turn that takes the Bridge's tools (``options["mcp_config"]``, the butler's) or the rules
+at system level (an ordinary topic's, ``rules``).
 
 agy reads its MCP servers from ``~/.gemini/config/mcp_config.json`` alone (and from its plugins): ``--settings``
-refuses ``mcpServers`` and no flag names another file. A turn with tools therefore runs with ``HOME`` a directory of
-its own under ``<state>/tmp/agy-home-*`` (owner-only, removed when the turn ends) in which every entry of the real home
-is a symbolic link to it, ``.gemini`` and its ``config`` too but for ``config/mcp_config.json``: that one file is this
-turn's, the owner's own servers (when the file reads as JSON) with the Bridge's beside them. The login, the
+refuses ``mcpServers`` and no flag names another file; it has no system prompt flag either, and puts
+``~/.gemini/GEMINI.md`` in its system prompt as the user's rules, read again by each process. A turn with tools or rules
+therefore runs with ``HOME`` a directory of its own under ``<state>/tmp/agy-home-*`` (owner-only, removed when the turn
+ends) in which every entry of the real home is a symbolic link to it, ``.gemini`` and its ``config`` too but for
+``config/mcp_config.json`` and ``GEMINI.md``: those are this turn's, the owner's own servers (when the file reads as
+JSON) with the Bridge's beside them, and the owner's own GEMINI.md with the rules after it. The login, the
 conversations and everything else agy or a command writes go through the links to where they always are; only a new
 file at the top of the home (or of those two directories) stays in the private one and goes with it.
 
@@ -26,7 +29,7 @@ import tempfile
 from covey.core.state import ensure_private_dir
 
 TOOL_SECONDS = 150  # Above core/butler_requests.py's 120 seconds.
-GEMINI, CONFIG, MCP_FILE = ".gemini", "config", "mcp_config.json"
+GEMINI, CONFIG, MCP_FILE, RULES_FILE = ".gemini", "config", "mcp_config.json", "GEMINI.md"
 
 
 def agy_servers(config, env=None) -> dict:
@@ -39,24 +42,33 @@ def agy_servers(config, env=None) -> dict:
     return servers
 
 
-def linked(source: Path, target: Path, keep: str) -> None:
-    """``target`` (made, empty) with a link to every entry of ``source`` but ``keep``."""
+def linked(source: Path, target: Path, *keep: str) -> None:
+    """``target`` (made, empty) with a link to every entry of ``source`` but those named ``keep``."""
     try:
         entries = list(os.scandir(source))
     except OSError:
         return  # No such directory yet: agy makes what it needs in the private one.
     for entry in entries:
-        if entry.name != keep:
+        if entry.name not in keep:
             os.symlink(entry.path, target / entry.name)
 
 
-class PrivateHome:
-    """``with PrivateHome(state_dir, home, config, env) as path``: the turn's HOME, removed on the way out. ``home`` is
-    the real one, ``config`` the turn's --mcp-config, ``env`` the turn's environment (the servers start with it).
-    ``note``: why the owner's own servers are not there, "" when they are (or there are none)."""
+def create(path: Path, text: str) -> None:
+    """A new owner-only file ``path`` holding ``text``."""
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(text)
 
-    def __init__(self, state_dir, home, config, env):
+
+class PrivateHome:
+    """``with PrivateHome(state_dir, home, config, env, rules) as path``: the turn's HOME, removed on the way out.
+    ``home`` is the real one, ``config`` the turn's --mcp-config (None: none), ``env`` the turn's environment (the
+    servers start with it), ``rules`` the text for GEMINI.md ("": the owner's file as it is). ``note``: why the owner's
+    own servers are not there, "" when they are (or there are none)."""
+
+    def __init__(self, state_dir, home, config, env, rules=""):
         self.state_dir, self.home, self.config, self.env = Path(state_dir), Path(home), config, env
+        self.rules = rules
         self.path = None
         self.note = ""
 
@@ -67,15 +79,20 @@ class PrivateHome:
         try:
             real = self.home / GEMINI
             linked(self.home, self.path, GEMINI)
-            (self.path / GEMINI / CONFIG).mkdir(parents=True, mode=0o700)
-            linked(real, self.path / GEMINI, CONFIG)
-            linked(real / CONFIG, self.path / GEMINI / CONFIG, MCP_FILE)
-            own = self.owner_servers(real / CONFIG / MCP_FILE)
-            data = {"mcpServers": {**own, **agy_servers(self.config, self.env)}}
-            target = self.path / GEMINI / CONFIG / MCP_FILE
-            descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(descriptor, "w") as handle:
-                json.dump(data, handle, ensure_ascii=False, indent=2)
+            (self.path / GEMINI).mkdir(mode=0o700)
+            linked(real, self.path / GEMINI, *([CONFIG] if self.config else []), *([RULES_FILE] if self.rules else []))
+            if self.config:
+                (self.path / GEMINI / CONFIG).mkdir(mode=0o700)
+                linked(real / CONFIG, self.path / GEMINI / CONFIG, MCP_FILE)
+                own = self.owner_servers(real / CONFIG / MCP_FILE)
+                data = {"mcpServers": {**own, **agy_servers(self.config, self.env)}}
+                create(self.path / GEMINI / CONFIG / MCP_FILE, json.dumps(data, ensure_ascii=False, indent=2))
+            if self.rules:
+                try:
+                    own_rules = (real / RULES_FILE).read_text(encoding="utf-8-sig").strip()
+                except FileNotFoundError:
+                    own_rules = ""
+                create(self.path / GEMINI / RULES_FILE, (own_rules + "\n\n" if own_rules else "") + self.rules + "\n")
         except BaseException:
             self.__exit__(None, None, None)
             raise
