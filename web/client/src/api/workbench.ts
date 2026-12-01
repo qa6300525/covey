@@ -76,11 +76,12 @@ export async function ensurePeer(): Promise<PeerInfo | null> {
   }
 }
 
+/** 别的机器和主节点共用一个后端（docs/web.md 多台机器）：peer 写成 node:<机器名>，读它的数据时带 x-covey-node 请求头 */
 function peerConfig(peer?: string) {
   if (!peer) return {};
-  const url = new URL(peer);
-  if (url.origin !== window.location.origin) throw new Error('数据机工作台和当前工作台须使用同一域名');
-  return { baseURL: url.pathname, meta: { autoJumpToLogin: false } };
+  const m = /^node:([a-z0-9][a-z0-9_-]{0,31})$/u.exec(peer);
+  if (!m) throw new Error('数据机的标识不对，刷新页面再试');
+  return { headers: { 'x-covey-node': m[1] } };
 }
 
 function isNotFound(err: unknown): boolean {
@@ -131,14 +132,13 @@ export async function fetchTurns(key: string, after: number | null): Promise<Tur
     const peer = getPeerInfo() ?? { label: '数据机', url: knownPeerUrl };
     return registerPeerTurns(await fetchRawTurns(key, after, knownPeerUrl), peer);
   }
-  try {
-    return await fetchRawTurns(key, after);
-  } catch (err) {
-    if (!isNotFound(err)) throw err;
+  // 同一个后端：主节点的请求也读得到别的机器的话题，服务端在 topic.node 上标明归属，照它登记，之后的操作带上机器名
+  const res: TurnsResponse = await fetchRawTurns(key, after);
+  if (res.topic?.node) {
     const peer = await ensurePeer();
-    if (!peer) throw err;
-    return registerPeerTurns(await fetchRawTurns(key, after, peer.url), peer);
+    if (peer && peer.url === `node:${res.topic.node}`) return registerPeerTurns(res, peer);
   }
+  return res;
 }
 
 async function fetchRawSubagent(threadId: string, peer?: string): Promise<SubagentDetailResponse> {

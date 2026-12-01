@@ -1,4 +1,4 @@
-import { Body, Controller, ForbiddenException, Get, NotFoundException, Param, Post, Query, Req, Res } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, NotFoundException, Param, Post, Query, Req, Res } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { NeedLogin } from '@lark-apaas/fullstack-nestjs-core';
 import type {
@@ -28,12 +28,20 @@ import type {
 import { WorkbenchImagesService } from './workbench.images.service';
 import { WorkbenchQueryService } from './workbench.query.service';
 import { WorkbenchUploadsService } from './workbench.uploads.service';
+import { NODE_HEADER, nodeName } from './workbench.util';
 
 /** 主人的妙搭 user_id 放环境变量 COVEY_OWNER_USER_ID；没配就谁都不放行 */
 function mustBeOwner(req: Request): void {
   const owner: string = process.env.COVEY_OWNER_USER_ID ?? '';
   const uid: string = String(req.userContext?.userId ?? '');
   if (!owner || uid !== owner) throw new ForbiddenException('只有主人能用');
+}
+
+/** 页面读哪台机器的数据（请求头 x-covey-node，docs/web.md 多台机器）；没带是主节点 '' */
+function nodeOf(req: Request): string {
+  const node: string | null = nodeName(req.headers?.[NODE_HEADER]);
+  if (node === null) throw new BadRequestException('x-covey-node 不合法');
+  return node;
 }
 
 /** 把服务端耗时放进 Server-Timing，浏览器的 performance 条目里能读到 */
@@ -55,26 +63,22 @@ export class WorkbenchController {
     private readonly uploads: WorkbenchUploadsService,
   ) {}
 
-  /** 当前登录的人：页面左下角头像用。没有名字就是 null，页面画中性图标 */
+  /** 当前登录的人：页面左下角头像用。没有名字就是 null，页面画中性图标。
+   * peer：推过数据的另一台机器（最近同步的那台；页面目前只并一台），url 写成 node:<机器名>，页面读它时带 x-covey-node */
   @Get('me')
-  me(@Req() req: Request): { name: string | null; peer?: { label: string; url: string } } {
+  async me(@Req() req: Request): Promise<{ name: string | null; peer?: { label: string; url: string } }> {
     mustBeOwner(req);
     const name: string = String(req.userContext?.userName ?? '').trim();
-    const url = process.env.COVEY_WEB_PEER_URL?.trim();
-    if (url) {
-      if (!/^https:\/\/[a-z0-9-]+\.feishuapp\.com\/app\/app_[a-z0-9]+\/?$/.test(url)) {
-        throw new Error('COVEY_WEB_PEER_URL 须为妙搭线上工作台地址');
-      }
-      return { name: name || null, peer: { label: process.env.COVEY_WEB_PEER_NAME?.trim() || '数据机', url } };
-    }
-    return { name: name || null };
+    const nodes = await this.svc.nodes();
+    const first = nodes[0];
+    return first ? { name: name || null, peer: { label: first.label, url: `node:${first.node}` } } : { name: name || null };
   }
 
   /** v7：设置页的快照；Covey 还没推过就是 null */
   @Get('settings')
   settings(@Req() req: Request): Promise<SettingsResponse | null> {
     mustBeOwner(req);
-    return this.svc.settings();
+    return this.svc.settings(nodeOf(req));
   }
 
   /** v16：整理专项的建议；Covey 还没推过就是 null */
@@ -87,7 +91,8 @@ export class WorkbenchController {
   @Get('snapshot')
   snapshot(@Req() req: Request, @Res({ passthrough: true }) res: Response): Promise<SnapshotResponse> {
     mustBeOwner(req);
-    return timed(res, () => this.svc.snapshot());
+    const node: string = nodeOf(req);
+    return timed(res, () => this.svc.snapshot(node));
   }
 
   @Get('topics/:key/turns')
@@ -141,7 +146,8 @@ export class WorkbenchController {
   @Get('stats')
   stats(@Req() req: Request, @Res({ passthrough: true }) res: Response): Promise<StatsResponse> {
     mustBeOwner(req);
-    return timed(res, () => this.svc.stats());
+    const node: string = nodeOf(req);
+    return timed(res, () => this.svc.stats(node));
   }
 
   /** v26：用量页的按天用量；Covey 还没推过是 null */
@@ -165,7 +171,8 @@ export class WorkbenchController {
     @Query('limit') limit?: string,
   ): Promise<SearchHit[]> {
     mustBeOwner(req);
-    return timed(res, () => this.svc.search(q ?? '', Number(limit) || 30));
+    const node: string = nodeOf(req);
+    return timed(res, () => this.svc.search(q ?? '', Number(limit) || 30, node));
   }
 
   /** v31：记忆的“查看原文”：那道题或那条消息在哪个话题的哪一轮 */
@@ -239,12 +246,13 @@ export class WorkbenchController {
     @Query('wait_ms') waitMs?: string,
   ): Promise<OutboxResponse> {
     mustBeOwner(req);
+    const node: string = nodeOf(req);
     const w: number = Number(waitMs ?? 0) || 0;
-    if (w <= 0) return this.svc.addOutbox(body);
+    if (w <= 0) return this.svc.addOutbox(body, 0, undefined, node);
     const ctrl = new AbortController();
     res.once('close', () => {
       if (!res.writableEnded) ctrl.abort();
     });
-    return this.svc.addOutbox(body, w, ctrl.signal);
+    return this.svc.addOutbox(body, w, ctrl.signal, node);
   }
 }
