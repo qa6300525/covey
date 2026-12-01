@@ -155,7 +155,8 @@ class Turn:
 
 class MasoBackend(BackendRuntime):
     def capabilities(self, ctx):
-        return HarnessCapabilities(system_instructions=True, managed_system_instructions=True)
+        # A session stopped with action=abort goes on in its next turn, so a stopped turn keeps it.
+        return HarnessCapabilities(system_instructions=True, managed_system_instructions=True, resume_interrupted=True)
 
     def local_preflight(self, ctx):
         try:

@@ -42,6 +42,8 @@ class MasoTurnTest(unittest.TestCase):
 
             backend = bridge.MasoBackend()
             self.assertTrue(backend.capabilities(ctx).system_instructions)
+            # A stopped turn's session stays: MASO goes on answering in it after action=abort.
+            self.assertTrue(backend.capabilities(ctx).resume_interrupted)
             with patch.object(bridge, "subscribe", subscribe), patch.object(bridge, "send_json", send):
                 first = backend.run(RunRequest(ctx, "first context", instructions="Bridge rules", user_message="first"))
                 resumed = backend.run(RunRequest(ctx, "next context", first.session_id,
