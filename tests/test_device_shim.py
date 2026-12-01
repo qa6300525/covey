@@ -515,12 +515,22 @@ class StopAndReapTest(ShimCase):
     @staticmethod
     def gone(pid):
         deadline = time.time() + 5
+        has_proc = Path("/proc").is_dir()
         while time.time() < deadline:
-            try:
-                if Path("/proc/%d/stat" % pid).read_text().rsplit(")", 1)[1].split()[0] in "ZX":
+            if has_proc:
+                try:
+                    if Path("/proc/%d/stat" % pid).read_text().rsplit(")", 1)[1].split()[0] in "ZX":
+                        return True
+                except OSError:
                     return True
-            except OSError:
-                return True
+            else:
+                try:
+                    out = subprocess.run(["ps", "-o", "state=", "-p", str(pid)], stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL, text=True, timeout=5).stdout.strip()
+                    if not out or out.startswith(("Z", "X")):
+                        return True
+                except (OSError, subprocess.SubprocessError):
+                    return True
             time.sleep(0.05)
         return False
 

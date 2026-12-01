@@ -30,9 +30,11 @@ def main():
     parser.add_argument("--stderr", type=int, default=0)
     parser.add_argument("--checkpoint", default="")
     parser.add_argument("--pidfile", default="")
+    parser.add_argument("--max-seconds", type=float, default=float(os.environ.get("TEST_FAKE_HARNESS_MAX_SECONDS", "900")))
     args = parser.parse_args()
     if args.ignore_term:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    deadline = time.monotonic() + args.max_seconds if args.max_seconds > 0 else None
     out = sys.stdout.buffer
 
     def emit(obj):
@@ -59,6 +61,8 @@ def main():
           "var": os.environ.get("FAKE_VAR"), "home": os.environ.get("HOME")})
     number, next_at, reading = 0, time.time(), True
     while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            return 0
         counting = args.count and number < args.count
         if args.count and not counting and not args.stay:
             return 0  # The count is done: end like an Agent that finished its turn.

@@ -719,6 +719,38 @@ JOBS_MODULES = {
                 os.replace(os.environ["JOBS_PID"] + ".new", os.environ["JOBS_PID"])
                 time.sleep(300)
         ''',
+    "jobs_detached_hang": '''\
+        import os
+        import subprocess
+        import sys
+        import time
+        import unittest
+
+
+        class D(unittest.TestCase):
+            def test_detached_hang(self):
+                code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)"
+                detached = subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
+                with open(os.environ["JOBS_PID"] + ".new", "w") as f:
+                    f.write(str(detached.pid))
+                os.replace(os.environ["JOBS_PID"] + ".new", os.environ["JOBS_PID"])
+                time.sleep(300)
+        ''',
+    "jobs_detached_leak": '''\
+        import os
+        import subprocess
+        import sys
+        import unittest
+
+
+        class L(unittest.TestCase):
+            def test_detached_leak(self):
+                code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)"
+                detached = subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
+                with open(os.environ["JOBS_PID"] + ".new", "w") as f:
+                    f.write(str(detached.pid))
+                os.replace(os.environ["JOBS_PID"] + ".new", os.environ["JOBS_PID"])
+        ''',
     "jobs_record": '''\
         import subprocess
         import sys
@@ -806,11 +838,34 @@ class ParallelRunTest(unittest.TestCase):
             self.assertIs(signal.getsignal(signal.SIGTERM), before)
             self.assertGone(int((root / "pid").read_text()))
 
+    def test_a_detached_stray_is_reaped_on_timeout_and_normal_exit(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            self.write_modules(root)
+            result, _, _ = self.run_jobs(["jobs_detached_hang"], root, timeout=5)
+            timed_out_pid = int((root / "pid").read_text()) if (root / "pid").exists() else None
+            self.assertEqual([str(test) for test, _ in result.errors], ["jobs_detached_hang (timed out after 5 s)"])
+            if timed_out_pid:
+                self.assertGone(timed_out_pid)
+            (root / "pid").unlink(missing_ok=True)
+            result, _, err = self.run_jobs(["jobs_detached_leak"], root)
+            leaked_pid = int((root / "pid").read_text())
+            self.assertEqual((result.testsRun, result.failures, result.errors), (1, [], []))
+            self.assertGone(leaked_pid)
+            self.assertIn("reaped", err)
+
     def assertGone(self, pid):
         def alive():
+            if Path("/proc").is_dir():
+                try:
+                    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] not in "ZX"
+                except OSError:
+                    return False
             try:
-                return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
-            except OSError:
+                out = subprocess.run(["ps", "-o", "state=", "-p", str(pid)], stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, text=True, timeout=5).stdout.strip()
+                return bool(out) and not out.startswith(("Z", "X"))
+            except (OSError, subprocess.SubprocessError):
                 return False
         deadline = time.monotonic() + 10  # Orphaned by the kill: init reaps it.
         while time.monotonic() < deadline and alive():

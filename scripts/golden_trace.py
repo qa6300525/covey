@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import argparse
 import builtins
+import contextlib
 import difflib
 import hashlib
 import inspect
@@ -61,6 +62,7 @@ import io
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -566,6 +568,8 @@ def record(args) -> int:
     out.mkdir(parents=True, exist_ok=True)
     slot = claim(scratch_base)
     exec_base = out.parent / f".golden-trace-exec-{os.getuid()}-{slot.name}"  # Not noexec like /dev/shm.
+    run_token = f"golden-trace-{os.getpid()}-{secrets.token_hex(8)}"
+    run_markers = [f"TEST_MAP_RUN={run_token}", *dict.fromkeys((str(slot), str(slot.resolve()), str(exec_base), str(exec_base.resolve())))]
     print(f"golden_trace: test temp files in {slot}, executables in {exec_base} (both removed afterwards)", file=sys.stderr)
     pending, running, codes = modules, [], {}
     main_thread = threading.current_thread() is threading.main_thread()
@@ -577,12 +581,14 @@ def record(args) -> int:
                 name = module_name(module)
                 log = open(out / f"{name}.log", "w")
                 (out / f"{name}.json").unlink(missing_ok=True)
+                scope_token = f"{run_token}:{name}"
+                env = {**os.environ, "TEST_MAP_RUN": run_token, "TEST_MAP_SCOPE": scope_token}
                 proc = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), "child", module,
                                          str(out / f"{name}.json"), str(slot / name), str(exec_base / name)],
-                                        cwd=REPO, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                        cwd=REPO, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                         start_new_session=True)
-                running.append((name, proc, log, time.time()))
-            name, proc, log, start = running[0]  # Left in `running` until reaped: an interrupt kills it in finally.
+                running.append((name, proc, log, time.time(), [f"TEST_MAP_SCOPE={scope_token}"]))
+            name, proc, log, start, mod_markers = running[0]  # Left in `running` until reaped: an interrupt kills it in finally.
             try:
                 code = proc.wait(timeout=1)
             except subprocess.TimeoutExpired:
@@ -591,6 +597,8 @@ def record(args) -> int:
                     continue
                 code = "timeout"
             with_group(proc)
+            if code:
+                reap_markers(mod_markers)
             log.close()
             running.pop(0)
             if not (out / f"{name}.json").exists() and code == 0:
@@ -598,9 +606,12 @@ def record(args) -> int:
             codes[name] = code
             print(f"{name}: exit {code}", flush=True)
     finally:
-        for _, proc, log, _ in running:
+        for _, proc, log, _, _ in running:
             with_group(proc)
             log.close()
+        strays = reap_markers(run_markers)
+        if strays:
+            print(f"golden_trace: reaped {len(strays)} detached test process(es): {' '.join(map(str, strays))}", file=sys.stderr)
         shutil.rmtree(slot, ignore_errors=True)
         shutil.rmtree(exec_base, ignore_errors=True)
         if main_thread:
@@ -621,6 +632,57 @@ def with_group(proc) -> None:
     except OSError:
         pass
     proc.wait()
+
+
+def reap_markers(markers) -> list[int]:
+    """SIGKILL detached descendants whose command line or environment carries any marker."""
+    needles = tuple(m for m in dict.fromkeys(markers) if m)
+    if not needles:
+        return []
+    exclude = {os.getpid(), os.getppid()}
+    killed = set()
+    for _ in range(3):
+        pids = []
+        if Path("/proc").is_dir():
+            needles_b = tuple(m.encode("utf-8", "surrogateescape") for m in needles)
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                pid = int(entry.name)
+                if pid in exclude:
+                    continue
+                try:
+                    state = (entry / "stat").read_text().rsplit(")", 1)[1].split()[0]
+                    if state in "ZX":
+                        continue
+                    blob = (entry / "cmdline").read_bytes() + b"\0" + (entry / "environ").read_bytes()
+                except (OSError, IndexError):
+                    continue
+                if any(n in blob for n in needles_b):
+                    pids.append(pid)
+        else:
+            try:
+                out = subprocess.run(["ps", "eww", "-ax", "-o", "pid=,state=,command="], stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, text=True, timeout=10).stdout
+            except (OSError, subprocess.SubprocessError):
+                out = ""
+            for line in out.splitlines():
+                parts = line.strip().split(None, 2)
+                if len(parts) < 3 or not parts[0].isdigit():
+                    continue
+                pid, state, cmd = int(parts[0]), parts[1], parts[2]
+                if pid in exclude or state.startswith(("Z", "X")):
+                    continue
+                if any(n in cmd for n in needles):
+                    pids.append(pid)
+        if not pids:
+            break
+        for pid in pids:
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+                killed.add(pid)
+        time.sleep(0.05)
+    return sorted(killed)
 
 
 # ---------------------------------------------------------------- compare

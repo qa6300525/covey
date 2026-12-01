@@ -17,7 +17,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--count", type=int, default=0)
     parser.add_argument("--delay", type=float, default=0.05)
+    parser.add_argument("--max-seconds", type=float, default=float(os.environ.get("TEST_FAKE_HARNESS_MAX_SECONDS", "900")))
     args = parser.parse_args()
+    deadline = time.monotonic() + args.max_seconds if args.max_seconds > 0 else None
     out = sys.stdout.buffer
 
     def emit(value):
@@ -27,6 +29,8 @@ def main():
     emit({"ready": os.getpid()})
     number, next_at, reading = 0, time.time(), True
     while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            return 0
         if args.count and number >= args.count:
             return 0  # The count is done: end like an Agent that finished its turn.
         if not reading and not args.count:

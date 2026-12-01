@@ -96,6 +96,7 @@ import inspect
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -203,6 +204,8 @@ JOBS = min(8, os.cpu_count() or 1)
 MODULE_TIMEOUT = 600  # Seconds per test module in run and build (the slowest takes ~60 s alone, ~185 s on an NFS stall).
 TIMES = "test-map-times.json"  # Next to the ledger: each module's last seconds, longest started first.
 LIST_KINDS = ("failures", "errors", "skipped", "expectedFailures", "unexpectedSuccesses")  # unittest.TestResult's.
+TEST_RUN_ENV = "TEST_MAP_RUN"  # Unique token per run_modules/prove invocation; catches detached (setsid) strays.
+TEST_SCOPE_ENV = "TEST_MAP_SCOPE"  # Per-module token for immediate reaping on module timeout/crash.
 
 
 class Change(NamedTuple):
@@ -1093,7 +1096,7 @@ def run_modules(names, jobs, entry, temp, hooks=None) -> tuple[unittest.TestResu
     (TIMES next to the ledger; unknown ones in name order after them); with ``hooks`` (build) each records what it ran. -> the
     children's results merged as one unittest result (failures and errors printed as unittest does), and per
     module its report (see run_module). A module that crashes, fails to start or exceeds MODULE_TIMEOUT is an
-    error of its own; an interrupt or SIGTERM kills every child's process group."""
+    error of its own; an interrupt or SIGTERM kills every child's process group and any detached descendants."""
     times_path = entry["ledger"].parent / TIMES if entry["ledger"] else None
     try:
         times = json.loads(times_path.read_text()) if times_path and times_path.exists() else {}
@@ -1102,12 +1105,16 @@ def run_modules(names, jobs, entry, temp, hooks=None) -> tuple[unittest.TestResu
     counts = {name: index for index, name in enumerate(test_modules())}
     order = sorted(names, key=lambda name: (-times.get(name, 0), counts.get(name, 0)))
     work = Path(tempfile.mkdtemp(prefix="test_map-jobs-"))  # Under the test temp dir: removed with it.
+    run_token = f"test-map-{os.getpid()}-{secrets.token_hex(8)}"
+    run_markers = [f"{TEST_RUN_ENV}={run_token}"]
+    if temp:
+        run_markers.extend(dict.fromkeys((str(temp), str(temp.resolve()))))
     live, lock, stop = set(), threading.Lock(), threading.Event()
     reports: dict[str, dict] = {}
     previous = signal.signal(signal.SIGTERM, interrupted) if threading.current_thread() is threading.main_thread() else None
     pool = ThreadPoolExecutor(max(1, jobs))
     try:
-        futures = {pool.submit(run_module, name, work, temp, hooks, (live, lock, stop)): name for name in order}
+        futures = {pool.submit(run_module, name, work, temp, hooks, (live, lock, stop, run_token)): name for name in order}
         for future in as_completed(futures):
             reports[futures[future]] = future.result()
     except BaseException:
@@ -1119,6 +1126,9 @@ def run_modules(names, jobs, entry, temp, hooks=None) -> tuple[unittest.TestResu
         raise
     finally:
         pool.shutdown()
+        strays = reap_markers(run_markers)
+        if strays:
+            note(f"reaped {len(strays)} detached test process(es): {' '.join(map(str, strays))}")
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
         shutil.rmtree(work, ignore_errors=True)
@@ -1147,17 +1157,80 @@ def kill_group(child) -> None:
         os.killpg(child.pid, signal.SIGKILL)
 
 
+def find_marked_pids(markers) -> list[int]:
+    """Live non-zombie PIDs whose command line or environment carries any non-empty marker string."""
+    needles = tuple(m for m in dict.fromkeys(markers) if m)
+    if not needles:
+        return []
+    exclude = {os.getpid(), os.getppid()}
+    found = []
+    if Path("/proc").is_dir():
+        needles_b = tuple(m.encode("utf-8", "surrogateescape") for m in needles)
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid in exclude:
+                continue
+            try:
+                state = (entry / "stat").read_text().rsplit(")", 1)[1].split()[0]
+                if state in "ZX":
+                    continue
+                blob = (entry / "cmdline").read_bytes() + b"\0" + (entry / "environ").read_bytes()
+            except (OSError, IndexError):
+                continue
+            if any(needle in blob for needle in needles_b):
+                found.append(pid)
+        return sorted(found)
+    try:
+        out = subprocess.run(["ps", "eww", "-ax", "-o", "pid=,state=,command="], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    for line in out.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3 or not parts[0].isdigit():
+            continue
+        pid, state, cmd = int(parts[0]), parts[1], parts[2]
+        if pid in exclude or state.startswith(("Z", "X")):
+            continue
+        if any(needle in cmd for needle in needles):
+            found.append(pid)
+    return sorted(found)
+
+
+def reap_markers(markers) -> list[int]:
+    """SIGKILL any detached descendants matching ``markers`` (surviving os.setsid / double-fork)."""
+    killed = set()
+    for _ in range(3):
+        pids = find_marked_pids(markers)
+        if not pids:
+            break
+        for pid in pids:
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+                killed.add(pid)
+        time.sleep(0.05)
+    return sorted(killed)
+
+
 def run_module(name, work, temp, hooks, control) -> dict:
     """One test module in a child -> {"ran": tests started, "lists": unittest result lists (kind -> [(Ran,
     text)], unexpectedSuccesses [Ran]), "seconds": its time (None when it did not finish), "coverage": with
     hooks the lines "path<TAB>qualname" it recorded}. A child that ends without its report (a crash, a kill,
     MODULE_TIMEOUT) adds an error naming the test it was in and its output's tail."""
-    live, lock, stop = control
+    live, lock, stop, run_token = control
     out, log = work / f"{name}.jsonl", work / f"{name}.log"
+    scope_token = f"{run_token}:{name}"
     env = {key: value for key, value in os.environ.items() if key != "TEST_MAP_CHILD"}  # Its own hook stays off.
+    env[TEST_RUN_ENV] = run_token
+    env[TEST_SCOPE_ENV] = scope_token
+    mod_markers = [f"{TEST_SCOPE_ENV}={scope_token}"]
     if temp:  # Test temp files per module: no two modules share a TMPDIR.
-        (temp / name).mkdir(exist_ok=True)
-        env["TMPDIR"] = str(temp / name)
+        mod_dir = temp / name
+        mod_dir.mkdir(exist_ok=True)
+        env["TMPDIR"] = str(mod_dir)
+        mod_markers.extend(dict.fromkeys((str(mod_dir), str(mod_dir.resolve()))))
     command = [sys.executable, "-B", str(Path(__file__).resolve()), "child", name, str(out)]
     if hooks:
         (hooks / name).mkdir(exist_ok=True)
@@ -1184,6 +1257,8 @@ def run_module(name, work, temp, hooks, control) -> dict:
             child.wait()
             with lock:
                 live.discard(child)
+        if problem or stop.is_set():
+            reap_markers(mod_markers)
     lists, ran, running, seconds, coverage = {kind: [] for kind in LIST_KINDS}, 0, None, None, []
     for line in out.read_text(errors="replace").splitlines() if out.exists() else ():
         try:
@@ -1680,21 +1755,40 @@ def proof_tree(rev, target) -> None:
         subprocess.run(["git", *identity, *command], cwd=target, capture_output=True, check=True)
 
 
-def prove_module(target, module, wanted) -> dict[str, tuple[str, str]]:
+def prove_module(target, module, wanted, temp=None, run_token=None) -> dict[str, tuple[str, str]]:
     """Test id -> (fail, pass, skip or missing; first line) for the ``wanted`` methods of one module in ``target``."""
     out, log = target / f"prove-{module}.json", target / f"prove-{module}.log"
-    env = {**os.environ, "PYTHONPATH": str(target)}
+    run_token = run_token or f"test-map-prove-{os.getpid()}-{secrets.token_hex(8)}"
+    scope_token = f"{run_token}:{module}"
+    env = {**os.environ, "PYTHONPATH": str(target), TEST_RUN_ENV: run_token, TEST_SCOPE_ENV: scope_token}
+    mod_markers = [f"{TEST_SCOPE_ENV}={scope_token}"]
+    if temp:
+        mod_dir = temp / module
+        mod_dir.mkdir(exist_ok=True)
+        env["TMPDIR"] = str(mod_dir)
+        mod_markers.extend(dict.fromkeys((str(mod_dir), str(mod_dir.resolve()))))
+    child = None
+    timed_out = False
     try:
         with log.open("w") as sink:
-            subprocess.run([sys.executable, "-B", "-c", PROVE_CHILD, module, str(out), *wanted], cwd=target / "tests",
-                           env=env, stdout=sink, stderr=subprocess.STDOUT, timeout=PROVE_TIMEOUT)
+            child = subprocess.Popen([sys.executable, "-B", "-c", PROVE_CHILD, module, str(out), *wanted],
+                                     cwd=target / "tests", env=env, stdin=subprocess.DEVNULL, stdout=sink,
+                                     stderr=subprocess.STDOUT, start_new_session=True)
+            child.wait(timeout=PROVE_TIMEOUT)
         report = json.loads(out.read_text())
     except subprocess.TimeoutExpired:
+        timed_out = True
         return {f"{module}.{name}": ("fail", f"timed out after {PROVE_TIMEOUT} s") for name in wanted}
     except (OSError, ValueError):
         tail = log.read_text(errors="replace").strip().splitlines()[-1:] if log.exists() else []
         return {f"{module}.{name}": ("fail", f"no report from the child: {tail[0] if tail else '?'}")
                 for name in wanted}
+    finally:
+        if child:
+            kill_group(child)
+            child.wait()
+        if timed_out:
+            reap_markers(mod_markers)
     if "import" in report:
         return {f"{module}.{name}": ("fail", first_line(report["import"])) for name in wanted}
     fixture = first_line(report["fixtures"][0][1]) if report["fixtures"] else ""
@@ -1726,13 +1820,20 @@ def prove(args) -> int:
         print(f"prove: no test added or changed since {base}" + (f" among {' '.join(args.tests)}" if args.tests else ""))
         return 2
     target = Path(tempfile.mkdtemp(prefix="bridge-prove-"))
+    run_token = f"test-map-prove-{os.getpid()}-{secrets.token_hex(8)}"
+    run_markers = [f"{TEST_RUN_ENV}={run_token}", *dict.fromkeys((str(target), str(target.resolve())))]
     try:
         proof_tree(args.base, target)
         print(f"prove: {count} tests added or changed since {base} in {len(picked)} modules, on {base}'s "
               f"covey/ and bin/ in {target}", flush=True)
-        with test_temp(args.test_tmpdir), ThreadPoolExecutor(max(1, args.jobs)) as pool:
-            reports = list(pool.map(lambda item: prove_module(target, *item), picked.items()))
+        with test_temp(args.test_tmpdir) as temp, ThreadPoolExecutor(max(1, args.jobs)) as pool:
+            if temp:
+                run_markers.extend(dict.fromkeys((str(temp), str(temp.resolve()))))
+            reports = list(pool.map(lambda item: prove_module(target, *item, temp=temp, run_token=run_token), picked.items()))
     finally:
+        strays = reap_markers(run_markers)
+        if strays:
+            note(f"reaped {len(strays)} detached prove process(es): {' '.join(map(str, strays))}")
         if not args.keep:
             shutil.rmtree(target, ignore_errors=True)
     results = {test: outcome for report in reports for test, outcome in report.items()}

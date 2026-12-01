@@ -114,6 +114,9 @@ class DeviceShim:
         self.attaches: list[Frames] = []
         self.env = {"HOME": str(self.home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                     "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C"}
+        for key in ("TEST_MAP_RUN", "TEST_MAP_SCOPE"):
+            if os.environ.get(key):
+                self.env[key] = os.environ[key]
 
     @property
     def tasks_root(self) -> Path:
