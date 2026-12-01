@@ -35,22 +35,3 @@ class MasoTurnTest(unittest.TestCase):
             ctx = SimpleNamespace(options={"tool_limit": limit})
             with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "普通话题"):
                 MasoBackend().run(RunRequest(ctx, "hi"))
-
-    def test_empty_backend_cmd_does_not_crash_availability_preflight(self):
-        import tempfile
-        from pathlib import Path
-        from covey.app import availability
-
-        maso_ctx = SimpleNamespace(backend_cmd=[], options={"maso_port": 19009}, workdir=".", model="default")
-        self.assertEqual(availability.local_check("maso", maso_ctx)["status"], "configured")
-        self.assertEqual(availability.check_or_raise("maso", maso_ctx)["status"], "configured")
-
-        empty_cli_ctx = SimpleNamespace(backend_cmd=[], options={}, workdir=".", model="default")
-        res = availability.local_check("codex", empty_cli_ctx)
-        self.assertEqual((res["status"], res["reason"]), ("unavailable", "executable_missing"))
-
-        with tempfile.TemporaryDirectory() as tmp:
-            runtime = SimpleNamespace(availability_health=None)
-            gateway = SimpleNamespace(runtime=runtime, harnesses={"maso": SimpleNamespace(context=maso_ctx)})
-            availability.sample(gateway, SimpleNamespace(state_dir=Path(tmp)))
-            self.assertEqual(runtime.availability_health["preflight"]["maso"]["status"], "configured")

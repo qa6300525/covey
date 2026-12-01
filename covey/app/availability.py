@@ -31,7 +31,7 @@ _logins: dict = {}  # executable -> monotonic time of its last passing login che
 def _executable(ctx):
     command = ctx.backend_cmd
     if isinstance(command, (list, tuple)):
-        return command[0] if command else ""
+        return command[0] if command else None
     return command
 
 
@@ -65,15 +65,13 @@ def device_check(name, ctx):
     return {'status': 'configured', 'scope': 'device_preflight; model access not probed'}
 
 
-def local_check(name, ctx):
+def local_check(name, ctx, *, backend=None):
     if device_of(ctx):
         return device_check(name, ctx)
+    preflight = getattr(backend, "local_preflight", None) if not ctx.backend_cmd else None
+    if preflight is not None:
+        return preflight(ctx)
     executable = _executable(ctx)
-    if not executable and name == 'maso':
-        port = (getattr(ctx, 'options', None) or {}).get('maso_port')
-        if type(port) is int and port > 0:
-            return {'status': 'configured', 'scope': 'local_preflight; local service not probed'}
-        return {'status': 'unavailable', 'reason': 'executable_missing', 'scope': 'local_preflight'}
     if not executable or not shutil.which(executable):
         return {'status': 'unavailable', 'reason': 'executable_missing', 'scope': 'local_preflight'}
     if name == 'claude':
@@ -163,13 +161,15 @@ def usable(runtime, state, name, now=None, *, model=None) -> bool:
                 and now - latest["checked_at"] < NOT_NOW_SECONDS)
 
 
-def check_or_raise(name, ctx):
+def check_or_raise(name, ctx, *, backend=None):
     executable = _executable(ctx)
     passed = _logins.get(executable) if name == 'claude' and not device_of(ctx) else None
     if passed is not None and time.monotonic() - passed < LOGIN_REUSE and shutil.which(executable):
         return {'status': 'configured', 'scope': 'local_preflight; login check reused'}
-    check = local_check(name, ctx)
+    check = local_check(name, ctx, backend=backend)
     if check['status'] == 'unavailable':
+        if check['reason'] == 'service_unavailable':
+            raise ValueError('本机模型服务尚未就绪')
         raise ValueError('模型后端尚未登录' if check['reason'] == 'authentication' else '模型后端程序不可用')
     return check
 
@@ -180,11 +180,12 @@ def watch(gateway, ctx):
 
 def sample(gateway, ctx):
     """Each Harness's local preflight and the model-access observations, for the health endpoint."""
-    contexts = {name: harness.context for name, harness in gateway.harnesses.items()}
     checks = {}
-    for name, target in contexts.items():
+    for name, harness in gateway.harnesses.items():
+        target = harness.context
         try:
-            checks[name] = {**local_check(name, target), 'checked_at': time.time()}
+            checks[name] = {**local_check(name, target, backend=getattr(harness, 'backend', None)),
+                            'checked_at': time.time()}
             check = checks[name]
             if name in PROBED and probe_enabled() and (check['status'] != 'unavailable' or check.get('scope') == 'live_probe'):
                 check['probe'] = probe_row(harness_probe.cached_probe(

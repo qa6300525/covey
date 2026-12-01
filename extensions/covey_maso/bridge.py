@@ -28,6 +28,20 @@ class MasoSessionStore:
         return None  # Cowork owns the history and serves it over HTTP.
 
 
+def get(port, path):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        conn.request("GET", path)
+        response = conn.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f"MASO {path} HTTP {response.status}")
+        return json.load(response)
+    except (OSError, http.client.HTTPException) as exc:
+        raise RuntimeError(f"MASO {path}: {type(exc).__name__}") from exc
+    finally:
+        conn.close()
+
+
 def post(port, path, body):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     try:
@@ -135,6 +149,15 @@ class Turn:
 
 
 class MasoBackend(BackendRuntime):
+    def local_preflight(self, ctx):
+        try:
+            health = get(ctx.options["maso_port"], "/api/health")
+        except (ValueError, RuntimeError):
+            health = {}
+        if health.get("status") == "ok" and health.get("master_ready") is True:
+            return {"status": "configured", "scope": "local_service"}
+        return {"status": "unavailable", "reason": "service_unavailable", "scope": "local_service"}
+
     def add_cli_args(self, parser):
         parser.add_argument("--maso-port", type=int, default=19009)
         parser.add_argument("--maso-timeout", type=int, default=3600)
@@ -144,8 +167,11 @@ class MasoBackend(BackendRuntime):
         return BackendConfig(args.model, "", args.maso_timeout, [], options={"maso_port": args.maso_port})
 
     def model_catalog(self, ctx):
-        return {ctx.model: {"display_name": "MASO 默认模型" if ctx.model == "default" else ctx.model,
-                            "supported_reasoning_levels": []}}
+        catalog = {"default": {"display_name": "MASO 默认模型"}}
+        for row in get(ctx.options["maso_port"], "/api/models"):
+            if row["compatible"] and not row.get("deprecated"):
+                catalog[row["key"]] = {"display_name": row["display_name"]}
+        return catalog
 
     def startup_lines(self, ctx):
         return [f"MASO Cowork local port={ctx.options['maso_port']}"]

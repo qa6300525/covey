@@ -66,7 +66,7 @@ class JobDispatch:
             # Bridge checked it just before the handoff: Claude's check is
             # `claude auth status`, 1.0-1.5 s, and is not run twice.
             if not self.runtime.in_runner:
-                check_or_raise(name, record_ctx)
+                check_or_raise(name, record_ctx, backend=app.harness.backend)
             timing.mark('check')
             app.harness.ensure_started(record_ctx)
             timing.mark('ready')
