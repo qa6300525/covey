@@ -648,6 +648,89 @@ class TestTempTest(unittest.TestCase):
                 self.assertIsNone(path)
 
 
+class HeavyLockTest(unittest.TestCase):
+    """Host-wide flock serializes concurrent heavy runs across checkouts and auto-releases on crash."""
+
+    def test_second_heavy_run_waits_for_first_and_logs_holder(self):
+        with tempfile.TemporaryDirectory() as root:
+            lock_file = Path(root) / "heavy.lock"
+            ready = Path(root) / "ready"
+            release = Path(root) / "release"
+            holder_code = textwrap.dedent(f"""\
+                import fcntl, json, os, time
+                from pathlib import Path
+                fd = os.open({str(lock_file)!r}, os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                os.write(fd, json.dumps({{"pid": os.getpid(), "command": "run", "why": "first-baseline"}}).encode())
+                Path({str(ready)!r}).write_text("1")
+                while not Path({str(release)!r}).exists():
+                    time.sleep(0.05)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+            """)
+            holder = subprocess.Popen([sys.executable, "-c", holder_code])
+            try:
+                deadline = time.monotonic() + 10
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(ready.exists())
+                entered = threading.Event()
+                err = io.StringIO()
+
+                def waiter():
+                    with mock.patch.dict(os.environ, {"TEST_MAP_LOCK": str(lock_file)}), redirect_stderr(err):
+                        with test_map.heavy_run_lock(True, {"command": "run", "why": "second-after"}):
+                            entered.set()
+
+                thread = threading.Thread(target=waiter, daemon=True)
+                thread.start()
+                self.assertFalse(entered.wait(0.4), "second heavy run must wait while first holds the lock")
+                release.write_text("1")
+                self.assertTrue(entered.wait(10), "second heavy run proceeds once first releases")
+                thread.join(timeout=5)
+            finally:
+                release.write_text("1")
+                holder.wait(timeout=10)
+            stderr_text = err.getvalue()
+            self.assertIn("waiting for another heavy test_map run", stderr_text)
+            self.assertIn("first-baseline", stderr_text)
+            self.assertIn("acquired heavy test_map lock", stderr_text)
+
+    def test_small_run_bypass_and_crashed_holder_do_not_block(self):
+        with tempfile.TemporaryDirectory() as root:
+            lock_file = Path(root) / "heavy.lock"
+            ready = Path(root) / "ready"
+            crash_code = textwrap.dedent(f"""\
+                import fcntl, os, time
+                from pathlib import Path
+                fd = os.open({str(lock_file)!r}, os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                Path({str(ready)!r}).write_text("1")
+                time.sleep(0.3)
+                os._exit(9)
+            """)
+            holder = subprocess.Popen([sys.executable, "-c", crash_code])
+            try:
+                deadline = time.monotonic() + 10
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(ready.exists())
+                # Small run (enabled=False) and explicit bypass do not block while held.
+                with mock.patch.dict(os.environ, {"TEST_MAP_LOCK": str(lock_file)}):
+                    with test_map.heavy_run_lock(False, {"command": "run"}):
+                        pass
+                with mock.patch.dict(os.environ, {"TEST_MAP_LOCK": "none"}):
+                    with test_map.heavy_run_lock(True, {"command": "run"}):
+                        pass
+            finally:
+                holder.wait(timeout=10)
+            # Once holder crashed with os._exit, kernel released flock immediately.
+            with mock.patch.dict(os.environ, {"TEST_MAP_LOCK": str(lock_file)}), redirect_stderr(io.StringIO()) as err:
+                with test_map.heavy_run_lock(True, {"command": "run"}):
+                    pass
+            self.assertNotIn("waiting for another", err.getvalue())
+
+
 class ChildHookTest(unittest.TestCase):
     @unittest.skipUnless(hasattr(sys, "monitoring"), "recording which functions ran uses sys.monitoring, Python 3.12+")
     def test_a_child_reports_the_functions_it_ran_and_prints_nothing(self):

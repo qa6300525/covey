@@ -90,6 +90,10 @@ from __future__ import annotations
 import argparse
 import ast
 import contextlib
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import hashlib
 import importlib
 import inspect
@@ -206,6 +210,8 @@ TIMES = "test-map-times.json"  # Next to the ledger: each module's last seconds,
 LIST_KINDS = ("failures", "errors", "skipped", "expectedFailures", "unexpectedSuccesses")  # unittest.TestResult's.
 TEST_RUN_ENV = "TEST_MAP_RUN"  # Unique token per run_modules/prove invocation; catches detached (setsid) strays.
 TEST_SCOPE_ENV = "TEST_MAP_SCOPE"  # Per-module token for immediate reaping on module timeout/crash.
+HEAVY_RUN_MODULES = 30  # Full runs (or >= this many modules) serialize across checkouts on this host.
+LOCK_ENV = "TEST_MAP_LOCK"  # Override heavy-run lock path, or "none" to bypass serialization.
 
 
 class Change(NamedTuple):
@@ -365,7 +371,9 @@ def build(args) -> int:
 
     entry = ledger_entry(args, "build", sorted(wanted) or "build", slow=True)
     picked = [name for name in suites if not wanted or name in wanted]
-    with test_temp(args.test_tmpdir) as temp:
+    heavy = not wanted or len(picked) >= HEAVY_RUN_MODULES
+    lock_info = {"command": "build", "modules": len(picked), "jobs": args.jobs, "why": args.why}
+    with heavy_run_lock(heavy, lock_info), test_temp(args.test_tmpdir) as temp:
         hooks = Path(tempfile.mkdtemp(prefix="test_map-"))
         (hooks / "sitecustomize.py").write_text(CHILD_HOOK)
         os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(hooks), os.environ.get("PYTHONPATH"))))
@@ -1073,9 +1081,12 @@ def run(args) -> int:
         print(f"skipped, this tree already passed: {json.dumps(hit, ensure_ascii=False)} (--force runs anyway)")
         append(entry, {"start": stamp(time.time()), **entry, "result": "skipped", "covered_by": hit["start"]})
         return 0
-    start = time.time()
-    with test_temp(args.test_tmpdir) as temp:
-        result, _ = run_modules(list(suites) if picked is None else picked, args.jobs, entry, temp)
+    selected = list(suites) if picked is None else picked
+    heavy = picked is None or len(selected) >= HEAVY_RUN_MODULES
+    lock_info = {"command": "run", "modules": len(selected), "jobs": args.jobs, "why": args.why}
+    with heavy_run_lock(heavy, lock_info), test_temp(args.test_tmpdir) as temp:
+        start = time.time()
+        result, _ = run_modules(selected, args.jobs, entry, temp)
     return finish(args, entry, result, start)
 
 
@@ -1364,6 +1375,74 @@ def tmpfs(path) -> bool:
         return any(line.split()[1:3] == [str(path), "tmpfs"] for line in Path("/proc/mounts").read_text().splitlines())
     except OSError:
         return False
+
+
+def heavy_lock_path() -> Path | None:
+    """Host-wide per-user advisory lock for heavy runs (survives across repo checkouts/worktrees); None when disabled."""
+    value = os.environ.get(LOCK_ENV, "").strip()
+    if value.lower() in ("none", "0", "false"):
+        return None
+    if value:
+        return Path(value)
+    base = Path(os.environ["XDG_RUNTIME_DIR"]) if os.environ.get("XDG_RUNTIME_DIR") else Path("/tmp")
+    return base / f"covey-test-map-heavy-{os.getuid()}.lock"
+
+
+def describe_lock_holder(fd: int) -> str:
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        raw = os.read(fd, 8192).decode("utf-8", "replace").strip()
+        info = json.loads(raw) if raw else {}
+    except (OSError, ValueError):
+        return "holder unknown"
+    if not isinstance(info, dict) or not info:
+        return "holder unknown"
+    parts = [f"{k}={info[k]}" for k in ("pid", "command", "modules", "jobs", "repo", "why", "started") if info.get(k) not in (None, "")]
+    return ", ".join(parts) or "holder unknown"
+
+
+@contextlib.contextmanager
+def heavy_run_lock(enabled: bool, info: dict):
+    """Serialize heavy runs (full suite / build / >= HEAVY_RUN_MODULES) on the same host via kernel flock."""
+    if not enabled or fcntl is None:
+        yield
+        return
+    path = heavy_lock_path()
+    if path is None:
+        yield
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as exc:
+        note(f"heavy-run lock unavailable at {path}: {exc}")
+        yield
+        return
+    locked = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except BlockingIOError:
+            waited_start = time.monotonic()
+            note(f"waiting for another heavy test_map run to finish ({describe_lock_holder(fd)}); "
+                 f"set {LOCK_ENV}=none to bypass")
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+            note(f"acquired heavy test_map lock after {time.monotonic() - waited_start:.1f} s")
+        payload = json.dumps({"pid": os.getpid(), "repo": str(REPO), **info, "started": stamp(time.time())},
+                             ensure_ascii=False) + "\n"
+        with contextlib.suppress(OSError):
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.ftruncate(fd, 0)
+            os.write(fd, payload.encode("utf-8"))
+        yield
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 @contextlib.contextmanager
