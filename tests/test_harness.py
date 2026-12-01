@@ -459,11 +459,15 @@ class TwoStagePromptTest(unittest.TestCase):
                   status="done", delivery={"commit": "a6bc148"})  # Nor another topic's.
         self.assertNotIn(IMAGES_RULE, app.runs.checkpoint_rules(ctx, job, resumed=True))
 
-    def test_codex_carries_the_rules_in_the_message_and_claude_at_system_level(self) -> None:
-        # Owner 2026-11-02: Codex's developer instructions stay as they are. Owner 2026-12-01: Claude Code's rules are
-        # appended to its system prompt and the message is the owner's words alone.
+    def test_the_harnesses_with_a_system_channel_get_the_rules_there_and_the_owners_words_as_the_message(self) -> None:
+        # Owner 2026-12-01: Claude Code's rules are appended to its system prompt and the message is the owner's words
+        # alone; the same for Codex, Pi and dsh. agy has no system channel: its rules stay in the message.
+        from covey.backends.agy.bridge import AntigravityBackend
         from covey.backends.codex.bridge import CodexBackend
-        for real, system in ((ClaudeBackend, True), (CodexBackend, False)):
+        from covey.backends.dsh.bridge import DshBackend
+        from covey.backends.pi.bridge import PiBackend
+        for real, system in ((ClaudeBackend, True), (CodexBackend, True), (PiBackend, True), (DshBackend, True),
+                             (AntigravityBackend, False)):
             with self.subTest(backend=real.__name__):
                 backend = InstructedBackend(note="unit sandbox note", sid=str(uuid.uuid4()))
                 backend.capabilities = real().capabilities

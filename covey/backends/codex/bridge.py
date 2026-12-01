@@ -87,9 +87,11 @@ class CodexBackend(BackendRuntime):
         # collab: a 协作 ask held to CONSULT in a private CODEX_HOME (backends/codex/consult.py; C8 on the installed CLI:
         # tests/test_collab_c8.py, the exec-policy, apps, network and memory checks). rate_limit_retry, fault_retry: what
         # backends/codex/turn.py codex_failure_code tells apart. ask_once: backends/codex/judge.py.
+        # system_instructions: an ordinary topic's rules as the thread's developer instructions, the turn's context in a
+        # file of the topic and the owner's words alone as the message (app/runs.py, backends/codex/appserver.py).
         return for_device(HarnessCapabilities(questions=True, steering=True, native_fork=True, turn_export=True,
                                               bridge_tools=True, read_only=True, collab=True, rate_limit_retry=True,
-                                              fault_retry=True, ask_once=True), ctx)
+                                              fault_retry=True, ask_once=True, system_instructions=True), ctx)
 
     def ask_once(self, ctx, system, data, *, heavy=False, limit, cwd=None):
         """One question to Codex and nothing else (backends/codex/judge.py): the answer's text, or AskFailed."""

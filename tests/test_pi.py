@@ -19,7 +19,7 @@ from covey.app.unified import UnifiedBridgeApp
 from covey.backends.gateway import connection
 from support import acme as acme_gateway
 from covey.backends.pi import home
-from covey.backends.pi.bridge import AUTH_TEXT, session_file, sessions_root
+from covey.backends.pi.bridge import AUTH_TEXT, CONTEXT_FILE, session_file, sessions_root
 from covey.backends.pi.events import PiEventAdapter, failure_code
 from covey.core.harness import RunCallbacks, RunInputs, RunRequest
 from covey.core.providers import menu_name, provider_of
@@ -76,14 +76,14 @@ class PiTests(unittest.TestCase):
         (codex / "auth.json").write_text(json.dumps({"tokens": {"access_token": token, "refresh_token": "PRIVATE_REFRESH"}}))
         (codex / "models_cache.json").write_text(json.dumps({"models": codex_rows()}))
 
-    def run_pi(self, scenario="ok", ctx=None, session=None, cancel=None, during=None, attachments=()):
+    def run_pi(self, scenario="ok", ctx=None, session=None, cancel=None, during=None, attachments=(), **rules):
         os.environ["FAKE_PI_SCENARIO"] = scenario
         events, replies, sessions, controls = [], [], [], []
         cancel = cancel or threading.Event()
         request = RunRequest(ctx or self.ctx, "做个任务", session_id=session, callbacks=RunCallbacks(
             event=lambda kind, data, control: events.append((kind, data)), session=sessions.append,
             control=controls.append, verified_reply=replies.append),
-            inputs=RunInputs(cancel, run_id=RUN, attachments=tuple(attachments)))
+            inputs=RunInputs(cancel, run_id=RUN, attachments=tuple(attachments)), **rules)
         if during is None:
             result = self.backend.run(request)
         else:
@@ -428,6 +428,28 @@ class PiTests(unittest.TestCase):
         image.write_bytes(b"\x89PNG\r\n\x1a\nfake")
         _, _, _, _, record = self.run_pi(attachments=[{"path": str(image), "mime": "image/png"}])
         self.assertEqual(record["commands"][1]["images"], 1)
+
+    def test_a_rules_session_appends_them_to_the_system_prompt_and_sends_the_owners_words(self):
+        # app/runs.py: an ordinary topic's session with the rules at system level. pi's system prompt lives in the
+        # process, so every turn's process gets them; the turn's context goes in a file of the topic.
+        context_file = self.ctx.session_path.parent / CONTEXT_FILE
+        for session in (None, SID):
+            with self.subTest(resumed=bool(session)):
+                result, _, _, _, record = self.run_pi(session=session, instructions="RULES", user_message="主人的原话")
+                self.assertFalse(result.is_error, result.text)
+                argv = record["argv"]
+                appended = argv[argv.index("--append-system-prompt") + 1]
+                self.assertTrue(appended.startswith("RULES\n\n"))
+                self.assertIn(str(context_file), appended)
+                self.assertEqual(record["commands"][1]["message"], "主人的原话")
+                self.assertEqual(context_file.read_text(), "做个任务")
+        self.assertTrue(self.backend.capabilities(self.ctx).system_instructions)
+        # Without rules at system level: no system prompt of the Bridge's, the whole prompt as the message.
+        context_file.unlink()
+        _, _, _, _, record = self.run_pi(session=SID)
+        self.assertNotIn("--append-system-prompt", record["argv"])
+        self.assertEqual(record["commands"][1]["message"], "做个任务")
+        self.assertFalse(context_file.exists())
 
     def test_an_image_pi_cannot_take_ends_the_turn_with_an_outcome(self):
         """The image was read before the turn's saved reply was cleared, and its error left run_rpc: the task

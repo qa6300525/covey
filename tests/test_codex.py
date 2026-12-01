@@ -38,11 +38,12 @@ from support.fake_backends import (
 )
 
 from covey.app.unified import UnifiedBridgeApp
+from covey.backends.codex import appserver
 from covey.backends.codex.appserver import CodexReplyState
 from covey.backends.codex.rpc import AppServer, RpcError
 from covey.backends.codex.bridge import CodexBackend
 from covey.backends.codex.workspace_reader import WorkspaceReader
-from covey.core.harness import RunRequest, RunResult
+from covey.core.harness import RunInputs, RunRequest, RunResult
 
 
 class CodexVerifiedReplyTests(CodexRunCase):
@@ -547,6 +548,39 @@ class CodexVerifiedReplyTests(CodexRunCase):
         self.assertEqual(saved["generation"], 2)
         self.assertNotIn("authorization", saved)
         self.assertNotIn(SECRET, result.text)
+
+
+class CodexSystemRulesTests(CodexRunCase):
+    def run_turn(self, session, **rules):
+        rpc = FakeRpc([finished()])
+        ctx = codex_context(self.root, "app-server")
+        with codex_server(rpc):
+            result = CodexBackend().run(RunRequest(ctx, "本轮上下文：检查点文件 /x.json\n\n主人的原话", session,
+                                                   inputs=RunInputs(self.cancel, run_id=RUN), **rules))
+        self.assertFalse(result.is_error, result.text)
+        requests = dict(rpc.requests)
+        opened = requests["thread/resume" if session else "thread/start"]
+        return opened["developerInstructions"], requests["turn/start"]["input"][0]["text"], ctx
+
+    def test_a_rules_session_gets_them_as_developer_instructions_and_the_owners_words_as_the_message(self):
+        # app/runs.py: an ordinary topic's session with the rules at system level. Codex keeps the developer instructions
+        # its thread started with (a later thread/resume's are ignored), so they are sent on every turn all the same.
+        for session in (None, SID):
+            with self.subTest(resumed=bool(session)):
+                instructions, message, ctx = self.run_turn(session, instructions="RULES", user_message="主人的原话")
+                context_file = ctx.session_path.parent / appserver.CONTEXT_FILE
+                self.assertTrue(instructions.startswith("RULES\n\n"))
+                self.assertIn(str(context_file), instructions)
+                self.assertTrue(instructions.endswith(appserver.CODEX_INSTRUCTIONS))
+                self.assertEqual(message, "主人的原话")
+                self.assertEqual(context_file.read_text(), "本轮上下文：检查点文件 /x.json\n\n主人的原话")
+        self.assertTrue(CodexBackend().capabilities(codex_context(self.root, "app-server")).system_instructions)
+
+    def test_without_rules_at_system_level_the_whole_prompt_is_the_message(self):
+        instructions, message, ctx = self.run_turn(SID)
+        self.assertEqual(instructions, appserver.CODEX_INSTRUCTIONS)
+        self.assertEqual(message, "本轮上下文：检查点文件 /x.json\n\n主人的原话")
+        self.assertFalse((ctx.session_path.parent / appserver.CONTEXT_FILE).exists())
 
 
 class AppServerTransportTests(unittest.TestCase):

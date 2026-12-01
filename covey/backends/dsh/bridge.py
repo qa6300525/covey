@@ -22,7 +22,7 @@ from covey.core import env as cenv
 from covey.backends.gateway import connection
 from covey.core import gateways
 from covey.core.harness import (BackendConfig, BackendRuntime, HARNESS_REGISTRY, HarnessCapabilities, HarnessSpec,
-                                JobCancelled, LEAD, TOOL_LIMIT)
+                                JobCancelled, LEAD, TOOL_LIMIT, split_turn)
 from covey.core.process import stop_group, stream_subprocess_lines
 from covey.core.process_env import child_process_env
 from covey.core.reply_state import ReplyState
@@ -73,6 +73,12 @@ MCP_PLUGIN = "@deepseek-ai/dsh-mcp-client"
 # A project lead's turn (core/harness.py LEAD): dsh's own read-only permission preset, and no approval to ask for (a
 # headless run has nobody to ask). Reads, searches and the Bridge's MCP tools stay; writes and commands that write are refused.
 LEAD_ARGS = ("--permission-mode", "read-only", "--approval-policy", "never")
+# A session with the rules at system level gets the turn's context in this file of its topic (core/harness.py split_turn).
+CONTEXT_FILE = "dsh-turn.md"
+# The headless profile's persona (dsh-headless cordis.patch.yml, 0.2.2): a patch row's config replaces the row's, so the
+# rules' row carries it again. The rules are the persona suffix, after dsh's own guidance; dsh keeps the rendered system
+# prompt as the session's first node and adds nothing while it stays the same.
+HEADLESS_PERSONA = "You are a coding agent powered by the {{model}} model."
 
 
 def lead_turn(ctx):
@@ -95,9 +101,10 @@ def mcp_rows(mcp_config):
     return rows
 
 
-def route_patch(gateway, catalog, model, effort, mcp_config=None):
+def route_patch(gateway, catalog, model, effort, mcp_config=None, system=""):
     """The patch overlay: the gateway's route with every dsh model, the task's model as the default, and the Bridge's
-    tools when the turn has them."""
+    tools when the turn has them, and the rules at system level when the session has them there (``system``; dsh reads
+    ``{{name}}`` in it as a variable, so the rules must have none)."""
     models = []
     for name, row in catalog.items():
         levels = [r["effort"] for r in row["supported_reasoning_levels"]]
@@ -115,6 +122,8 @@ def route_patch(gateway, catalog, model, effort, mcp_config=None):
         {"id": "agent-default-model", "config": {"provider": gateway.name, "model": model,
                                                  **({"reasoningEffort": effort} if effort else {})}},
         {"id": "session-title-llm", "disabled": True},  # No extra model request for a title nobody shows.
+        *([{"id": "system-prompt", "config": {"personaPrefix": HEADLESS_PERSONA, "personaSuffix": system}}]
+          if system else []),
         *([{"insert": rows}] if (rows := mcp_rows(mcp_config)) else []),  # A new row is an insert; a bare id is "not found".
     ]
 
@@ -180,7 +189,9 @@ class DshBackend(BackendRuntime):
     def capabilities(self, ctx):
         # What headless_outcome tells apart. No native_fork: ``--session-id`` only goes on with a session (so no
         # 交接摘要 either, app/switch_handoff.py).
-        return HarnessCapabilities(bridge_tools=True, rate_limit_retry=True, fault_retry=True)
+        # system_instructions: an ordinary topic's rules in the patch (route_patch), the turn's context in a file of the
+        # topic and the owner's words alone on standard input.
+        return HarnessCapabilities(bridge_tools=True, rate_limit_retry=True, fault_retry=True, system_instructions=True)
 
     @staticmethod
     def gateway():
@@ -222,16 +233,18 @@ class DshBackend(BackendRuntime):
         env = self.environment(ctx)
         tmp = ctx.state_dir / "tmp"
         ensure_private_dir(tmp)
+        system, message = split_turn(request, CONTEXT_FILE)
         fd, patch = tempfile.mkstemp(prefix="dsh-patch-", suffix=".yml", dir=str(tmp))
         try:
             with os.fdopen(fd, "w") as handle:  # JSON is YAML; mkstemp already made it owner-only.
-                json.dump(route_patch(found, catalog, ctx.model, ctx.effort, ctx.options.get("mcp_config")), handle)
+                json.dump(route_patch(found, catalog, ctx.model, ctx.effort, ctx.options.get("mcp_config"), system), handle)
             argv = [*ctx.backend_cmd, "--profile", "headless", "--patch", patch, "--json",
                     *(LEAD_ARGS if lead_turn(ctx) else ()),
                     *(["--session-id", session_id] if session_id else []), "-"]
             options = {**ctx.options, "harness_id": "dsh", "harness_label": "dsh",
                        "error_texts": {**ctx.options.get("error_texts", {}), "rate_limited": connection.busy_text(found)}}
-            return run_headless(dataclasses.replace(request, context=dataclasses.replace(ctx, options=options)), argv, env)
+            return run_headless(dataclasses.replace(request, prompt=message, context=dataclasses.replace(ctx, options=options)),
+                                argv, env)
         finally:
             try:
                 os.unlink(patch)
