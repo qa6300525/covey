@@ -263,6 +263,40 @@ class Runs:
             checkpoint=self.checkpoint_rules(ctx, job),
         )
 
+    def fixed_rules(self, ctx: BridgeContext, job: ReplyJob) -> str:
+        """The rules every turn of an ordinary topic shares (constraints, workspace, checkpoint contract), for the system
+        level; the memory, principles, project memory and knowledge entries change and go in the turn (_changing_rules)."""
+        return bridge_rules(
+            backend_name=self.harness.spec.prompt_agent_name,
+            workspace_name=ctx.workspace_name,
+            workdir=ctx.workdir, device=ctx.device, remote_workdir=ctx.remote_workdir,
+            runtime_note=self.harness.backend.prompt_runtime_note(ctx),
+            notes=tuple(getattr(self.harness.backend, "prompt_notes", lambda ctx: ())(ctx)),
+            checkpoint=self.checkpoint_rules(ctx, job),
+        )
+
+    def _changing_rules(self, ctx: BridgeContext, job: ReplyJob, *, fresh: bool) -> str:
+        """What of the rules changes from turn to turn, for a session with the rest at system level: the memory, the
+        principles and the project's memory whole on a new session and when ``_rules_whole`` says so (else one line), the
+        knowledge entries (since the previous turn when resumed), a new session's recent topics, and the rules for
+        writing entries and correcting memory when they apply."""
+        owner = lambda: self.owner_turn(ctx, job)  # noqa: E731
+        memory_text = memory_turn.block(ctx, job, owner_turn=owner)
+        principles = self.principles(ctx, job)
+        project = project_context.block(ctx, job, resumed=not fresh)
+        whole = self._rules_whole(ctx, job, (memory_text, principles, project)) or fresh
+        if whole:
+            memory_turn.record(ctx, job, owner, self.runtime.log)  # COVEY_MEMORY=1: the numbers carried.
+        parts = [memory_text, principles, project] if whole else [RESUME_RULES_SAME]
+        parts.append(knowledge_turn.block(ctx, job, owner_turn=owner, resumed=not fresh))
+        if fresh:
+            parts.append(workspace_gists.block(ctx, job, owner_turn=owner))
+        if knowledge_turn.remembers(ctx, job, owner_turn=owner):
+            parts.append(REMEMBER_RULE)
+        if memory_turn.fix_rule(ctx, job, owner):
+            parts.append(MEMORY_FIX_RULE)
+        return "".join("\n\n" + part for part in parts if part)
+
     @staticmethod
     def slim(ctx: BridgeContext, job: ReplyJob | None) -> bool:
         """Whether ``job``'s turn is the butler's or a lead's (Traits.own_turn): it answers and dispatches, so its
@@ -418,15 +452,19 @@ class Runs:
         live.ctx, prompt = butler_turn(live.ctx, job, prompt, session_id, self.compaction, self.runtime.log, self.harness)
         ctx = live.ctx
         fresh = fresh and not ctx.options.get("track_fork")  # A track's fork has its source's conversation and rules.
-        rules = self.bridge_rules(ctx, job, fresh=fresh)
         caps = backend_capabilities(self.harness.backend, ctx)
-        system = caps.system_instructions
-        # A native session keeps the system rules of its first invocation: a new one starts with
-        # them, a fork has its source's, a resumed one has them only if it started with them.
+        # System-level rules only for an ordinary topic on this machine: the turn's context file is read there.
+        system = (caps.system_instructions and bool(ordinary_topic(ctx, job)) and not ctx.device
+                  and ctx.options.get(TOOL_LIMIT) != CONSULT)
+        # A native session keeps the system rules of its first invocation: a new one starts with them, a resumed one
+        # has them only if it started with them. A fork's rules name its source topic's context file: its message
+        # carries them instead.
         source = session_id or ctx.options.get("fork_session")
-        live.rules_session = system and (not source or caps.managed_system_instructions
-                                         or started_with_system_rules(ctx, self.harness.spec.name, source))
-        prompt = self._with_rules(ctx, job, prompt, rules, system=system, fresh=fresh, rules_session=live.rules_session)
+        live.rules_session = system and (caps.managed_system_instructions or not source or (
+            bool(session_id) and started_with_system_rules(ctx, self.harness.spec.name, session_id)))
+        # At system level only the part every turn of the topic shares; what changes goes in the turn's context.
+        rules = self.fixed_rules(ctx, job) if live.rules_session else self.bridge_rules(ctx, job, fresh=fresh)
+        prompt = self._with_rules(ctx, job, prompt, rules, fresh=fresh, rules_session=live.rules_session)
         if ctx.options.get(TOOL_LIMIT) == CONSULT:
             # A 协作 ask: no checkpoint file, no context or repository note; its limit's words last.
             prompt += ("\n\n" + collab_channel.RECORD_NOTE if ctx.options.get(collab_channel.RECORD_ONLY) else "") + tool_limits.note(ctx)
@@ -436,7 +474,7 @@ class Runs:
         if ctx.device:
             prompt, attachments, live.ctx = self._stage_attachments(ctx, job, prompt, attachments)
         prompt, attachments = self._fit_images(live.ctx, job, caps, prompt, attachments)
-        return prompt, rules, system, attachments
+        return prompt, rules, live.rules_session, attachments
 
     def _subagents_note(self, ctx: BridgeContext, job: ReplyJob) -> str:
         """R6: Attach independently tracked active/newly-completed subagents to every ordinary topic turn."""
@@ -635,7 +673,9 @@ class Runs:
     def _run(self, ctx: BridgeContext, job: ReplyJob, session_id: str | None, progress_callback, callbacks, prompt: str,
              system_rules: str, attachments, *, live: _Live | None = None) -> RunResult:
         """The turn on the backend, skipping a cooling-down model or failing over in-turn without mutating ``topic.json``."""
-        user_message = (job.recovery_context or {}).get("submitted_words", job.user_text)
+        # The turn's own message alone (as _turn_message takes it: attachments and quotes included; an answer's words
+        # without its card), for a session with the rules at system level: the rest of ``prompt`` is the turn's context.
+        words = (job.recovery_context or {}).get("submitted_words", job.prompt_text or job.user_text)
         tried = {str(ctx.model or "")}
         failovers = 0
         if (
@@ -667,6 +707,7 @@ class Runs:
         while True:
             job.session_touched = True
             try:
+                user_message = words if live is not None and live.rules_session else None
                 result = normalize_run_result(self.harness.backend.run(RunRequest(ctx, prompt, session_id, progress_callback,
                     callbacks, RunInputs(job.cancel_event, job.checkpoint_path, tuple(attachments), job.bridge_run_id),
                     system_rules, user_message=user_message)))
@@ -796,12 +837,14 @@ class Runs:
             "id": f"{key}-{job.job_id}", "title": BRIDGE_NOTE, "text": f"机器人 {at}：{text}"}, None, from_backend=False)
 
     def _with_rules(self, ctx: BridgeContext, job: ReplyJob, prompt: str, rules: str, *,
-                    system: bool, fresh: bool, rules_session: bool) -> str:
-        if fresh or not rules_session:
-            memory_turn.record(ctx, job, lambda: self.owner_turn(ctx, job), self.runtime.log)  # COVEY_MEMORY=1: the numbers carried.
-        if not system and fresh:
+                    fresh: bool, rules_session: bool) -> str:
+        if rules_session:
+            # The rules are at system level (fixed_rules); what changes from turn to turn joins the turn's context.
+            return prompt + self._changing_rules(ctx, job, fresh=fresh)
+        memory_turn.record(ctx, job, lambda: self.owner_turn(ctx, job), self.runtime.log)  # COVEY_MEMORY=1: the numbers carried.
+        if fresh:
             prompt = rules + "\n\n" + prompt
-        elif not rules_session and not proxy_topic(ctx):
+        elif not proxy_topic(ctx):
             # A 代答 topic's batch prompts carry its rules each turn (core/proxy.py batch_prompt): nothing appended.
             # Sessions without the rules at system level (older ones, or no such channel); their original prompts may still describe the tool repository as the
             # output root, or compaction may have dropped them.

@@ -258,16 +258,21 @@ class TurnTest(unittest.TestCase):
         self.assertIn(CHECKPOINT_RULES, self.app().runs.bridge_rules(self.ctx, self.job()))
 
     def test_every_harness_has_it_in_its_rules_and_its_message(self):
-        """No backend takes the rules at system level (owner 2026-11-02), so each reads them in request.prompt:
-        Claude (stdin), Codex (the turn's input), MASO, dsh (stdin), Pi (the RPC prompt) all pass that on."""
+        """Claude Code takes the rules at system level (owner 2026-12-01) and reads the principles in the turn's
+        context with the rest of what changes; the others read them in request.prompt: Codex (the turn's input),
+        dsh (stdin), Pi (the RPC prompt) pass that on."""
         self.save()
         for name in NAMES:
             with self.subTest(harness=name):
                 spec, backend, store = components(name)
-                self.assertFalse(backend_capabilities(backend, self.ctx).system_instructions)
+                system = backend_capabilities(backend, self.ctx).system_instructions
+                self.assertEqual(system, name == "claude")
                 runs = self.app(backend, spec, store).runs
                 self.assertIn(PRINCIPLES_HEAD + "\n" + BOTH, runs.bridge_rules(self.ctx, self.job()))
                 self.assertIn(WORKSPACE_ONLY, runs.bridge_rules(self.ctx, self.job(sender=OTHER)))
+                if system:
+                    self.assertNotIn(PRINCIPLES_HEAD, runs.fixed_rules(self.ctx, self.job()))
+                    self.assertIn(PRINCIPLES_HEAD + "\n" + BOTH, runs._changing_rules(self.ctx, self.job(), fresh=True))
 
     def test_a_turn_reads_its_own_workspaces_group(self):
         self.save()

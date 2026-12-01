@@ -174,7 +174,7 @@ class TurnTest(TurnCase):
         self.assertNotIn(MEMORY_FIX_RULE, rules)
         self.assertIn("主人的原则", rules)
         self.assertIn("主人的知识条目", rules)
-        resumed = runs._with_rules(self.ctx, job, "MSG", rules, system=False, fresh=False, rules_session=False)
+        resumed = runs._with_rules(self.ctx, job, "MSG", rules, fresh=False, rules_session=False)
         self.assertNotIn(MEMORY_HEAD, resumed)
         self.assertIsNone(find_job_record(self.state, "om5"))  # Nothing written either.
         self.assertFalse(any("memory" in name for name in os.listdir(self.state)))
@@ -193,7 +193,7 @@ class TurnTest(TurnCase):
         self.assertRegex(rules, r"- M\d+ · 管全局 · 你说的：决定：文档写中文")
         self.assertRegex(rules, r"- M\d+ · 管这个工作区 · 你说的：ws 里别用 rg 扫 NAS")
         self.assertLess(rules.index(MEMORY_HEAD), rules.index(CHECKPOINT_RULES))
-        resumed = runs._with_rules(self.ctx, job, "MSG", rules, system=False, fresh=False, rules_session=False)
+        resumed = runs._with_rules(self.ctx, job, "MSG", rules, fresh=False, rules_session=False)
         self.assertEqual(resumed.count(MEMORY_HEAD), 1)
         self.assertEqual(resumed.count("发版前先跑全量"), 1)
         self.assertIn(resume_reminders(), resumed)
@@ -204,7 +204,7 @@ class TurnTest(TurnCase):
         write_job(self.state, "om5", job_id=5, topic_id="", chat_id=DM, status="running")
         runs = self.app().runs
         job = self.job()
-        runs._with_rules(self.ctx, job, "MSG", runs.bridge_rules(self.ctx, job), system=False, fresh=True, rules_session=False)
+        runs._with_rules(self.ctx, job, "MSG", runs.bridge_rules(self.ctx, job), fresh=True, rules_session=False)
         ids = find_job_record(self.state, "om5")["memory_ids"]
         self.assertEqual(sorted(row["ref"].split(":")[0] for row in ids), ["principle", "principle"])
         self.assertTrue(all(row["by"] == "owner" and row["n"].startswith("M") for row in ids))
@@ -241,7 +241,7 @@ class TurnTest(TurnCase):
         self.assertNotIn(MEMORY_FIX_RULE, runs.bridge_rules(self.ctx, quiet_job))
         rules = runs.bridge_rules(self.ctx, said)
         self.assertTrue(rules.endswith(checkpoint_rules() + "\n\n" + MEMORY_FIX_RULE))
-        resumed = runs._with_rules(self.ctx, said, "MSG", rules, system=False, fresh=False, rules_session=False)
+        resumed = runs._with_rules(self.ctx, said, "MSG", rules, fresh=False, rules_session=False)
         self.assertTrue(resumed.endswith(MEMORY_FIX_RULE))
         butler_job = self.job("以后别再问", topic="butler-x")
         with mock.patch.object(memory_turn, "is_butler_topic", return_value=True):
@@ -278,7 +278,7 @@ class ResumeRulesTest(TurnCase):
         """Turn ``n`` of the topic resumed in ``session``: its record running while the prompt is built, then ``status``."""
         job = self.job(text, job_id=n, topic=TOPIC, session_id=session)
         write_job(self.state, f"om{n}", job_id=n, topic_id=TOPIC, chat_id=DM, status="running", session_id=session)
-        prompt = self.runs._with_rules(self.ctx, job, "MSG", "RULES", system=False, fresh=False, rules_session=False)
+        prompt = self.runs._with_rules(self.ctx, job, "MSG", "RULES", fresh=False, rules_session=False)
         write_job(self.state, f"om{n}", status=status)
         return prompt
 
@@ -378,10 +378,12 @@ class ResumeRulesTest(TurnCase):
         self.turn(1)
         self.turn(2)
         job = self.job(job_id=3, topic=TOPIC, session_id="")
-        fresh = self.runs._with_rules(self.ctx, job, "MSG", "RULES", system=False, fresh=True, rules_session=False)
+        fresh = self.runs._with_rules(self.ctx, job, "MSG", "RULES", fresh=True, rules_session=False)
         self.assertEqual(fresh, "RULES\n\nMSG")
-        system = self.runs._with_rules(self.ctx, job, "MSG", "RULES", system=True, fresh=False, rules_session=True)
-        self.assertEqual(system, "MSG")
+        # The rules at system level: not repeated; the memory, which changes, joins the turn's context.
+        system = self.runs._with_rules(self.ctx, job, "MSG", "RULES", fresh=False, rules_session=True)
+        self.assertTrue(system.startswith("MSG\n\n记忆（"))
+        self.assertNotIn("RULES", system)
 
 
 class CollectCase(Case):

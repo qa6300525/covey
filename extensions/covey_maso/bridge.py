@@ -12,7 +12,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from covey.core.harness import BackendConfig, BackendRuntime, HARNESS_REGISTRY, HarnessCapabilities, HarnessSpec, TOOL_LIMIT
+from covey.core.harness import (BackendConfig, BackendRuntime, HARNESS_REGISTRY, HarnessCapabilities, HarnessSpec, TOOL_LIMIT,
+                                turn_context_note)
 from covey.core.reply_state import ReplyError, ReplyState
 from covey.core.state import write_private_text
 
@@ -217,10 +218,7 @@ class MasoBackend(BackendRuntime):
             if not context_file.exists():
                 endpoint = path + "/extra-system-prompt"
                 existing = get(port, endpoint)["extra_system_prompt"] if request.session_id else ""
-                rules = (request.instructions + "\n\n"
-                         + f"Covey 当前轮的上下文文件：{context_file}\n"
-                         + "文件每轮更新。需要本任务检查点路径、附件路径、引用或上次任务状态时，"
-                           "先读取这个文件。用户本轮发来的正文以当前用户消息为准。")
+                rules = request.instructions + "\n\n" + turn_context_note(context_file)
                 extra = f"{existing}\n\n{rules}" if existing else rules
                 send_json(port, "PUT", endpoint, {"extra_system_prompt": extra})
             write_private_text(context_file, request.prompt)

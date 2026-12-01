@@ -220,7 +220,8 @@ class RunRequest:
     # The bridge rules, for a backend whose capabilities declare system_instructions; "" otherwise
     # (the rules are then in the prompt).
     instructions: str = ""
-    # The submitted message by itself, for a backend that passes Bridge context separately.
+    # The submitted message by itself when the session has the rules at system level (``instructions``): the backend
+    # sends it as the turn's message and ``prompt`` as the turn's context file (turn_context_note). None otherwise.
     user_message: str | None = None
 
     def __post_init__(self):
@@ -243,6 +244,15 @@ class RunRequest:
     def check_cancelled(self, message="任务已停止"):
         if self.inputs.cancel_event.is_set():
             raise JobCancelled(message)
+
+
+def turn_context_note(path) -> str:
+    """The system-level line that names a session's turn context file: what the Bridge gives each turn besides the
+    owner's words. A message that carries the rules itself (a fork's first one) is followed instead."""
+    return (f"Covey 每轮的上下文文件：{path}\n"
+            "用户消息里只有主人这一轮发来的原话。每轮开始先读这个文件：里面有当前时间、最近的对话、本任务检查点文件、"
+            "上次任务状态、附件和引用，以及新给的或有变化的记忆、原则、专项记忆和知识条目，照着办。"
+            "主人的原话以当前用户消息为准。当前用户消息自己带着 Covey 的规定和检查点文件时，以消息为准，不读这个文件。")
 
 
 @dataclasses.dataclass(frozen=True)
