@@ -15,7 +15,7 @@ from unittest import mock
 from support import enter_context
 from support.records import state_dir, write_job, write_topic
 
-from covey.app import answer_cards, butler_tools, pins, policy_retry
+from covey.app import answer_cards, butler_tools, pins
 from covey.app.butler_env import ButlerEnv
 from covey.app.butler_tools import ButlerTools, reply
 from covey.core import board_read, butler, butler_tracks, placement, projects, topics
@@ -698,13 +698,6 @@ class AuditTest(Case):
         write_job(self.state, "j1", chat_id=CHAT, topic_id=THREAD, job_id=1, status="done")
         write_job(self.state, "j2", chat_id=CHAT, topic_id=self.lead_id, job_id=2, status="done")
         self.assertEqual(set(board_read.topic_jobs(self.state, CHAT)), {THREAD})
-
-    def test_the_policy_retry_leaves_the_lead_and_takes_a_thread(self):
-        event = mock.Mock()
-        with mock.patch.object(policy_retry, "fallback_model", return_value=("claude-old", "old")):
-            for topic, found in ((self.lead_id, None), (self.thread_id, ("claude-old", "old"))):
-                record = {"backend": "claude", "topic_id": topic, "chat_id": CHAT, "model": "claude-new"}
-                self.assertEqual(policy_retry.eligible(record, event), found, topic)
 
     def test_a_message_quoting_a_leads_card_stays_with_the_butler_app_and_a_threads_does_not(self):
         write_json(topics_alias(self.state, "om_leadcard"), {"topic_id": self.lead_id})

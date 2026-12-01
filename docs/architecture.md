@@ -406,7 +406,7 @@ read、refused、withdrawn：终态
 - **开跑和结束**：`worker` 调的 `begin` 见到 `top_message` 就查一次机器人挂的 OneSecond，查到就摘掉、挂 OnIt（和多路并行的开关无关）；`butler_reply.react_end` 对它和管家一样调 `finish`，`routed` 恒为假，所以只会是 DONE、CrossMark 或不留。
 - **补充**（`Steering.steer_queued_job`，自动的和点“现在补给”都走这里）：送进去后 `top_steered`：`sent`、`read` 挂 DONE（点击的先摘 OneSecond），`held` 挂 OneSecond，`uncertain` 不挂。自动的没送进去（`steer_on_arrival` 返回假）由 `enqueue_chat_job` 补一次 `top_queued(waits=True)`；`acknowledge_arrival` 对这类消息不再挂 DONE。送达记录的 `requeue` 记下 `top`：`settle_steer`（`held` 之后的去向）先 `top_settled`（摘 OneSecond，送进去了挂 DONE）再 `requeue_lost`；`watch_steer` 等到晚来的确认也挂 DONE；`_requeue` 排成的新一轮带上 `top`，并摘掉先前的 DONE。
 - **回答**（引用问题卡的副本打字作答）：`interactive_command(top=)` → `submit_answer(top=)`。交给在跑任务的（包括转给任务进程的）`top_took` 挂 DONE；排成续接的，续接任务带 `top`；几道题时 `hold_note(top=)` 在暂存记录里记 `"top": true` 并挂 OneSecond，`settle_notes` 带走时换成 DONE，撤回时摘掉，留作下一轮的 `note-` 任务带 `top`；被拒的（结果或问题卡没送达、`ValueError`）`top_refused` 挂 CrossMark，原因照旧回在话题串里。
-- **停止和恢复**：排队时停止或撤回，`unqueue` 摘 OneSecond 和 OnIt；`show_recovery_card` 和 `report_unfinished`（带原生问题直接返回的那条路也算）调 `TaskControls.top_stopped`：摘 OneSecond 和 OnIt，记录是 `failed`（开跑前就失败）时再挂 CrossMark；`requeue`（检查并继续、自动重试、换旧模型重试）先摘 DONE 和 CrossMark，再挂 OnIt。
+- **停止和恢复**：排队时停止或撤回，`unqueue` 摘 OneSecond 和 OnIt；`show_recovery_card` 和 `report_unfinished`（带原生问题直接返回的那条路也算）调 `TaskControls.top_stopped`：摘 OneSecond 和 OnIt，记录是 `failed`（开跑前就失败）时再挂 CrossMark；`requeue`（检查并继续、自动重试）先摘 DONE 和 CrossMark，再挂 OnIt。
 - 摘表情都先用 `Messenger.reaction_ids` 列出再删（`clear`、`take_off`），不为拿 id 先加一个；只有结束时的 `finish` 沿用管家的做法。失败只记日志；都不持记录锁（规则 1、2），挂 OneSecond 那一次持的是任务自己的 `execution_lock`。
 
 ## 问题与回答
@@ -486,7 +486,7 @@ cancelled、superseded：终态
 - **传输**：开了 SDK（[飞书 SDK 与直连](configuration.md#飞书-sdk-与直连)）时由 `feishu/sdk.py` 发，请求由 `feishu/message_request.py` 从 lark-cli 的 argv 重建、逐字节相同，新旧进程共用回执；请求发出后不换传输。
 - **重投**：在 `verified-results` 锁内核对任务号、运行 ID、代际和指纹，只读已授权的正文，不启动模型；放开锁再发。只有 Bridge 重投。
 - **outbox**：`app/outbox.py` 定时扫描已授权、未送达、未暂停、到时的记录，从不运行 Harness；可重试的失败指数退避，用完转 `paused` 等用户处理。
-- **自动重试**（`app/auto_retry.py`，见[自动重试](reference.md#自动重试)）按 `KINDS` 分限流、临时故障（`server_fault`）、本轮未全部完成、重启打断四种，各有次数上限，相加不相乘；做了实事的限流或故障重试把次数清零，在恢复时间重试后连续没有进展就停（`MAX_IDLE`）。恢复时间由 `core/limit_reset.py` 从 Claude 的输出读出，经 `RunResult.limit` 到 `plan`。到点时锁内 `pending` → `submitting`，锁外重试，状态只按 `AUTO_RETRY_TRANSITIONS` 前进；唯一例外是官方拒绝的停止直接转 `cancelled`。官方安全拒绝后换旧模型重试一次（`app/policy_retry.py`，[policy-stop.md](policy-stop.md#换旧模型重试一次)）不走 `auto_retry_state`，另用 `policy_retry_state` 和 `POLICY_RETRY_TRANSITIONS`（同样两步），由 `policy_retry.tick` 经 `TaskControls.requeue(fallback=…)` 排上。
+- **自动重试**（`app/auto_retry.py`，见[自动重试](reference.md#自动重试)）按 `KINDS` 分限流、临时故障（`server_fault`）、本轮未全部完成、重启打断四种，各有次数上限，相加不相乘；做了实事的限流或故障重试把次数清零，在恢复时间重试后连续没有进展就停（`MAX_IDLE`）。恢复时间由 `core/limit_reset.py` 从 Claude 的输出读出，经 `RunResult.limit` 到 `plan`。到点时锁内 `pending` → `submitting`，锁外重试，状态只按 `AUTO_RETRY_TRANSITIONS` 前进；唯一例外是官方拒绝的停止直接转 `cancelled`。旧版遗留的换模型重试由 `policy_retry.tick` 核对，待发项在接管时取消。
 - **重跑还是拒绝**：什么都没保存的一轮按原快照重新排队；有保留候选的拒绝重跑；候选全部作废、从没授权过的（`withdrawn_unauthorized`）算没保存。各后端的投递不变量由 `test_backend_contract` 验证。
 
 ## 代答

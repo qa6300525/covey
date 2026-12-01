@@ -228,7 +228,7 @@ python3 -B -m covey.service.web_selfhost --restore-db /absolute/path/to/backups/
 - **没开工就取消的一轮**：最后那句话的任务从没开工就取消了（启动卡被收起、排队时取消），补一行 `role: agent`、`status: stopped`，正文“没开工，已取消（原因）”。没有这一行时网页会一直写“排队中…”。
 - **等你点开始的一轮**：最后那句话的任务在等你在启动卡上点开始，补一行 `role: agent`、`status: waiting`（`job_id` 是那个任务，`started_at` 是消息进来的时刻），正文第一句“在启动卡上点开始，这一轮才会开工。”，下面是点开始会用的配置和去飞书打开启动卡的链接（「手上的事」读到过那张卡在哪才有；推送不为它去读飞书）。没有这一行时网页写“排队中…”，而话题的 `round` 已经算上了这个任务，网页就把这句话编成下一轮、上面写“再早的 1 轮没有载入”。
 - **没成功的一轮**（v4、v10）：带 `failure`（`{title, detail, actions}`，`core/failure.py` 的 `failure_view`，同任务卡上的那句话和按钮），只在失败、超时、重启打断、官方拒绝、任务进程没能启动时有；`actions` 取 continue、retry、diagnose、split、switch_model。带 `failure` 的回答一轮 `status` 是 `failed`，它的 `body` 是停下时的原话（任务卡的“技术详情”），网页折进技术详情，不当回答画。
-  - `actions` 为空就是现在没有能点的（换旧模型重试、重启后的自动接着做已经排好，或者只能在话题里说一句），网页不补一个“检查并继续”。
+  - `actions` 为空就是现在没有能点的（重启后的自动接着做已经排好，或者只能在话题里说一句），网页不补一个“检查并继续”。
   - **按钮怎么叫、怎么做**（v33，`app/web_turns.py` 的 `failure_of`）：`labels` 是 `{action: 按钮上的字}`，和任务卡一样（continue 是“检查并继续”，结果没发出去时是“重新投递结果”；retry 是“现在重试”）。`how` 是 `{action: recover | switch | feishu}`：`recover` 发 `recover` 操作（见下）；`switch` 打开网页自己的换配置（`switch` 操作，话题的 `config`；负责人的也是，v36）；`feishu` 只有飞书能做（管家的换个模型），这时才提示去飞书。网页不再用 `say` 替这些按钮发话。
   - **排好的自动重试**（v33）：`auto_retry` 只在排着时有，`{state: "pending", at, attempt, total, kind, now}`：`at` 是几点重试（秒），`attempt` 第几次，`total` 一共几次（限流那条有进展就重新数，为 null），`kind` 是 rate_limited、server_fault、incomplete、restarted，`now` 是现在就跑它的那个 action（retry 或 continue），`labels`、`how` 里另有 `now` 那一项和 `stop_auto_retry`（“停止自动重试”）。有 `auto_retry` 时网页只画这两颗（立即重试、停止自动重试）和 `actions` 里别的，不再另画 continue/retry；倒计时从 `at` 自己算（推的内容不按分钟变）。`title` 里已经写了几点、第几次。
 - **谁说的、给人看的正文**（v11，`app/web_said.py`）：

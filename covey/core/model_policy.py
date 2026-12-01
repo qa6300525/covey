@@ -68,21 +68,8 @@ POLICY_RECOVERY = ("\n\n不会自动重试或自动检查并继续。已产生�
                    "已提交到外部系统的作业不随本机进程停止而自动撤销。")
 
 
-# A refusal of these categories is retried once, on this older model (app/policy_retry.py, after
-# Anthropic's guidance): (model id, its name on cards). Fallbacks and other categories never are.
+# Labels used when displaying and retiring retries recorded by older releases.
 FALLBACK_MODELS = {"cyber": ("claude-opus-4-8", "Opus 4.8"), "bio": ("claude-opus-5", "Opus 5")}
-
-
-def fallback_model(event):
-    """(model id, name) a stop on ``event`` is retried on once, or None: only a refusal of FALLBACK_MODELS' categories."""
-    if not isinstance(event, dict) or event.get("kind") != "refusal":
-        return None
-    return FALLBACK_MODELS.get(event.get("category"))
-
-
-def retried_line(category, name):
-    """What the stopped turn's card and its retry's card say of the retry."""
-    return f"已因安全拒绝（{category}）换 {name} 重试"
 
 
 def retry_recovery(category, name):
