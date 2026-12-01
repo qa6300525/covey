@@ -291,6 +291,22 @@ def answer_message(record, answers, feedback, notes):
     return shown, text, delivered
 
 
+def submitted_words(record, answers, feedback, notes):
+    """Just the user's choices and words, without the card's questions and explanations."""
+    if feedback:
+        values = [feedback]
+    else:
+        values = [
+            SKIP_LABEL if value == SKIPPED else value
+            for question in record["questions"]
+            for value in answers[question["id"]]["answers"]
+        ]
+        if record.get("supplement"):
+            values.append(record["supplement"])
+    values.extend(said for said, _ in map(note_parts, notes) if said.strip() != feedback)
+    return "\n".join(values)
+
+
 # 先问一句 on a 代发草稿 (T604 #13; app/owner_send.py ask): the owner's question about it, which the topic answers as its next turn
 # or in the task it runs. It decides nothing, and the card stays open.
 ASK_PREFIX = "ask-"  # Its turn's message id: app/task_controls.py leaves the task waiting for an answer as it is.

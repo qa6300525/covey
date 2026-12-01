@@ -12,8 +12,9 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from covey.core.harness import BackendConfig, BackendRuntime, HARNESS_REGISTRY, HarnessSpec, TOOL_LIMIT
+from covey.core.harness import BackendConfig, BackendRuntime, HARNESS_REGISTRY, HarnessCapabilities, HarnessSpec, TOOL_LIMIT
 from covey.core.reply_state import ReplyError, ReplyState
+from covey.core.state import write_private_text
 
 
 MASO_SPEC = HarnessSpec("maso", "MASO Cowork", "MASO Cowork", "maso-lark", "COVEY_MASO",
@@ -42,16 +43,20 @@ def get(port, path):
         conn.close()
 
 
-def post(port, path, body):
+def send_json(port, method, path, body):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     try:
-        conn.request("POST", path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+        conn.request(method, path, json.dumps(body).encode(), {"Content-Type": "application/json"})
         response = conn.getresponse()
         if not 200 <= response.status < 300:
             raise ReplyError(f"MASO {path} HTTP {response.status}")
         return json.load(response)
     finally:
         conn.close()
+
+
+def post(port, path, body):
+    return send_json(port, "POST", path, body)
 
 
 EVENTS = {"message_injected", "post_llm_response", "turn_end", "agent_end", "agent_error"}
@@ -149,6 +154,9 @@ class Turn:
 
 
 class MasoBackend(BackendRuntime):
+    def capabilities(self, ctx):
+        return HarnessCapabilities(system_instructions=True, managed_system_instructions=True)
+
     def local_preflight(self, ctx):
         try:
             health = get(ctx.options["maso_port"], "/api/health")
@@ -202,16 +210,29 @@ class MasoBackend(BackendRuntime):
         if not MASO_SPEC.session_pattern.fullmatch(pointer):
             raise ValueError("无效的 MASO 会话和主 Agent 标识")
         session, root = pointer.split(":")
-        request.observers.session(pointer)
         path = f"/api/sessions/{session}"
+        if request.user_message is not None:
+            context_file = ctx.session_path.parent / f"maso-turn-{session}.txt"
+            if not context_file.exists():
+                endpoint = path + "/extra-system-prompt"
+                existing = get(port, endpoint)["extra_system_prompt"] if request.session_id else ""
+                rules = (request.instructions + "\n\n"
+                         + f"Covey 当前轮的上下文文件：{context_file}\n"
+                         + "文件每轮更新。需要本任务检查点路径、附件路径、引用或上次任务状态时，"
+                           "先读取这个文件。用户本轮发来的正文以当前用户消息为准。")
+                extra = f"{existing}\n\n{rules}" if existing else rules
+                send_json(port, "PUT", endpoint, {"extra_system_prompt": extra})
+            write_private_text(context_file, request.prompt)
+        request.observers.session(pointer)
         turn = Turn(root, input_id)
         deadline = time.monotonic() + ctx.timeout if ctx.timeout else None
         with subscribe(port, path) as events:
             request.check_cancelled()
             sent = True
             try:
+                content = request.prompt if request.user_message is None else request.user_message
                 receipt = post(port, path + "/messages",
-                               {"agent_id": root, "message_id": input_id, "content": request.prompt})
+                               {"agent_id": root, "message_id": input_id, "content": content})
                 if receipt["message"]["id"] != input_id or receipt["message"]["agent_id"] != root:
                     raise ReplyError("MASO 输入回执不匹配", "identity_mismatch")
                 while True:

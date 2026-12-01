@@ -424,7 +424,8 @@ class Runs:
         # A native session keeps the system rules of its first invocation: a new one starts with
         # them, a fork has its source's, a resumed one has them only if it started with them.
         source = session_id or ctx.options.get("fork_session")
-        live.rules_session = system and (started_with_system_rules(ctx, self.harness.spec.name, source) if source else True)
+        live.rules_session = system and (not source or caps.managed_system_instructions
+                                         or started_with_system_rules(ctx, self.harness.spec.name, source))
         prompt = self._with_rules(ctx, job, prompt, rules, system=system, fresh=fresh, rules_session=live.rules_session)
         if ctx.options.get(TOOL_LIMIT) == CONSULT:
             # A 协作 ask: no checkpoint file, no context or repository note; its limit's words last.
@@ -634,6 +635,7 @@ class Runs:
     def _run(self, ctx: BridgeContext, job: ReplyJob, session_id: str | None, progress_callback, callbacks, prompt: str,
              system_rules: str, attachments, *, live: _Live | None = None) -> RunResult:
         """The turn on the backend, skipping a cooling-down model or failing over in-turn without mutating ``topic.json``."""
+        user_message = (job.recovery_context or {}).get("submitted_words", job.user_text)
         tried = {str(ctx.model or "")}
         failovers = 0
         if (
@@ -667,7 +669,7 @@ class Runs:
             try:
                 result = normalize_run_result(self.harness.backend.run(RunRequest(ctx, prompt, session_id, progress_callback,
                     callbacks, RunInputs(job.cancel_event, job.checkpoint_path, tuple(attachments), job.bridge_run_id),
-                    system_rules)))
+                    system_rules, user_message=user_message)))
             finally:
                 # The backend has closed its Harness: what the turn's commands left running (app/leftovers.py).
                 stop_task_leftovers(self.runtime, self.interaction, ctx, job)

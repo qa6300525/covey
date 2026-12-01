@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 from covey.core.checkpoint import read_checkpoint, release_user_wait
+from covey.core.harness import backend_capabilities
 from covey.app import butler_reactions, device_files, project_context
 from covey.app.card_lanes import after_ack
 from covey.core.turn_words import retry_hint
@@ -30,7 +31,7 @@ from covey.cards.elements import md
 from covey.cards.question_cards import (FOLDED, SET_ASIDE, SET_ASIDE_ANSWER, SET_ASIDE_HELD, SET_ASIDE_SETTLED,
                                         answer_notice_card, aside_offered, folded, folded_refusal)
 from covey.app.answers import (ATTACHMENTS, answer_message, answer_title, question_feedback_fields, set_aside_answers,
-                               set_aside_message, submitted_answer)
+                               set_aside_message, submitted_answer, submitted_words)
 from covey.app.checkpoint_questions import CheckpointQuestions
 from covey.app.held_notes import HeldNotes
 from covey.app.native_questions import NativeQuestions, turn_output
@@ -374,6 +375,8 @@ class Questions:
             notes = self.notes.claim_held(ctx, chat, token, "feedback" if feedback else "answer",
                                           again=bool(record.get('reconcile_saved')))
             shown, text, _ = answer_message(record, answers, feedback, notes)
+            if backend_capabilities(self.harness.backend, ctx).managed_system_instructions:
+                prior = {**(prior or {}), "submitted_words": submitted_words(record, answers, feedback, notes)}
             append_history(ctx.history_path, "user", text)
             if record.get('reconcile_saved'):
                 text = '上次回答送达状态未确认。先核查后端会话、已有产物和外部操作是否已完成，避免重复执行。\n' + text

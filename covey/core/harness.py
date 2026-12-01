@@ -98,6 +98,8 @@ class HarnessCapabilities:
     # Sends RunRequest.instructions at system level on every turn. None does: the bridge rules
     # go in the user message, the model's own system prompt left as it is.
     system_instructions: bool = False
+    # The backend installs system instructions even when resuming a session that never had them.
+    managed_system_instructions: bool = False
     rate_limit_retry: bool = False  # a turn rate-limited with no reply is retried automatically (app/auto_retry.py)
     incomplete_retry: bool = False  # a turn ended incomplete (settle_timeout) with no reply is continued once, too
     fault_retry: bool = False  # tells a passing server fault (529, 5xx, a dropped connection: server_fault) from other failures
@@ -218,6 +220,8 @@ class RunRequest:
     # The bridge rules, for a backend whose capabilities declare system_instructions; "" otherwise
     # (the rules are then in the prompt).
     instructions: str = ""
+    # The submitted message by itself, for a backend that passes Bridge context separately.
+    user_message: str | None = None
 
     def __post_init__(self):
         if self.inputs is None:  # Started without inputs: nothing can stop it.

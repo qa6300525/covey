@@ -1,8 +1,63 @@
+import queue
+import tempfile
 import unittest
+from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 
 class MasoTurnTest(unittest.TestCase):
+    def test_system_prompt_is_persisted_before_first_plain_user_message(self):
+        from covey_maso import bridge
+        from covey.core.harness import RunRequest
+
+        with tempfile.TemporaryDirectory() as directory:
+            ctx = SimpleNamespace(options={"maso_port": 19009}, workdir=Path(directory), model="default",
+                                  timeout=5, session_path=Path(directory) / "maso_session")
+            requests = []
+            contexts = []
+            events = queue.Queue()
+
+            @contextmanager
+            def subscribe(port, path):
+                yield events
+
+            def send(port, method, path, body):
+                requests.append((method, path, body))
+                if path == "/api/sessions":
+                    return {"session_id": "session", "agent_id": "root"}
+                if method == "PUT":
+                    return body
+                contexts.append((ctx.session_path.parent / "maso-turn-session.txt").read_text())
+                input_id = body["message_id"]
+                for kind, data in [
+                    ("message_injected", {"injected": [{"id": input_id}]}),
+                    ("post_llm_response", {"id": "reply", "content": "answer"}),
+                    ("turn_end", {"outcome": "completed", "message_id": "reply"}),
+                    ("agent_end", {"stop_reason": "completed", "last_message": "answer"}),
+                ]:
+                    events.put((kind, {"agent_id": "root", **data}))
+                return {"message": {"id": input_id, "agent_id": "root"}}
+
+            backend = bridge.MasoBackend()
+            self.assertTrue(backend.capabilities(ctx).system_instructions)
+            with patch.object(bridge, "subscribe", subscribe), patch.object(bridge, "send_json", send):
+                first = backend.run(RunRequest(ctx, "first context", instructions="Bridge rules", user_message="first"))
+                resumed = backend.run(RunRequest(ctx, "next context", first.session_id,
+                                                 instructions="Bridge rules", user_message="second"))
+
+            session = "/api/sessions/session"
+            self.assertEqual([(method, path) for method, path, _ in requests],
+                             [("POST", "/api/sessions"), ("PUT", session + "/extra-system-prompt"),
+                              ("POST", session + "/messages"), ("POST", session + "/messages")])
+            system_prompt = requests[1][2]["extra_system_prompt"]
+            self.assertIn("Bridge rules", system_prompt)
+            self.assertIn(str(ctx.session_path.parent / "maso-turn-session.txt"), system_prompt)
+            self.assertEqual([body["content"] for _, _, body in requests[2:]], ["first", "second"])
+            self.assertEqual(contexts, ["first context", "next context"])
+            self.assertEqual((first.text, resumed.text), ("answer", "answer"))
+
     def test_root_usage_counts_each_request_once_and_excludes_workers(self):
         from covey_maso.bridge import Turn
         turn = Turn("root", "input")
