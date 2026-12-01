@@ -15,9 +15,8 @@ import time
 from covey.core.jobs import (context_for_record, find_job_record, select_job_records, update_job_record_if,
                              upsert_job_record)
 from covey.core.loops import every
-from covey.app import policy_retry
 from covey.core.butler import worded
-from covey.core.model_policy import policy_summary, policy_where, same_refusal, stop_detail
+from covey.core.model_policy import POLICY_RECOVERY, policy_summary, policy_where, same_refusal, stop_detail
 from covey.core.policy_feed import match_task, stamp, valid_observation
 from covey.app import devices as device_turns
 from covey.core import device_reap
@@ -180,12 +179,11 @@ def claim(state, row, record):
     if (not identity or identity.get('key') != record['key']
             or identity.get('job_id') != record['job_id'] or not runner_alive(directory)):
         return 'runner_identity_unconfirmed'
-    # 'fallback_retry': this release claimed it, so its stop may be retried on an older model (app/policy_retry.py).
     # An older release's intent has none: finish, which runs again for every notice not yet sent, never schedules
     # a retry for a stop recorded before the feature.
     write_json(path, {'key': record['key'], 'job_id': record['job_id'], 'observation': row,
                       'runner': identity, 'phase': 'stop_requested', 'notice': 'pending',
-                      'attempts': 0, 'next_attempt': 0, 'card_updated': False, 'fallback_retry': True})
+                      'attempts': 0, 'next_attempt': 0, 'card_updated': False})
     upsert_job_record(state, record['key'], policy_stop=row['event'],
                       policy_guard_requested=True, auto_retry_state='cancelled', native_resume_allowed=False)
     return 'stop_requested'
@@ -231,9 +229,6 @@ def finish(gateway, ctx, path):
     else:
         cleanup_ok = True
     event = intent['observation']['event']
-    # A refusal of cyber or bio, its tree stopped, claimed by this release: one retry on an older model
-    # (app/policy_retry.py), said here.
-    found = policy_retry.schedule(ctx.state_dir, key, event) if cleanup_ok and intent.get('fallback_retry') else None
     # In the butler's words, not the bare 再在本话题明确提出: the record keeps the text a 重新投递 sends.
     detail = intent.get('detail')
     if detail is None:  # Worded once, at the first finish: a repaint or a later notice says the same.
@@ -243,13 +238,10 @@ def finish(gateway, ctx, path):
             detail = ''
         intent['detail'] = detail
         write_json(path, intent)
-    text = policy_retry.stop_text(policy_summary(event, cleanup=cleanup_ok, detail=detail), event, found, record)
+    text = worded(policy_summary(event, cleanup=cleanup_ok, detail=detail) + POLICY_RECOVERY, record)
     record = upsert_job_record(ctx.state_dir, key, status='cancelled', execution_status='cancelled',
-        status_message=('官方拒绝／降级，任务已停止' + ('；' + policy_retry.will_retry(found) if found else '')
-                        if cleanup_ok else '官方拒绝／降级，进程清理待确认'),
+        status_message='官方拒绝／降级，任务已停止' if cleanup_ok else '官方拒绝／降级，进程清理待确认',
         policy_stop=intent['observation']['event'], policy_guard_finalized=True, failure_detail=detail,
-        # A retry scheduled by the task runner (app/policy_retry.py at_stop) waits for this and does not start
-        # while it says unconfirmed (policy_retry.tick).
         policy_guard_cleanup='confirmed' if cleanup_ok else 'unconfirmed',
         auto_retry_state='cancelled', native_resume_allowed=False, verified_reply_authorized=False,
         verified_reply_state='revoked', final_text=text, result_retry_policy='policy_notice_only',

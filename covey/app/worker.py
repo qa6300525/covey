@@ -32,7 +32,7 @@ from covey.cards.review import stopped_sentence
 from covey.core.state import write_json
 from covey.core.logs import append_private_text
 from covey.core.butler import traits, worded
-from covey.app import auto_retry, butler_reactions, butler_relay, butler_reply, butler_tracks, policy_retry, project_lead, session_recovery, track_digest
+from covey.app import auto_retry, butler_reactions, butler_relay, butler_reply, butler_tracks, project_lead, session_recovery, track_digest
 from covey.app.turn_delivery import TurnDelivery, outgoing_markdown, show_outcome
 from covey.app.turn_images import TurnImages
 from covey.app.turn_settle import TurnResult, settle_turn
@@ -378,19 +378,13 @@ def _deliver_turn(job, ctx, turn, snapshot, *, harness, runtime, messenger, card
     show_outcome(cards, ctx, job, turn.status, runtime)
 
     retry = auto_retry.plan(harness, ctx, job, turn)
-    promised = None
-    try:
-        # A refusal of cyber or bio: one retry on an older model, said in the stopped turn's text (app/policy_retry.py).
-        promised = policy_retry.at_stop(ctx, job, turn)
-    except (OSError, ValueError) as exc:
-        runtime.log(f"policy retry of job #{job.job_id} not scheduled: {type(exc).__name__}")
     delivery = TurnDelivery(job, ctx, turn, prefix=harness.spec.idempotency_prefix, cards=cards, runtime=runtime,
                             artifacts=artifacts, questions=questions, steering=steering,
                             record_job_state=record_job_state, send_text=send_text, retry=retry,
                             relay=functools.partial(butler_relay.after_turn, messenger=messenger, profile=ctx.profile,
                                                     voice=harness.voice),
                             react=functools.partial(butler_reactions.finish, messenger, ctx.profile, log=runtime.log),
-                            ledger=track_digest.record, retry_promised=promised is not None)
+                            ledger=track_digest.record)
     try:
         delivery.deliver(snapshot)
         butler_reply.react_end(delivery)  # A quiet butler turn: OnIt on the owner's message becomes its end (D1).

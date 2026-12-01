@@ -18,7 +18,6 @@ from covey.core.jobs import BridgeReplyJob as ReplyJob
 from covey.core.jobs import (RECALLED, STOP_SOURCES, carry_device, context_for_job, find_job_record,
                              parse_job_stop_action_value, upsert_job_record)
 from covey.core.model_settings import recorded_work_mode, strict_recorded_model_settings
-from covey.core.model_policy import retried_line
 from covey.core.process import signal_group
 from covey.core.state import utc_now_iso
 from covey.core.history_storage import recent_history
@@ -559,11 +558,9 @@ class TaskControls(Redelivery):
         found = subagent_recovery.collect(self.harness, ctx, record)
         return {"subagents": found} if found else {}
 
-    def requeue(self, ctx, chat_id, message_id, record, *, automatic=0, fallback=None):
+    def requeue(self, ctx, chat_id, message_id, record, *, automatic=0):
         """Queue the recorded task again with its recorded model settings, under the topic's
-        current binding (a click on a stale card was refused before this). ``fallback``: a retry after a safety
-        refusal (app/policy_retry.py; {"of", "category", "model", "name"}): the same request on that model, as a new
-        turn, not 检查并继续: no recovery context, the refused turn left out of the recent conversation."""
+        current binding (a click on a stale card was refused before this)."""
         self.runtime.refuse_new_job()  # Not in a task runner (its retries are bot_only): before anything is written.
         kind = auto_retry.kind_of(record) if automatic else ""
         if automatic and not kind:
@@ -572,17 +569,13 @@ class TaskControls(Redelivery):
         counts = auto_retry.chain_counts(record, automatic)
         try:
             model, effort = strict_recorded_model_settings(record, native_default_model=self.harness.spec.native_default_model)
-            if fallback:
-                model = fallback["model"]
-                history = [row for row in history if row.get("message_id") != record.get("message_id")
-                           and not (row.get("role") == "assistant" and row.get("content") == record.get("final_text"))]
             model, effort = self.models.effort_preset(ctx, model, effort)
         except ValueError as exc:
             return "无法重试：" + str(exc)
         job = ReplyJob(job_id=self.runtime.jobs.next_id(), user_text=str(record.get("user_text") or ""),
                        model=model, effort=effort, model_settings_snapshot=True, work_mode=recorded_work_mode(record),
                        prompt_text=str(record.get("prompt_text") or "") or None,
-                       recovery_context=None if fallback else {
+                       recovery_context={
                            "previous_status":record.get("status"),"previous_result":record.get("final_text"),
                            "checkpoint":read_checkpoint(Path(record["checkpoint_path"])) if record.get("checkpoint_path") else (record.get("recovery_context") or {}).get("checkpoint", {}),
                            "workdir":record.get("workdir"),
@@ -601,14 +594,11 @@ class TaskControls(Redelivery):
         if record.get(turn_source.FIELD):
             # The same turn again keeps where it came from (a 协作 continuation stays one: its words are not the owner's).
             job.turn_source = dict(record[turn_source.FIELD])
-        if fallback:
-            job.policy_retry = {name: fallback[name] for name in ("of", "category", "model")}
-        elif record.get("policy_retry"):
+        if record.get("policy_retry"):
             # A continuation of such a retry (检查并继续, an automatic retry): still on its older model, its subagents
             # too, and never retried after a refusal (app/policy_retry.py eligible).
             job.policy_retry = dict(record["policy_retry"])
-        moved = retried_line(fallback["category"], fallback["name"]) if fallback else ""
-        queued = moved or (auto_retry.queued_line(kind, automatic) if automatic else "重试已入队")
+        queued = auto_retry.queued_line(kind, automatic) if automatic else "重试已入队"
         # A quiet butler turn's (core/placement.py Row.quiet, D1): no card of its own yet (one at the top level
         # is its recovery card), its card held back as the first turn's was, its reactions on the owner's message.
         # A lead's never has a card (Row.task_card), whatever an older release sent for the turn it retries.
@@ -648,6 +638,6 @@ class TaskControls(Redelivery):
         elif job.top_message:
             butler_reactions.top_queued(self.messenger, ctx.profile, job, self.runtime.log, again=True)
         self.cards.replace_record_card(ctx, record, self.asked_card(ctx, record, recovery_card(
-            record, state_dir=ctx.state_dir, moved_to=job.job_id, automatic=kind, moved=moved)))
+            record, state_dir=ctx.state_dir, moved_to=job.job_id, automatic=kind)))
         queued_line = f"本话题任务已重新入队，任务 #{job.job_id}。"
         return f"{queued_line}\n{card_notice}" if card_notice else queued_line
