@@ -30,7 +30,9 @@ _logins: dict = {}  # executable -> monotonic time of its last passing login che
 
 def _executable(ctx):
     command = ctx.backend_cmd
-    return command[0] if isinstance(command, (list, tuple)) else command
+    if isinstance(command, (list, tuple)):
+        return command[0] if command else ""
+    return command
 
 
 def probe_enabled():
@@ -67,6 +69,11 @@ def local_check(name, ctx):
     if device_of(ctx):
         return device_check(name, ctx)
     executable = _executable(ctx)
+    if not executable and name == 'maso':
+        port = (getattr(ctx, 'options', None) or {}).get('maso_port')
+        if type(port) is int and port > 0:
+            return {'status': 'configured', 'scope': 'local_preflight; local service not probed'}
+        return {'status': 'unavailable', 'reason': 'executable_missing', 'scope': 'local_preflight'}
     if not executable or not shutil.which(executable):
         return {'status': 'unavailable', 'reason': 'executable_missing', 'scope': 'local_preflight'}
     if name == 'claude':

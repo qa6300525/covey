@@ -51,7 +51,7 @@ from collections import namedtuple
 from pathlib import Path
 
 from covey.app import butler_harness, project_context, project_lead, triage as triage_flow
-from covey.core import board_read, collab, collab_records, projects, triage, turn_source
+from covey.core import board_read, collab, collab_records, look, projects, triage, turn_source
 from covey.core import env as cenv
 from covey.core.history_storage import append_history
 from covey.core.jobs import find_job_record, job_field, job_key, topic_job_records
@@ -62,7 +62,7 @@ from covey.core.statuses import ENDED, NOT_ENDED
 from covey.core.store import directory_store
 from covey.core.text import cut
 from covey.core.topics import load_topic, remember_topic_message, topic_label
-from covey.core.turn_words import RESULTS
+from covey.core.turn_words import RESULTS, STOPPED_BY
 
 TICK = 10  # Seconds between two looks.
 START_WAIT = 20  # After the Bridge starts: its own recovery of interrupted turns goes first.
@@ -157,9 +157,9 @@ def has_work(state_dir, record, pending) -> bool:
 
 def movable(state_dir, topics, pending) -> bool:
     """Whether the project has work the lead or the Bridge can move: a task queued, or a receipt (``pending``: the unread ones)
-    other than the stall reminder. A task or question waiting for the owner is work, so the project does not fold away, but it is
+    other than the stall reminder or an owner-stopped member receipt. A task or question waiting for the owner is work, so the project does not fold away, but it is
     the owner's to move, not the lead's: a project that only waits for the owner never stalls (the owner sees the question card)."""
-    if any(item.get("kind") != "stalled" for item in pending):
+    if any(item.get("kind") != "stalled" and not item.get("owner_stopped") for item in pending):
         return True
     return any(record.get("status") == "queued" for topic in topics for record in topic_job_records(state_dir, topic))
 
@@ -619,6 +619,27 @@ def consult_tokens(log, state_dir, job) -> None:
         log(f"project tokens of a consult counted project={project[:8]} job=#{record.get('job_id')}")
 
 
+OWNER_STOP_WORDS = {
+    "web": "主人通过网页手动停止",
+    "card": "主人通过卡片手动停止",
+    "word": "主人发消息手动停止",
+    "project": "主人手动停止了专项",
+    "recall": "主人撤回消息取消",
+}
+
+
+def _stop_note(record) -> str:
+    """Who stopped a cancelled member turn, so the lead never mistakes an owner stop for a restart or crash."""
+    by = str(record.get("cancel_requested_by") or "")
+    if by in OWNER_STOP_WORDS:
+        return OWNER_STOP_WORDS[by] + "（非故障/重启，未经主人指示不要自动重开）"
+    if look.owner_stopped(record) is True:
+        return "主人手动停止（非故障/重启，未经主人指示不要自动重开）"
+    if by in STOPPED_BY:
+        return STOPPED_BY[by]
+    return ""
+
+
 def after_runner(log, state_dir, job) -> None:
     """The Bridge, once ``job``'s run has ended (app/butler_relay.py after_runner): a task of a project's lead or one of its
     threads has its tokens added once to ``tokens_used``, and a member's turn that ended says so in a ``thread_end`` receipt
@@ -642,9 +663,13 @@ def after_runner(log, state_dir, job) -> None:
         if first and found.role == projects.MEMBER and status in RECEIPT_ENDS:
             said = project_lead.last_line(record.get("final_text"))
             label = topic_label(Path(state_dir), topic) or topic[:8]
-            text = f"{label} 的任务 #{record.get('job_id')} {RESULTS.get(status, status)}" + (f"：{cut(said, 160)}" if said else "")
+            stop_note = _stop_note(record) if status == "cancelled" else ""
+            detail = f"{stop_note}；{cut(said, 120)}" if stop_note and said else (stop_note or cut(said, 160))
+            text = f"{label} 的任务 #{record.get('job_id')} {RESULTS.get(status, status)}" + (f"：{detail}" if detail else "")
+            owner_stop = status == "cancelled" and look.owner_stopped(record) is True
             project_lead.add_receipt(state_dir, found.id, "thread_end", text, thread=topic,
-                                     relayed=relayed_to_owner(state_dir, key), outcome=status)
+                                     relayed=relayed_to_owner(state_dir, key), outcome=status,
+                                     owner_stopped=owner_stop)
         if first and found.role == projects.MEMBER:
             project_context.turn_to_library(state_dir, found.id, topic, record, log)  # COVEY_PROJECT_MEMORY=1: its artifacts and delivery.
     except KeyError:
@@ -950,8 +975,12 @@ def sibling_running_hold(state_dir, record, pending, now) -> bool:
 def autowake_due(pending) -> bool:
     """Whether ``pending`` receipts wake the lead: a ``start``, the owner's choice on a pause card or a ``question`` (a held
     question waits only 180 seconds, app/triage.py) always does, the others with COVEY_PROJECT_AUTOWAKE=1. 协作's own
-    (core/collab.py RECEIPT_WAKES): a gap the integrator cannot close always wakes, an answer never does."""
+    (core/collab.py RECEIPT_WAKES): a gap the integrator cannot close always wakes, an answer never does. A member turn the
+    owner manually stopped (``owner_stopped``) is kept in the inbox for context but never auto-wakes the lead."""
     kinds = [item.get("kind") for item in pending]
     if any(kind in ALWAYS_WAKE or collab.RECEIPT_WAKES.get(kind) for kind in kinds):
         return True
-    return projects.autowake_enabled() and any(kind not in collab.RECEIPT_WAKES for kind in kinds)
+    return projects.autowake_enabled() and any(
+        item.get("kind") not in collab.RECEIPT_WAKES and not item.get("owner_stopped")
+        for item in pending
+    )
