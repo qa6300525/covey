@@ -40,8 +40,10 @@ MAX_TURNS_SYNCED = 60
 IDLE_WARN_SECONDS = 600  # 10 minutes without new activity
 
 _LOCK = threading.Lock()
-# Cached rollout line-0 metadata: path_str -> ((mtime_ns, size), meta_dict | None)
-_META_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any] | None]] = {}
+# Cached rollout line-0 metadata: path_str -> (inode, meta_dict | None)
+_META_CACHE: dict[str, tuple[int, dict[str, Any] | None]] = {}
+# Cached persisted subagent JSON files: path_str -> ((mtime_ns, size), rec_dict | None)
+_PERSISTED_FILE_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any] | None]] = {}
 # Cached full rollout parse: path_str -> ((mtime_ns, size), parsed_dict)
 _PARSE_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
 # Throttle full sessions directory listing and cache per-day directory snapshots by mtime.
@@ -281,16 +283,18 @@ def _read_session_meta(path: Path) -> dict[str, Any] | None:
         st = path.stat()
     except OSError:
         return None
-    stamp = (st.st_mtime_ns, st.st_size)
+    ino = st.st_ino
     key = str(path)
     with _LOCK:
         cached = _META_CACHE.get(key)
-        if cached is not None and cached[0] == stamp:
-            return cached[1]
+        if cached is not None and cached[0] == ino:
+            return dict(cached[1]) if cached[1] is not None else None
     meta: dict[str, Any] | None = None
+    complete_first_line = False
     try:
         with path.open("r", encoding="utf-8", errors="replace") as fh:
             first_line = fh.readline()
+        complete_first_line = first_line.endswith("\n")
         if first_line.strip():
             row = json.loads(first_line)
             if isinstance(row, dict) and row.get("type") == "session_meta" and isinstance(row.get("payload"), dict):
@@ -318,11 +322,13 @@ def _read_session_meta(path: Path) -> dict[str, Any] | None:
                     }
     except (OSError, ValueError, TypeError):
         meta = None
-    with _LOCK:
-        if len(_META_CACHE) > 2048:
-            _META_CACHE.clear()
-        _META_CACHE[key] = (stamp, meta)
-    return meta
+        complete_first_line = False
+    if complete_first_line or meta is not None:
+        with _LOCK:
+            if len(_META_CACHE) > 4096:
+                _META_CACHE.clear()
+            _META_CACHE[key] = (ino, meta)
+    return dict(meta) if meta is not None else None
 
 
 def _scan_codex_subagents(force: bool = False) -> tuple[dict[str, list[dict[str, Any]]], dict[str, dict[str, Any]]]:
@@ -764,18 +770,46 @@ def _merge_rollout_record(
         return rec
 
 
+def _read_persisted_record(path: Path, st: os.stat_result | None = None) -> dict[str, Any] | None:
+    try:
+        st = st if st is not None else path.stat()
+    except OSError:
+        return None
+    stamp = (st.st_mtime_ns, st.st_size)
+    key = str(path)
+    with _LOCK:
+        cached = _PERSISTED_FILE_CACHE.get(key)
+        if cached is not None and cached[0] == stamp:
+            return dict(cached[1]) if cached[1] is not None else None
+    rec = _read_json(path)
+    if not rec or not rec.get("thread_id"):
+        rec = None
+    with _LOCK:
+        if len(_PERSISTED_FILE_CACHE) > 2048:
+            _PERSISTED_FILE_CACHE.clear()
+        _PERSISTED_FILE_CACHE[key] = (stamp, rec)
+    return dict(rec) if rec is not None else None
+
+
 def list_persisted(state_dir: Path | str, topic_id: str | None = None) -> list[dict[str, Any]]:
     sdir = _subagents_dir(state_dir)
     if not sdir.is_dir():
         return []
     out: list[dict[str, Any]] = []
     try:
-        files = list(sdir.glob("*.json"))
+        entries = list(os.scandir(sdir))
     except OSError:
         return []
-    for fp in files:
-        rec = _read_json(fp)
-        if not rec or not rec.get("thread_id"):
+    for entry in entries:
+        name = entry.name
+        if not name.endswith(".json") or name.endswith(".turns.json") or name.startswith("."):
+            continue
+        try:
+            st = entry.stat()
+        except OSError:
+            continue
+        rec = _read_persisted_record(Path(entry.path), st)
+        if not rec:
             continue
         if topic_id is not None and rec.get("topic_id") != topic_id:
             continue

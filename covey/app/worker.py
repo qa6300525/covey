@@ -332,16 +332,18 @@ def _run_turn(job, ctx, *, harness, runtime, cards, sessions, runs, record_job_s
     finally:
         if not turn.session_finalized:
             try:
+                entered_sid = None if getattr(job, "session_dropped", False) else session_id
                 untouched = (
                     getattr(job, "session_touched", True) is False
-                    and job.native_session_claims <= ({session_id} if session_id else set())
+                    and (not getattr(job, "session_dropped", False) or getattr(job, "session_dropped_untouched", False))
+                    and job.native_session_claims <= ({entered_sid} if entered_sid else set())
                 )
                 if untouched:
                     sessions.finalize_session_from_worker(
                         ctx, job, session_id, None, revision, allow_resume=True, clear_pointer=False
                     )
                 elif (turn.status == "cancelled"
-                      and sessions.keeps(ctx, job, getattr(result, "outcome", None), session_id, job.session_id) is True
+                      and sessions.keeps(ctx, job, getattr(result, "outcome", None), entered_sid, job.session_id) is True
                       and sessions.keep_session_from_worker(ctx, job, session_id, job.session_id, revision) is True):
                     # The owner stopped the turn: its session stays where the Harness resumes it (resume_interrupted).
                     turn.session_kept = True

@@ -17,8 +17,22 @@ LIVE_PROCESS_MAX_CHARS = 12000
 LIVE_CONTENT_STEPS_MAX = 32
 LIVE_CONTENT_DETAIL_CHARS = 2000
 CLAUDE_LIVE_TAIL_BYTES = 2 * 1024 * 1024
+LIVE_TAIL_BYTES = CLAUDE_LIVE_TAIL_BYTES
 _LIVE_CACHE_LOCK = threading.Lock()
 _LIVE_READ_CACHE: dict[str, tuple[tuple[int, int], list[dict]]] = {}
+
+
+def _read_tail_lines(path: Path, size: int, max_bytes: int = LIVE_TAIL_BYTES) -> list[str]:
+    """Read at most the last ``max_bytes`` of a live JSONL transcript, dropping a partial leading line when truncated."""
+    with path.open("rb") as handle:
+        start = max(0, size - max_bytes)
+        if start:
+            handle.seek(start)
+        raw_bytes = handle.read()
+    lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+    if size > max_bytes and lines:
+        lines = lines[1:]
+    return lines
 
 
 def _iso_epoch(ts: object, fallback: float = 0.0) -> float:
@@ -58,7 +72,7 @@ def read_agy_live_events(job: dict) -> list[dict]:
         if cached is not None and cached[0] == stamp:
             return list(cached[1])
     try:
-        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        raw_lines = _read_tail_lines(path, st.st_size)
     except OSError:
         return []
     rows = []
@@ -112,7 +126,7 @@ def read_codex_live_events(job: dict) -> list[dict]:
         if cached is not None and cached[0] == stamp:
             return list(cached[1])
     try:
-        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        raw_lines = _read_tail_lines(path, st.st_size)
     except OSError:
         return []
     rows = []

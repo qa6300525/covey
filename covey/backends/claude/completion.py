@@ -313,7 +313,7 @@ class ClaudeReplyState:
             state for tid, state in self.tasks.items() if state != "completed" and tid not in self.reported_tasks
         }
 
-    def finish(self, rc, *, cleanup, failure=None, stopped=False):
+    def finish(self, rc, *, cleanup, failure=None, stopped=False, session_untouched: bool = False):
         """The run's outcome. ``stopped``: the Bridge stopped a CLI that had not exited after a
         settled result, so its exit code says nothing about the turn."""
         status, code = failure or result_failure(self.result)
@@ -352,6 +352,14 @@ class ClaudeReplyState:
             with contextlib.suppress(OSError):
                 save_diagnostic(self.ctx, self.run_id, self.result, status, code, cleanup=cleanup, policy_event=self.policy_event,
                                 limit=self.limit_fields())
+        untouched = bool(
+            session_untouched
+            and cleanup
+            and status != "completed"
+            and candidate is None
+            and not self.identity_error
+            and not self.policy_event
+        )
         outcome = ExecutionOutcome(
             status,
             code,
@@ -361,6 +369,7 @@ class ClaudeReplyState:
             status == "completed" and candidate is not None,
             candidate.fingerprint if candidate else "",
             self.policy_event,
+            session_untouched=untouched,
         )
         detail = self.policy_detail if self.policy_event else ""
         return RunResult(

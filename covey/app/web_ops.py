@@ -91,7 +91,9 @@ from covey.app.runtime import job_stage, supplement_target_of
 from covey.app.web_settings import WebSettings
 from covey.app import web_quota
 from covey.app.web_turns import STOP_AUTO_RETRY
-from covey.core import board_read, collab, collab_records, failure, look, project_memory, projects, queued_inputs, revisits, triage, turn_source, web_sync
+from covey.core import (board_read, collab, collab_records, failure, look, project_memory, projects, queued_inputs,
+                        revisits, triage, turn_source, turn_words, web_sync)
+from covey.core.metrics import timings_of
 from covey.core.attachments import message_words
 from covey.core.butler import is_butler_root, is_butler_topic
 from covey.core.history_storage import append_history
@@ -664,6 +666,20 @@ class Ops:
 
     # -- stop --------------------------------------------------------------------------------------------------------------
 
+    @staticmethod
+    def _latest_recent_ended(records: list, now: float, window: float = 60.0) -> dict | None:
+        """Return the topic's newest run job record when that latest turn finished within ``window`` seconds of ``now``."""
+        ran = [r for r in records if r.get("status") in board_read.BOARD_RESULTS and not board_read.unrun(r)]
+        if not ran:
+            return None
+        latest = max(ran, key=board_read.job_number)
+        timings = timings_of(latest)
+        for stage in ("execution_finished", "delivered"):
+            at = timings.get(stage)
+            if isinstance(at, (int, float)) and not isinstance(at, bool):
+                return latest if 0.0 <= now - float(at) <= window else None
+        return None
+
     def stop(self, state, chat, row, payload) -> str:
         if payload.get("collab"):
             return self.stop_collab(state, chat, str(payload.get("collab")))
@@ -682,20 +698,40 @@ class Ops:
             app, ctx = self.question_target(state, chat, topic, row)
         jobs = sorted(self.runtime.jobs.topic_jobs(topic, chat), key=lambda job: int(job.job_id))
         job = next((job for job in reversed(jobs) if job_stage(job) != "ended"), None)
+        records = topic_job_records(state, topic, chat_id=chat)
         waiting = self.asking(state, chat, topic) or any(
-            record.get("status") == "waiting_user" for record in topic_job_records(state, topic, chat_id=chat))
+            record.get("status") == "waiting_user" for record in records)
+        cancelled_retries = 0
+        for record in records:
+            if auto_retry.pending(record):
+                owner = getattr(self.env.topics, "apps", {}).get(record.get("backend")) or app
+                stop_fn = getattr(getattr(owner, "controls", None), "stop_auto_retry", None)
+                if callable(stop_fn) and record.get("job_id"):
+                    stop_fn(ctx, chat, int(record["job_id"]))
+                    if (find_job_record(state, record["key"]) or {}).get("auto_retry_state") == "cancelled":
+                        cancelled_retries += 1
+                elif auto_retry.cancel(None, ctx, record, "stopped"):
+                    cancelled_retries += 1
         from covey.app.launch import close_open_launches
         from covey.app import model_council
         touch = (lambda: self.on_touch(topic)) if self.on_touch is not None else None
         stopped_subs = model_council.stop_topic_subagents(state, topic, on_update=touch)
         starts = bool(board_read.launch_card(state, topic, chat))
-        if job is None and not waiting and not starts and stopped_subs == 0:
+        if job is None and not waiting and not starts and stopped_subs == 0 and cancelled_retries == 0:
             if lead and not was_lead_paused:
                 return "已暂停负责人自动开轮；给负责人发消息可继续"
+            recent = self._latest_recent_ended(records, time.time())
+            if recent is not None:
+                if self.on_touch is not None:
+                    self.on_touch(topic)
+                word = turn_words.RESULTS.get(str(recent.get("status") or ""), "已结束")
+                return f"上一轮任务 #{recent.get('job_id')} 刚结束（{word}），正在刷新页面状态"
             if lead:
                 raise ValueError("这个负责人现在没有在做、排队或等你回答的任务（自动开轮已暂停）")
             raise ValueError("这个话题现在没有在做、排队或等你回答的任务")
         said = []
+        if cancelled_retries > 0:
+            said.append("已取消待执行的自动重试")
         if stopped_subs > 0:
             said.append(f"已停止 {stopped_subs} 个受邀子 Agent")
         if job is not None:

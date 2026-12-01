@@ -55,6 +55,7 @@ class LaunchdTests(unittest.TestCase):
                          {'PATH': '/opt/homebrew/bin:/usr/bin', 'COVEY_DATA_HOME': '/data',
                           'PYTHONDONTWRITEBYTECODE': '1'})
         self.assertIs(data['AbandonProcessGroup'], True)
+        self.assertEqual(data['ProcessType'], 'Standard')
 
     def test_install_writes_plist_and_bootstraps_after_a_bootout(self):
         run = Calls()

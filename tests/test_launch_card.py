@@ -541,6 +541,49 @@ class LaunchConfigTests(UnifiedCase):
         self.assertIs(died[0][0], OSError)
         self.assertRegex(died[0][1], r'^Thread-\d+ \(refresh\)$')
 
+    def test_multi_harness_fresh_catalog_staggers_startup_refresh(self):
+        from pathlib import Path
+        waits = []
+        done = threading.Event()
+        shutdown = threading.Event()
+        self.addCleanup(shutdown.set)
+        calls = []
+
+        class FakeShutdown:
+            def wait(self_inner, seconds):
+                waits.append(seconds)
+                if seconds == 300:
+                    shutdown.set()
+                return True
+
+            def is_set(self_inner):
+                return shutdown.is_set()
+
+        ctx = self.app.topics.apps['codex'].harness.context
+        cache_dir = Path(ctx.state_dir) / 'launch-models'
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        (cache_dir / 'codex.json').write_text(json.dumps({'updated_at': now, 'models': {'gpt-x': {'levels': ['high']}}}))
+        (cache_dir / 'claude.json').unlink(missing_ok=True)
+        # claude has no fresh cache -> should wait 0s and run refresh_once immediately
+        fake_claude = SimpleNamespace(harness=SimpleNamespace(context=ctx), spec=SimpleNamespace(name='claude'))
+        runtime = SimpleNamespace(shutdown=FakeShutdown(), log=self.logs.append)
+        topics = SimpleNamespace(runtime=runtime, apps={'codex': self.app.topics.apps['codex'], 'claude': fake_claude})
+
+        def fake_refresh(topics_arg, app_arg, ctx_arg):
+            calls.append(app_arg.spec.name)
+            done.set()
+
+        with mock.patch.object(launch_models, 'refresh_once', side_effect=fake_refresh):
+            launch_models.start_catalog_refresh(topics)
+            self.assertTrue(done.wait(5))
+            for _ in range(50):
+                if launch_models.STARTUP_STAGGER in waits and shutdown.is_set():
+                    break
+                time.sleep(0.02)
+        self.assertIn(launch_models.STARTUP_STAGGER, waits)
+        self.assertEqual(calls, ['claude'])
+
     def test_a_codex_models_cache_of_another_shape_is_no_catalog(self):
         from covey.core.model_settings import model_catalog
         home = self.root / 'codex-home'

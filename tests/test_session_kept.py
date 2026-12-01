@@ -141,20 +141,22 @@ class WorkerKeepsTests(unittest.TestCase):
         return script
 
     def test_a_rate_limit_keeps_the_session_and_says_so(self):
-        ctx, app, job, record = self.turn(self.failed("rate_limited"))
-        self.assertEqual(record["status"], "failed")
-        self.assert_kept(ctx, app, OLD, record)
-        self.assertIn("接着原来的会话", record["final_text"])
-        self.assertNotIn("会开一个新会话", record["final_text"])
+        for code in ("rate_limited", "server_fault"):
+            with self.subTest(code):
+                ctx, app, job, record = self.turn(self.failed(code))
+                self.assertEqual(record["status"], "failed")
+                self.assert_kept(ctx, app, OLD, record)
+                self.assertIn("接着原来的会话", record["final_text"])
+                self.assertNotIn("会开一个新会话", record["final_text"])
 
     def test_other_unfinished_turns_block_the_session_as_before(self):
         cases = {
             "no capability": dict(script=self.stopped(OLD), resumes=False),
             "root_failed": dict(script=self.failed("root_failed")),
-            "server_fault": dict(script=self.failed("server_fault")),
             "policy": dict(script=self.failed("policy_refusal", policy=POLICY)),
             "recall": dict(script=self.stopped(OLD), by="recall"),
             "rate limit without capability": dict(script=self.failed("rate_limited"), resumes=False),
+            "server fault without capability": dict(script=self.failed("server_fault"), resumes=False),
         }
         for name, case in cases.items():
             with self.subTest(name):
@@ -223,7 +225,8 @@ class KeepsConditionTests(unittest.TestCase):
         limited = ExecutionOutcome("failed", "rate_limited")
         for by in ("card", "word", "web", "project"):
             self.assertTrue(self.sessions.keeps(self.ctx, self.stopped(cancel_requested_by=by), None, OLD, OLD), by)
-        self.assertTrue(self.sessions.keeps(self.ctx, self.job(), limited, OLD, OLD))
+        for code in ("rate_limited", "server_fault"):
+            self.assertTrue(self.sessions.keeps(self.ctx, self.job(), ExecutionOutcome("failed", code), OLD, OLD), code)
         self.assertFalse(self.sessions.keeps(self.ctx, self.stopped(cancel_requested_by="recall"), None, OLD, OLD))
         self.assertFalse(self.sessions.keeps(self.ctx, self.stopped(cancel_requested_by="guard"), None, OLD, OLD))
         self.assertFalse(self.sessions.keeps(self.ctx, self.stopped(interrupted=True), None, OLD, OLD))
@@ -233,7 +236,7 @@ class KeepsConditionTests(unittest.TestCase):
         self.assertFalse(self.sessions.keeps(self.ctx, self.stopped(native_session_claims={OLD, NEW}), None, OLD, NEW))
         self.assertFalse(self.sessions.keeps(self.ctx, self.stopped(native_session_claims=set()), None, OLD, NEW))
         self.assertFalse(self.sessions.keeps(self.ctx, self.stopped(native_session_claims=set()), None, None, None))
-        for code in ("root_failed", "server_fault", "quota_exhausted", "timeout"):
+        for code in ("root_failed", "quota_exhausted", "timeout"):
             self.assertFalse(self.sessions.keeps(self.ctx, self.job(), ExecutionOutcome("failed", code), OLD, OLD), code)
         self.assertFalse(self.sessions.keeps(self.ctx, self.job(), None, OLD, OLD))
         self.backend.resumes = False

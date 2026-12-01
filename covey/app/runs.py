@@ -39,7 +39,6 @@ from covey.core.harness import (CONSULT, TOOL_LIMIT, BridgeContext, JobCancelled
                                          backend_capabilities, normalize_run_result)
 from covey.core.jobs import BridgeReplyJob as ReplyJob
 from covey.core.jobs import job_key, topic_job_records, upsert_job_record
-from covey.core.locks import LOCK as TOPIC_LOCK
 from covey.core import memory
 from covey.core import principles as owner_principles
 from covey.core.butler import is_butler_topic, is_lead, traits
@@ -51,8 +50,8 @@ from covey.core.result import ExecutionOutcome
 from covey.core.saved_results import consume_paused_question_answer, observe_verified_reply
 from covey.core.session_guard import claim_native_session, finish_native_session
 from covey.core.history_storage import recent_history
-from covey.core.state import read_json, read_object, write_json
-from covey.core.topics import proxy_topic, read_topic, topic_file
+from covey.core.state import read_json
+from covey.core.topics import proxy_topic, read_topic
 from covey.core.trace_store import load_trace
 
 MAX_IN_TURN_FAILOVERS = 2
@@ -326,6 +325,8 @@ class Runs:
         job.bridge_run_id = job.bridge_run_id or str(uuid.uuid4())
         job.native_session_claims = set()
         job.session_touched = False
+        job.session_dropped = False
+        job.session_dropped_untouched = False
         job.result_backend = self.harness.spec.name
         job.last_backend_control = None
         live = _Live(ctx)
@@ -573,35 +574,94 @@ class Runs:
                 return False
         return True
 
-    def _persist_failover_model(self, ctx: BridgeContext, job: ReplyJob, initial_model: str, fb_model: str, fb_effort: str) -> None:
-        """Update the topic's bound model to ``fb_model`` when it still names the unavailable ``initial_model``."""
-        topic_id = str(getattr(job, "topic_id", "") or ctx.topic_id or "")
-        if not topic_id or is_butler_topic(topic_id, getattr(job, "chat_id", "")):
-            return
-        path = topic_file(ctx.state_dir, topic_id)
-        if not path.is_file():
-            alt = ctx.history_path.parent / "topic.json"
-            path = alt if alt.is_file() else path
-        if not path.is_file():
-            return
+    def _switch_to_fallback(
+        self,
+        ctx: BridgeContext,
+        job: ReplyJob,
+        session_id: str | None,
+        callbacks,
+        prompt: str,
+        system_rules: str,
+        attachments,
+        *,
+        fb_model: str,
+        fb_effort: str,
+        untouched_prev: bool,
+        live: _Live | None,
+    ) -> tuple[BridgeContext, str | None, str, str, tuple, bool]:
+        """Switch the current turn (not ``topic.json``) onto ``fb_model`` / ``fb_effort``, preserving ``session_id``
+        when ``untouched_prev`` and ``_same_session_family`` hold, or cleanly releasing ``session_id`` and rebuilding
+        a fresh-session prompt with recent history."""
+        prev_model = ctx.model
+        keep_session = bool(session_id) and untouched_prev and self._same_session_family(prev_model, fb_model)
+        for claimed in list(job.native_session_claims):
+            try:
+                finish_native_session(
+                    ctx, self.harness.spec.name, claimed, job.bridge_run_id,
+                    allow_resume=bool(claimed == session_id and untouched_prev),
+                )
+            except (OSError, ValueError):
+                pass
+        ctx = dataclasses.replace(ctx, model=fb_model, effort=fb_effort)
+        if live is not None:
+            live.ctx = ctx
+        job.model = fb_model
+        job.effort = fb_effort
+        job.backend_retry = {}
+        job.verified_reply = None
+        job.bridge_run_id = str(uuid.uuid4())
+        job.native_session_claims = set()
+        if not keep_session and session_id is not None:
+            session_id = None
+            job.session_id = None
+            job.session_dropped = True
+            job.session_dropped_untouched = bool(untouched_prev)
+            if live is not None:
+                prompt, rules, system, attachments = self._prompt(live, job, None)
+                live.ctx = devices.spawn_extras(live.ctx, job.checkpoint_path)
+                ctx = live.ctx
+                system_rules = rules if system else ""
+        else:
+            job.session_id = session_id
+            if session_id:
+                callbacks.session(session_id)
         try:
-            with TOPIC_LOCK:
-                saved = read_object(path)
-                if not saved or saved.get("harness_id") != self.harness.spec.name:
-                    return
-                if str(saved.get("model") or "") != initial_model:
-                    return
-                updated = {**saved, "model": fb_model, "effort": fb_effort}
-                write_json(path, updated, ensure_ascii=False, indent=2)
+            upsert_job_record(ctx.state_dir, job.message_id, model=fb_model, effort=fb_effort)
         except OSError:
-            return
+            pass
+        return ctx, session_id, prompt, system_rules, attachments, keep_session
 
     def _run(self, ctx: BridgeContext, job: ReplyJob, session_id: str | None, progress_callback, callbacks, prompt: str,
              system_rules: str, attachments, *, live: _Live | None = None) -> RunResult:
-        """The turn on the backend, with zero-progress in-turn failover on model unavailability, then leftovers cleanup."""
-        initial_model = str(ctx.model or "")
-        tried = {initial_model}
+        """The turn on the backend, skipping a cooling-down model or failing over in-turn without mutating ``topic.json``."""
+        tried = {str(ctx.model or "")}
         failovers = 0
+        if (
+            ctx.model
+            and not job.cancel_event.is_set()
+            and not getattr(job, "interrupted", False)
+            and ctx.options.get(TOOL_LIMIT) != CONSULT
+        ):
+            cooling, info = model_health.is_cooling_down(ctx.state_dir, self.harness.spec.name, ctx.model)
+            if cooling:
+                candidates = self._same_harness_fallbacks(ctx, tried)
+                if candidates:
+                    fb_model, fb_entry = candidates[0]
+                    fb_effort = self._compatible_effort(fb_entry, ctx.effort)
+                    prev_model = ctx.model
+                    tried.add(fb_model)
+                    ctx, session_id, prompt, system_rules, attachments, keep_session = self._switch_to_fallback(
+                        ctx, job, session_id, callbacks, prompt, system_rules, attachments,
+                        fb_model=fb_model, fb_effort=fb_effort, untouched_prev=True, live=live,
+                    )
+                    why = model_health.error_label(str(info.get("error") or ""))
+                    self.runtime.log(f"cooldown model skip job=#{job.job_id} harness={self.harness.spec.name} "
+                                     f"from={prev_model} to={fb_model} keep_session={keep_session}")
+                    try:
+                        self._bridge_note(ctx, job, "bridge-failover-cooldown",
+                                          f"模型 {prev_model} 仍在冷却中（{why}），本轮临时改用 {fb_model}")
+                    except Exception as exc:
+                        logging.getLogger(__name__).warning("cooldown skip card update failed: %s", type(exc).__name__)
         while True:
             job.session_touched = True
             try:
@@ -646,38 +706,10 @@ class Runs:
             failovers += 1
             tried.add(fb_model)
             untouched_prev = getattr(outcome, "session_untouched", False) is True
-            keep_session = bool(session_id) and untouched_prev and self._same_session_family(prev_model, fb_model)
-            for claimed in list(job.native_session_claims):
-                try:
-                    finish_native_session(
-                        ctx, self.harness.spec.name, claimed, job.bridge_run_id,
-                        allow_resume=bool(claimed == session_id and untouched_prev),
-                    )
-                except (OSError, ValueError):
-                    pass
-            ctx = dataclasses.replace(ctx, model=fb_model, effort=fb_effort)
-            job.model = fb_model
-            job.effort = fb_effort
-            job.backend_retry = {}
-            job.verified_reply = None
-            job.bridge_run_id = str(uuid.uuid4())
-            job.native_session_claims = set()
-            if not keep_session and session_id is not None:
-                session_id = None
-                job.session_id = None
-                if live is not None:
-                    live.ctx = ctx
-                    prompt, rules, system, attachments = self._prompt(live, job, None)
-                    ctx = live.ctx
-                    system_rules = rules if system else ""
-            else:
-                job.session_id = session_id
-                if session_id:
-                    callbacks.session(session_id)
-            try:
-                upsert_job_record(ctx.state_dir, job.message_id, model=fb_model, effort=fb_effort)
-            except OSError:
-                pass
+            ctx, session_id, prompt, system_rules, attachments, keep_session = self._switch_to_fallback(
+                ctx, job, session_id, callbacks, prompt, system_rules, attachments,
+                fb_model=fb_model, fb_effort=fb_effort, untouched_prev=untouched_prev, live=live,
+            )
             why = model_health.error_label(fail_code)
             self.runtime.log(f"in-turn model failover job=#{job.job_id} harness={self.harness.spec.name} "
                              f"from={prev_model} to={fb_model} code={fail_code} keep_session={keep_session}")
@@ -686,8 +718,6 @@ class Runs:
                                   f"模型 {prev_model} {why}，已自动切换到 {fb_model} 重试（第 {failovers}/{MAX_IN_TURN_FAILOVERS} 次）")
             except Exception as exc:  # failover goes on without the card note
                 logging.getLogger(__name__).warning("failover card update failed: %s", type(exc).__name__)
-        if failovers > 0 and not result.is_error and initial_model:
-            self._persist_failover_model(ctx, job, initial_model, ctx.model, ctx.effort)
         self._leave_checkpoint_question(ctx, job, result)
         return result
 

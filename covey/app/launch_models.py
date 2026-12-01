@@ -296,8 +296,25 @@ def refresh_once(topics, app, ctx):
                            f'detail={" ".join(str(exc).split())[:80]}')
 
 
+STARTUP_STAGGER = 35  # Delay initial CLI catalog probe on multi-harness startup when a fresh cache already exists.
+
+
+def _has_fresh_catalog(ctx, name: str) -> bool:
+    try:
+        cached = read_json(ctx.state_dir / 'launch-models' / (name + '.json'))
+        return bool(cached.get('models')) and 0 <= time.time() - cached['updated_at'] <= FRESH - 60
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def start_catalog_refresh(topics):
-    def refresh(app, ctx):
+    stagger = len(topics.apps) > 1
+
+    def refresh(app, ctx, wait):
+        if wait > 0 and topics.runtime.shutdown.wait(wait):
+            return
         every(topics.runtime, 300, refresh_once, args=(topics, app, ctx))
-    for name, app in topics.apps.items():
-        threading.Thread(target=refresh, args=(app, app.harness.context), daemon=True).start()
+    for idx, (name, app) in enumerate(topics.apps.items()):
+        ctx = app.harness.context
+        wait = (STARTUP_STAGGER + idx * 5) if (stagger and _has_fresh_catalog(ctx, name)) else 0
+        threading.Thread(target=refresh, args=(app, ctx, wait), daemon=True).start()

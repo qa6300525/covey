@@ -232,6 +232,7 @@ class InTurnFailoverSessionTests(unittest.TestCase):
         )
         ctx.history_path.parent.mkdir(parents=True, exist_ok=True)
         write_topic(ctx, {"harness_id": "codex", "model": "trial-claude/claude/claude-opus-5-5", "effort": "high"})
+        write_session_id(ctx.session_path, SID_1)
         write_json(
             ctx.state_dir / "launch-models" / "codex.json",
             {
@@ -246,14 +247,15 @@ class InTurnFailoverSessionTests(unittest.TestCase):
         class FailoverBackend(CodexBackend):
             def run(self_inner, request):
                 calls.append((request.context.model, request.session_id, request.prompt))
-                if len(calls) == 1:
+                if request.context.model == "trial-claude/claude/claude-opus-5-5":
                     outcome = ExecutionOutcome(
                         "failed", "quota_exhausted", cleanup_confirmed=True, protection_confirmed=True, session_untouched=True
                     )
                     return RunResult("额度用完", None, True, None, outcome)
-                request.observers.session(SID_2)
+                sid = request.session_id or (SID_2 if len(calls) <= 2 else "33333333-3333-4333-8333-333333333333")
+                request.observers.session(sid)
                 reply = VerifiedRootReply(
-                    "codex", request.inputs.run_id, SID_2, ("app-server", SID_2, "t1"), ("m1",), "切换成功回复"
+                    "codex", request.inputs.run_id, sid, ("app-server", sid, f"t{len(calls)}"), (f"m{len(calls)}",), "切换成功回复"
                 )
                 request.observers.verified_reply(reply)
                 outcome = ExecutionOutcome(
@@ -264,10 +266,12 @@ class InTurnFailoverSessionTests(unittest.TestCase):
                     resume_allowed=True,
                     reply_fingerprint=reply.fingerprint,
                 )
-                return RunResult("切换成功回复", SID_2, False, reply, outcome)
+                return RunResult("切换成功回复", sid, False, reply, outcome)
 
         app = harness_app(CODEX_SPEC, FailoverBackend(), CodexSessionStore())
         app.cards.streaming = False
+        app.messenger.send_message = lambda *a, **k: "om_sent"
+        app.cards.stream = dataclasses.replace(app.cards.stream, send_text_message=app.messenger.send_message)
         job = BridgeReplyJob(
             job_id=5,
             user_text="继续推进任务",
@@ -278,18 +282,35 @@ class InTurnFailoverSessionTests(unittest.TestCase):
             model=ctx.model,
             effort=ctx.effort,
         )
-        res = app.runs.generate_reply_for_worker(ctx, job, SID_1, None)
-        self.assertFalse(res.is_error)
+        app.process_reply_job(job, ctx)
+        rec = read_object(ctx.state_dir / "jobs" / f"{job_key(job.message_id, job.job_id)}.json")
+        self.assertEqual(rec.get("status"), "done", rec)
         self.assertEqual(len(calls), 2)
         # Attempt 1 tried original model with SID_1; Attempt 2 switched across gateway/family so dropped SID_1 cleanly!
         self.assertEqual((calls[0][0], calls[0][1]), ("trial-claude/claude/claude-opus-5-5", SID_1))
         self.assertEqual((calls[1][0], calls[1][1]), ("maso-cowork/gemini-4-carbon", None))
         self.assertIn("最近的对话", calls[1][2])
-        # Untouched SID_1 was released, not permanently poisoned
+        # Untouched SID_1 was released, not permanently poisoned; SID_2 became the topic pointer!
         self.assertFalse(session_is_blocked(ctx, "codex", SID_1))
-        # Topic model was updated so the next turn does not hit the exhausted model again
+        self.assertEqual(app.sessions.read_session_id(ctx.session_path), SID_2)
+        # Option 3A: topic.json keeps the user's configured model untouched
         saved_topic = read_object(ctx.state_dir / "topics" / ctx.topic_id / "topic.json")
-        self.assertEqual(saved_topic.get("model"), "maso-cowork/gemini-4-carbon")
+        self.assertEqual(saved_topic.get("model"), "trial-claude/claude/claude-opus-5-5")
+
+        # Turn 2 while trial-claude is still in cooldown skips straight to gemini-4-carbon without calling trial-claude!
+        job2 = BridgeReplyJob(
+            job_id=6,
+            user_text="下一轮继续",
+            chat_id="oc_test",
+            message_id="om_failover_2",
+            topic_id=ctx.topic_id,
+            timeout=0,
+            model=ctx.model,
+            effort=ctx.effort,
+        )
+        app.process_reply_job(job2, ctx)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[2][0], "maso-cowork/gemini-4-carbon")
 
 
 class ButlerIncrementalAndRecoveryRolloverTests(unittest.TestCase):

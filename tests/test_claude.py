@@ -1768,6 +1768,62 @@ class ClaudeTransportDiagnosticsTests(unittest.TestCase):
         result = self.run_failure(stage="initialize", error=RuntimeError("Claude initialization failed"))
         self.assertEqual(result["reason"], "initialize_rejected")
 
+    def test_initialize_timeout_marks_session_untouched_and_preserves_pointer(self):
+        from covey.core.session_guard import session_is_blocked
+        from support.sessions import write_session_id
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ctx = dataclasses.replace(
+                codex_context(root, "stream-json"),
+                backend_cmd=["never-run-claude"],
+                options={"transport": "stream-json"},
+                session_path=root / "state" / "topics" / "t1" / "claude_session_id",
+                history_path=root / "state" / "topics" / "t1" / "history.jsonl",
+                topic_id="ab" * 16,
+            )
+            ctx.session_path.parent.mkdir(parents=True, exist_ok=True)
+            write_session_id(ctx.session_path, SID)
+
+            def make_proc(*, stage="initialize", close_ok=True):
+                proc = mock.Mock()
+                proc.prelude, proc.deadline = [], None
+                proc.process.poll.return_value = 1 if close_ok else None
+                proc.close.return_value = close_ok
+                proc.write_size, proc.write_offset = 0, 0
+                proc.stderr_tail = []
+                if stage == "initialize":
+                    proc.initialize.side_effect = RuntimeError("Timed out waiting for Claude initialization")
+                else:
+                    proc.send.side_effect = RuntimeError("Claude input delivery is uncertain; do not replay")
+                return proc
+
+            # 1) initialize_timeout with clean process exit -> session_untouched=True, pointer & guard preserved
+            app = harness_app(CLAUDE_SPEC, ClaudeBackend(), ClaudeSessionStore())
+            app.cards.streaming = False
+            job = BridgeReplyJob(
+                job_id=11,
+                user_text="继续",
+                chat_id="oc_test",
+                message_id="om_init_to",
+                topic_id=ctx.topic_id,
+                timeout=0,
+            )
+            with mock.patch("covey.backends.claude.runtime.ClaudeProcess", return_value=make_proc(stage="initialize", close_ok=True)):
+                app.process_reply_job(job, ctx)
+            self.assertFalse(session_is_blocked(ctx, "claude", SID))
+            self.assertEqual(app.sessions.read_session_id(ctx.session_path), SID)
+
+            # 2) initialize_timeout with unconfirmed cleanup -> session_untouched=False
+            with mock.patch("covey.backends.claude.runtime.ClaudeProcess", return_value=make_proc(stage="initialize", close_ok=False)):
+                unclean = ClaudeBackend().run(RunRequest(ctx, "hi", SID, inputs=RunInputs(threading.Event(), run_id=RUN)))
+            self.assertFalse(unclean.outcome.session_untouched)
+
+            # 3) send_input failure -> session WAS entered, session_untouched=False
+            with mock.patch("covey.backends.claude.runtime.ClaudeProcess", return_value=make_proc(stage="send_input", close_ok=True)):
+                sent = ClaudeBackend().run(RunRequest(ctx, "hi", SID, inputs=RunInputs(threading.Event(), run_id=RUN)))
+            self.assertFalse(sent.outcome.session_untouched)
+
     def test_partial_input_is_not_replayed(self):
         result = self.run_failure(stage="send_input",
             error=RuntimeError("Claude input delivery is uncertain; do not replay"))

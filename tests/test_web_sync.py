@@ -1023,6 +1023,72 @@ class InboxTest(WebCase):
         self.sync.inbox_once()
         self.assertEqual(self.web.acks[0]["state"], "failed")
 
+    def test_stop_just_after_turn_ended_returns_idempotent_refresh_and_cancels_pending_auto_retry(self):
+        now = time.time()
+        self.topic()
+        write_job(self.state, f"k-{TOPIC[:4]}", topic_id=TOPIC, chat_id=CHAT, job_id=7, status="done", model="opus",
+                  card_message_id="om_card", timings={"execution_finished": now - 10.0})
+        self.web.op("stop", 1, "op-just-ended", TOPIC)
+        self.sync.inbox_once()
+        self.assertEqual(self.web.acks[-1]["state"], "done")
+        self.assertIn("刚结束", self.web.acks[-1]["message"])
+
+        # Over 60s old -> fails as before (use a newer job_id since timings on a single job record are monotonic)
+        write_job(self.state, f"k-{TOPIC[:4]}-old", topic_id=TOPIC, chat_id=CHAT, job_id=8, status="done", model="opus",
+                  card_message_id="om_card", timings={"execution_finished": now - 120.0})
+        self.web.op("stop", 2, "op-old-ended", TOPIC)
+        self.sync.inbox_once()
+        self.assertEqual(self.web.acks[-1]["state"], "failed")
+
+        # Pending auto_retry -> stop cancels the pending auto_retry!
+        write_job(self.state, f"k-{TOPIC[:4]}-retry", topic_id=TOPIC, chat_id=CHAT, job_id=9, status="failed",
+                  failure_code="server_fault", auto_retry_state="pending", auto_retry_at=now + 60.0,
+                  auto_retry_attempt=1, auto_retry_kind="server_fault",
+                  timings={"execution_finished": now - 120.0})
+        self.web.op("stop", 3, "op-cancel-retry", TOPIC)
+        self.sync.inbox_once()
+        self.assertEqual(self.web.acks[-1]["state"], "done")
+        self.assertIn("自动重试", self.web.acks[-1]["message"])
+        self.assertEqual(read_object(job_file(self.state, f"k-{TOPIC[:4]}-retry"))["auto_retry_state"], "cancelled")
+
+    def test_live_events_tail_truncation_and_subagent_caches(self):
+        from pathlib import Path
+        from covey.app import web_live_events
+        from covey.core import subagents
+
+        # 1) _read_tail_lines truncates >max_bytes cleanly at a line boundary
+        big = self.state / "big_rollout.jsonl"
+        row = json.dumps({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "a" * 200}]}}) + "\n"
+        big.write_text(row * 50, encoding="utf-8")
+        tail = web_live_events._read_tail_lines(big, big.stat().st_size, 1024)
+        self.assertGreater(len(tail), 0)
+        self.assertLess(len(tail), 10)
+        for line in tail:
+            self.assertEqual(json.loads(line)["type"], "response_item")
+
+        # 2) _read_session_meta caches by inode and does not re-open when file grows
+        rollout = self.state / "rollout-sub.jsonl"
+        meta_line = json.dumps({"type": "session_meta", "payload": {"id": "sub-1", "parent_thread_id": "parent-1", "thread_source": "subagent"}}) + "\n"
+        rollout.write_text(meta_line, encoding="utf-8")
+        m1 = subagents._read_session_meta(rollout)
+        self.assertEqual(m1["thread_id"], "sub-1")
+        with rollout.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "event_msg", "payload": {"type": "task_started"}}) + "\n")
+        with mock.patch.object(Path, "open", side_effect=AssertionError("should hit inode cache")):
+            m2 = subagents._read_session_meta(rollout)
+        self.assertEqual(m2["thread_id"], "sub-1")
+
+        # 3) list_persisted caches unchanged JSON files and ignores .turns.json
+        sdir = self.state / "subagents"
+        sdir.mkdir(parents=True, exist_ok=True)
+        write_json(sdir / "sub-1.json", {"thread_id": "sub-1", "topic_id": TOPIC, "started_at": 10})
+        write_json(sdir / "sub-1.turns.json", {"turns": [{"n": 1}]})
+        first = subagents.list_persisted(self.state, TOPIC)
+        self.assertEqual([r["thread_id"] for r in first], ["sub-1"])
+        with mock.patch.object(subagents, "_read_json", side_effect=AssertionError("should hit persisted cache")):
+            second = subagents.list_persisted(self.state, TOPIC)
+        self.assertEqual([r["thread_id"] for r in second], ["sub-1"])
+
     def test_stop_closes_the_question_a_topic_waits_on(self):
         """The page's 停止 on a topic waiting for the owner (no task runs): its question cancelled (web_stop), its waiting turn cancelled."""
         self.topic(status="waiting_user")

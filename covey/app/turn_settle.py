@@ -58,7 +58,8 @@ def _turn_facts(turn, result, ctx, job, *, session_id, runtime, prefix):
     """Check the backend's execution facts and whether its native session may be resumed (sets
     ``turn.allow_resume``). Returns (reply, is_error, outcome, claimed root sessions)."""
     reply, new_session_id, is_error = result.text, result.session_id, result.is_error
-    job.session_id = new_session_id or session_id
+    entered_sid = None if getattr(job, "session_dropped", False) else session_id
+    job.session_id = new_session_id or entered_sid
     outcome = result.outcome
     try:
         err_code = outcome.error_code if outcome else ('root_failed' if is_error else '')
@@ -87,7 +88,7 @@ def _turn_facts(turn, result, ctx, job, *, session_id, runtime, prefix):
             or result.public_reply.session_id != new_session_id):
         raise ValueError("原生续接缺少匹配的已验证根回复")
     claimed_roots = set(job.native_session_claims)
-    claimed_roots.update(sid for sid in (session_id, new_session_id) if sid)
+    claimed_roots.update(sid for sid in (entered_sid, new_session_id) if sid)
     if turn.allow_resume and len(claimed_roots) > 1:
         turn.allow_resume = False
         if outcome is not None:
@@ -108,7 +109,8 @@ def _authorize_public_reply(turn, result, ctx, job, outcome, reply, *, sessions,
     # Keep the native identity blocked until the exact current candidate
     # has passed the persistent generation and authorization checks.
     # A stopped turn with its last complete reply may keep its session (app/sessions.py keeps): its pointer stays too.
-    keep = not turn.allow_resume and sessions.keeps(ctx, job, outcome, session_id, new_session_id) is True
+    entered_sid = None if getattr(job, "session_dropped", False) else session_id
+    keep = not turn.allow_resume and sessions.keeps(ctx, job, outcome, entered_sid, new_session_id) is True
     protected = sessions.finalize_session_from_worker(ctx, job, session_id, new_session_id, revision, allow_resume=False,
                                                      clear_pointer=not (turn.allow_resume or keep))
     if not protected:
@@ -145,12 +147,14 @@ def _finalize_without_public_reply(turn, result, ctx, job, reply, claimed_roots,
     blocking or clearing the topic's healthy session pointer."""
     new_session_id = result.session_id
     outcome = result.outcome
+    entered_sid = None if getattr(job, "session_dropped", False) else session_id
     untouched = (
         not turn.allow_resume
         and outcome is not None
         and getattr(outcome, "session_untouched", False) is True
+        and (not getattr(job, "session_dropped", False) or getattr(job, "session_dropped_untouched", False))
         and not job.native_question_deferred
-        and claimed_roots <= ({session_id} if session_id else set())
+        and claimed_roots <= ({entered_sid} if entered_sid else set())
     )
     if untouched:
         sessions.finalize_session_from_worker(
@@ -158,7 +162,7 @@ def _finalize_without_public_reply(turn, result, ctx, job, reply, claimed_roots,
         )
         turn.session_finalized = True
         return
-    if (not turn.allow_resume and sessions.keeps(ctx, job, outcome, session_id, new_session_id) is True
+    if (not turn.allow_resume and sessions.keeps(ctx, job, outcome, entered_sid, new_session_id) is True
             and sessions.keep_session_from_worker(ctx, job, session_id, new_session_id, revision) is True):
         # A rate limit ended the turn: its session stays for the next one (resume_interrupted); else blocked below.
         turn.session_kept = turn.session_finalized = True

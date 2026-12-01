@@ -247,11 +247,19 @@ def run_stream(backend, request, env):
     adapter.subtasks.locate = lambda: (subagents_dir(ctx, state.session_id, env), adapter.usage.start)
     child_env = turn_env(ctx, env)
 
+    session_touched = False
+
     def spawn():
         return ClaudeProcess(stream_argv(backend, ctx, session_id, instructions=request.instructions), ctx, child_env,
                              cancel=request.inputs.cancel_event, observe=request.observers.process)
+
+    def spawn_for_compact():
+        nonlocal session_touched
+        session_touched = True
+        return spawn()
+
     try:
-        compact_before_turn(request, env, spawn, emit, flush_events, adapter.usage)
+        compact_before_turn(request, env, spawn_for_compact, emit, flush_events, adapter.usage)
         process = spawn()
         stage = "initialize"
         hooks = TurnHooks(ctx)  # The subagents' rules, the Bridge's tools refused to them, the butler's one reminder.
@@ -265,6 +273,7 @@ def run_stream(backend, request, env):
         content = image_content(request.inputs.attachments, prompt)
         adapter.usage.arm(time.time())
         stage = "send_input"
+        session_touched = True
         control.prompt_id = str(uuid.uuid4())
         control.send_user(content, control.prompt_id)
         stage = "receive_events"
@@ -285,7 +294,7 @@ def run_stream(backend, request, env):
         transport_details = transport_failure_details(exc, stage, process)
     finally:
         failure, cleanup, rc = close_stream(request, process, control, emit, flush_events, failure, rc)
-    result = state.finish(rc, cleanup=cleanup, failure=failure, stopped=stopped)
+    result = state.finish(rc, cleanup=cleanup, failure=failure, stopped=stopped, session_untouched=not session_touched)
     save_transport_details(state, transport_details)
     diagnosis = failure_event(result.outcome, transport_details, stage, process, rc)
     if diagnosis is not None:

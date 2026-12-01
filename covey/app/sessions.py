@@ -32,7 +32,7 @@ SYSTEM_RULES_DIR = "system-rules-sessions"
 # A turn ended by these keeps its native session where the Harness can resume it (``resume_interrupted``): the owner's
 # own stops (a recall is not one: its message is gone) and the failures below, which say nothing of the session.
 KEPT_STOPS = OWNER_STOPS - {RECALLED}
-KEPT_FAILURES = frozenset({"rate_limited"})
+KEPT_FAILURES = frozenset({"rate_limited", "server_fault"})
 
 
 def _rules_mark(ctx, backend: str, sid: str) -> Path:
@@ -135,16 +135,17 @@ class Sessions:
                 logging.getLogger(__name__).warning("native session protection failed: %s", type(exc).__name__)
                 confirmed = False
             protected = protected and confirmed
-        if (not allow_resume or not protected) and clear_pointer and claims:
+        dropped_dirty = bool(getattr(job, "session_dropped", False) and not getattr(job, "session_dropped_untouched", False))
+        if (not allow_resume or not protected) and clear_pointer and (claims or dropped_dirty):
             # The native identity remains blocked even if /new changed this pointer.
             compare_and_set_session(ctx.session_path, self.harness.spec.session_pattern, revision, old_sid, None)
         return protected
 
     def keeps(self, ctx, job, outcome, old_sid, new_sid) -> bool:
         """Whether the turn's one native session stays resumable although the turn did not complete: the owner stopped
-        it (not by a recall) or a rate limit ended it (``KEPT_FAILURES``), on a Harness that resumes such a session
-        (``resume_interrupted``); never after a SIGTERM to the task runner, a paused native question, a policy stop,
-        or with more than one root session."""
+        it (not by a recall) or a rate limit / transient server fault ended it (``KEPT_FAILURES``), on a Harness that
+        resumes such a session (``resume_interrupted``); never after a SIGTERM to the task runner, a paused native
+        question, a policy stop, or with more than one root session."""
         try:
             if not backend_capabilities(getattr(self.harness, "backend", None), ctx).resume_interrupted:
                 return False
@@ -165,7 +166,8 @@ class Sessions:
     def keep_session_from_worker(self, ctx, job, old_sid, new_sid, revision) -> bool:
         """Release the guard of the turn's one native session (``keeps``) without a verified reply, and point the topic
         at it when the turn started it. Whether it was kept: when not, the caller blocks it as before."""
-        roots = {sid for sid in (*job.native_session_claims, old_sid, new_sid) if sid}
+        entered_sid = None if getattr(job, "session_dropped", False) else old_sid
+        roots = {sid for sid in (*job.native_session_claims, entered_sid, new_sid) if sid}
         if len(roots) != 1:
             return False
         sid = next(iter(roots))
