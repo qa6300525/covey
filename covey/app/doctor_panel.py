@@ -18,6 +18,7 @@ from covey.core.process import service_key
 
 OWNER_ONLY = '⚠️ 仅机器人主人可以看诊断。'
 PERMISSION_LINES = 3
+CUSTOM_LINES = 3  # Of the places Antigravity's custom agents are, kept for the card.
 
 
 def summarize(report, key, now) -> dict:
@@ -50,6 +51,10 @@ def summarize(report, key, now) -> dict:
         cleanup = mine.get('claude_cleanup') if isinstance(mine.get('claude_cleanup'), dict) else None
         if cleanup:
             data['claude_cleanup'] = {key: cleanup.get(key) for key in ('state', 'days', 'path', 'hint')}
+        custom = mine.get('agy_custom_agents') if isinstance(mine.get('agy_custom_agents'), dict) else None
+        if custom and custom.get('found'):  # Antigravity's custom agents (service/doctor.py agy_custom_row): where they are.
+            data['agy_custom_agents'] = {'found': [str(line) for line in custom['found']][:CUSTOM_LINES],
+                                         'count': len(custom['found']), 'advice': str(custom.get('advice') or '')}
     return data
 
 

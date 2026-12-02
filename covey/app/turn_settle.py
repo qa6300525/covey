@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from covey.app.availability import observe
-from covey.core.checkpoint import read_checkpoint
+from covey.core.checkpoint import needs_owner, read_checkpoint
 from covey.core.harness import JobCancelled
 from covey.core.jobs import harness_of
 from covey.core.butler import traits_of, worded
@@ -36,6 +36,7 @@ class TurnResult:
     outcome: Any = None  # The backend's ExecutionOutcome as settled, when it gave one.
     limit: Any = None  # What a limit or fault said of itself (RunResult.limit): its reset, the rows it came as.
     failure_detail: str = ""  # The backend's own words for a failure (RunResult.failure_detail): a refusal's who and what.
+    failure_said: str = ""  # What the Harness itself said of the failure (RunResult.backend_said), shown in 技术详情.
 
 
 def settle_turn(turn, result, ctx, job, *, sessions, session_id, revision, runtime, prefix):
@@ -194,6 +195,7 @@ def _settle_status(turn, result, job, outcome, reply, is_error):
         reply = "本轮未完成，公开回复仅已保全，尚未满足发送条件。原生会话不可续接。"
     turn.outcome = outcome
     turn.failure_detail = str(getattr(result, "failure_detail", "") or "")
+    turn.failure_said = str(getattr(result, "backend_said", "") or "")
     turn.limit = getattr(result, "limit", None)
     if outcome is not None:
         turn.status = outcome.job_status
@@ -208,5 +210,5 @@ def _settle_status(turn, result, job, outcome, reply, is_error):
         if is_error:
             turn.status, turn.status_message = "failed", "后端调用失败"
         turn.final_text = reply if not is_error else f"⚠️ {reply}"
-    if turn.status == "done" and (turn.allow_resume or job.paused_question_delivery is not None) and read_checkpoint(Path(job.checkpoint_path)).get("requires_user") is True:
+    if turn.status == "done" and (turn.allow_resume or job.paused_question_delivery is not None) and needs_owner(read_checkpoint(Path(job.checkpoint_path))):
         turn.status, turn.status_message = "waiting_user", worded("等待你在本话题回答", main)

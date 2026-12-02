@@ -110,6 +110,9 @@ RETRY_AHEAD = (*RETRY_COMING, "queued")
 RETRY_HELD = "retry_held"
 RETRY_HELD_KEPT = 50
 TAKEN_OVER = ("manual", "new_message", "stopped")
+# A lead's turn that failed in a way the next one fails the same (``stuck``): a refusal of its content, a model its
+# account cannot use, a login or an account block.
+WONT_HEAL = frozenset({"policy_refusal", "model_unavailable", "authentication_error", "model_blocked"})
 
 
 def wakes_of(record) -> dict:
@@ -1153,8 +1156,8 @@ def limit_wait(state_dir, record, pending, now) -> tuple:
     ended = board_read.ended_at(latest) if latest else 0.0
     if any(item.get("kind") in OWN_WAKES and float(item.get("at") or 0) > ended for item in pending):
         return "", 0.0
-    if latest and backend_down(latest):
-        row = next((n for n, job in enumerate(turns) if not backend_down(job)), len(turns))
+    if latest and stuck(latest):
+        row = next((n for n, job in enumerate(turns) if not stuck(job)), len(turns))
         until = ended + DOWN_LADDER[min(row, len(DOWN_LADDER)) - 1]
         if now < until:
             return "down", until
@@ -1172,6 +1175,18 @@ def backend_down(job) -> bool:
     if job.get("status") == "failed" and str(job.get("status_message") or "").startswith(failure.STARTUP_FAILED):
         return True
     return failure.failure_code(job) == failure.START_FAILED
+
+
+def stuck(job) -> bool:
+    """Whether the next turn of ``job``'s lead would fail as it did: it did not start (``backend_down``), or it failed
+    as one of WONT_HEAL, or with nothing done at all (no tool step, no token) for a reason it did not name."""
+    if backend_down(job):
+        return True
+    code = failure.failure_code(job)
+    if code in WONT_HEAL:
+        return True
+    idle = not int(job.get("tool_step_count") or 0) and not int(job.get("input_tokens") or 0)
+    return code in ("root_failed", "process_exit", "root_incomplete") and idle
 
 
 def quiet_start(state_dir, job, now=None) -> bool:

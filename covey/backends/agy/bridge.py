@@ -15,6 +15,11 @@ supplement stops the turn and goes on with it: SIGINT ends agy at once with ``re
 and the same conversation goes on in a new process with the supplement as its message (AgyControl). The
 job's reply is the last process's answer.
 
+agy prints nothing while its model request is out (it streams no thinking) and gives that request no idle timeout: a
+stream its model service left open held the turn until the owner stopped it. StallWatch stops a process that printed
+nothing for ``COVEY_AGY_STALL_MINUTES`` while none of its tool or subagent steps is under way, the same way, and the
+conversation goes on with STALL_RESUMED, at most MAX_STALLS times a turn; the next one fails it as ``server_fault``.
+
 The butler's turn (``options["mcp_config"]``, its Bridge tools) runs with a home of its own whose MCP config adds them
 (backends/agy/home.py): agy reads MCP servers from one file in the home and from nowhere a turn could name.
 
@@ -47,17 +52,21 @@ import subprocess
 import threading
 import time
 
+from covey.backends.agy.custom_agents import BUILTIN_SUBAGENTS, custom_subagent
 from covey.backends.agy.home import PrivateHome
 from covey.core.harness import (BackendConfig, BackendRuntime, HARNESS_REGISTRY, HarnessCapabilities, HarnessSpec,
                                 JobCancelled, LEAD, TOOL_LIMIT, UUID_RE, for_device)
 from covey.core import env as cenv
 from covey.core import agy_home, extensions, model_health, procfs
+from covey.core.failure import said_of
+from covey.core.file_lock import file_lock
 from covey.core.process import device_of, is_owned, process_identity, stop_group, stream_subprocess_lines
 from covey.core.process_env import child_process_env, process_device
 from covey.core.protocol import retry_note
 from covey.core.reply_state import ReplyState
 from covey.core.result import MAX_REPLY_BYTES
-from covey.core.steer import SteerRefused, refuse_steer, steer_text
+from covey.core.state import read_object, update_json
+from covey.core.steer import SteerRefused, keeps_running, refuse_steer, steer_text
 from covey.core.steps import AnswerNotes, Steps
 from covey.core.text import redact, tool_detail
 from covey.core.usage import TurnTokens
@@ -92,6 +101,11 @@ STARTUP_DELAYS = (1.5, 3.0, 5.0)
 # A safety block (Gemini's finish reasons and policy words): never a limit or a fault, whatever else the error says.
 POLICY_RE = re.compile(r"\bsafety\b|prohibited.?content|blocklist|recitation|\bspii\b|violat|usage polic|"
                        r"content polic|acceptable use|flagged", re.I)
+# The model is not the account's, not with this budget, or no longer anyone's (T872).
+MODEL_RE = re.compile(r"invalid model selection|unknown model key|model not found", re.I)
+LONG_RESET = 6 * 3600  # A quota back later than this is a spent one, not a passing limit (app/auto_retry.py MAX_RESET_WAIT).
+RESET_RE = re.compile(r"\b(?:reset|refresh)\w*\s+(?:after|in)\s+((?:\d+\s*[dhms]\s*)+)", re.I)
+UNSAID = ("root_failed", "process_exit", "root_incomplete", "output_missing")  # Codes that say nothing of their own.
 RETRIED = ("rate_limited", "server_fault")  # What app/auto_retry.py retries, of what error_code says.
 NOT_LOGGED_IN = ("Antigravity 还没有登录：在运行机器人的账号下执行一次 agy，选 Google OAuth 登录"
                  "（远程机器上打开它给的链接、把授权码贴回终端），再重试本轮。")
@@ -133,9 +147,29 @@ TOOL_NAMES = {"run_command": "bash", "view_file": "read", "read_file": "read", "
               "write_to_file": "write", "write_file": "write", "replace_file_content": "edit", "multi_replace_file_content": "edit",
               "edit_file": "edit", "grep_search": "grep", "find_by_name": "glob", "list_dir": "glob", "read_url_content": "webfetch",
               "search_web": "websearch", "invoke_subagent": "agent", "schedule": "定时等待", "update_steps": "更新计划",
-              "manage_task": "后台任务"}
+              "manage_task": "后台任务", "define_subagent": "定义子 agent"}
+# A define_subagent or invoke_subagent step about a custom agent (backends/agy/custom_agents.py): what its line in 执行过程
+# leads with, since agy bills that agent's requests at four times the quota (antigravity-cli#1890).
+CUSTOM_AGENT_WORDS = "自定义 agent「{name}」，按 4 倍扣额度"
 # Where agy keeps a conversation under a HOME: one SQLite database each, ``<id>.db`` (``tool_summary``).
 CONVERSATIONS = Path(".gemini") / "antigravity-cli" / "conversations"
+# agy's states that end a step. Besides DONE, agy 1.5.20 ends a tool that failed ERROR (with tool_info.error, "file does
+# not exist") and one whose command was stopped CANCELED; the others are the ending words its binary has. Only DONE without
+# an error is a success (T1051). Any other state keeps its step under way; a state neither here nor ACTIVE is logged once.
+ENDED = frozenset({"DONE", "ERROR", "CANCELED", "CANCELLED", "FAILED", "INTERRUPTED", "HALTED"})
+_new_states = set()
+
+
+def ended(state) -> bool:
+    """Whether a step_update's ``state`` ends its step (``ENDED``); a row without one does not."""
+    state = str(state or "")
+    if state and state not in ENDED and state != "ACTIVE" and state not in _new_states:
+        _new_states.add(state)
+        logging.getLogger(__name__).warning("agy step state %r not seen before: its step is taken as still under way",
+                                            state)
+    return state in ENDED
+
+
 SUMMARY_ROWS = 8  # Rows before a tool step's own looked at for its call: one model response may call several tools.
 SUMMARY_BYTES = 262144  # Of a row's payload, read for its calls.
 SUMMARY_TRIES = 64  # JSON objects tried in a row's payload.
@@ -257,6 +291,7 @@ class AntigravityEventAdapter:
         # conversation its init row named: a tool step's detail leads with its call's toolSummary when they find it.
         self.home, self.conversation = None, None
         self.summarized = set()  # The step keys whose detail has the call's toolSummary.
+        self.custom = set()  # The custom agents (custom_subagent) the turn's steps named, each written to the log once.
         self.texts = {}  # step key -> the text streamed so far
         self.segment = 0  # Which agy process of the turn (a supplement starts the next one).
         self.tokens = TurnTokens()
@@ -267,6 +302,10 @@ class AntigravityEventAdapter:
         # before its first request had ended took the conversation's 164M as its own).
         self.fresh = True
         self.first_output = False
+        # The turn's AgyControl (run_stream sets it): told when a tool or subagent step starts and ends, so a supplement
+        # waits for the running step instead of stopping it (AgyControl.steer).
+        self.control = None
+        self.open = set()  # The step keys the control was told are running (``step_started``) and not yet ended.
 
     @property
     def tools(self):
@@ -306,21 +345,44 @@ class AntigravityEventAdapter:
             parameters = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
             if key not in self.steps:
                 self.notes.to_notes(now)
-                self.steps.start(key, TOOL_NAMES.get(native, native), self.detail(key, native, parameters, index), now)
-            if step.get("state") == "DONE":
+                self.steps.start(key, TOOL_NAMES.get(native, native),
+                                 self.detail(key, native, parameters, index, step.get("subagent_info")), now)
+            state = step.get("state")
+            if not ended(state):
+                if self.control is not None and key not in self.open:
+                    self.open.add(key)
+                    # The command a shell tool runs (``keeps_running`` looks at it); "" for any other step.
+                    command = tool_inputs(parameters).get("command", "") if TOOL_NAMES.get(native) == "bash" else ""
+                    self.control.step_started(key, command)
+            else:
                 # A call agy had not written down when it started: its summary is looked for once more.
-                again = {} if key in self.summarized else {"detail": self.detail(key, native, parameters, index)}
-                self.steps.finish(key, not info.get("error"), now, **again)
+                again = ({} if key in self.summarized
+                         else {"detail": self.detail(key, native, parameters, index, step.get("subagent_info"))})
+                self.steps.finish(key, state == "DONE" and not info.get("error"), now, **again)
+                self.open.discard(key)
+                if self.control is not None:
+                    self.control.step_done(key)
 
-    def detail(self, key, native, parameters, index):
+    def detail(self, key, native, parameters, index, subagents=None):
         """A tool step's detail: a schedule's words (``schedule_words``), else its parameter (core/text.py tool_detail),
-        led by what the model said the call is for (``tool_summary``, when it is found)."""
+        led by what the model said the call is for (``tool_summary``, when it is found); a step about a custom agent
+        (``custom_subagent``, ``subagents`` a subagent step's ``subagent_info``) leads with CUSTOM_AGENT_WORDS, and the log
+        says it once a turn."""
         if native == "schedule":
             return schedule_words(parameters)[:DETAIL_CHARS]
         said = tool_summary(self.home, self.conversation, index, parameters) if self.home else None
         if said:
             self.summarized.add(key)
-        return tool_detail(tool_inputs(parameters), DETAIL_KEYS, said or "", said=said or "")[:DETAIL_CHARS]
+        text = tool_detail(tool_inputs(parameters), DETAIL_KEYS, said or "", said=said or "")
+        custom = custom_subagent(native, parameters, subagents)
+        if custom:
+            if custom not in self.custom:
+                self.custom.add(custom)
+                logging.getLogger(__name__).warning(
+                    "agy %s custom agent %r: its requests take four times the quota of the default agent's "
+                    "(antigravity-cli#1890); agy's own subagents are %s", native, custom, ", ".join(sorted(BUILTIN_SUBAGENTS)))
+            text = CUSTOM_AGENT_WORDS.format(name=custom) + (f"：{text}" if text else "")
+        return text[:DETAIL_CHARS]
 
     def stopped(self, now):
         """The process was stopped for a supplement, or failed and the turn goes on in another environment: its steps
@@ -328,6 +390,7 @@ class AntigravityEventAdapter:
         steps get keys of their own."""
         for key in self.steps.running():
             self.steps.finish(key, False, now)
+        self.open.clear()
         self.notes.to_notes(now)
         self.segment += 1
 
@@ -422,8 +485,8 @@ class AntigravityBackend(BackendRuntime):
         # a home of its own (backends/agy/home.py), a lead's turn held to reading by READ_ONLY_SETTINGS. ask_once:
         # backends/agy/judge.py (this machine's only: DEVICE_OFF).
         here = not device_of(ctx)
-        return for_device(HarnessCapabilities(steering=here, steer_reads=here, bridge_tools=True, rate_limit_retry=True,
-                                              fault_retry=True, ask_once=True), ctx)
+        return for_device(HarnessCapabilities(steering=here, steer_reads=here, command_stop=here, bridge_tools=True,
+                                              rate_limit_retry=True, fault_retry=True, ask_once=True), ctx)
 
     def ask_once(self, ctx, system, data, *, heavy=False, limit, cwd=None):
         """One question to agy and nothing else (backends/agy/judge.py): the answer's text, or AskFailed."""
@@ -432,6 +495,26 @@ class AntigravityBackend(BackendRuntime):
 
     def environment(self, ctx):
         return child_process_env(ctx.workdir, device=process_device(ctx))
+
+    def start_refusal(self, ctx):
+        """(error code, words, reset) when a turn on ``ctx.model`` would only fail, refused before it starts
+        (app/runs.py): its model's quota held on a single-account machine, or a model the saved list
+        (``model_catalog``) no longer has. None otherwise, for agy's own default, on a device, and on any doubt."""
+        if not ctx.model or device_of(ctx):
+            return None
+        try:
+            now = time.time()
+            found = None if extensions.hook("agy_turn") is not None else _holding_agy_quota(ctx.state_dir, ctx.model, now)
+            if found is not None:
+                return ("quota_exhausted", failure_words(ctx, "quota_exhausted", "", found["reset_at"], now),
+                        float(found["reset_at"]))
+            catalog = self.model_catalog(ctx)
+            if catalog and ctx.model not in catalog:
+                return ("model_unavailable", f"Antigravity 的模型列表里已经没有 {ctx.model}（账号没有它的权限，或它已下线），"
+                        "这一轮没有开始；换个模型接着做", 0.0)
+        except Exception:  # noqa: BLE001 - a check that fails never stops a turn
+            logging.getLogger(__name__).warning("agy start check failed", exc_info=True)
+        return None
 
     def model_catalog(self, ctx):
         path = Path(ctx.state_dir) / "launch-models" / "agy.json"
@@ -596,6 +679,12 @@ class StreamRows:
         self.process = None
         self.kinds = {}  # step_index -> step_type, of the root conversation's steps
         self.texts = {}  # step_index -> what an agent_response step wrote
+        # For StallWatch: when the process last printed a line (time.monotonic), the tool and subagent steps of any
+        # conversation under way, until when a timer (schedule) of its waits, and whether a background subagent is out.
+        self.last = time.monotonic()
+        self.under_way = set()
+        self.quiet_until = 0.0
+        self.subagents_out = False
 
     def reply(self):
         """The turn's answer: what the model wrote after its last step that was not writing (a tool, a subagent, a
@@ -609,6 +698,7 @@ class StreamRows:
 
     def observe(self, p):
         self.process = p
+        self.last = time.monotonic()  # Quiet from its start: not any preparation before it.
         if self.control is not None:
             self.control.started(p)
         try:
@@ -616,8 +706,31 @@ class StreamRows:
         except Exception:
             pass
 
+    def track(self, step):
+        """``under_way``, ``quiet_until`` and ``subagents_out`` after a step_update of any conversation."""
+        conversation = step.get("conversation_id") or self.sid
+        kind = step.get("step_type")
+        if conversation == self.sid and kind == "system_message":
+            self.subagents_out = False
+        if kind not in ("tool", "subagent"):
+            return
+        if conversation == self.sid and kind == "subagent" and ended(step.get("state")):
+            self.subagents_out = True
+        key = (conversation, step.get("step_index"))
+        if ended(step.get("state")):
+            self.under_way.discard(key)
+        else:
+            self.under_way.add(key)
+        info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+        parameters = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+        seconds = parameters.get("DurationSeconds")
+        if (str(step.get("tool_name") or info.get("name") or "") == "schedule" and isinstance(seconds, (int, float))
+                and not isinstance(seconds, bool) and seconds > 0):
+            self.quiet_until = max(self.quiet_until, time.monotonic() + min(float(seconds), MAX_TIMER_SECONDS))
+
     def on_line(self, line):
         # Never raise here: the shared reader still owns draining and reaping the process.
+        self.last = time.monotonic()
         try:
             row = json.loads(line)
         except ValueError:
@@ -659,6 +772,10 @@ class StreamRows:
             if self.sid is None or self.result is not None or not isinstance(step, dict):
                 self.invalid = True
                 return
+            try:
+                self.track(step)
+            except Exception:
+                pass  # Only StallWatch reads it.
             if step.get("conversation_id") not in (None, self.sid):
                 # A subagent's steps carry their own conversation; never the root's answer.
                 return
@@ -675,14 +792,17 @@ class StreamRows:
 
 def error_code(error):
     """The failure code agy's ``result.error`` names, '' for none of these: a region block, a login (never retried),
-    a safety block ('': never retried), a spent quota (never retried), a limit or a quota that resets by itself
-    (``rate_limited``), a passing server fault (``server_fault``); the last two are what app/auto_retry.py retries."""
+    a safety block (``policy_refusal``), a model the account cannot use (``model_unavailable``), a spent quota
+    (never retried), a limit or a quota that resets by itself (``rate_limited``), a passing server fault
+    (``server_fault``); the last two are what app/auto_retry.py retries."""
     if REGION_RE.search(error):
         return "region_blocked"
     if AUTH_RE.search(error):
         return "authentication_error"
     if POLICY_RE.search(error):
-        return ""
+        return "policy_refusal"
+    if MODEL_RE.search(error):
+        return "model_unavailable"
     if QUOTA_RE.search(error) and not WINDOW_RE.search(error):
         return "quota_exhausted"
     if LIMIT_RE.search(error) or QUOTA_RE.search(error):
@@ -732,14 +852,48 @@ def auth_failure(stderr):
     return bool(AUTH_RE.search(stderr or ""))
 
 
+# The last reply is the turn's whole answer: StreamRows.reply() takes only what the last process wrote.
+WHOLE_REPLY = "最后的回复要写完整的结论，不要只写补充之后的部分。"
 RESUMED = ("用户补充（你刚才的执行被这条补充打断了，已经做完的仍然有效，停下来的命令没有跑完；"
-           "先看补充，再决定怎么接着做）：\n")
+           f"先看补充，再决定怎么接着做。{WHOLE_REPLY}）：\n")
+# A supplement that waited for the running step to end (AgyControl.step_done): nothing was cut off.
+BETWEEN_RESUMED = ("用户补充（上一步做完后停下来读这条补充，已经做完的仍然有效；"
+                   f"先看补充，再决定怎么接着做。{WHOLE_REPLY}）：\n")
 STOP_SECONDS = 5  # How long the commands a stopped turn left running get to exit before they are killed.
 # A process that failed as one of these may go on in another environment, when the agy_turn hook gives one (``switch``).
 SWITCHED = ("quota_exhausted", "rate_limited", "authentication_error")
 MAX_SWITCHES = 3  # How many times one turn goes on in another environment.
-SWITCH_RESUMED = "（刚才的执行因为模型额度或登录的问题停下了，已经做完的仍然有效；接着完成上面的要求）"
+SWITCH_RESUMED = f"（刚才的执行因为模型额度或登录的问题停下了，已经做完的仍然有效；接着完成上面的要求。{WHOLE_REPLY}）"
 SWITCH_NOTE = "换个环境接着做"  # The line in 执行过程 when the hook gives none.
+# StallWatch (T1051): a process that printed nothing this long while none of its steps was under way is stopped, its
+# model request hung.
+STALL_SWITCH = "COVEY_AGY_STALL_MINUTES"
+STALL_MINUTES = 10
+MAX_STALLS = 2  # Hung requests of one turn that go on in the same conversation; the next one fails it as server_fault.
+STALL_LOOK = 5.0  # Seconds between two looks of StallWatch.
+MAX_TIMER_SECONDS = 86400  # Longest wait of a timer (schedule) StallWatch allows for.
+STALL_RESUMED = ("（刚才那次模型请求{quiet}没有任何回应，Bridge 停下了它，在同一个会话里接着做：已经做完的仍然有效，"
+                 "没有命令被打断。{subagents}上一条回复如果已经写完，把它完整地再写一遍。最后的回复要写完整的结论。）")
+SUBAGENTS_CUT = "在后台跑的子 Agent 也一起停了，还要它的结果就重新派。"
+STALL_NOTE = "模型请求{quiet}没有回应，已停下这次请求，在同一个会话里接着做（第 {n} 次）"
+STALL_SAID = "Antigravity 的模型请求连续 {n} 次{quiet}没有回应"
+STALL_SAID_ONCE = "Antigravity 的模型请求{quiet}没有回应"
+
+
+def stall_seconds() -> float:
+    """COVEY_AGY_STALL_MINUTES (STALL_MINUTES when unset or not a whole number of 0 to 1440) in seconds; 0: no
+    StallWatch."""
+    raw = str(cenv.get(STALL_SWITCH, "") or "").strip()
+    try:
+        minutes = int(raw) if raw else STALL_MINUTES
+    except ValueError:
+        minutes = STALL_MINUTES
+    return float((minutes if 0 <= minutes <= 1440 else STALL_MINUTES) * 60)
+
+
+def quiet_words(seconds) -> str:
+    """" 10 分钟" (" 30 秒" under a minute): how long a hung request said nothing, as STALL_RESUMED says it."""
+    return f" {round(seconds / 60)} 分钟" if seconds >= 60 else f" {round(seconds)} 秒"
 
 
 def descendants(root):
@@ -774,9 +928,11 @@ def stop_left(identities):
 
 
 class AgyControl:
-    """The task's controls: a supplement stops the running agy (SIGINT) and is the next process's message.
-    Writes are never replayed (rule 6): an accepted supplement is held here until a process takes it. On a device
-    (``device``) there is no supplement: ``supports_steer`` is false, so app/steering.py sends none."""
+    """The task's controls: a supplement is held and is the next process's message. While a tool or subagent step runs
+    it waits for the step to end (``step_done``), then stops the running agy (SIGINT); with no step running it stops it
+    at once. ``stop_command`` stops the step's command for an urgent one. Writes are never replayed (rule 6): an
+    accepted supplement is held here until a process takes it. On a device (``device``) there is no supplement:
+    ``supports_steer`` is false, so app/steering.py sends none."""
     native_blocking_questions = False
     supports_steer = True
     awaiting_answer = False
@@ -794,6 +950,10 @@ class AgyControl:
         self.pending = []  # (text, event id), until a process takes them
         self.reaper = None  # The thread that stops what a stopped process left running, once it has exited.
         self.stopping = False
+        self.steps = {}  # The running process's tool and subagent steps still running: step key -> its command ("" none).
+        self.cut = False  # The process was stopped while a step ran or at once (not between two steps): RESUMED says so.
+        self.note = ""  # What stop_command tells the model of why its command ended, ahead of the supplements.
+        self.stalled = False  # StallWatch stopped the running process: its model request hung (``take_stall``).
 
     def steer(self, text, event_id):
         if self.device:
@@ -801,20 +961,69 @@ class AgyControl:
         with self.lock:
             refuse_steer(text, closing=self.closing, ready=self.ready or self.stopping, label="Antigravity")
             self.pending.append((steer_text(text), event_id))
+            if self.stopping or self.steps:
+                # Already stopping for an earlier one: both go on together. A step runs: its end (step_done) stops the
+                # process, so a command such as the whole test run is not cut off by a supplement.
+                return
+            self.interrupt(cut=True)
+
+    def interrupt(self, *, cut):
+        """Stop the running agy with SIGINT, its reaper after it. Under ``self.lock``. Nothing when there is none
+        running (between two processes: the next one takes the supplements)."""
+        process = self.process
+        if self.stopping or process is None or process.poll() is not None:
+            return False
+        self.stopping = True
+        self.cut = self.cut or cut
+        left = descendants(process.pid)
+        try:
+            os.kill(process.pid, signal.SIGINT)
+        except OSError:
+            pass
+        # Once agy has exited: a command it left may hold its output open, so this cannot wait for its end.
+        self.reaper = threading.Thread(target=self.reap, args=(process, left), daemon=True)
+        self.reaper.start()
+        return True
+
+    def step_started(self, key, command=""):
+        with self.lock:
+            self.steps[key] = str(command or "")
+
+    def step_done(self, key):
+        """A step ended. The last one running with a supplement held stops the process, once (``stopping``)."""
+        with self.lock:
+            self.steps.pop(key, None)
+            if self.steps or not self.pending or self.closing:
+                return
+            self.interrupt(cut=False)
+
+    def stop_command(self, note=""):
+        """Stop the command the running step is, so the supplements held are read now (app/steer_interrupt.py): the
+        same SIGINT as a supplement at once, ``note`` (why the command ended) ahead of them in the next process's
+        message. Returns {"stopped": [commands]}, {"kept": command} for one never stopped (core/steer.py
+        ``keeps_running``), or {"reason": why nothing was stopped}."""
+        with self.lock:
+            if self.device:
+                return {"reason": "任务在设备上运行，不能从这里停命令"}
+            if self.closing:
+                return {"reason": "任务正在收尾"}
             if self.stopping:
-                return  # Already stopping for an earlier one: both go on together.
-            process = self.process
-            if process is None or process.poll() is not None:
-                return  # Between two processes: the next one takes it.
-            self.stopping = True
-            left = descendants(process.pid)
-            try:
-                os.kill(process.pid, signal.SIGINT)
-            except OSError:
-                pass
-            # Once agy has exited: a command it left may hold its output open, so this cannot wait for its end.
-            self.reaper = threading.Thread(target=self.reap, args=(process, left), daemon=True)
-            self.reaper.start()
+                return {"reason": "任务正在停下来读补充"}
+            if not self.steps:
+                return {"reason": "模型现在没有在等命令"}
+            commands = [command for command in self.steps.values() if command]
+            if not commands:
+                return {"reason": "模型现在在等子任务，不是命令"}
+            kept = next((command for command in commands if keeps_running(command)), None)
+            if kept is not None:
+                return {"kept": kept}
+            if not self.pending:
+                return {"reason": "没有等着读的补充"}
+            if not self.interrupt(cut=True):
+                return {"reason": "任务进程已经结束"}
+            if note:
+                self.note = steer_text(note)
+        return {"stopped": commands}
 
     @staticmethod
     def reap(process, left):
@@ -837,10 +1046,29 @@ class AgyControl:
             reaper.join()
         with self.lock:
             pending, self.pending = self.pending, []
+            cut, note, self.cut, self.note = self.cut, self.note, False, ""
             self.stopping, self.ready = False, False
+            self.steps.clear()
         if not pending:
             return "", []
-        return RESUMED + "\n\n".join(text for text, _ in pending), [event_id for _, event_id in pending]
+        words = "\n\n".join(text for text, _ in pending)
+        return (RESUMED if cut else BETWEEN_RESUMED) + (note + "\n\n" if note else "") + words, [event_id for _, event_id in pending]
+
+    def stall(self, process):
+        """StallWatch found ``process``'s request hung: stop it as for a supplement between two steps, once. False when
+        it is not the running one (a watch late after its process ended), stopping already, ending or gone."""
+        with self.lock:
+            if (process is None or process is not self.process or self.closing or self.stopping
+                    or not self.interrupt(cut=False)):
+                return False
+            self.stalled = True
+            return True
+
+    def take_stall(self):
+        """Whether StallWatch stopped the process that ended, once (after ``take``)."""
+        with self.lock:
+            stalled, self.stalled = self.stalled, False
+        return stalled
 
     def started(self, process):
         with self.lock:
@@ -861,6 +1089,51 @@ class AgyControl:
             process = self.process
         if process is not None and process.poll() is None:
             stop_group(process, STOP_SECONDS)
+
+
+class StallWatch:
+    """One agy process's watch: once it has printed nothing for ``seconds`` (``rows.last``, or the end of a timer it waits
+    for, ``rows.quiet_until``) while none of its tool or subagent steps is under way (``rows.under_way``), its model
+    request hung, and ``control.stall`` stops it. Looks every ``look`` seconds until ``stop``; ``seconds`` 0: never."""
+
+    def __init__(self, control, rows, seconds, look=None):
+        self.control, self.rows, self.seconds = control, rows, seconds
+        self.look = STALL_LOOK if look is None else look
+        self.done = threading.Event()
+
+    def start(self):
+        if self.seconds > 0:
+            threading.Thread(target=self.run, name="agy-stall-watch", daemon=True).start()
+        return self
+
+    def hung(self, now):
+        rows = self.rows
+        # Once agy said its result the turn is over: a process slow to exit after it is no hung request.
+        return (rows.result is None and not rows.under_way
+                and now - max(rows.last, rows.quiet_until) >= self.seconds)
+
+    def run(self):
+        while not self.done.wait(self.look):
+            if self.hung(time.monotonic()) and not self.done.is_set() and self.control.stall(self.rows.process):
+                logging.getLogger(__name__).warning("agy printed nothing for %ss with no step under way: its model "
+                                                    "request hung, stopped to go on in the same conversation",
+                                                    round(self.seconds))
+                return
+
+    def stop(self):
+        self.done.set()
+
+
+def stall_words(rows, argv, stdin, seconds, message=""):
+    """The argv and words of the process that goes on after ``rows``' one hung: in its conversation when it said one;
+    STALL_RESUMED, then the supplements held (``message``), when agy had taken the words in (its ``user_input`` step),
+    else the same words again."""
+    if rows.sid is not None:
+        argv = resume_argv(argv, rows.sid)
+    if "user_input" in rows.kinds.values():
+        words = STALL_RESUMED.format(quiet=quiet_words(seconds), subagents=SUBAGENTS_CUT if rows.subagents_out else "")
+        return argv, user_line(words + (f"\n\n{message}" if message else ""))
+    return argv, stdin
 
 
 def resume_argv(argv, session_id):
@@ -886,22 +1159,116 @@ def next_words(rows, argv, stdin):
     return argv, stdin
 
 
+QUOTA_HOLD_FILE = "agy-quota-hold.json"
+RECHECK_SECONDS = 600  # Re-check after 10 minutes in case the local login was changed or topped up.
+
+
+def _agy_clock(stamp: float, now: float) -> str:
+    today = time.localtime(stamp)[:3] == time.localtime(now)[:3]
+    return time.strftime("%H:%M" if today else "%m-%d %H:%M", time.localtime(stamp))
+
+
+def _hold_agy_quota(state_dir, model: str, reset_at: float, now: float) -> None:
+    if not state_dir or not model or reset_at <= now:
+        return
+    path = Path(state_dir) / QUOTA_HOLD_FILE
+    try:
+        with file_lock(path.with_suffix(".lock")):
+            update_json(path, lambda data: {
+                **{k: v for k, v in data.items() if isinstance(v, dict) and float(v.get("until") or 0) > now},
+                model: {"reset_at": float(reset_at), "held_at": float(now),
+                        "until": float(min(reset_at, now + RECHECK_SECONDS))},
+            })
+    except OSError:
+        pass
+
+
+def _holding_agy_quota(state_dir, model: str, now: float | None = None) -> dict | None:
+    if not state_dir or not model:
+        return None
+    now = time.time() if now is None else now
+    row = read_object(Path(state_dir) / QUOTA_HOLD_FILE).get(model)
+    if not isinstance(row, dict):
+        return None
+    until, reset_at = float(row.get("until") or 0), float(row.get("reset_at") or 0)
+    return row if until > now and reset_at > now else None
+
+
+def error_words(rows, stderr) -> str:
+    """What agy said of a failure: its result's ``error`` and the error lines of its stderr (``AGY_ERROR``, ``error:``)."""
+    lines = [line for line in str(stderr or "").splitlines() if re.match(r"\s*(?:AGY_ERROR|error)\b", line, re.I)]
+    return "\n".join([str((rows.result or {}).get("error") or ""), *lines[-STDERR_LINES:]]).strip()
+
+
 def outcome(rows, rc, stderr, cancel_event):
-    """``stream_outcome``, with a process that ended before its conversation for want of a login said as one."""
+    """``stream_outcome``, with a process that ended before its conversation for want of a login said as one, and one
+    that said nothing of its own whose stderr names a safety block or a model the account cannot use said as that."""
     status, code = stream_outcome(rows, rc, cancel_event, stderr=stderr)
     if code in ("process_exit", "root_incomplete") and rows.sid is None and auth_failure(stderr):
         code = "authentication_error"
+    elif status == "failed" and code in UNSAID:
+        said = error_code(error_words(rows, stderr))
+        code = said if said in ("policy_refusal", "model_unavailable") else code
     return status, code
+
+
+def reset_of(words, now):
+    """When the quota ``words`` say is back ("Resets in 157h33m41s", "reset after 4h12m"), epoch seconds; None."""
+    found = RESET_RE.search(str(words or ""))
+    units = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+    seconds = sum(int(n) * units[u.lower()] for n, u in re.findall(r"(\d+)\s*([dhms])", found.group(1), re.I)) if found else 0
+    return now + seconds if seconds > 0 else None
+
+
+def failure_words(ctx, code, words, reset, now) -> str:
+    """What the failure card's title says of a failed turn in agy's terms (RunResult.failure_detail): the model it could
+    not use, or a spent quota with when it is back; "" otherwise (agy's own words are in 技术详情, ``said_words``)."""
+    model = ctx.model or "所选模型"
+    if code == "model_unavailable":
+        return f"Antigravity 不认 {model}（账号没有它的权限、它已下线，或不支持所选档位）"
+    if code == "quota_exhausted" and reset:
+        return f"Antigravity 的 {model} 额度用完了，{_agy_clock(reset, now)} 恢复；恢复前重试不会成功，可以换个模型接着做"
+    return ""
+
+
+def said_words(rows, stderr, rc=None) -> str:
+    """What agy said of a failed turn (RunResult.backend_said, core/failure.py said_of): its result's error, else the
+    last ``AGY_ERROR`` line's short_error, else its last ``error:`` line, else its last line of stderr (a sign-in URL
+    left out, ``stderr_lines``), else its exit code."""
+    said = str((rows.result or {}).get("error") or "").strip()
+    if not said:
+        for line in reversed(str(stderr or "").splitlines()):
+            short = re.search(r'"short_error"\s*:\s*"((?:[^"\\]|\\.)*)"', line) if "AGY_ERROR" in line else None
+            if short or re.match(r"\s*error\b", line, re.I):
+                said = short[1] if short else line.strip()
+                break
+    if not said:
+        lines = stderr_lines(stderr)
+        said = lines[-1] if lines else (f"agy 退出码 {rc}" if type(rc) is int and rc else "")
+    return said_of(said)
+
+
+def failed_turn(result, ctx, code, words, reset, now, said=""):
+    """``result`` of a failed turn with its words (``failure_words``) and a spent quota's reset (``limit.reset_at``),
+    and that quota held on single-login machines; any other result as it is."""
+    if not result.is_error:
+        return result
+    detail = result.failure_detail or failure_words(ctx, code, words, reset, now)
+    limit = {**(result.limit or {}), "reset_at": reset} if reset else result.limit
+    if code == "quota_exhausted" and reset and not device_of(ctx) and extensions.hook("agy_turn") is None:
+        _hold_agy_quota(ctx.state_dir, ctx.model, reset, now)
+    return dataclasses.replace(result, failure_detail=detail, limit=limit, backend_said=said)
 
 
 def _can_startup_retry(rows, adapter, status, code, stderr) -> bool:
     """Whether a pre-tool startup failure is transient and safe to retry immediately inside the same turn."""
-    if status != "failed" or code in ("authentication_error", "protocol_error", "quota_exhausted", "region_blocked", "model_blocked"):
+    if status != "failed" or code in ("authentication_error", "protocol_error", "quota_exhausted", "region_blocked",
+                                      "model_blocked", "policy_refusal", "model_unavailable"):
         return False
     if adapter.steps.steps or any(k in ("tool", "subagent") for k in rows.kinds.values()):
         return False
     combined = f"{(rows.result or {}).get('error') or ''}\n{stderr or ''}"
-    if POLICY_RE.search(combined) or INVALID_ARG_RE.search(combined):
+    if POLICY_RE.search(combined) or INVALID_ARG_RE.search(combined) or MODEL_RE.search(combined):
         return False
     return code in ("server_fault", "rate_limited") or (
         rows.sid is None and code in ("process_exit", "root_incomplete", "root_failed")
@@ -916,6 +1283,7 @@ def run_stream(request, argv, stdin, env, switch=None):
     state = ReplyState(ctx.options, request.inputs.run_id, request.publish)
     adapter = AntigravityEventAdapter(lambda kind, data: request.emit(kind, data, None), model=ctx.model)
     control = AgyControl(lambda kind, data: request.emit(kind, data, control), device=bool(device_of(ctx)))
+    adapter.control = control
     cancel_event = request.inputs.cancel_event
     deadline = time.monotonic() + ctx.timeout if ctx.timeout > 0 else None
     rows = StreamRows(request, adapter, expected_session, control)
@@ -923,6 +1291,7 @@ def run_stream(request, argv, stdin, env, switch=None):
     status, code, text = "failed", "root_incomplete", ""
     switches = 0
     startup_retries = 0
+    stall, stalls, hung = (0.0 if device_of(ctx) else stall_seconds()), 0, False
     try:
         request.observers.control(control)
     except Exception:
@@ -935,11 +1304,34 @@ def run_stream(request, argv, stdin, env, switch=None):
             # summary is read there (tool_summary); a device's are on the device.
             adapter.home = None if device_of(ctx) else (env or {}).get("HOME") or str(Path.home())
             adapter.fresh = rows.expected_session is None  # Not resuming a conversation: its result.usage is the turn's.
-            rc, stderr = stream_subprocess_lines(argv, stdin_text=stdin, timeout=left, on_line=rows.on_line,
-                                                 env=env, cwd=str(ctx.workdir), cancel_event=cancel_event,
-                                                 process_observer=rows.observe, ctx=ctx)
+            watch = StallWatch(control, rows, stall).start()
+            try:
+                rc, stderr = stream_subprocess_lines(argv, stdin_text=stdin, timeout=left, on_line=rows.on_line,
+                                                     env=env, cwd=str(ctx.workdir), cancel_event=cancel_event,
+                                                     process_observer=rows.observe, ctx=ctx)
+            finally:
+                watch.stop()
             message, event_ids = control.take()
-            if cancel_event.is_set() or rows.invalid or control.closing or (message and rows.sid is None):
+            stalled = control.take_stall()
+            if cancel_event.is_set() or rows.invalid or control.closing:
+                break
+            if stalled:
+                # Its model request hung: the same conversation goes on (with the supplements held), or the turn fails.
+                if stalls >= MAX_STALLS or (message and "user_input" not in rows.kinds.values()):
+                    hung = True
+                    break
+                stalls += 1
+                argv, stdin = stall_words(rows, argv, stdin, stall, message)
+                rows = StreamRows(request, adapter, rows.sid or rows.expected_session, control,
+                                  resumed=rows.resumed or rows.sid is not None)
+                now = time.time()
+                adapter.stopped(now)
+                adapter.emit("progress_note", {"id": f"agy-stall-{stalls}", "received_at": now,
+                                               "text": STALL_NOTE.format(quiet=quiet_words(stall), n=stalls)})
+                for event_id in event_ids:
+                    control.emit("steer_read", {"event_id": event_id})
+                continue
+            if message and rows.sid is None:
                 break
             if message:
                 # Stopped for a supplement (or one came as it ended): the same conversation goes on with it.
@@ -995,6 +1387,8 @@ def run_stream(request, argv, stdin, env, switch=None):
                 continue
             break
         status, code = outcome(rows, rc, stderr, cancel_event)
+        if hung and status != "completed" and not cancel_event.is_set():
+            status, code = "failed", "server_fault"  # app/auto_retry.py tries again later.
         if status == "completed":
             text = rows.reply()
             state.preserve(rows.sid, ("antigravity-stream", rows.sid, state.run_id), ("final:" + state.run_id,), text)
@@ -1030,6 +1424,12 @@ def run_stream(request, argv, stdin, env, switch=None):
         except Exception:
             pass
     observed = process.poll() if process is not None else None
+    now = time.time()
+    words = error_words(rows, stderr) if status == "failed" else ""
+    reset = reset_of(words, now) if code in ("rate_limited", "quota_exhausted") else None
+    if reset is not None and reset - now > LONG_RESET:
+        # "Individual quota reached … Resets in 157h33m41s" (T872): back in days, not minutes.
+        code = "quota_exhausted"
     untouched = (
         status != "completed"
         and rows.sid is None
@@ -1037,10 +1437,14 @@ def run_stream(request, argv, stdin, env, switch=None):
         and "user_input" not in rows.kinds.values()
     )
     sid = rows.sid or (None if untouched else expected_session)
-    return state.finish(text, sid, status, code,
-                        identity=bool(rows.sid and rows.result is not None and not rows.invalid),
-                        cleanup=not forced_cleanup and type(observed) is int and (rc is None or observed == rc),
-                        cancel_event=cancel_event, emit=request.emit, session_untouched=untouched)
+    result = state.finish(text, sid, status, code,
+                          identity=bool(rows.sid and rows.result is not None and not rows.invalid),
+                          cleanup=not forced_cleanup and type(observed) is int and (rc is None or observed == rc),
+                          cancel_event=cancel_event, emit=request.emit, session_untouched=untouched)
+    said = ("" if status != "failed" else said_words(rows, stderr, rc) if not (hung and code == "server_fault")
+            else STALL_SAID.format(n=stalls + 1, quiet=quiet_words(stall)) if stalls
+            else STALL_SAID_ONCE.format(quiet=quiet_words(stall)))
+    return failed_turn(result, ctx, code, words, reset, now, said)
 
 
 HARNESS_REGISTRY.register("agy", AntigravityBackend)

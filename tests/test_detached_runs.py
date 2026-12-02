@@ -163,7 +163,8 @@ class ReloadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             job.detached_run_dir = Path(tmp)
             target = SimpleNamespace(state_dir=Path(tmp), topic_id="t")
-            with mock.patch.object(runner_ipc, "alive", return_value=True), \
+            with mock.patch.object(runner_ipc, "here", return_value=True), \
+                    mock.patch.object(runner_ipc, "alive", side_effect=AssertionError("runner.json alone asked")), \
                     mock.patch.object(runner_ipc, "write_inbox") as inbox, \
                     mock.patch.object(runner_ipc, "directory_store", side_effect=AssertionError("records read")):
                 self.assertTrue(runner_ipc.forward_card_action(runtime, target, {"chat_id": "chat", "event_id": "e"},
@@ -172,7 +173,8 @@ class ReloadTests(unittest.TestCase):
             # Another topic's or chat's click on that number, or a runner not alive, reads the records as before.
             for event, target_topic, is_alive in (({"chat_id": "other"}, "t", True), ({"chat_id": "chat"}, "u", True),
                                                   ({"chat_id": "chat"}, "t", False)):
-                with mock.patch.object(runner_ipc, "alive", return_value=is_alive), \
+                with mock.patch.object(runner_ipc, "here", return_value=is_alive), \
+                        mock.patch.object(runner_ipc, "alive", return_value=is_alive), \
                         mock.patch.object(runner_ipc, "directory_store") as store:
                     store.return_value.query.return_value = []
                     self.assertFalse(runner_ipc.forward_card_action(
@@ -738,8 +740,9 @@ class BridgeSideTests(UnifiedCase):
                                        lambda j: detached.run_detached(self.app, app, j, app.harness.context), logs.append)
         self.app.runtime.jobs.queue.put(job)
         self.app.runtime.jobs.queue.get_nowait()
+        import errno
         scheduler.active[job.message_id] = ("chat", ctx.topic_id)
-        with mock.patch.object(detached, "start_runner", side_effect=OSError(11, "Resource temporarily unavailable")), \
+        with mock.patch.object(detached, "start_runner", side_effect=OSError(errno.EAGAIN, "Resource temporarily unavailable")), \
                 mock.patch.object(type(app.controls), "show_recovery_card", return_value=True) as recovery:
             scheduler.execute(job)
         self.assertEqual(logs, [])  # Handled, not left to the scheduler's log.
@@ -920,7 +923,8 @@ class BridgeSideTests(UnifiedCase):
         job.detached_run_dir = directory
         self.app.runtime.shutdown.set()
         try:
-            with mock.patch.object(detached, "alive", return_value=False):
+            with mock.patch.object(detached, "here", return_value=False), \
+                    mock.patch.object(detached, "alive", return_value=False):
                 self.assertFalse(detached.watch_until_exit(self.app, app, job, ctx, directory, release=True))
             # Even if finish_detached were entered directly during shutdown, a live runner without exit.json stays running.
             detached.finish_detached(self.app, app, job, ctx, directory)
@@ -968,12 +972,15 @@ class BridgeSideTests(UnifiedCase):
         import os
         from covey.core.maintenance import maintain
         app, ctx, live, _ = self.running_job()
-        old, recent = (run_files(ctx.state_dir, key, exit={}) for key in ("old", "recent"))
         stale = time.time() - 8 * 86400
+        old = run_files(ctx.state_dir, "old", exit={"status": "finished", "finished_at": stale})
+        recent = run_files(ctx.state_dir, "recent", exit={"status": "finished", "finished_at": time.time()})
         os.utime(old / rd.EXIT, (stale, stale))
+        os.utime(old, (stale, stale))
         for path in live.rglob("*"):
             os.utime(path, (stale, stale))
-        self.assertEqual(maintain(ctx.state_dir)["remove_runs"], [str(old)])
+        with mock.patch("covey.core.maintenance_rules.open_paths_under", return_value=set()):
+            self.assertEqual(maintain(ctx.state_dir)["remove_runs"], [str(old.resolve())])
 
     def test_maintenance_drops_unread_fields_only_from_ended_records_without_a_live_runner(self):
         # S41: job records were 26 MB, 40% the history a prompt was built from; a runner's first read parses them all.

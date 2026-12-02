@@ -8,7 +8,8 @@ import time
 import uuid
 
 from covey.core.harness import RunResult, UUID_RE
-from covey.core.limit_reset import evidence, fault_in, row_reset, row_text, text_reset
+from covey.core.failure import said_of
+from covey.core.limit_reset import account_fault, evidence, fault_in, row_reset, row_text, text_reset
 from covey.core.result import ExecutionOutcome, MAX_REPLY_BYTES, VerifiedRootReply
 from covey.core.state import write_private_text
 from covey.backends.claude.policy import policy_signal
@@ -19,6 +20,21 @@ TERMINAL_TASK_STATES = frozenset({"completed", "failed", "stopped"})
 # in this turn names them better. 529 overloaded is not a rate limit here, as in the other backends: it is a
 # passing server fault (``server_fault``), retried on a shorter ladder (app/auto_retry.py).
 RATE_LIMIT_MASKED = frozenset({"root_failed", "root_incomplete", "output_missing", "process_exit", "settle_timeout"})
+
+
+def claude_words(row) -> str:
+    """What Claude Code's result row said of a failure (RunResult.backend_said): the API's status and its error words,
+    or the result's text when the row is an error; "" for a row that is not one."""
+    if not isinstance(row, dict) or row.get("type") != "result":
+        return ""
+    status = row.get("api_error_status")
+    errors = row.get("errors")
+    words = " ".join(str(e) for e in errors) if isinstance(errors, list) and errors else ""
+    if not words and row.get("is_error") is True and isinstance(row.get("result"), str):
+        words = row["result"]
+    if not words and type(status) is not int:
+        return ""
+    return (f"HTTP {status} " if type(status) is int else "") + words
 
 
 def result_failure(row):
@@ -42,8 +58,10 @@ def result_failure(row):
     if row.get("api_error_status") == 429 or (
             row.get("is_error") is True and "rate_limit_error" in str(row.get("errors") or "") + str(row.get("result") or "")):
         return "failed", "rate_limited"
-    if row.get("is_error") is True and fault_in(row.get("api_error_status"), str(row.get("errors") or "") + str(row.get("result") or "")):
-        return "failed", "server_fault"
+    words = str(row.get("errors") or "") + str(row.get("result") or "")
+    if row.get("is_error") is True and fault_in(row.get("api_error_status"), words):
+        # A 5xx whose words are the account's (a gateway's lost sign-in, a spent quota) is not a passing fault (T784).
+        return "failed", account_fault(words) or "server_fault"
     if subtype != "success" or row.get("is_error") is not False or row.get("errors"):
         return "failed", "root_failed"
     if reason not in (None, "completed") or row.get("stop_reason") not in (None, "end_turn", "stop_sequence"):
@@ -117,6 +135,8 @@ class ClaudeReplyState:
         # A passing server fault (an assistant row's error "server_error", 529, a dropped connection) ended it; and
         # what a limit said of itself: when it resets (epoch seconds) and the rows it came as (MAX_EVIDENCE).
         self.server_fault = False
+        # Such an error whose words are the account's (core/limit_reset.py account_fault): its code, else "".
+        self.account_error = ""
         self.limit_reset = None
         self.limit_evidence = []
         self.policy_event = None
@@ -140,6 +160,7 @@ class ClaudeReplyState:
         self.inputs.append(input_id)
         self.session_state = None
         self.rate_limited = self.server_fault = False
+        self.account_error = ""
         self.limit_reset, self.limit_evidence = None, []
 
     def note_limit(self, row, reset=None):
@@ -214,7 +235,11 @@ class ClaudeReplyState:
                 self.note_limit(row, row_reset(row) or text_reset(row_text(row), time.time()))
             elif kind == "assistant" and (row.get("error") == "server_error" or (
                     row.get("isApiErrorMessage") is True and fault_in(None, row_text(row)))):
-                self.server_fault = True
+                account = account_fault(row_text(row))
+                if account:
+                    self.account_error = account  # Said as a server error, but no retry helps (T784).
+                else:
+                    self.server_fault = True
                 self.note_limit(row)
             if kind == "assistant":
                 message = row.get("message")
@@ -333,6 +358,8 @@ class ClaudeReplyState:
         if status in ("failed", "timed_out") and code in RATE_LIMIT_MASKED and candidate is None:
             if self.rate_limited:
                 status, code = "failed", "rate_limited"
+            elif self.account_error:
+                status, code = "failed", self.account_error
             elif self.server_fault:
                 status, code = "failed", "server_fault"
         if not cleanup:
@@ -372,6 +399,7 @@ class ClaudeReplyState:
             session_untouched=untouched,
         )
         detail = self.policy_detail if self.policy_event else ""
+        said = said_of(claude_words(self.result)) if status not in ("completed", "cancelled") else ""
         return RunResult(
             candidate.text if candidate else outcome.summary(detail),
             self.session_id,
@@ -380,4 +408,5 @@ class ClaudeReplyState:
             outcome,
             failure_detail=detail,
             limit=self.limit_fields() if status != "completed" else None,
+            backend_said=said,
         )

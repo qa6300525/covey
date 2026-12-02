@@ -139,6 +139,10 @@ def service_rows(row, state, root_arg) -> list:
         else:
             rows.append((NOTE, "设备读不出来", "看 docs/operations.md「多设备」"))
     rows += web_rows(_dict(row.get("web_selfhost")))
+    custom = _dict(row.get("agy_custom_agents"))
+    if custom.get("found"):  # service/doctor.py agy_custom_row: agy bills these agents' requests at four times the quota.
+        rows.append((NOTE, "Antigravity 有自定义 agent，用到它的对话按 4 倍扣额度：" + "；".join(map(str, custom["found"])),
+                     str(custom.get("advice") or "")))
     return rows
 
 

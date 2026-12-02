@@ -12,9 +12,11 @@ import time
 from covey.backends.codex.rpc import RpcError, failed, request_identifier
 from covey.core.harness import JobCancelled
 from covey.core import gateways, model_health
-from covey.core.limit_reset import FAULT_STATUSES
+from covey.core.failure import said_of
+from covey.core.limit_reset import FAULT_STATUSES, account_fault
 from covey.core.protocol import retry_note, retry_reason
 from covey.core.result import MAX_REPLY_BYTES, is_identifier
+from covey.core.text import safe_text
 from covey.core.ttft import FirstToken
 
 # codexErrorInfo's variants (codex-cli 0.171.0's app-server schema), as ``codex_failure_code`` names them: lower case,
@@ -28,6 +30,13 @@ CONNECTION = frozenset({"httpconnectionfailed", "responsestreamconnectionfailed"
 # A limit's words that say no retry helps until someone pays or upgrades: Codex's QuotaExceeded ("Quota exceeded. Check
 # your plan and billing details.") and UsageNotIncluded ("… upgrade to Plus …") come as usageLimitExceeded too.
 SPENT = re.compile(r"quota exceeded|billing details|insufficient_quota|upgrade to plus", re.I)
+# A request the model service's safety review refused: codexErrorInfo cyberPolicy, bioPolicy or
+# misalignmentPolicyViolation, or OpenAI's fixed sentence ("Invalid prompt: your prompt was flagged as potentially
+# violating our usage policy.", said as "other" on codex-cli 0.167; its rollout's codex_error_info invalid_prompt).
+POLICY = frozenset({"cyberpolicy", "biopolicy", "misalignmentpolicyviolation", "invalidprompt"})
+REFUSED = re.compile(r"\binvalid prompt\b|flagged as potentially violating", re.I)
+MISSING_MODEL = frozenset({"modelnotfound"})  # The model is not this account's (or no longer anyone's).
+LOGGED_CHARS = 400  # Of the error's own words, for the run's log (``backend_failure``) only.
 REGION_RE = re.compile(
     r"location is not supported|region.{0,24}not supported|country.{0,24}not supported|unsupported_country_region",
     re.I,
@@ -45,7 +54,7 @@ AUTH_MSG_RE = re.compile(r"\b401\b|unauthorized|invalid api key|authentication[_
 PRE_PROGRESS_MAX_RETRIES = 2
 PRE_PROGRESS_RETRY_SECONDS = 45.0
 MID_TURN_RETRY_SECONDS = 120.0
-FAST_FAIL_IMMEDIATE = frozenset({"quota_exhausted", "authentication_error", "region_blocked"})
+FAST_FAIL_IMMEDIATE = frozenset({"quota_exhausted", "authentication_error", "region_blocked", "policy_refusal", "model_unavailable"})
 
 
 def context_of(usage):
@@ -86,10 +95,15 @@ def codex_failure_code(error, *, last_retry_code=""):
         return "quota_exhausted"
     if name == "unauthorized" or status in {401, 403}:
         return "authentication_error"
+    if name in POLICY or REFUSED.search(message):
+        return "policy_refusal"
+    if name in MISSING_MODEL:
+        return "model_unavailable"
     if name in LIMITED or status == 429:
         return "quota_exhausted" if SPENT.search(message) else "rate_limited"
     if name in FAULTED or (name in CONNECTION and (status is None or status in FAULT_STATUSES)):
-        return "server_fault"
+        # A gateway's lost sign-in or spent quota said with a 5xx is the account's, not a passing fault (T784).
+        return account_fault(message) or "server_fault"
     if name in CONNECTION:
         return "transport_error"
     if SPENT.search(message):
@@ -103,6 +117,30 @@ def codex_failure_code(error, *, last_retry_code=""):
     if last_retry_code in model_health.FAILOVER_CODES:
         return last_retry_code
     return "root_failed"
+
+
+def error_kind(error) -> str:
+    """The name of ``error``'s codexErrorInfo variant ("badRequest", "other"), letters only; "" when it has none."""
+    info = error.get("codexErrorInfo") if isinstance(error, dict) else None
+    variant = next(iter(info), "") if isinstance(info, dict) else info
+    return re.sub(r"[^A-Za-z_]", "", variant)[:40] if isinstance(variant, str) else ""
+
+
+def said_words(error) -> str:
+    """What Codex said of a failed turn (RunResult.backend_said, core/failure.py said_of): its kind of error and its
+    message, as it said them, secrets and the like hidden."""
+    if not isinstance(error, dict):
+        return ""
+    kind = error_kind(error)
+    return said_of(f"{kind + ': ' if kind else ''}{error.get('message') or ''}")
+
+
+def logged_words(error) -> list:
+    """``error`` for the run's log alone (app/runs.py log_backend_failure): its kind and its words, secrets hidden."""
+    if not isinstance(error, dict):
+        return []
+    kind = error_kind(error)
+    return [safe_text(f"{kind + ': ' if kind else ''}{error.get('message') or ''}", LOGGED_CHARS)]
 
 
 def _matches_question_pause(rpc, state, turn_id):
@@ -191,6 +229,7 @@ def end_turn(rpc, state, turn, ctx, started, cancel, text, *, last_retry_code=""
         if turn.get("status") == "interrupted":
             raise JobCancelled("任务已停止")
         if turn.get("status") != "completed":
+            rpc.turn_error = turn.get("error")  # Its words: the card's 技术详情 and the run's log (appserver.py).
             return "failed", codex_failure_code(turn.get("error"), last_retry_code=last_retry_code), text, False, "", False
         if rpc.user_requests:
             raise failed("root_incomplete")

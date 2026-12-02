@@ -47,7 +47,7 @@ from covey.core.butler_tracks import track_of
 from covey.core.metrics import mark
 from covey.core.proxy import brief_history, owner_turn_note
 from covey.core.redaction import topic_redaction
-from covey.core.result import ExecutionOutcome
+from covey.core.result import ERROR_CODES, ExecutionOutcome
 from covey.core.saved_results import consume_paused_question_answer, observe_verified_reply
 from covey.core.session_guard import claim_native_session, finish_native_session
 from covey.core.history_storage import recent_history
@@ -526,6 +526,19 @@ class Runs:
             return RunResult(outcome.summary(refused), session_id, True, None, outcome, failure_detail=refused)
         return None
 
+    def _backend_refusal(self, ctx: BridgeContext):
+        """The backend's own refusal of the turn (BackendRuntime.start_refusal), or None; one that fails is none."""
+        check = getattr(self.harness.backend, "start_refusal", None)
+        try:
+            found = check(ctx) if callable(check) else None
+        except Exception as exc:  # noqa: BLE001 - a check never stops a turn
+            self.runtime.log(f"start check of {self.harness.spec.name} failed: {type(exc).__name__}")
+            return None
+        if (not isinstance(found, tuple) or len(found) != 3 or found[0] not in ERROR_CODES or not found[0]
+                or not isinstance(found[1], str)):
+            return None
+        return found
+
     def _limit_refusal(self, ctx: BridgeContext) -> str:
         """Why the turn may not start for its limit (app/tool_limits.py refusal), or '' when it may."""
         return tool_limits.refusal(ctx, backend_capabilities(self.harness.backend, ctx), self.harness.spec.title)
@@ -674,17 +687,26 @@ class Runs:
                     except Exception as exc:
                         logging.getLogger(__name__).warning("cooldown skip card update failed: %s", type(exc).__name__)
         while True:
-            job.session_touched = True
-            try:
-                result = normalize_run_result(self.harness.backend.run(RunRequest(ctx, prompt, session_id, progress_callback,
-                    callbacks, RunInputs(job.cancel_event, job.checkpoint_path, tuple(attachments), job.bridge_run_id),
-                    system_rules, user_message=user_message)))
-            finally:
-                # The backend has closed its Harness: what the turn's commands left running (app/leftovers.py).
-                stop_task_leftovers(self.runtime, self.interaction, ctx, job)
-            outcome = result.outcome
-            if outcome is not None and getattr(outcome, "session_untouched", False) is True:
+            found = self._backend_refusal(ctx)
+            if found:
+                code, refused, reset = found
+                outcome = ExecutionOutcome("failed", code, cleanup_confirmed=True, protection_confirmed=True,
+                                           session_untouched=True)
+                result = RunResult(outcome.summary(refused), session_id, True, None, outcome, failure_detail=refused,
+                                   limit={"reset_at": reset} if reset else None)
                 job.session_touched = False
+            else:
+                job.session_touched = True
+                try:
+                    result = normalize_run_result(self.harness.backend.run(RunRequest(ctx, prompt, session_id, progress_callback,
+                        callbacks, RunInputs(job.cancel_event, job.checkpoint_path, tuple(attachments), job.bridge_run_id),
+                        system_rules, user_message=user_message)))
+                finally:
+                    # The backend has closed its Harness: what the turn's commands left running (app/leftovers.py).
+                    stop_task_leftovers(self.runtime, self.interaction, ctx, job)
+                outcome = result.outcome
+                if outcome is not None and getattr(outcome, "session_untouched", False) is True:
+                    job.session_touched = False
             fail_code = outcome.error_code if outcome is not None else ""
             zero_progress = (
                 getattr(job.tool_trace, "total", 0) == 0
@@ -1046,7 +1068,11 @@ class Runs:
             self.runtime.log(f"proxy job=#{job.job_id} checkpoint question dropped")
             return
         question_allowed = result.outcome is None or (result.outcome.status == "completed" and result.outcome.resume_allowed)
+        # Something to ask (core/checkpoint.py needs_owner): ``question``, or only ``questions``, which used to stand 等你
+        # with no card; ``requires_user`` with neither waits for nothing.
         asks = question_allowed and not result.is_error and needs_owner(cp)
+        if question_allowed and not result.is_error and cp.get("requires_user") is True and not asks:
+            self.runtime.log(f"checkpoint asks nothing job=#{job.job_id}: requires_user without a question; not waiting")
         # Only a native question still waiting holds the checkpoint's back; answered ones do not.
         if asks and self.questions.has_open_native_questions(ctx, job.job_id):
             self.runtime.log(f"checkpoint question skipped job=#{job.job_id}: native question still open")
@@ -1068,3 +1094,7 @@ class Runs:
             except Exception as exc:
                 job.checkpoint_question_error = "问题登记失败（" + type(exc).__name__ + "）"
                 self.runtime.log(job.checkpoint_question_error)
+                try:  # The first try: a redelivery's second one that fails too stops the wait (app/redelivery.py).
+                    upsert_job_record(ctx.state_dir, job.message_id, checkpoint_question_tries=1)
+                except Exception as error:  # noqa: BLE001 - its redelivery then tries once more before it stops
+                    self.runtime.log(f"checkpoint question tries not kept: {type(error).__name__}")

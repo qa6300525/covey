@@ -41,6 +41,7 @@ from covey.cards.workspace_manager import list_entries, tag_words, tail
 from covey.app import web_launch, web_panels
 from covey.app.access import free_talk_on
 from covey.core import butler, butler_settings, projects, web_sync
+from covey.core.state import Unreadable
 from covey.core.workspaces import add_workspace, load_config, missing_workspaces, remove_workspaces
 
 LIMIT = 60  # The most options a row lists (the card cuts to fit its size; the page need not).
@@ -88,6 +89,15 @@ def rows_of(settings_) -> list:
     """``settings_`` as the page's rows, in the order of the card's lines, each with its ``line`` (1, 2, ...: the rows the
     card draws side by side, cards/butler_panel.py ``lines``): the page may lay a line out as it likes."""
     return [{**row(each, True), "line": number} for number, line in enumerate(cards.lines(settings_), 1) for each in line]
+
+
+def _update_settings(state_dir, changes) -> None:
+    """core/butler_settings.py ``update`` of ``changes``; ValueError (the page's receipt) when the settings file is there
+    and cannot be read now: nothing written, never the defaults over it (W1-F)."""
+    try:
+        butler_settings.update(state_dir, **changes)
+    except Unreadable:
+        raise ValueError(butler_settings.UNREADABLE) from None
 
 
 class WebSettings:
@@ -341,7 +351,7 @@ class WebSettings:
             raise ValueError(GONE)
         if not changes:
             return "没有变化"
-        butler_settings.update(ctx.state_dir, **changes)
+        _update_settings(ctx.state_dir, changes)
         return panel_rules.MODE_NOTICES.get(changes.get("enabled")) or panel_rules.saved_notice(kind)
 
     def change_row(self, ctx, payload) -> str:
@@ -372,7 +382,7 @@ class WebSettings:
         if name not in panel_rules.workspace_names(ctx.state_dir) or not isinstance(text, str):
             raise ValueError("没有这个工作区")
         changes = panel_rules.ButlerPanel.notes(butler_settings.load(ctx.state_dir), {"workspaces": [name]}, {"note_0": text})
-        butler_settings.update(ctx.state_dir, **changes)
+        _update_settings(ctx.state_dir, changes)
         return panel_rules.SAVED[WORKSPACE]
 
     def change_redaction(self, ctx, payload) -> str:

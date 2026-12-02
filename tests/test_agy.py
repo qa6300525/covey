@@ -237,11 +237,14 @@ class AntigravityTests(unittest.TestCase):
             "quota_exhausted": ("you are out of credits", "Quota exhausted for this account", "usage limit reached"),
             "authentication_error": ("You are not logged into Antigravity.", "401 Unauthorized",
                                      "authentication failed or timed out"),
+            "model_unavailable": ("model not found",),
+            "policy_refusal": (
+                # A safety block is never a limit or a fault, whatever else it says.
+                "INTERNAL (code 500): response blocked by SAFETY", "429: content violates the usage policy",
+                "UNAVAILABLE: PROHIBITED_CONTENT",
+            ),
             "": ("PRIVATE_DETAIL internal", "PERMISSION_DENIED (code 403): Your location is not eligible",
-                 "INVALID_ARGUMENT (code 400): bad request", "model not found", "tool run_command failed", "",
-                 # A safety block is never a limit or a fault, whatever else it says.
-                 "INTERNAL (code 500): response blocked by SAFETY", "429: content violates the usage policy",
-                 "UNAVAILABLE: PROHIBITED_CONTENT"),
+                 "INVALID_ARGUMENT (code 400): bad request", "tool run_command failed", ""),
         }
         cases["rate_limited"] += ("model gemini-3.1-pro is out of quota until 2026-11-23T08:00:00Z",)
         for code, errors in cases.items():
@@ -290,6 +293,10 @@ class AntigravityTests(unittest.TestCase):
         self.assertTrue(tools.wait(20))
         control = controls[0]
         control.steer("改成 B", "ev-1")
+        # The command runs on: a supplement waits for its step. The owner's 打断它，马上读 (or an urgent one) stops it.
+        time.sleep(0.5)
+        self.assertTrue(worker.is_alive() and not (self.root / "record.json.all").read_text().count("--conversation"))
+        self.assertEqual(control.stop_command("Bridge 停了命令"), {"stopped": ["ls"]})
         worker.join(30)
         result = done["result"]
         self.assertFalse(result.is_error, result.text)
@@ -300,6 +307,9 @@ class AntigravityTests(unittest.TestCase):
         self.assertEqual(runs[1]["argv"][runs[1]["argv"].index("--conversation") + 1], SID)
         message = json.loads(runs[1]["stdin"])["message"]["content"]
         self.assertTrue(message.startswith("用户补充（你刚才的执行被这条补充打断了") and message.endswith("改成 B"), message)
+        self.assertIn("停下来的命令没有跑完", message)
+        self.assertLess(message.index("Bridge 停了命令"), message.index("改成 B"))
+        self.assertIn("最后的回复要写完整的结论", message)
         self.assertIn(("steer_read", {"event_id": "ev-1"}), events)
         steps = {}
         for kind, data in events:

@@ -8,16 +8,21 @@ automatically: the caller's checkpoint-aware retry owns that decision.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
+import os
 import subprocess
 import sys
 import time
 
 from covey.backends.codex.events import CodexEventAdapter
 from covey.backends.codex.rpc import AppServer, RpcError, failed
-from covey.backends.codex.turn import close_turn, paused_question_end, read_turn
+from covey.backends.codex.turn import close_turn, logged_words, paused_question_end, read_turn, said_words
 from covey.backends.codex.usage import CodexTurnUsage
 from covey.backends.codex import consult
+from covey.core import env as cenv
+from covey.core.failure import said_of
+from covey.core.file_lock import LOCK_ROOT_ENV, runtime_locks_enabled
 from covey.core.harness import CONSULT, LEAD, LOOK, READ, TOOL_LIMIT, JobCancelled, RunResult
 from covey.core.paths import entry_script
 from covey.core.process import device_of
@@ -83,6 +88,13 @@ def sandbox_mode(ctx) -> str:
     return str(ctx.options.get("sandbox") or "danger-full-access")
 
 
+def lock_roots() -> list:
+    """COVEY_LOCK_ROOT when it is set (docs/runtime-locks.md): commands in the turn take their locks there, as the
+    services do, so the sandbox lets them open them. [] without (the locks are beside the files, in roots it has)."""
+    root = cenv.get(LOCK_ROOT_ENV) if runtime_locks_enabled() else ""
+    return [root] if root and os.path.isdir(root) else []  # The services made it: a sandbox root must be there.
+
+
 def thread_params(ctx, session_id, instructions="", process=None):
     """The thread/start, thread/resume or thread/fork parameters of this turn, and the session it
     forks (None unless a new topic forks one). Codex keeps the developer instructions a thread
@@ -101,6 +113,8 @@ def thread_params(ctx, session_id, instructions="", process=None):
     else:
         cwd = str(ctx.workdir)
         writable = [str(ctx.state_dir / "checkpoints")]
+        if sandbox_mode(ctx) == "workspace-write":
+            writable += lock_roots()
         command = sys.executable
         # Attachments of this topic are downloaded outside the workspace, and so is
         # the transcript a model switch hands over (app/switch_handoff.py).
@@ -248,6 +262,10 @@ def run_appserver(request, env):
             rpc, request, ctx, state, adapter, generation_clock, first_token_start, event, started, turn_usage, text)
         if finished:
             event("turn_finished", {}, rpc)
+        if status == "failed" and getattr(rpc, "turn_error", None) is not None:
+            # Only the run's log hears Codex's own words (app/runs.py); the card shows them too, secrets hidden (said_words).
+            event("backend_failure", {"status": status, "code": code, "stage": "turn",
+                                      "stderr": logged_words(rpc.turn_error)}, rpc)
     except JobCancelled as exc:
         status, code, legacy_exception = "cancelled", "cancelled", exc
     except subprocess.TimeoutExpired:
@@ -278,5 +296,12 @@ def run_appserver(request, env):
         raise legacy_exception
     untouched = status != "completed" and not turn_sent and code != "identity_mismatch"
     # trace_finished went out with the controls (close_turn).
-    return state.finish(text, sid, status, code, identity=identity, cleanup=cleanup, protection=protection,
-                        cancel_event=cancel, session_untouched=untouched)
+    result = state.finish(text, sid, status, code, identity=identity, cleanup=cleanup, protection=protection,
+                          cancel_event=cancel, session_untouched=untouched)
+    said = said_words(getattr(rpc, "turn_error", None)) if rpc is not None and status == "failed" else ""
+    if not said and rpc is not None and status == "failed":
+        # No turn error said why (the app server ended, a protocol fault): its last error line, else its exit code.
+        lines = list(getattr(rpc, "error_lines", None) or ())
+        code_of = rpc.process.poll() if getattr(rpc, "process", None) is not None else None
+        said = said_of(lines[-1]) if lines else (f"codex app-server {code}，退出码 {code_of}" if type(code_of) is int else "")
+    return dataclasses.replace(result, backend_said=said) if said and result.is_error else result

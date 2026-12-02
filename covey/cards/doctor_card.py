@@ -84,6 +84,15 @@ def cleanup_row(found) -> tuple:
     return INFO, "没读出 Claude Code 保留会话几天", f"{found.get('path') or 'settings.json'} 读不了或不是 JSON；Claude Code 默认只留 30 天"
 
 
+def agy_custom_row(found) -> tuple:
+    """Antigravity's custom agents (``agy_custom_agents`` of the summary, service/doctor.py agy_custom_row): to know (orange),
+    where they are and what to do instead."""
+    places = [str(line) for line in found.get("found") or ()]
+    count = int(found.get("count") or len(places))
+    where = "；".join(places) + (f" 等 {count} 处" if count > len(places) else "")
+    return None, "Antigravity 有自定义 agent，用到它的对话按 4 倍扣额度", "｜".join(filter(None, [where, found.get("advice") or ""]))
+
+
 def boot_row(boot) -> tuple:
     status, mode = boot.get("status"), boot.get("mode")
     if status == "ready" and boot.get("autostart") is False:
@@ -118,7 +127,9 @@ def doctor_rows(data) -> list:
         return [(False, "这次没查成", "读服务配置时出错；在服务器上运行 covey_doctor.py 看完整报告")]
     rows = [manager_row(data.get("manager") or {}), service_row(data.get("service")),
             *([switch_row(data["service"])] if data.get("service") else []),
-            *([cleanup_row(data["claude_cleanup"])] if data.get("claude_cleanup") else []), boot_row(data.get("boot") or {}),
+            *([cleanup_row(data["claude_cleanup"])] if data.get("claude_cleanup") else []),
+            *([agy_custom_row(data["agy_custom_agents"])] if data.get("agy_custom_agents") else []),
+            boot_row(data.get("boot") or {}),
             *harness_rows(data.get("harnesses"))]
     if data.get("others"):
         rows.append((INFO, f"同一服务根下还有 {data['others']} 个机器人", "它们的情况见 covey_doctor.py"))
