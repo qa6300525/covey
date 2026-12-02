@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import { toast } from 'sonner';
 import type { CollabView, LaunchModel, SayFile, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
-import { newOpId, useSendOutbox, useSettings } from '@client/src/hooks/use-workbench';
+import { newOpId, useSendOutbox, useSettingsForTopic } from '@client/src/hooks/use-workbench';
 import { addPending, getDraft, patchPending, setDraft } from '@client/src/lib/conv-store';
 import { errorText } from '@client/src/lib/workbench-format';
 import { useSay, type ComposerHandle, type ComposerRoute, type KeyLike } from './Composer';
@@ -101,7 +101,7 @@ export function useCollaboratorRoute({
   const [quote, setQuote] = useState<QuoteRef | null>(null);
   const [trigger, setTrigger] = useState<Trigger | null>(null);
   // @ 候选里列着模型时设置每 10 秒取一次（模型可用的小绿点在里面）；平时不定时拉
-  const { data: settings } = useSettings(canModelAt && trigger !== null);
+  const { data: settings } = useSettingsForTopic(topicKey, canModelAt && trigger !== null);
   const [active, setActive] = useState<number>(0);
   const [sel, setSel] = useState<TextSelectionQuote | null>(null);
 

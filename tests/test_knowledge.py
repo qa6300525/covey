@@ -323,10 +323,10 @@ class TurnTest(StateCase):
         self.assertEqual(runs.bridge_rules(self.ctx, job), self.old_rules(runs, job))
         self.assertEqual(runs.bridge_rules(self.ctx), self.old_rules(runs, None))
         rules = runs.bridge_rules(self.ctx, job)
-        resumed = runs._with_rules(self.ctx, job, "MSG", rules, system=False, fresh=False, rules_session=False)
+        resumed = runs._with_rules(self.ctx, job, "MSG", rules, fresh=False, rules_session=False)
         self.assertEqual(resumed, "MSG\n\n" + resume_reminders() + "\n\n" + workspace_block(self.ctx.workspace_name, self.ctx.workdir)
                          + "\n\n" + CHECKPOINT_RULES)
-        fresh = runs._with_rules(self.ctx, job, "MSG", rules, system=False, fresh=True, rules_session=False)
+        fresh = runs._with_rules(self.ctx, job, "MSG", rules, fresh=True, rules_session=False)
         self.assertEqual(fresh, rules + "\n\nMSG")
         self.assertEqual(butler_rules(), "\n".join(("[管家规则]", *AREA_OPENING, *SHARED_RULES, USAGE_RULE, area_rule())))
         self.assertEqual(butler_tool_specs.listed({}), butler_tool_specs.TOOLS)
@@ -404,7 +404,7 @@ class TurnTest(StateCase):
         knowledge_path.write_text(json.dumps(event, ensure_ascii=False) + "\n")
         job = self.job(topic="t1", job_id=5)
         rules = runs.bridge_rules(self.ctx, job)
-        text = lambda: runs._with_rules(self.ctx, job, "MSG", rules, system=False, fresh=False, rules_session=False)  # noqa: E731
+        text = lambda: runs._with_rules(self.ctx, job, "MSG", rules, fresh=False, rules_session=False)  # noqa: E731
         self.assertIn("早就有的", rules)  # A new session has everything.
         self.assertNotIn("早就有的", text())
         self.assertNotIn(KNOWLEDGE_NEW_HEAD, text())
@@ -424,7 +424,7 @@ class TurnTest(StateCase):
         runs = self.app().runs
         knowledge.save(self.ctx.state_dir, "owner", "fact", "有的")
         job = self.job(topic="t9")
-        text = runs._with_rules(self.ctx, job, "MSG", "RULES", system=False, fresh=False, rules_session=False)
+        text = runs._with_rules(self.ctx, job, "MSG", "RULES", fresh=False, rules_session=False)
         self.assertNotIn("有的", text)
         self.assertIn(history_line("/absolute/kb-history"), text)  # The command line is every turn's.
 
@@ -441,15 +441,17 @@ class TurnTest(StateCase):
         for job, carried in ((handed, False), (own, True)):
             with self.subTest(job.message_id):
                 self.assertEqual(REMEMBER_RULE in runs.bridge_rules(self.ctx, job), carried)
-                resumed = runs._with_rules(self.ctx, job, "MSG", "RULES", system=False, fresh=False, rules_session=False)
+                resumed = runs._with_rules(self.ctx, job, "MSG", "RULES", fresh=False, rules_session=False)
                 self.assertEqual(REMEMBER_RULE in resumed, carried)
 
-    def test_the_session_that_has_the_rules_at_system_level_gets_no_reminder(self):
+    def test_the_session_that_has_the_rules_at_system_level_gets_no_rules_again(self):
         self.env(**ON)
         runs = self.app().runs
         knowledge.save(self.ctx.state_dir, "owner", "fact", "有的")
-        self.assertEqual(runs._with_rules(self.ctx, self.job(), "MSG", "RULES", system=True, fresh=False, rules_session=True),
-                         "MSG")
+        resumed = runs._with_rules(self.ctx, self.job(), "MSG", "RULES", fresh=False, rules_session=True)
+        # Only what changes follows the message (core/harness.py turn_context_note): the rules are at system level.
+        self.assertTrue(resumed.startswith("MSG\n\n"))
+        self.assertNotIn("RULES", resumed)
 
 
 class SpecsTest(StateCase):

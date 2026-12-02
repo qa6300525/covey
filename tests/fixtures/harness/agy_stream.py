@@ -20,6 +20,10 @@ try:  # The MCP servers this run's home gives agy (backends/agy/home.py).
     record["mcp"] = json.load(open(os.path.join(record["home"], ".gemini", "config", "mcp_config.json")))
 except (OSError, ValueError):
     pass
+try:  # The user rules this run's home gives agy's system prompt.
+    record["rules"] = open(os.path.join(record["home"], ".gemini", "GEMINI.md"), encoding="utf-8").read()
+except OSError:
+    pass
 json.dump(record, open(os.environ["FAKE_AGY_RECORD"], "w"))
 with open(os.environ["FAKE_AGY_RECORD"] + ".all", "a") as runs:  # Every process of the turn, in order.
     runs.write(json.dumps(record) + "\n")

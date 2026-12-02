@@ -270,6 +270,114 @@ test('登录后：读看板、话题、发一句', async () => {
   assert.equal((await fetch(`${base}/openapi/sync/inbox`, { headers: { cookie } })).status, 401);
 });
 
+// 多台机器共用一个后端（docs/web.md 多台机器）：别的机器走 /openapi/node/<机器名>/sync，页面读它时带 x-covey-node
+const openNode = (node, path, { method = 'GET', body, key = SECOND_KEY } = {}) =>
+  fetch(`${base}/openapi/node/${node}/sync/${path}`, {
+    method,
+    headers: { ...(key ? { authorization: `Bearer ${key}` } : {}), ...(body ? { 'content-type': 'application/json' } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+const RUBRICS = { 'x-covey-node': 'rubrics' };
+const LAUNCH = { text: '开个话题', model: 'm', effort: 'high', workspace: 'workspace', run_mode: 'direct', redaction: 'off', work_mode: '' };
+
+test('多台机器：数据机推的话题、问题、设置记在它名下，主节点的看板不混入；专项、用量这类不收', async () => {
+  const cookie = approved.session;
+  const now = Date.now() / 1000;
+  const up = await openNode('rubrics', 'upsert', {
+    method: 'POST',
+    body: {
+      items: [
+        { type: 'topic', key: 'r1', rev: 'r1', data: { title: '数据机话题', state: '等你', number: 1, kind: 'topic', workspace: 'workspace', updated_at: now } },
+        { type: 'turn', key: 'r1:1', rev: 'r1', data: { topic_key: 'r1', seq: 1, role: 'agent', status: 'done', body: 'hello-rubrics 在数据机', ended_at: now } },
+        { type: 'question', key: 'rq1', rev: 'r1', data: { topic_key: 'r1', state: 'open', asked_at: now, items: [] } },
+        { type: 'settings', key: 'settings', rev: 'r1', data: { launch: { workspaces: [{ name: 'workspace' }] }, marker: 'rubrics' } },
+        { type: 'settings', key: 'asks', rev: 'r1', data: { waiting: 1, stopped: 0, stuck: 0 } },
+        { type: 'project', key: 'p-rubrics', rev: 'r1', data: { title: '数据机的专项', status: '在做', updated_at: now } },
+        { type: 'settings', key: 'usage', rev: 'r1', data: { days: [] } },
+      ],
+    },
+  });
+  assert.equal(up.status < 300, true, await up.clone().text());
+  const res = await up.json();
+  assert.equal(res.upserted, 5);
+  assert.equal(res.skipped, 2);
+  // 机器名不合法：400；没密钥：401
+  assert.equal((await openNode('Bad!', 'inbox')).status, 400);
+  assert.equal((await openNode('rubrics', 'inbox', { key: '' })).status, 401);
+
+  const main = await (await api('/api/snapshot', { cookie })).json();
+  assert.ok(main.topics.some((t) => t.key === 't1'));
+  assert.ok(!main.topics.some((t) => t.key === 'r1'), '主节点看板混进了数据机话题');
+  assert.ok(!main.projects.some((p) => p.key === 'p-rubrics'), '数据机的专项不该收');
+  assert.ok(!main.questions.some((q) => q.topic_key === 'r1'));
+  assert.ok(main.topics.every((t) => !t.node));
+
+  const node = await (await api('/api/snapshot', { cookie, headers: RUBRICS })).json();
+  assert.deepEqual(node.topics.map((t) => [t.key, t.node]), [['r1', 'rubrics']]);
+  assert.deepEqual(node.projects, []);
+  assert.ok(node.questions.some((q) => q.topic_key === 'r1'));
+  assert.deepEqual(node.asks, { waiting: 1, stopped: 0, stuck: 0 });
+  assert.ok(node.synced_at, '数据机的同步时间没记');
+
+  // 不带请求头也能打开数据机的话题（链接直达），topic.node 标出归属
+  const turns = await (await api('/api/topics/r1/turns', { cookie })).json();
+  assert.equal(turns.topic.node, 'rubrics');
+  assert.equal(turns.turns.length, 1);
+
+  assert.equal((await (await api('/api/settings', { cookie, headers: RUBRICS })).json()).data.marker, 'rubrics');
+  const mainSettings = await (await api('/api/settings', { cookie })).text();
+  assert.ok(!mainSettings.includes('"marker":"rubrics"'), '主节点的设置被数据机覆盖了');
+
+  const me = await (await api('/api/me', { cookie })).json();
+  assert.deepEqual(me.peer, { label: '数据机 rubrics', url: 'node:rubrics' });
+
+  assert.deepEqual((await (await api('/api/search?q=hello-rubrics', { cookie })).json()).map((h) => h.topic_key), []);
+  assert.deepEqual((await (await api('/api/search?q=hello-rubrics', { cookie, headers: RUBRICS })).json()).map((h) => h.topic_key), ['r1']);
+  const stats = await api('/api/stats', { cookie, headers: RUBRICS });
+  assert.equal(stats.status, 200);
+  assert.ok((await stats.json()).activity.some((a) => a.topic_key === 'r1'));
+  assert.equal((await api('/api/snapshot', { cookie, headers: { 'x-covey-node': 'Bad!' } })).status, 400);
+});
+
+test('多台机器：指令只交给该做的那台——对着话题的按话题所在机器，开新话题按请求头', async () => {
+  const cookie = approved.session;
+  const post = (op, headers = {}) => api('/api/outbox', { method: 'POST', cookie, body: op, headers });
+  assert.equal((await post({ op_id: 'node-say-r1', kind: 'say', topic_key: 'r1', payload: { text: '数据机接着做' } })).status < 300, true);
+  assert.equal((await post({ op_id: 'node-say-t1', kind: 'say', topic_key: 't1', payload: { text: 'Mac 接着做' } })).status < 300, true);
+  assert.equal((await post({ op_id: 'node-launch-r', kind: 'launch', payload: { ...LAUNCH, _node: 'spoof' } }, RUBRICS)).status < 300, true);
+  assert.equal((await post({ op_id: 'node-launch-m', kind: 'launch', payload: LAUNCH })).status < 300, true);
+  const mainIds = (await (await open('inbox', { key: SECOND_KEY })).json()).items.map((i) => i.op_id);
+  const nodeItems = (await (await openNode('rubrics', 'inbox')).json()).items;
+  const nodeIds = nodeItems.map((i) => i.op_id);
+  assert.ok(nodeIds.includes('node-say-r1') && nodeIds.includes('node-launch-r'), JSON.stringify(nodeIds));
+  assert.ok(!nodeIds.includes('node-say-t1') && !nodeIds.includes('node-launch-m'), JSON.stringify(nodeIds));
+  assert.ok(mainIds.includes('node-say-t1') && mainIds.includes('node-launch-m'), JSON.stringify(mainIds));
+  assert.ok(!mainIds.includes('node-say-r1') && !mainIds.includes('node-launch-r'), JSON.stringify(mainIds));
+  // 记机器名的字段不交给 Covey；页面自己塞的 _node 不算数
+  const launch = nodeItems.find((i) => i.op_id === 'node-launch-r');
+  assert.equal(launch.payload._node, undefined);
+  assert.equal(launch.payload.workspace, 'workspace');
+  assert.equal((await (await openNode('spoof', 'inbox')).json()).items.length, 0);
+  // 数据机回执后，页面看到结果
+  const ack = await openNode('rubrics', 'ack', { method: 'POST', body: { results: [{ op_id: 'node-launch-r', state: 'done', message: '开了 T2' }] } });
+  assert.equal((await ack.json()).updated, 1);
+  const st = await (await api('/api/outbox/node-launch-r', { cookie })).json();
+  assert.equal(st.state, 'done');
+});
+
+test('多台机器：删数据只删自己机器的', async () => {
+  const cookie = approved.session;
+  const del = async (node, items) => (node ? openNode(node, 'upsert', { method: 'POST', body: { items: [], deleted: items } })
+    : open('upsert', { method: 'POST', key: SECOND_KEY, body: { items: [], deleted: items } })).then((r) => r.json());
+  assert.equal((await del('rubrics', [{ type: 'topic', key: 't1' }, { type: 'turn', key: 't1:1' }, { type: 'project', key: 'p1' }])).deleted, 0);
+  assert.equal((await del('', [{ type: 'topic', key: 'r1' }, { type: 'question', key: 'rq1' }])).deleted, 0);
+  const main = await (await api('/api/snapshot', { cookie })).json();
+  assert.ok(main.topics.some((t) => t.key === 't1') && main.projects.some((p) => p.key === 'p1'));
+  assert.equal((await del('rubrics', [{ type: 'question', key: 'rq1' }, { type: 'topic', key: 'r1' }])).deleted, 2);
+  const node = await (await api('/api/snapshot', { cookie, headers: RUBRICS })).json();
+  assert.deepEqual(node.topics, []);
+});
+
 test('额度启用后，主人能提交刷新并读到发布的额度', async () => {
   const cookie = approved.session;
   const quota = { id: 'codex', name: 'Codex', status: 'ok', updatedAt: 1795900000, stale: false,

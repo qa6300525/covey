@@ -4,7 +4,8 @@ import { ChevronDown, ChevronUp } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import type { LaunchData, LaunchModel, SnapshotTopic, SwitchPayload } from '@shared/api.interface';
-import { newOpId, SNAPSHOT_KEY, turnsKey, useSettings } from '@client/src/hooks/use-workbench';
+import { normalizePeerLaunchData, peerUrlForTopic, rawPeerWorkspace } from '@client/src/api/peer';
+import { newOpId, SNAPSHOT_KEY, turnsKey, useMe, useSettingsForTopic } from '@client/src/hooks/use-workbench';
 import { LaunchPanel, type PanelBox } from './LaunchPanel';
 import { HealthDot } from './CustomSelect';
 import { engineText } from './lib';
@@ -34,8 +35,15 @@ export const ConfigBar: React.FC<{
   onStop?: () => void;
   stopping?: boolean;
 }> = ({ topic, workspace, busy, onStop, stopping = false }) => {
-  const { data: settings } = useSettings();
-  const all: LaunchData | undefined = settings?.data?.launch;
+  const { data: me } = useMe();
+  const peer = me?.peer ?? null;
+  const peerUrl: string | undefined = topic ? peerUrlForTopic(topic.key) : undefined;
+  const { data: settings } = useSettingsForTopic(topic?.key);
+  const rawLaunch: LaunchData | undefined = settings?.data?.launch;
+  const all: LaunchData | undefined = useMemo(
+    () => (rawLaunch && peerUrl && peer ? normalizePeerLaunchData(rawLaunch, peer) : rawLaunch),
+    [rawLaunch, peerUrl, peer],
+  );
   const lead: boolean = topic?.kind === 'lead';
   const config = topic?.kind === 'topic' || lead ? topic?.config : undefined;
   // 面板的目录：负责人只列能当负责人的模型（Harness、供应商、模型几行和联动都从它出）；普通话题原样
@@ -138,7 +146,9 @@ export const ConfigBar: React.FC<{
       setMessage('');
       return;
     }
-    const payload: SwitchPayload = { ...nextSel };
+    const payload: SwitchPayload = peerUrl && peer
+      ? { ...nextSel, workspace: rawPeerWorkspace(nextSel.workspace, peer, rawLaunch?.preselect.workspace || 'workspace') }
+      : { ...nextSel };
     const topicKey = topic.key;
     const nextModelLabel = all.models.find((m: LaunchModel) => m.key === payload.model)?.label ?? payload.model;
     const what = nextChanged.includes('model')
@@ -172,6 +182,7 @@ export const ConfigBar: React.FC<{
   const box: PanelBox = {
     data,
     sel: cur,
+    peerUrl,
     edit: (f) => {
       const next = f(data, cur);
       const prevM = all.models.find((x: LaunchModel) => x.key === cur.model);

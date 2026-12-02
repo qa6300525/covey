@@ -26,7 +26,8 @@ from covey.backends.claude.process import (ClaudeProcess, IMAGE_FRAME, failure_e
 from covey.core.attachments import MAX_IMAGE_BYTES, read_images
 from covey.core.completion import CompletionBudget
 from covey.core.failure import said_of
-from covey.core.harness import JobCancelled
+from covey.core.harness import JobCancelled, turn_context_note
+from covey.core.state import write_private_text
 from covey.core.model_policy import policy_where, stop_detail, tolerated_line
 
 # Seconds the CLI has to exit once its output ends; still running then, the run failed (process_exit).
@@ -177,6 +178,18 @@ def settle_subtasks(adapter, ctx, session_id, env):
         return
 
 
+# A session with the rules at system level (request.instructions) gets the turn's context in this file of its topic, the
+# owner's words alone as the message (core/harness.py turn_context_note).
+CONTEXT_FILE = "claude-turn.md"
+
+
+def system_prompt(request) -> str:
+    """What ``--append-system-prompt`` adds: the rules and the line naming the turn's context file; '' without rules."""
+    if not request.instructions:
+        return ""
+    return request.instructions + "\n\n" + turn_context_note(request.context.session_path.parent / CONTEXT_FILE)
+
+
 class _Uncounted:
     """No turn's usage: an idle compaction's request is counted nowhere."""
 
@@ -193,7 +206,7 @@ def compact_only(backend, request, env):
     ctx, child = request.context, turn_env(request.context, env)
 
     def spawn():
-        return ClaudeProcess(stream_argv(backend, ctx, request.session_id, instructions=request.instructions), ctx,
+        return ClaudeProcess(stream_argv(backend, ctx, request.session_id, instructions=system_prompt(request)), ctx,
                              child, cancel=request.inputs.cancel_event, observe=request.observers.process)
     return compact_before_turn(request, env, spawn, lambda kind, data: None, lambda: None, _Uncounted())
 
@@ -252,7 +265,7 @@ def run_stream(backend, request, env):
     session_touched = False
 
     def spawn():
-        return ClaudeProcess(stream_argv(backend, ctx, session_id, instructions=request.instructions), ctx, child_env,
+        return ClaudeProcess(stream_argv(backend, ctx, session_id, instructions=system_prompt(request)), ctx, child_env,
                              cancel=request.inputs.cancel_event, observe=request.observers.process)
 
     def spawn_for_compact():
@@ -272,7 +285,9 @@ def run_stream(backend, request, env):
             state.accept(row)
         request.observers.control(control)
         stage = "build_input"
-        content = image_content(request.inputs.attachments, prompt)
+        if request.user_message is not None:
+            write_private_text(ctx.session_path.parent / CONTEXT_FILE, prompt)
+        content = image_content(request.inputs.attachments, prompt if request.user_message is None else request.user_message)
         adapter.usage.arm(time.time())
         stage = "send_input"
         session_touched = True

@@ -11,12 +11,15 @@ import {
   type SyncUpsertRequest,
   type SyncUpsertResponse,
 } from '@shared/api.interface';
-import { arr, asRows, clipBody, missingTable, num, obj, str } from './workbench.util';
+import { arr, asRows, clipBody, missingTable, nodeStateName, num, obj, str } from './workbench.util';
 import { WorkbenchWakeService } from './workbench.wake.service';
 import { WAKE_FALLBACK_MS } from './workbench.wake.logic';
 
 const MAX_ITEMS = 500;
 const CHUNK = 25;
+/** 主节点之外的机器只收它自己的话题、轮次、问题，以及设置快照和要你处理（存成 settings@<机器>、asks@<机器>）；
+ * 专项、协作、本周用量、整理建议、额度、登录只归主节点 */
+const NODE_SETTINGS: readonly string[] = ['settings', 'asks'];
 
 interface OutboxRow {
   seq: number;
@@ -42,7 +45,8 @@ export class WorkbenchSyncService {
     @Optional() private readonly wake?: WorkbenchWakeService,
   ) {}
 
-  async upsert(body: SyncUpsertRequest): Promise<SyncUpsertResponse> {
+  /** node：推数据的机器，主节点（老地址）是 '' */
+  async upsert(body: SyncUpsertRequest, node = ''): Promise<SyncUpsertResponse> {
     const items: SyncItem[] = arr<SyncItem>(body?.items);
     const deleted = arr<{ type: string; key: string }>(body?.deleted);
     if (items.length + deleted.length > MAX_ITEMS) {
@@ -60,20 +64,29 @@ export class WorkbenchSyncService {
     let upserted = 0;
     for (let i = 0; i < items.length; i += CHUNK) {
       const part: SyncItem[] = items.slice(i, i + CHUNK);
-      const results: number[] = await Promise.all(part.map((it: SyncItem) => this.upsertOne(it)));
+      const results: number[] = await Promise.all(part.map((it: SyncItem) => this.upsertOne(it, node)));
       upserted += results.reduce((a: number, b: number) => a + b, 0);
     }
     let removed = 0;
     for (const d of deleted) {
-      if (isSyncType(str(d?.type)) && str(d?.key) && (d.type !== 'settings' || isSettingsKey(d.key))) removed += await this.deleteOne(d.type, d.key);
+      if (isSyncType(str(d?.type)) && str(d?.key) && (d.type !== 'settings' || isSettingsKey(d.key))) removed += await this.deleteOne(d.type, d.key, node);
     }
-    await this.touchSynced();
+    await this.touchSynced(node);
     return { ok: true, upserted, skipped: items.length - upserted, deleted: removed };
   }
 
   /** 返回 1 表示写入，0 表示 rev 相同被跳过 */
-  private async upsertOne(it: SyncItem): Promise<number> {
+  private async upsertOne(it: SyncItem, node: string): Promise<number> {
     const d: Record<string, unknown> = obj(it.data);
+    if (node) {
+      // 别的机器：只收它自己的话题、轮次、问题（打上机器名，读和删都按它分开）和两种设置
+      if (it.type === 'topic' || it.type === 'turn' || it.type === 'question') d.node = node;
+      else if (it.type === 'settings') {
+        if (!NODE_SETTINGS.includes(it.key)) return 0;
+      } else return 0;
+    } else if (it.type === 'topic' || it.type === 'turn' || it.type === 'question') {
+      delete d.node; // 主节点推来的不带机器名；万一带了也去掉，免得被当成别的机器的
+    }
     const rev: string = str(it.rev);
     const json: string = JSON.stringify(d);
     switch (it.type) {
@@ -119,7 +132,7 @@ export class WorkbenchSyncService {
           where questions.rev <> excluded.rev or excluded.rev = ''
           returning 1 as n`);
       case 'settings':
-        return this.writeSettings(it.key, rev, d);
+        return this.writeSettings(nodeStateName(it.key, node), rev, d);
       case 'collab':
         // v31：一次协作（docs/web.md 协作与三层记忆）。整条存进 data，读的时候按 shared/collab.ts 的 collabOf 认；
         // 汇总方和状态另存一列，话题页按“汇总方或协助方”找它
@@ -176,34 +189,44 @@ export class WorkbenchSyncService {
     return asRows<{ n: number }>(await this.db.execute(query)).length;
   }
 
-  private async deleteOne(type: string, key: string): Promise<number> {
+  /** 只删推它的那台机器的行：别的机器删不到主节点的话题，主节点也删不到别的机器的 */
+  private async deleteOne(type: string, key: string, node: string): Promise<number> {
     if (type === 'login') return 0;
+    if (node && (type === 'project' || type === 'collab')) return 0;
+    if (node && type === 'settings' && !NODE_SETTINGS.includes(key)) return 0;
     if (type === 'collab') return this.collabWrite(sql`delete from collabs where key = ${key} returning 1 as n`);
+    const mine = sql`coalesce(data->>'node', '') = ${node}`;
     const q =
       type === 'project'
         ? sql`delete from projects where key = ${key} returning 1 as n`
         : type === 'topic'
-          ? sql`delete from topics where key = ${key} returning 1 as n`
+          ? sql`delete from topics where key = ${key} and ${mine} returning 1 as n`
           : type === 'turn'
-            ? sql`delete from turns where key = ${key} returning 1 as n`
+            ? sql`delete from turns where key = ${key} and ${mine} returning 1 as n`
             : type === 'settings'
-              ? sql`delete from sync_state where name = ${key} returning 1 as n`
-              : sql`delete from questions where key = ${key} returning 1 as n`;
+              ? sql`delete from sync_state where name = ${nodeStateName(key, node)} returning 1 as n`
+              : sql`delete from questions where key = ${key} and ${mine} returning 1 as n`;
     return this.write(q);
   }
 
-  private async touchSynced(): Promise<void> {
+  private async touchSynced(node: string): Promise<void> {
     await this.db.execute(
-      sql`insert into sync_state(name, value) values ('last_sync', ${JSON.stringify({ at: new Date().toISOString() })}::jsonb)
+      sql`insert into sync_state(name, value) values (${nodeStateName('last_sync', node)}, ${JSON.stringify({ at: new Date().toISOString() })}::jsonb)
         on conflict (name) do update set value = excluded.value, _updated_at = now()`,
     );
   }
 
-  async inbox(after: number, limit: number, waitMs = 0, signal?: AbortSignal): Promise<InboxResponse> {
+  /** node：来取的机器。一条操作归谁：对着话题的归话题所在的机器；不对着话题的（开新话题、改设置）看页面发时记的 _node，
+   * 没记的归主节点。_node 只在库里，交给 Covey 前去掉 */
+  async inbox(after: number, limit: number, waitMs = 0, signal?: AbortSignal, node = ''): Promise<InboxResponse> {
     const queryOnce = async (): Promise<OutboxRow[]> => {
       const res = await this.db.execute(
-        sql`select seq::int as seq, op_id, kind, topic_key, project_key, payload, _created_at as created_at
-          from outbox where state = 'new' and seq > ${after} order by seq asc limit ${limit}`,
+        sql`select o.seq::int as seq, o.op_id, o.kind, o.topic_key, o.project_key, o.payload - '_node' as payload,
+            o._created_at as created_at
+          from outbox o left join topics t on t.key = o.topic_key
+          where o.state = 'new' and o.seq > ${after}
+            and coalesce(nullif(t.data->>'node', ''), nullif(o.payload->>'_node', ''), '') = ${node}
+          order by o.seq asc limit ${limit}`,
       );
       return asRows<OutboxRow>(res);
     };

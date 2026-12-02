@@ -56,7 +56,7 @@ import { usageFromSnapshot } from '@shared/usage';
 import { WorkbenchWakeService } from './workbench.wake.service';
 import { WAKE_FALLBACK_MS } from './workbench.wake.logic';
 import { collabOf, turnCollabOf } from '@shared/collab';
-import { arr, asRows, missingTable, num, obj, oneLine, str, unescapeHtml } from './workbench.util';
+import { arr, asRows, missingTable, nodeName, nodeStateName, num, obj, oneLine, str, unescapeHtml } from './workbench.util';
 import {
   answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectOpShape, recoverShape, revisitCancelShape, revisitOf,
 } from './workbench.v4';
@@ -77,6 +77,7 @@ interface QuestionRow {
 }
 interface SnapTopicRow {
   key: string;
+  node: string | null;
   number: number | null;
   title: string;
   project_key: string | null;
@@ -140,7 +141,7 @@ const OWN_TURN = sql.raw(`coalesce(u.data->'collab'->>'role', '') <> 'helper'`);
  * 截正文一律先 `body || ''`：PostgreSQL 17.5 对压缩存放（TOAST）的长中文直接 left()/substring() 只解压一段，
  * 段尾切在汉字中间就报 22021“invalid byte sequence”，整条查询失败（2026-11-18 现网首推后整页 500）。 */
 const SNAP_TOPICS = sql`select t.key, t.number, t.title, t.project_key, t.state, t.unseen, t.updated_at,
-  coalesce(nullif(t.data->>'kind', ''), 'topic') as kind, t.data->>'harness' as harness, t.data->>'model' as model,
+  coalesce(nullif(t.data->>'kind', ''), 'topic') as kind, t.data->>'node' as node, t.data->>'harness' as harness, t.data->>'model' as model,
   t.data->>'model_name' as model_name, t.data->>'workspace' as workspace, left(l.body || '', 600) as latest, l.role as latest_role, l.status as latest_status, l.lkey as latest_key, l.ljob as latest_job, l.failure as latest_failure,
   t.data->>'round' as round,
   case when jsonb_typeof(t.data->'started_at') = 'number' then (t.data->>'started_at')::float8 end as started_at,
@@ -155,6 +156,9 @@ const SNAP_TOPICS = sql`select t.key, t.number, t.title, t.project_key, t.state,
     select data from turns w where w.topic_key = t.key and w.status = 'running' and w.role <> 'owner'
       order by w.seq desc limit 1
   ) r on (t.state = '在做' or t.data->>'tone' in ('running', 'stuck'))`;
+
+/** 这一行属于哪台机器（data.node，主节点没有）：alias 是表别名 */
+const onNode = (alias: 't' | 'q' | 'u', node: string) => sql`coalesce(${sql.raw(alias)}.data->>'node', '') = ${node}`;
 
 const UPLOAD_ID = /^[0-9a-f]{32}$/u;
 /** 话题、协作、记忆条目的 key：Covey 给的 id（十六进制哈希、web-<op_id> 之类），不含空白和斜杠 */
@@ -394,8 +398,8 @@ export class WorkbenchQueryService {
     };
   }
 
-  private async syncedAt(): Promise<string | null> {
-    const res = await this.db.execute(sql`select value from sync_state where name = 'last_sync'`);
+  private async syncedAt(node = ''): Promise<string | null> {
+    const res = await this.db.execute(sql`select value from sync_state where name = ${nodeStateName('last_sync', node)}`);
     const row = asRows<{ value: Record<string, unknown> }>(res)[0];
     return row ? str(row.value?.at) || null : null;
   }
@@ -460,6 +464,7 @@ export class WorkbenchQueryService {
       model: r.model ?? '',
       ...(r.model_name ? { model_name: r.model_name } : {}),
       ...(r.workspace ? { workspace: r.workspace } : {}),
+      ...(r.node ? { node: r.node } : {}),
       ...(Array.isArray(r.subagents) && r.subagents.length ? { subagents: arr<SubagentCard>(r.subagents) } : {}),
       ...(Array.isArray(r.councils) && r.councils.length ? { councils: arr<CouncilView>(r.councils) } : {}),
       ...(Array.isArray(r.queued_inputs) && r.queued_inputs.length ? { queued_inputs: arr<QueuedInputView>(r.queued_inputs) } : {}),
@@ -521,13 +526,14 @@ export class WorkbenchQueryService {
   }
 
   /** 侧栏、看板、专项页的列表都从这里来：几条 SQL 并行，一次返回 */
-  async snapshot(): Promise<SnapshotResponse> {
+  /** node：读哪台机器的（页面带 x-covey-node 请求头），主节点 ''。专项只在主节点 */
+  async snapshot(node = ''): Promise<SnapshotResponse> {
     const [topicRes, projectRes, questionRes, syncedAt, asks, archivedSet, titleMap] = await Promise.all([
-      this.db.execute(sql`${SNAP_TOPICS} order by t.updated_at desc`),
-      this.db.execute(sql`select key, title, status, updated_at, data from projects order by updated_at desc`),
-      this.db.execute(sql`select key, topic_key, turn_key, state, data from questions where state = 'open'`),
-      this.syncedAt(),
-      this.snapshotData('asks'),
+      this.db.execute(sql`${SNAP_TOPICS} where ${onNode('t', node)} order by t.updated_at desc`),
+      node ? Promise.resolve([]) : this.db.execute(sql`select key, title, status, updated_at, data from projects order by updated_at desc`),
+      this.db.execute(sql`select key, topic_key, turn_key, state, data from questions q where state = 'open' and ${onNode('q', node)}`),
+      this.syncedAt(node),
+      this.snapshotData(nodeStateName('asks', node)),
       this.archivedKeys(),
       this.customTitles(),
     ]);
@@ -731,22 +737,23 @@ export class WorkbenchQueryService {
   }
 
   /** 看板指标：今天（Asia/Shanghai）的 token、话题共工作时长、平均等你，加最近动态 */
-  async stats(): Promise<StatsResponse> {
+  /** node：只算这台机器的（页面合并各机器的动态） */
+  async stats(node = ''): Promise<StatsResponse> {
     const [turnRes, qRes, evRes, qevRes, openRes, feedRes, weekRes] = await Promise.all([
       this.db.execute(sql`select ${NUMF('u.data', 'started_at')} as s, ${NUMF('u.data', 'ended_at')} as e,
           ${NUMF('u.data', 'seconds')} as sec, ${NUMF("u.data->'usage'", 'total')} as tok, u.status as status
-        from turns u where u.role <> 'owner' and u._updated_at > now() - interval '36 hours' limit 4000`),
+        from turns u where u.role <> 'owner' and u._updated_at > now() - interval '36 hours' and ${onNode('u', node)} limit 4000`),
       this.db.execute(sql`select ${NUMF('q.data', 'asked_at')} as a, ${NUMF('q.data', 'answered_at')} as b
-        from questions q where q._updated_at > now() - interval '36 hours' limit 2000`),
+        from questions q where q._updated_at > now() - interval '36 hours' and ${onNode('q', node)} limit 2000`),
       this.db.execute(sql`select ${NUMF('u.data', 'ended_at')} as at, u.status, t.key as topic_key, t.number, t.title,
           left(u.body || '', 80) as body from turns u join topics t on t.key = u.topic_key
         where u.role <> 'owner' and u.status in ('done', 'failed') and ${NUMF('u.data', 'ended_at')} is not null
-          and coalesce(t.data->>'kind', '') <> 'butler'
+          and coalesce(t.data->>'kind', '') <> 'butler' and ${onNode('t', node)}
         order by ${NUMF('u.data', 'ended_at')} desc limit 12`),
       this.db.execute(sql`select ${NUMF('q.data', 'asked_at')} as a, ${NUMF('q.data', 'answered_at')} as b,
           t.key as topic_key, t.number, t.title from questions q join topics t on t.key = q.topic_key
-        where ${NUMF('q.data', 'asked_at')} is not null order by ${NUMF('q.data', 'asked_at')} desc limit 12`),
-      this.db.execute(sql`select ${NUMF('q.data', 'asked_at')} as a from questions q where q.state = 'open'`),
+        where ${NUMF('q.data', 'asked_at')} is not null and ${onNode('t', node)} order by ${NUMF('q.data', 'asked_at')} desc limit 12`),
+      this.db.execute(sql`select ${NUMF('q.data', 'asked_at')} as a from questions q where q.state = 'open' and ${onNode('q', node)}`),
       // 近 24 小时按话题合并：做完几轮、没做成几轮、问过几次，取最近一次的时间
       this.db.execute(sql`with ev as (
           select u.topic_key, ${NUMF('u.data', 'ended_at')} as at, case when u.status = 'done' then 1 else 0 end as d,
@@ -760,14 +767,14 @@ export class WorkbenchQueryService {
         select t.key as topic_key, t.number, t.title, sum(ev.d)::int as done, sum(ev.f)::int as failed, sum(ev.q)::int as asked,
           max(ev.at) as at
         from ev join topics t on t.key = ev.topic_key
-        where coalesce(t.data->>'kind', '') not in ('butler', 'lead')
+        where coalesce(t.data->>'kind', '') not in ('butler', 'lead') and ${onNode('t', node)}
         group by t.key, t.number, t.title order by max(ev.at) desc limit 12`),
       // 近 7 天每天（北京时间）的 token 和结束的轮数：看板右栏的「本周用量」
       this.db.execute(sql`select floor((x.e + 28800) / 86400)::int as d, coalesce(sum(x.tok), 0)::float8 as tok, count(*)::int as n,
           coalesce(sum(x.inp), 0)::float8 as inp, coalesce(sum(x.cr), 0)::float8 as cr
         from (select ${NUMF('u.data', 'ended_at')} as e, ${NUMF("u.data->'usage'", 'total')} as tok,
             ${NUMF("u.data->'usage'", 'input')} as inp, ${NUMF("u.data->'usage'", 'cache_read')} as cr from turns u
-          where u.role not in ('owner', 'event') and u.status in ('done', 'failed')
+          where u.role not in ('owner', 'event') and u.status in ('done', 'failed') and ${onNode('u', node)}
             and ${NUMF('u.data', 'ended_at')} > extract(epoch from now()) - 8 * 86400) x
         group by 1`),
     ]);
@@ -893,7 +900,7 @@ export class WorkbenchQueryService {
   }
 
   /** 在话题标题和轮次正文里不分大小写找（用 position 而不是 ILIKE，免得转义 % _） */
-  async search(q: string, limit: number): Promise<SearchHit[]> {
+  async search(q: string, limit: number, node = ''): Promise<SearchHit[]> {
     const needle: string = q.trim().toLowerCase();
     if (!needle) return [];
     const n: number = Math.min(Math.max(Math.floor(limit) || 30, 1), 100);
@@ -905,11 +912,11 @@ export class WorkbenchQueryService {
             case when jsonb_typeof(u.data->'started_at') = 'number' then (u.data->>'started_at')::float8 end,
             extract(epoch from u._updated_at)) as at
         from turns u join topics t on t.key = u.topic_key
-        where position(${needle} in lower(${SHOWN})) > 0
+        where position(${needle} in lower(${SHOWN})) > 0 and ${onNode('t', node)}
         order by at desc limit ${n}`),
       this.db.execute(sql`select t.key as topic_key, t.number, t.title, coalesce(nullif(t.data->>'kind', ''), 'topic') as kind,
           t.project_key, null::int as seq, null::text as role, null::text as by, t.title as snippet, t.updated_at as at
-        from topics t where position(${needle} in lower(t.title)) > 0
+        from topics t where position(${needle} in lower(t.title)) > 0 and ${onNode('t', node)}
         order by t.updated_at desc limit ${n}`),
     ]);
     // 搜的是 T 号（T514）：那个话题本身排第一；其余按标题命中的话题在前、消息在后，各自按时间新到旧
@@ -919,6 +926,7 @@ export class WorkbenchQueryService {
           await this.db.execute(sql`select t.key as topic_key, t.number, t.title, coalesce(nullif(t.data->>'kind', ''), 'topic') as kind,
               t.project_key, null::int as seq, null::text as role, t.title as snippet, t.updated_at as at
             from topics t where t.number = ${Number(tNum[1])} and coalesce(nullif(t.data->>'kind', ''), 'topic') = 'topic'
+              and ${onNode('t', node)}
             order by t.updated_at desc limit 1`),
         )
       : [];
@@ -942,12 +950,16 @@ export class WorkbenchQueryService {
     );
   }
 
-  async addOutbox(req: OutboxRequest, waitMs = 0, signal?: AbortSignal): Promise<OutboxResponse> {
+  /** node：页面发给哪台机器（x-covey-node）。对着话题的操作交给话题所在的机器（发件箱按话题认），
+   * 不对着话题的（开新话题、改设置）记在 payload._node，Covey 取走时去掉 */
+  async addOutbox(req: OutboxRequest, waitMs = 0, signal?: AbortSignal, node = ''): Promise<OutboxResponse> {
     const opId: string = str(req?.op_id);
     if (!opId || opId.length > 64) throw new BadRequestException('op_id 不合法');
     if (!isOutboxKind(str(req?.kind))) throw new BadRequestException('kind 不合法');
     const payload: Record<string, unknown> = obj(req.payload);
+    delete payload._node;
     this.checkPayload(req.kind, payload, req);
+    if (node) payload._node = node;
     // v25：开新话题也能带附件，同 say
     if ((req.kind === 'say' || req.kind === 'launch') && payload.files !== undefined) {
       const files: SayFile[] = sayFiles(payload.files);
@@ -1030,9 +1042,24 @@ export class WorkbenchQueryService {
     return usage;
   }
 
+  /** 推过数据的别的机器（sync_state 里有 last_sync@<机器名>），最近同步的在前。名字默认“数据机 <机器名>”，
+   * 环境变量 COVEY_WEB_NODE_NAMES（rubrics=数据机 rubrics,spark=…）可以改 */
+  async nodes(): Promise<{ node: string; label: string; at: string }[]> {
+    const res = await this.db.execute(sql`select substr(name, 11) as node, value->>'at' as at from sync_state
+      where name like 'last_sync@%' order by value->>'at' desc`);
+    const names = new Map<string, string>();
+    for (const part of (process.env.COVEY_WEB_NODE_NAMES ?? '').split(',')) {
+      const i: number = part.indexOf('=');
+      if (i > 0) names.set(part.slice(0, i).trim(), part.slice(i + 1).trim());
+    }
+    return asRows<{ node: string; at: string | null }>(res)
+      .filter((r) => nodeName(r.node))
+      .map((r) => ({ node: r.node, label: names.get(r.node) || `数据机 ${r.node}`, at: str(r.at) }));
+  }
+
   /** v7：设置快照；没收到过是 null */
-  async settings(): Promise<SettingsResponse | null> {
-    const res = await this.db.execute(sql`select value from sync_state where name = 'settings'`);
+  async settings(node = ''): Promise<SettingsResponse | null> {
+    const res = await this.db.execute(sql`select value from sync_state where name = ${nodeStateName('settings', node)}`);
     const v = asRows<{ value: unknown }>(res)[0]?.value;
     const o: Record<string, unknown> = obj(typeof v === 'string' ? JSON.parse(v) : v);
     if (!o.data) return null;

@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { UPLOAD_MAX_BYTES, UPLOAD_MAX_FILES, UPLOAD_PART_BYTES, type SayFile } from '@shared/api.interface';
 import { uploadDone, uploadPart, uploadStart } from '@client/src/api/workbench';
+import { peerUrlForTopic } from '@client/src/api/peer';
 import { errorText } from '@client/src/lib/workbench-format';
 import { retryable } from './retryable';
 
@@ -123,11 +124,12 @@ function thumbOf(f: File): Promise<string | undefined> {
   });
 }
 
-async function upload(conv: string, key: string, f: File, name: string): Promise<void> {
+async function upload(conv: string, key: string, f: File, name: string, peer?: string): Promise<void> {
   patch(conv, key, { phase: 'uploading', progress: 0, error: undefined });
   try {
     const mime: string = f.type || 'application/octet-stream';
-    const { id, parts } = await withRetry(() => uploadStart({ name, mime, size: f.size }));
+    const targetPeer: string | undefined = peer ?? peerUrlForTopic(conv);
+    const { id, parts } = await withRetry(() => uploadStart({ name, mime, size: f.size }, targetPeer ? { peer: targetPeer } : undefined));
     for (let n = 0; n < parts; n += 1) {
       if (!blobs.has(key)) return; // 删掉了
       const data: string = await base64Of(f.slice(n * UPLOAD_PART_BYTES, (n + 1) * UPLOAD_PART_BYTES));
@@ -145,7 +147,7 @@ async function upload(conv: string, key: string, f: File, name: string): Promise
 export const blobOf = (key: string): File | undefined => blobs.get(key);
 
 /** 一个对话（conv：话题、管家、负责人的 key）的草稿附件：add 选进来就开始传，remove 删掉，retry 重传失败的，clear 发出后清空 */
-export function useAttachments(conv: string): {
+export function useAttachments(conv: string, peerUrl?: string): {
   items: Attachment[];
   add: (files: FileList | File[]) => string;
   remove: (key: string) => void;
@@ -188,7 +190,7 @@ export function useAttachments(conv: string): {
       const f: File | undefined = blobs.get(a.key);
       if (!f) continue;
       if (a.image) void thumbOf(f).then((thumb?: string) => thumb && blobs.has(a.key) && patch(conv, a.key, { thumb }));
-      void upload(conv, a.key, f, a.name);
+      void upload(conv, a.key, f, a.name, peerUrl);
     }
     return notes.join('；');
   };
@@ -199,7 +201,7 @@ export function useAttachments(conv: string): {
   const retry = (key: string): void => {
     const f: File | undefined = blobs.get(key);
     const a: Attachment | undefined = items.find((x: Attachment) => x.key === key);
-    if (f && a) void upload(conv, key, f, a.name);
+    if (f && a) void upload(conv, key, f, a.name, peerUrl);
   };
   const clear = (): void => {
     items.forEach((a: Attachment) => blobs.delete(a.key));

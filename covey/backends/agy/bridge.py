@@ -21,7 +21,10 @@ nothing for ``COVEY_AGY_STALL_MINUTES`` while none of its tool or subagent steps
 conversation goes on with STALL_RESUMED, at most MAX_STALLS times a turn; the next one fails it as ``server_fault``.
 
 The butler's turn (``options["mcp_config"]``, its Bridge tools) runs with a home of its own whose MCP config adds them
-(backends/agy/home.py): agy reads MCP servers from one file in the home and from nowhere a turn could name.
+(backends/agy/home.py): agy reads MCP servers from one file in the home and from nowhere a turn could name. agy has no
+system prompt flag either: an ordinary topic with the rules at system level (core/harness.py split_turn) runs with a
+home of its own whose ``.gemini/GEMINI.md`` holds them, which each process puts in its system prompt; the turn's context
+goes in CONTEXT_FILE of the topic and the message is the owner's words alone.
 
 An extension's ``agy_turn`` hook (core/extensions.py) may give a turn on this machine the environment its first process
 runs with and, when a process ends failed on a spent quota, a limit or a sign-in (SWITCHED), another one to go on in
@@ -55,7 +58,7 @@ import time
 from covey.backends.agy.custom_agents import BUILTIN_SUBAGENTS, custom_subagent
 from covey.backends.agy.home import PrivateHome
 from covey.core.harness import (BackendConfig, BackendRuntime, HARNESS_REGISTRY, HarnessCapabilities, HarnessSpec,
-                                JobCancelled, LEAD, TOOL_LIMIT, UUID_RE, for_device)
+                                JobCancelled, LEAD, TOOL_LIMIT, UUID_RE, for_device, split_turn)
 from covey.core import env as cenv
 from covey.core import agy_home, extensions, model_health, procfs
 from covey.core.failure import said_of
@@ -117,6 +120,8 @@ READ_ONLY_SETTINGS = {"permissions": {"deny": [
     "write_file(*)", "write_to_file(*)", "edit_file(*)", "replace_file_content(*)",
     "multi_replace_file_content(*)", "command(*)", "read_url(*)",
 ]}}
+# A session with the rules at system level gets the turn's context in this file of its topic (core/harness.py split_turn).
+CONTEXT_FILE = "agy-turn.md"
 
 AGY_SPEC = HarnessSpec(
     name="agy", title="Antigravity", prompt_agent_name="Antigravity", idempotency_prefix="agy-lark",
@@ -483,10 +488,12 @@ class AntigravityBackend(BackendRuntime):
         # device, whose program passes on TERM and KILL only, a running turn takes none (the next turn takes the words).
         # rate_limit_retry, fault_retry: what stream_outcome tells apart in agy's error. bridge_tools: the butler's tools through
         # a home of its own (backends/agy/home.py), a lead's turn held to reading by READ_ONLY_SETTINGS. ask_once:
-        # backends/agy/judge.py (this machine's only: DEVICE_OFF).
+        # backends/agy/judge.py (this machine's only: DEVICE_OFF). system_instructions: an ordinary topic's rules in the
+        # GEMINI.md of a home of its own (Homes), the turn's context in a file of the topic (core/harness.py split_turn).
         here = not device_of(ctx)
         return for_device(HarnessCapabilities(steering=here, steer_reads=here, command_stop=here, bridge_tools=True,
-                                              rate_limit_retry=True, fault_retry=True, ask_once=True), ctx)
+                                              rate_limit_retry=True, fault_retry=True, ask_once=True,
+                                              system_instructions=True), ctx)
 
     def ask_once(self, ctx, system, data, *, heavy=False, limit, cwd=None):
         """One question to agy and nothing else (backends/agy/judge.py): the answer's text, or AskFailed."""
@@ -592,10 +599,11 @@ class AntigravityBackend(BackendRuntime):
         options = {**ctx.options, "harness_id": "agy", "harness_label": "Antigravity",
                    "error_texts": {**ctx.options.get("error_texts", {}), "authentication_error": NOT_LOGGED_IN}}
         request = dataclasses.replace(request, context=dataclasses.replace(ctx, options=options))
-        prompt_text, has_slash = _hoist_slash_command(request.prompt)
+        rules, message = split_turn(request, CONTEXT_FILE)
+        prompt_text, has_slash = _hoist_slash_command(message)
         stdin = json.dumps({"event": "user", "message": {"content": prompt_text}}, ensure_ascii=False) + "\n"
         argv, env = self.argv(ctx, request.session_id, allow_slash=has_slash), self.environment(ctx)
-        homes = Homes(ctx)
+        homes = Homes(ctx, rules)
         try:
             with extension_turn(ctx, env, run_id=request.inputs.run_id) as (env, switch):
                 return run_stream(request, argv, stdin, homes.env(env),
@@ -633,22 +641,22 @@ def extension_turn(ctx, env, *, run_id=""):
 
 
 class Homes:
-    """The butler's turn (``options["mcp_config"]``) runs each agy process in a home of its own (backends/agy/home.py)
-    over its environment's HOME: made again when the turn goes on in another environment, removed with the turn. Any
-    other turn runs in the environment as it is."""
+    """The butler's turn (``options["mcp_config"]``) and a turn with ``rules`` at system level run each agy process in a
+    home of its own (backends/agy/home.py) over its environment's HOME: made again when the turn goes on in another
+    environment, removed with the turn. Any other turn runs in the environment as it is."""
 
-    def __init__(self, ctx):
-        self.ctx, self.home = ctx, None
+    def __init__(self, ctx, rules=""):
+        self.ctx, self.rules, self.home = ctx, rules, None
 
     def env(self, env):
         """``env`` for the next process, the home of the one before removed."""
         self.close()
         config = self.ctx.options.get("mcp_config")
-        if not config:
+        if not config and not self.rules:
             return env
         # The same name at each turn of the topic (even across AccountHome switches), so agy's prompt prefix stays cached.
         home = PrivateHome(self.ctx.state_dir, env.get("HOME") or Path.home(), config, env, key=self.ctx.topic_id,
-                           name_home=Path.home())
+                           rules=self.rules, name_home=Path.home())
         path = home.__enter__()
         self.home = home
         if home.note:

@@ -34,12 +34,14 @@ const SearchPage: React.FC = () => {
   const nav = useNavigate();
   const qc = useQueryClient();
   const num: number | null = topicNumberOf(term);
-  const direct: SnapshotTopic | undefined = num === null ? undefined : snap?.topics.find((t: SnapshotTopic) => t.kind === 'topic' && t.number === num);
+  const directs: SnapshotTopic[] = num === null ? [] : (snap?.topics ?? []).filter((t: SnapshotTopic) => t.kind === 'topic' && t.number === num);
+  const direct: SnapshotTopic | undefined = directs.length === 1 ? directs[0] : undefined;
+  const directKeys = new Set<string>(directs.map((t: SnapshotTopic) => t.key));
   const byKey = new Map<string, SnapshotTopic>((snap?.topics ?? []).map((t: SnapshotTopic) => [t.key, t]));
-  const hits: SearchHit[] = (data ?? []).filter((h: SearchHit) => !(direct && h.seq === null && h.topic_key === direct.key));
+  const hits: SearchHit[] = (data ?? []).filter((h: SearchHit) => !(h.seq === null && directKeys.has(h.topic_key)));
   const topicHits: SearchHit[] = hits.filter((h: SearchHit) => h.seq === null);
   const msgHits: SearchHit[] = hits.filter((h: SearchHit) => h.seq !== null);
-  const total: number = hits.length + (direct ? 1 : 0);
+  const total: number = hits.length + directs.length;
   // 页面上（不在输入框里）按回车：打开直达的那个话题
   useEffect(() => {
     if (!direct) return undefined;
@@ -68,21 +70,23 @@ const SearchPage: React.FC = () => {
             </div>
           ) : null}
           {!term ? <p className="t3" style={{ padding: 24, textAlign: 'center' }}>输入关键词搜索话题标题和对话内容；输入 T 号（如 T514）回车直接打开那个话题。</p> : null}
-          {direct ? (
+          {directs.map((d: SnapshotTopic) => (
             <Link
-              to={`/topics/${encodeURIComponent(direct.key)}`}
+              key={d.key}
+              to={`/topics/${encodeURIComponent(d.key)}`}
               className="a-sdirect"
-              onMouseEnter={() => prefetchTurns(qc, direct.key)}
-              onTouchStart={() => prefetchTurns(qc, direct.key)}
+              onMouseEnter={() => prefetchTurns(qc, d.key)}
+              onTouchStart={() => prefetchTurns(qc, d.key)}
             >
               <span className="a-sdl">打开</span>
-              <TopicBadge number={direct.number} />
-              <b>{direct.title}</b>
-              {state(direct.key)}
+              <TopicBadge number={d.number} />
+              <b>{d.title}</b>
+              {directs.length > 1 && d.workspace ? <span className="a-sst">{d.workspace}</span> : null}
+              {state(d.key)}
               <ArrowRight />
-              <span className="a-sdk">回车</span>
+              {direct ? <span className="a-sdk">回车</span> : null}
             </Link>
-          ) : null}
+          ))}
           {data && !total && !isFetching && !failed ? <p className="t3" style={{ padding: 24, textAlign: 'center' }}>没有找到。</p> : null}
           {topicHits.length ? <h3 className="a-ssec">话题<em>{topicHits.length}</em></h3> : null}
           {topicHits.map((h: SearchHit, i: number) => (
@@ -95,7 +99,7 @@ const SearchPage: React.FC = () => {
               </div>
             </Link>
           ))}
-          {msgHits.length && (topicHits.length || direct) ? <h3 className="a-ssec">对话里提到<em>{msgHits.length}</em></h3> : null}
+          {msgHits.length && (topicHits.length || directs.length) ? <h3 className="a-ssec">对话里提到<em>{msgHits.length}</em></h3> : null}
           {msgHits.map((h: SearchHit, i: number) => (
             <Link key={`m:${h.topic_key}:${h.seq}:${i}`} to={hitPath(h)} className="old a-shit" onMouseEnter={() => prefetchTurns(qc, h.topic_key)} onTouchStart={() => prefetchTurns(qc, h.topic_key)}>
               <div className="tl1">

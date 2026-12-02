@@ -472,6 +472,8 @@ export interface SnapshotProject {
 
 export interface SnapshotTopic {
   key: string;
+  /** 多台机器共用一个后端：话题所在的机器（主节点不带） */
+  node?: string;
   number: number | null;
   title: string;
   kind: TopicKind;

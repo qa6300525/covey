@@ -375,7 +375,8 @@ class Questions:
             notes = self.notes.claim_held(ctx, chat, token, "feedback" if feedback else "answer",
                                           again=bool(record.get('reconcile_saved')))
             shown, text, _ = answer_message(record, answers, feedback, notes)
-            if backend_capabilities(self.harness.backend, ctx).managed_system_instructions:
+            # The answer's words alone go as the message when the session has the rules at system level (app/runs.py).
+            if backend_capabilities(self.harness.backend, ctx).system_instructions:
                 prior = {**(prior or {}), "submitted_words": submitted_words(record, answers, feedback, notes)}
             append_history(ctx.history_path, "user", text)
             if record.get('reconcile_saved'):

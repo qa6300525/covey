@@ -395,23 +395,35 @@ class ClaudeAlignmentTests(unittest.TestCase):
             process = ScriptedClaudeProcess(clock, ctx, "success", cancel=cancel)
             process.send = lambda row, send=process.send: (sent.append(row), send(row))
             return process
-        # The system channel, for when Claude declares system_instructions again (off since 2026-11-02:
-        # test_harness's test_claude_and_codex_carry_the_rules_in_the_message).
-        # A new session, a resumed one, and a fork of another: the rules are passed on every invocation.
+        # An ordinary topic's session with the rules at system level (app/runs.py): the rules and the line naming the
+        # turn's context file on every invocation, the turn's context in that file, the owner's words alone on stdin.
+        context_file = self.ctx.session_path.parent / runtime.CONTEXT_FILE
         for sid, fork in ((None, ""), (SID, ""), (None, OTHER)):
             with self.subTest(resumed=bool(sid), fork=bool(fork)):
                 ctx = dataclasses.replace(self.ctx, options={"transport": "stream-json",
                                                              **({"fork_session": fork} if fork else {})})
                 with mock.patch.object(runtime, "ClaudeProcess", launch), mock.patch.object(
                         runtime, "CompletionBudget", functools.partial(CompletionBudget, clock=clock.monotonic)):
-                    self.backend.run(RunRequest(ctx, "本轮消息", sid, inputs=RunInputs(self.cancel, run_id=RUN),
-                                                instructions=rules))
+                    self.backend.run(RunRequest(ctx, "本轮上下文：检查点文件 /x.json\n\n主人的原话", sid,
+                                                inputs=RunInputs(self.cancel, run_id=RUN), instructions=rules,
+                                                user_message="主人的原话"))
                 argv = argvs[-1]
-                self.assertEqual(argv[argv.index("--append-system-prompt") + 1], rules)
+                appended = argv[argv.index("--append-system-prompt") + 1]
+                self.assertTrue(appended.startswith(rules + "\n\n"))
+                self.assertIn(str(context_file), appended)
                 self.assertEqual("--fork-session" in argv, bool(fork))
+                self.assertEqual(context_file.read_text(), "本轮上下文：检查点文件 /x.json\n\n主人的原话")
                 user = [row for row in sent if row.get("type") == "user"][-1]
-                self.assertNotIn("Constraints for this bridge", json.dumps(user, ensure_ascii=False))
-                self.assertIn("本轮消息", json.dumps(user, ensure_ascii=False))
+                self.assertEqual([part.get("text") for part in user["message"]["content"]], ["主人的原话"])
+        # Without rules at system level the whole prompt is the message, and no context file is written.
+        context_file.unlink()
+        with mock.patch.object(runtime, "ClaudeProcess", launch), mock.patch.object(
+                runtime, "CompletionBudget", functools.partial(CompletionBudget, clock=clock.monotonic)):
+            self.backend.run(RunRequest(self.ctx, "规定加本轮消息", SID, inputs=RunInputs(self.cancel, run_id=RUN)))
+        self.assertNotIn("--append-system-prompt", argvs[-1])
+        self.assertFalse(context_file.exists())
+        user = [row for row in sent if row.get("type") == "user"][-1]
+        self.assertEqual([part.get("text") for part in user["message"]["content"]], ["规定加本轮消息"])
         self.assertNotIn("--append-system-prompt", stream_argv(self.backend, self.ctx))
         self.assertNotIn("--append-system-prompt", stream_argv(self.backend, self.ctx, catalog=True,
                                                                 instructions=rules))

@@ -144,7 +144,7 @@ class RunsTest(unittest.TestCase):
         self.assertIn("窗口在周六", rules)
         self.assertIn("/data/out/bill.csv", rules)
         self.assertLess(rules.index("窗口在周六"), rules.index(CHECKPOINT_RULES))
-        resumed = self.runs._with_rules(self.ctx, self.job, "MSG", rules, system=False, fresh=False, rules_session=False)
+        resumed = self.runs._with_rules(self.ctx, self.job, "MSG", rules, fresh=False, rules_session=False)
         self.assertIn("窗口在周六", resumed)
         self.assertNotIn("/data/out/bill.csv", resumed)
         self.assertTrue(resumed.endswith(CHECKPOINT_RULES))
@@ -153,7 +153,7 @@ class RunsTest(unittest.TestCase):
         os.environ.pop(projects.MEMORY_ENV)
         rules = self.runs.bridge_rules(self.ctx, self.job)
         self.assertNotIn("专项", rules)
-        resumed = self.runs._with_rules(self.ctx, self.job, "MSG", rules, system=False, fresh=False, rules_session=False)
+        resumed = self.runs._with_rules(self.ctx, self.job, "MSG", rules, fresh=False, rules_session=False)
         self.assertNotIn("窗口在周六", resumed)
 
 

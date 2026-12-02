@@ -23,7 +23,7 @@ from covey.backends.codex import consult
 from covey.core import env as cenv
 from covey.core.failure import said_of
 from covey.core.file_lock import LOCK_ROOT_ENV, runtime_locks_enabled
-from covey.core.harness import CONSULT, LEAD, LOOK, READ, TOOL_LIMIT, JobCancelled, RunResult
+from covey.core.harness import CONSULT, LEAD, LOOK, READ, TOOL_LIMIT, JobCancelled, RunResult, split_turn
 from covey.core.paths import entry_script
 from covey.core.process import device_of
 from covey.core.protocol import deliver_event, retry_note
@@ -51,6 +51,10 @@ CODEX_INSTRUCTIONS = (
     "（不要使用 request_user_input_async），以便飞书展示。不要把未回答视为同意。提问正文支持长文本；避免在普通最终答案中假装等待工具回答。"
     "子 agent 仅执行明确的子任务；最终由主任务汇总结果。结束主任务前必须等待所有子 agent 达到最终状态并收集结果，不能把仍在运行的子 agent 留到下一轮。"
 )
+
+# A thread with the rules as its developer instructions gets the turn's context in this file of its topic, the owner's
+# words alone as the message (core/harness.py split_turn).
+CONTEXT_FILE = "codex-turn.md"
 
 
 # A Bridge tool's call may take as long as core/butler_requests.py waits for its answer (120 seconds): Codex gives
@@ -185,7 +189,7 @@ def start_turn(rpc, request, ctx, prompt, session_id):
         raise failed("identity_mismatch")
 
 
-def open_thread(rpc, request, state, observe):
+def open_thread(rpc, request, state, observe, instructions):
     """Initialize the app server and start, resume or fork the thread; check its identity."""
     ctx, session_id = request.context, request.session_id
     rpc.reply_state = state
@@ -196,7 +200,7 @@ def open_thread(rpc, request, state, observe):
     rpc.request("initialize", {"clientInfo": {"name": "feishu_bridge", "version": "1.0"},
                 "capabilities": {"experimentalApi": True}})
     rpc.send({"method": "initialized"})
-    params, fork = thread_params(ctx, session_id, request.instructions, rpc.process)
+    params, fork = thread_params(ctx, session_id, instructions, rpc.process)
     reply = rpc.request("thread/resume" if session_id else "thread/fork" if fork else "thread/start", params, timeout=60)
     rpc.thread_id = reply["thread"]["id"]
     if (not is_identifier(rpc.thread_id) or (session_id is not None and rpc.thread_id != session_id)
@@ -207,7 +211,8 @@ def open_thread(rpc, request, state, observe):
 
 
 def run_appserver(request, env):
-    ctx, prompt, session_id = request.context, request.prompt, request.session_id
+    ctx, session_id = request.context, request.session_id
+    instructions, prompt = split_turn(request, CONTEXT_FILE)
     state = CodexReplyState(ctx.options, request.inputs.run_id, request.publish)
     rpc = None
     observe, control, callback = request.observers.process, request.observers.control, request.observers.event
@@ -232,7 +237,7 @@ def run_appserver(request, env):
             rpc = AppServer(argv, ctx.workdir, env, **({"ctx": ctx} if device_of(ctx) else {}))
             rpc.no_questions = ctx.options.get(TOOL_LIMIT) == CONSULT  # A 协作 ask asks nobody (backends/codex/turn.py).
             try:
-                open_thread(rpc, request, state, observe)
+                open_thread(rpc, request, state, observe, instructions)
                 break
             except RpcError as exc:
                 if (exc.code == "identity_mismatch" or type(rpc) is not AppServer

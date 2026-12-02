@@ -6,7 +6,8 @@ import { toast } from 'sonner';
 import { Skeleton } from '@/components/ui/skeleton';
 import type { SnapshotProject, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { prefetchRoom, prefetchTurns, useArchiveTopic, useRenameTopic, useSettings, useSnapshot, useWarmup } from '@client/src/hooks/use-workbench';
+import { prefetchRoom, prefetchTurns, useArchiveTopic, useMe, usePeerSettings, useRenameTopic, useSettings, useSnapshot, useWarmup } from '@client/src/hooks/use-workbench';
+import { mergeLaunchWorkspaces } from '@client/src/api/peer';
 import { errorText } from '@client/src/lib/workbench-format';
 import { byRecent, hhmm, isRunning, isWaiting, pref, setPref, staleWords, toneOf, toneWord, topicNumberOf, type ToneKey } from './lib';
 import { Avatar, Dot, useTick } from './ui';
@@ -423,10 +424,12 @@ const SideSearch: React.FC<{ mini: boolean }> = ({ mini }) => {
   const ref = React.useRef<HTMLInputElement>(null);
   const [value, setValue] = useState<string>('');
   const { data } = useSnapshot();
-  // 输入的是 T 号、快照里有这个话题：回车直接打开它
+  // 输入的是 T 号、快照里唯一命中这个话题时回车直达；多机同号时交给搜索页挑
   const direct = (): SnapshotTopic | undefined => {
     const n: number | null = topicNumberOf(value);
-    return n === null ? undefined : data?.topics.find((t: SnapshotTopic) => t.kind === 'topic' && t.number === n);
+    if (n === null) return undefined;
+    const hits: SnapshotTopic[] = (data?.topics ?? []).filter((t: SnapshotTopic) => t.kind === 'topic' && t.number === n);
+    return hits.length === 1 ? hits[0] : undefined;
   };
   useEffect(() => {
     const on = (e: KeyboardEvent): void => {
@@ -540,10 +543,13 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
     setPref('side_width', String(SIDE_DEF));
   };
   const settingsQuery = useSettings();
+  const peerSettingsQuery = usePeerSettings();
+  const meQuery = useMe();
   // 桌面上展开的侧栏里，普通话题能拖到专项上（v38，Covey 认 project_join 才开）；手机抽屉不开，不和滑动、侧栏手势抢
   const dragOn: boolean = !mini && !drawer && canDo(settingsQuery.data?.data?.ops, 'project_join');
   const launchData = settingsQuery.data?.data?.launch;
-  const launchOn: boolean = !!launchData;
+  const peerLaunchData = peerSettingsQuery.data?.data?.launch;
+  const launchOn: boolean = !!launchData || !!peerLaunchData;
   const [unOpen, setUnOpen] = useState<boolean>(false);
   const [oldOpen, setOldOpen] = useState<boolean>(() => pref('grp.old', '0') === '1');
   const [oldWas, setOldWas] = useState<string>('');
@@ -688,7 +694,9 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
     const ry: number = y.waiting || y.stopped ? 0 : y.running ? 1 : 2;
     return rx - ry || y.last - x.last || x.name.localeCompare(y.name);
   });
-  const configuredWs: string[] = (launchData?.workspaces ?? []).map((w) => w.name).filter((name: string) => !!name && !wsMap.has(name));
+  const configuredWs: string[] = mergeLaunchWorkspaces(launchData, peerLaunchData, meQuery.data?.peer)
+    .map((w) => w.name)
+    .filter((name: string) => !!name && !wsMap.has(name));
   // 手机抽屉：点了链接才收起（换页本来也会收）；展开收起专项、点“还有 N 个”、点搜索框都不收
   const go = (e: React.MouseEvent): void => {
     if (drawer && e.target instanceof Element && e.target.closest('a')) setMenu(false);
