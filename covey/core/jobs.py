@@ -299,6 +299,20 @@ def jobs_dir(state_dir: Path) -> Path:
     return path
 
 
+_READ_FOLDERS = set()  # The jobs folders this process made sure of for its reads (``records_dir``).
+
+
+def records_dir(state_dir: Path) -> Path:
+    """<state>/jobs for a read of the records: made (private, 0700) the first time this process reads them, not with a mkdir and
+    a chmod on the network disk for every read (2026-12-01 T1083: about a hundred a second from the web page's quick look, each
+    chmod a write the disk serves after everything else). A writer still goes through ``jobs_dir``."""
+    path = state_dir / "jobs"
+    if path not in _READ_FOLDERS:
+        ensure_private_dir(path)
+        _READ_FOLDERS.add(path)
+    return path
+
+
 def job_key(message_id: str, job_id: int | str) -> str:
     return safe_slug(message_id or str(job_id))
 
@@ -525,7 +539,7 @@ def select_job_records(state_dir: Path, where, *, log=None, narrow=None, **filte
     A record ``where`` raises on is left out; ``log`` hears of it once (JsonDirectoryStore.query).
     ``filters`` narrow by indexed fields first (status=RUNNING): only those records are read. ``narrow`` also, by a
     test of the indexed and carried fields (core/store.py CARRIED: ``updated_at``) that ``where`` implies."""
-    records = [record for _, record in directory_store(jobs_dir(state_dir)).query(where, log=log, narrow=narrow,
+    records = [record for _, record in directory_store(records_dir(state_dir)).query(where, log=log, narrow=narrow,
                                                                                     **filters)]
     records.sort(key=lambda item: (str(item.get("updated_at") or item.get("created_at") or ""),
                                   int(item.get("job_id") or 0)), reverse=True)
@@ -540,13 +554,13 @@ def running_job_records(state_dir: Path) -> list[dict[str, Any]]:
 
 def max_job_id(state_dir: Path) -> int:
     """The largest job number of any record, 0 without one; from the index, no record is read."""
-    return directory_store(jobs_dir(state_dir)).max_field("job_id")
+    return directory_store(records_dir(state_dir)).max_field("job_id")
 
 
 def topic_job_records(state_dir: Path, topic_id: str, **filters) -> list[dict[str, Any]]:
     """One topic's job records, narrowed by indexed fields (chat_id, job_id, status). Copies only
     those: a full list copies every record, about 0.3 s for the live 774."""
-    return [record for _, record in directory_store(jobs_dir(state_dir)).query(topic_id=topic_id, **filters)]
+    return [record for _, record in directory_store(records_dir(state_dir)).query(topic_id=topic_id, **filters)]
 
 
 def find_job_record(state_dir: Path, ref: str) -> dict[str, Any] | None:

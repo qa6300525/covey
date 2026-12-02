@@ -14,7 +14,8 @@ KINDS) as the owner's own and says (state, message) for the ack.
   core/placement.py quiet and ``marked``); the butler's words are new top-level messages.
   To a project's lead (core/projects.py lead_record; COVEY_PROJECTS=1) the words are the owner's quoted reply to the project card: the lead's
   topic is spoken to as any (a running turn takes them as a supplement), the project's own word wake-ups aside; a project that is over, or
-  a lead that cannot be read, is ``failed``.
+  a lead that cannot be read, is ``failed``. In the room, one picked alone with no integrator or quote is whom the words go to, whatever
+  the topic_key (``aimed``).
 - ``forget``: one entry of a project's memory is voided as 删 on the project card does it (core/project_memory.py delete); ``done`` says 已作废 with
   the start of its text, an entry that is not there is ``failed``.
 - ``seen``: the topic's latest result is marked as seen, as the owner's read receipt in Feishu does (core/topic_seen.py record_reads), so
@@ -174,12 +175,25 @@ class Ops:
         return web_quota.refresh(self.fetch, payload.get("skip", []))
 
     def topic(self, state, chat, key):
-        """(app, ctx) of the owner's topic ``key``; ValueError when it is not one (unknown, another chat's, retired, the butler's)."""
-        found = self.env.topics.target(state, str(key or ""), chat)
+        """(app, ctx) of the owner's topic ``key``; ValueError when it is not one (unknown, another chat's, retired, the butler's).
+        A project's lead is one too (``lead_topic``), so its question is answered, set aside and stopped from the page as on its card."""
+        key = str(key or "")
+        found = self.env.topics.target(state, key, chat)
         if found is None:
-            raise ValueError("这个话题不认识，或不在你的私聊里，或已经结束")
+            return self.lead_topic(state, chat, key)
         app, ctx, _ = found
-        return app, dataclasses.replace(ctx, topic_id=str(key))
+        return app, dataclasses.replace(ctx, topic_id=key)
+
+    def lead_topic(self, state, chat, key):
+        """(app, ctx) of the project's lead ``key`` in ``chat``: ``Topics.target`` gives none for a lead (its Traits row is no card
+        target), so the context is the one the page's say to it takes (app/butler_projects.py lead_target), the lead's topic as a
+        click on its question card in Feishu reaches it. ValueError for any other topic, a lead of another chat, or projects off."""
+        from covey.app.butler_projects import lead_target
+        record = projects.lead_record(state, key, chat) if key else {}
+        found = lead_target(self.env, record) if record and record.get("chat_id") == chat else None
+        if found is None or found[1].topic_id != key:
+            raise ValueError("这个话题不认识，或不在你的私聊里，或已经结束")
+        return found
 
     def question_target(self, state, chat, key, row):
         """(app, ctx) for answering, dismissing or stopping a question on an ordinary topic, a project lead or the butler."""
@@ -221,14 +235,16 @@ class Ops:
             return self.say_model_subagents(state, chat, row, payload, text, files)
         if self.collaborating(topic, payload):
             return self.say_collab(state, chat, row, payload)
+        topic = self.aimed(topic, payload)
         if is_butler_root(topic, chat):
             return self.tell_butler(chat, row, self.attach(state, topic, text, files))
         lead = projects.lead_record(state, topic, chat)
         app = self.lead_app(state, lead) if lead else self.topic(state, chat, topic)[0]
         text = self.attach(state, topic, text, files)
-        if self.asking(state, chat, topic):
-            if lead:
-                raise ValueError("负责人正在等你答题，请在题目里回答")
+        # A topic's words while its question waits answer it (``answer_with_words``). A lead's are a turn of its own and its question
+        # waits on, as the owner's Feishu message to it that does not quote the question's card is (app/interaction.py: the butler's
+        # family answers at the top level); they were refused, while the page's box said to write there (T952).
+        if not lead and self.asking(state, chat, topic):
             return self.answer_with_words(state, chat, topic, row, text)
         if lead and lead.get("state") == projects.DONE:  # His words open a finished project again (a steer reaches no owner_turn).
             projects.update(state, lead["id"], project_loop.owner_spoke)
@@ -285,6 +301,17 @@ class Ops:
     def quoted_collab(payload) -> str:
         quote = payload.get("quote")
         return str(quote.get("collab") or "") if isinstance(quote, dict) else ""
+
+    def aimed(self, topic, payload) -> str:
+        """The topic a say that is no collaboration goes to: ``topic``, the page's topic_key, save in the room with one picked alone (no
+        integrator, no quote): the page's ``route`` sends that to the one picked (the butler's desk when it is the butler), so a topic_key
+        that is someone else is the page's slip, and the one the owner picked is whom he spoke to (T1122: words to a lead went to the butler)."""
+        picked = self.picked(payload)
+        if (payload.get("room") is not True or len(picked) != 1 or picked[0] == topic or payload.get("integrator")
+                or isinstance(payload.get("quote"), dict)):
+            return topic
+        self.runtime.log(f"web say goes to the one picked, not topic_key={topic[:12]}: to={picked[0][:12]}")
+        return picked[0]
 
     def collaborating(self, topic, payload) -> bool:
         """Whether the say goes through ``route`` (several picked, one that is not the page's topic, or a quote of a collaboration). A say

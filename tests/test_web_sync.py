@@ -1603,9 +1603,9 @@ class SwitchTest(WebCase):
         self.assertEqual(context_for_topic(ctx, {"chat_id": CHAT, "chat_type": "p2p", "message_id": "om_real"}, lambda w: w).reply_to_message_id, "om_real")
         self.assertTrue(web_sync.is_web_message("web-x") and not web_sync.is_web_message("om_web-x"))
 
-    def test_on_there_are_three_threads(self):
-        """The quick looks, the full pass (its own thread since T673: a slow read there holds up no quick look) and the inbox."""
-        self.assertEqual([name for name, _ in self.sync.threads()], ["web-push", "web-pass", "web-inbox"])
+    def test_on_there_are_four_threads(self):
+        """The quick looks, the full pass, the inbox, and the immediate touch thread (T765)."""
+        self.assertEqual([name for name, _ in self.sync.threads()], ["web-push", "web-pass", "web-inbox", "web-touch"])
 
     def test_the_bridge_lists_the_threads_only_with_the_switch(self):
         from covey.app.unified import UnifiedBridgeApp

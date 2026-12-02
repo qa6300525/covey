@@ -3,6 +3,7 @@ the page is sent. Reading only: it sends nothing and holds no lock (rule 1, AGEN
 
 from __future__ import annotations
 
+import copy
 import logging
 import hashlib
 import itertools
@@ -13,15 +14,17 @@ import threading
 import time
 from pathlib import Path
 
-from covey.app import owner_send, pins, project_lead, project_loop, revisits as revisit_rules, topic_links, web_images, web_live_events, web_pairing, web_room, web_said, web_switch, web_turns
-from covey.core import board_read, collab, collab_records, fast_json, look, model_council as core_council, project_library, project_memory, projects, queued_inputs as core_queued, revisits, store, subagents as core_subagents, turn_source, web_ended, web_sync
+from covey.app import owner_send, pins, project_lead, project_loop, revisits as revisit_rules, topic_links, web_images, web_live_events, web_pairing, web_room, web_said, web_session, web_switch, web_turns
+from covey.core import board_read, collab, collab_records, fast_json, look, model_council as core_council, project_library, project_memory, projects, queued_inputs as core_queued, revisits, store, subagents as core_subagents, topic_first, turn_source, web_ended, web_sync
 from covey.core import owner_send as owner_send_records
 from covey.core import memory as core_memory
 from covey.core import progress as turn_progress
 from covey.core.history_storage import history_lines
 from covey.core.butler import butler_topic_id
+from covey.core.butler import enabled as butler_on
 from covey.core.checkpoint import upload_ledger
 from covey.core.jobs import job_key, select_job_records, topic_job_records
+from covey.core.metrics import run_start, timings_of
 from covey.core.model_names import model_name
 from covey.core.redaction import TOPIC_KEY as REDACTION_KEY
 from covey.core.state import epoch_seconds, read_object
@@ -38,11 +41,20 @@ TOPIC_DAYS = 30  # A full look takes the topics with a job written within this m
 REBUILD_SECONDS = 1800.0
 FOLDER_SECONDS = 60.0  # A folder the pass reads whole (Collector.folder) is listed again at least this often, changed or not.
 MENU_SECONDS = 60.0  # How long the model menu a topic's ``config`` reads is kept (Collector.menu).
+COLLAB_SECONDS = 30.0
+SETTLE_SECONDS = 2.0
+META_KEPT = 4096
+LATER_SECONDS = 60.0
+HOT_REBUILD_SECONDS = 60.0
+FIRST_SECONDS = 600.0
+PROJECTS_FORCED = 2
+RECEIPT_FILES_KEPT = 8192
 TURNS_KEPT = 100  # The newest turns of a topic that are pushed.
 STATE_WORDS = {"done": "做完", "waiting_user": "等你", "cancelled": "已停止", "failed": "失败", "interrupted": "失败"}
 BUTLER_TITLE = "管家"
 LEAD_TITLE = "负责人"
 EXTRA_TURNS = 20  # The newest turns of a topic that get their process and plan; every kept turn gets its figures (each read from its trace file once).
+STEPS_SECONDS = 7 * 86400  # A turn that ended more than this long ago goes without its process (``steps``); its plan, figures and words stay.
 FIGURES_KEPT = 8192  # Ended turns whose figures are remembered (a few numbers each): all kept turns of all topics a full look builds.
 # The caches go oldest first, a quarter at a time, never all at once (``Shared.keep``): a cleared cache read every topic's
 # history and trace files again in the next steps (2026-11-23 T673: 512 ended turns' extras were cleared every 26 topics).
@@ -67,6 +79,13 @@ def estimate_of(job, turn) -> None:
         turn["estimate_seconds"] = value
     else:
         turn.pop("estimate_seconds", None)
+
+
+def steps_expired(turn, now) -> bool:
+    """Whether an ended turn's process is no longer pushed (STEPS_SECONDS after it ended); a turn without an end (running, waiting)
+    keeps it, as does any turn while ``now`` is not known."""
+    ended = turn.get("ended_at") or 0
+    return bool(ended) and bool(now) and now - float(ended) > STEPS_SECONDS
 
 
 _find_codex_rollout = core_subagents.find_codex_rollout
@@ -108,6 +127,12 @@ class Shared:
         # topic id -> (its inputs as the pass's last build of it read them, ((type, key), rev) of each item that build made, when it
         # is built again whatever its inputs say): Collector.unchanged. Only the pass's thread writes it.
         self.prints = {}
+        self.meta = {}  # path of a topic.json or gist.json -> (its stamp, what read_object made of it) (``Collector.kept_json``).
+        self.later = {}  # topic id -> (what its 定时回看 and drafts are made from, monotonic time, later_and_drafts) (``Collector.later_of``).
+        self.hot_prints = {}  # topic id -> (its ``hot_inputs``, the seq of the build, its items, when it is built again whatever they say).
+        self.firsts = {}  # member topic id -> (web_pairing.first_came, monotonic time) once it has run (``Collector.first_came``).
+        self.labels = {}  # topic id -> (its topic.json's stamp, board_read.topic_label) (``Collector.label_of``).
+        self.receipt_files = {}  # path of a project's receipt -> (its stamp, its record) (``Collector.inbox_of``).
 
     def next_seq(self) -> int:
         return next(self.seq)
@@ -168,7 +193,8 @@ class Collector:
         self.pass_left, self.pass_done = [], False
         self.urgent = 0  # How many of the last look's items, at its head, are the hot topics' (WebSync.push_once sends them first).
         self.groups = []  # The last look's items by whose they are: [(topic or "project:<id>", seq of its read, items)] (WebSync).
-        self.projects_due = True  # The next quick look builds every project again, not only the ones that changed (a pass started).
+        self.projects_due = True  # The next quick looks build every project again, not only the ones that changed (a pass started).
+        self.projects_left = set()  # The projects still to be built again since ``projects_due`` (PROJECTS_FORCED a look).
         self.history, self.extra, self.figures, self.files = self.shared.history, self.shared.extra, self.shared.figures, self.shared.files
         self.receipts, self.job_seqs, self.states, self.unpaired = self.shared.receipts, self.shared.job_seqs, self.shared.states, self.shared.unpaired
         self.leads = {}  # lead topic id -> its project's record (COVEY_PROJECTS=1 only), from this look.
@@ -178,6 +204,7 @@ class Collector:
         self.origins = None  # web_said.Origins of the owner's chat: who wrote each hand-on, read once.
         self.moved = 0.0  # Monotonic time of the last progress of a look and its push: a topic built, a batch sent (WebSync.loop's stuck check).
         self.collab_cache, self.collab_primed = {}, False  # name -> ((mtime_ns, size), record) of <state>/collab/ (read_collabs).
+        self.collab_dir = (None, -math.inf, None, False)
         self.collab_now, self.collab_helpers, self.collab_topics = {}, {}, set()  # This look's: id -> record (the chat's), helper topic -> records, topics in any.
         self.menu_at, self.menu_models = -MENU_SECONDS, {}  # The model menu (available_models) a topic's ``config`` reads, read again after MENU_SECONDS.
         self.due = math.inf  # When the items of the topic being built change by themselves (``files_due``): it is built again by then.
@@ -229,6 +256,7 @@ class Collector:
         if self.origins is None or self.origins.chat != str(chat):
             self.origins = web_said.Origins(state, chat)
         self.room.refresh(state)
+        self.look_inputs(state)  # The 定时回看 and drafts by topic (two folders' stamps), the switches and the menu: once a look.
         self.read_collabs(state, chat)
         return state
 
@@ -251,10 +279,12 @@ class Collector:
 
     board_due = True  # The quick look reads the board before its first build (a pass reads it when it starts).
 
-    def build(self, state, chat, topic, now, sent=None) -> tuple:
+    def build(self, state, chat, topic, now, sent=None, hot=False) -> tuple:
         """(seq, items) of ``topic``: its records read now, after the seq is taken (``Shared.next_seq``). ``sent`` (the pass's: what the
         page has, (type, key) -> rev): its inputs are read first (``inputs``), before anything the build reads, and when they are those of
-        its last build and the page has what that build made (``unchanged``), nothing is built: (seq, None)."""
+        its last build and the page has what that build made (``unchanged``), nothing is built: (seq, None). ``hot`` (the quick look's,
+        a topic not acted on): one that only waits whose ``hot_inputs`` are those of its last build, not HOT_REBUILD_SECONDS old,
+        is that build again, its seq and its items (a read older than what the page has of it is never sent after it: fresh_items)."""
         seq = self.shared.next_seq()
         self.doing = f"topic {topic[:12]}"
         records = sorted(topic_job_records(state, topic, chat_id=chat), key=board_read.job_number)
@@ -263,22 +293,36 @@ class Collector:
         if sent is not None and self.unchanged(topic, inputs, now, sent):
             self.moved = time.monotonic()
             return seq, None
+        waits = self.hot_inputs(state, chat, topic, records) if hot else None
+        if waits is not None:
+            with self.shared.lock:
+                kept = self.shared.hot_prints.get(topic)
+            if kept is not None and kept[0] == waits and now < kept[3]:
+                self.moved = time.monotonic()
+                return kept[1], kept[2]
         self.due = math.inf
         items = self.topic_items(state, chat, topic, records, now)
         if sent is not None:
             self.keep_inputs(topic, inputs, items, now)
+        if not self.retired:
+            with self.shared.lock:  # Any other build of it (acted on, the pass's, a touch's): the quick look's next is a whole one.
+                if waits is None:
+                    self.shared.hot_prints.pop(topic, None)
+                else:
+                    self.shared.hot_prints[topic] = (waits, seq, items, min(self.due, now + HOT_REBUILD_SECONDS))
         self.moved = time.monotonic()
         return seq, items
 
-    def build_each(self, state, chat, topics, now, sent=None, always=()) -> tuple:
+    def build_each(self, state, chat, topics, now, sent=None, always=(), hot=()) -> tuple:
         """([(topic, seq, items)], the topics whose build raised, the topics left unbuilt) of ``topics``, one at a time. One that raises
         (a record of a shape the build does not know, a read that failed) is left out of this look and logged once per topic and error;
         the others go on. A busy index (core/store.py Busy) ends the look: nothing of it is sent. ``sent``: the pass's (``build``); the
-        topics in ``always`` are built whatever their inputs (the butler's and the leads' conversations read other topics' files)."""
+        topics in ``always`` are built whatever their inputs (the butler's and the leads' conversations read other topics' files); those
+        in ``hot`` (the quick look's, not acted on) may be their last build again (``build`` ``hot``)."""
         groups, failed, kept = [], [], []
         for topic in topics:
             try:
-                seq, mine = self.build(state, chat, topic, now, None if topic in always else sent)
+                seq, mine = self.build(state, chat, topic, now, None if topic in always else sent, hot=topic in hot)
             except store.Busy:
                 raise
             except Exception as exc:  # noqa: BLE001 - one topic must not hold up the others
@@ -322,12 +366,18 @@ class Collector:
             self.read_board(state, chat, now)
         quick = [topic for topic in hot | self.hot | touched if topic not in family and topic not in out]
         looked = [topic for topic in family if (topic in hot or topic in self.hot or topic in touched) and topic not in out]
-        groups, _, _ = self.build_each(state, chat, [*quick, *looked], now)
+        groups, _, _ = self.build_each(state, chat, [*quick, *looked], now, hot=set(quick) - touched)
         self.shared.built([topic for topic, _, mine in groups if topic in quick or mine])
+        with self.shared.lock:  # Kept for the topics this look builds alone: one hot again later is built whole once (T1089).
+            for topic in [topic for topic in self.shared.hot_prints if topic not in quick]:
+                del self.shared.hot_prints[topic]
         self.mark("projects")
         seq = self.shared.next_seq()
-        made = self.project_items(state, chat, records, force=self.projects_due) + self.collab_items()
-        self.projects_due = False
+        if self.projects_due:
+            self.projects_left, self.projects_due = {str(record.get("id")) for record in records}, False
+        forced = set(sorted(self.projects_left)[:PROJECTS_FORCED])
+        made = self.project_items(state, chat, records, force=forced) + self.collab_items()
+        self.projects_left -= forced
         groups += [(f"{each['type']}:{each['key']}", seq, [each]) for each in made]
         # The look went through: what it was asked to build is done with. A topic whose build raised was logged; it is built again when
         # it runs, asks or is touched again, and by every pass (kept in the hot set it would read the board again at every look).
@@ -340,6 +390,20 @@ class Collector:
         self.urgent = len(items)
         self.mark("")
         return items
+
+    def collect_touched(self, chat, topics, now) -> list:
+        """A look of its own at ``topics``, the ones the page just acted on (WebSync.touch_once): those alone are built, with the
+        board's reading the last quick look left in ``shared`` (it reads the board again soon after: Collector.touch). One whose read is
+        stuck in a left-behind thread is left to the quick look. ``groups`` says whose each item is and when it was read."""
+        state = self.look_begins(chat, now)
+        out = self.shared.alive_stuck()
+        self.mark("projects")
+        self.read_projects(state, chat)
+        groups, _, _ = self.build_each(state, chat, [topic for topic in topics if topic not in out], now)
+        self.shared.built([topic for topic, _, _ in groups])
+        self.groups = groups
+        self.mark("")
+        return [each for _, _, mine in groups for each in mine]
 
     def collect_pass(self, chat, now, full, skip=(), sent=None) -> tuple:
         """One step of the full pass (WebSync.pass_once, its own thread: a slow read here holds up no quick look). When ``full`` and
@@ -423,14 +487,14 @@ class Collector:
         writer of these renames a whole new file in, so the folder's stamp moves with each write; the time is for a stamp that did not)."""
         stamp = file_stamp(path)
         kept = self.folders.get(str(path))
-        if kept is not None and kept[0] == stamp and self.now - kept[1] < FOLDER_SECONDS:
+        if kept is not None and kept[0] == stamp and kept[3] and self.now - kept[1] < FOLDER_SECONDS:
             return kept[2]
         try:
             files = sorted(Path(path).glob("*.json")) if stamp is not None else []
         except OSError:
             files = []
         made = make(files)
-        self.folders[str(path)] = (stamp, self.now, made)
+        self.folders[str(path)] = (stamp, self.now, made, settled(stamp))
         return made
 
     def inputs(self, state, chat, topic, records):
@@ -456,6 +520,51 @@ class Collector:
         ]
         if project_proposals.enabled():
             files.append(file_stamp(topic_gist.path(state, topic)))
+        involved = sorted((cid, web_sync.rev(record)) for cid, record in self.collab_now.items()
+                          if topic in parties(record)) if topic in self.collab_topics else []
+        joined = sorted((pid, projects.joined_at(record, topic)) for pid, record in self.projects.items() if projects.joined_at(record, topic))
+        ended_entry = web_ended.entry(state, chat, topic)
+        sub_stamp = [(r.get("thread_id"), r.get("status"), r.get("file_mtime_ns"), r.get("file_size"),
+                      r.get("last_activity_at"), r.get("ended_at"))
+                     for r in core_subagents.list_persisted(state, topic)]
+        council_stamp = [(c.get("id"), c.get("status"), c.get("updated_at"))
+                         for c in core_council.list_councils(state, topic)]
+        queue_stamp = [(q.get("id"), q.get("updated_at")) for q in core_queued.list_items(state, topic)]
+        return web_sync.rev([records, questions, files, involved, joined, [self.room.relayed_at(record) for record in records],
+                             self.board.get(topic, "") if self.board is not None else None, topic in self.unseen,
+                             self.later.get(topic), self.drafts.get(topic), self.look_rev, ended_entry, sub_stamp, council_stamp, queue_stamp])
+
+    def hot_inputs(self, state, chat, topic, records):
+        """What a hot topic that only waits is built from (``inputs``'s reading, and the stamps of its waiting turns' traces and
+        checkpoints), a hash; None for one whose items may change by themselves or with what no stamp says: a task queued, running
+        or stopping (its progress, its seconds), a waiting turn whose run has not ended (its 用时), one waiting for 开始 (its launch
+        card's choices), active subagents or councils, the butler's and a lead's (they read other topics' files)."""
+        if topic == butler_topic_id(chat) or topic in self.leads:
+            return None
+        if any(record.get("status") in RUNNING or record.get("status") == board_read.START for record in records):
+            return None
+        if topic in core_subagents.active_topic_ids(state) or topic in core_council.active_topic_ids(state) or self.live_subagents(topic) > 0:
+            return None
+        if any(record.get("status") not in ENDED and run_start(timings_of(record)) is not None
+               and not isinstance(timings_of(record).get("execution_finished"), (int, float)) for record in records):
+            return None  # A turn that waits with its run not ended (a question its task asks while it lives): its 用时 goes on.
+        from covey.core import project_proposals, topic_gist
+        from covey.core.trace_store import trace_path
+        questions = [row for _, row in directory_store(state / "questions").query(chat_id=chat, topic_id=topic)]
+        files = [
+            file_stamp(state / "topics" / topic / "history.jsonl"),
+            file_stamp(topic_file(state, topic)),
+            file_stamp(state / "topics" / topic / "codex_session_id"),
+        ]
+        if project_proposals.enabled():
+            files.append(file_stamp(topic_gist.path(state, topic)))
+        for record in records:
+            if record.get("status") in ENDED:
+                continue
+            if record.get("key"):
+                files.append(file_stamp(trace_path(state, str(record["key"]))))
+            if record.get("checkpoint_path"):
+                files.append(file_stamp(record["checkpoint_path"]))
         involved = sorted((cid, web_sync.rev(record)) for cid, record in self.collab_now.items()
                           if topic in parties(record)) if topic in self.collab_topics else []
         joined = sorted((pid, projects.joined_at(record, topic)) for pid, record in self.projects.items() if projects.joined_at(record, topic))
@@ -497,14 +606,21 @@ class Collector:
     def read_collabs(self, state, chat) -> None:
         """This look's collaborations of ``chat`` (``collab_now``) from <state>/collab/, a file read again only when it changed (its
         inode too: a rewrite within one tick of the clock keeps its mtime and often its size); a topic in one whose record changed is
-        built on the next look (``touch``: its marks and its 已协助 line). Without COVEY_COLLAB nothing is read and nothing is kept."""
+        built on the next look (``touch``: its marks and its 已协助 line). The folder is listed (and each file stat'ed) again only when
+        its stamp moved, it was not ``settled`` when last listed, or COLLAB_SECONDS after the last listing. Without COVEY_COLLAB
+        nothing is read and nothing is kept."""
         if not turn_source.enabled():
             self.collab_cache, self.collab_primed = {}, False
             self.collab_now, self.collab_helpers, self.collab_topics = {}, {}, set()
             self.job_seqs.clear()
             return
+        folder, clock = Path(state) / collab_records.FOLDER, time.monotonic()
+        listed = file_stamp(folder)
+        if (self.collab_primed and self.collab_dir[2] == chat and listed == self.collab_dir[0] and self.collab_dir[3]
+                and clock - self.collab_dir[1] < COLLAB_SECONDS):
+            return  # Not one written since the last listing (each write renames a file in): as read then, not a stat a file.
         try:
-            paths = sorted((Path(state) / collab_records.FOLDER).glob("*.json"))
+            paths = sorted(folder.glob("*.json"))
         except OSError:
             paths = []
         seen, mine, changed = {}, {}, []
@@ -524,6 +640,7 @@ class Collector:
             if record and record.get("chat_id") == chat:
                 mine[str(record["id"])] = record
         self.collab_cache, self.collab_primed, self.collab_now = seen, True, mine
+        self.collab_dir = (listed, clock, chat, settled(listed))
         self.collab_helpers, self.collab_topics = {}, set()
         for record in sorted(mine.values(), key=lambda each: float(each.get("created_at") or 0)):
             self.collab_topics |= parties(record)
@@ -618,12 +735,13 @@ class Collector:
 
     @staticmethod
     def family_live(state, chat, topics) -> set:
-        """Which of ``topics`` has a task running or a question waiting: one index query of the running tasks, one of the questions each."""
+        """Which of ``topics`` has a task running or a question waiting: one index query of the running tasks, one of the chat's
+        pending questions (not one a topic: 16 of them each look, T1083)."""
         wanted = set(topics)
-        found = {record.get("topic_id") for record in select_job_records(
-            state, lambda record: record.get("topic_id") in wanted, chat_id=chat, status=frozenset(RUNNING))}
-        store = directory_store(state / "questions")
-        return {topic for topic in wanted if topic in found or store.query(chat_id=chat, topic_id=topic, status="pending")}
+        running = select_job_records(state, lambda record: record.get("topic_id") in wanted, chat_id=chat, status=frozenset(RUNNING))
+        asking = [row for _, row in directory_store(state / "questions").query(
+            lambda record: record.get("topic_id") in wanted, chat_id=chat, status="pending")]
+        return {row.get("topic_id") for row in (*running, *asking)} & wanted
 
     @staticmethod
     def recent(records, now) -> bool:
@@ -650,9 +768,9 @@ class Collector:
                           and not (starts or any(board_read.asks(row) for row in questions)))
         word = self.word(records, latest, questions, starts, subagents=subagents_only)
         self.states[topic] = word
-        label, title = ("", BUTLER_TITLE) if butler else ("", LEAD_TITLE) if project else board_read.topic_label(state, topic)
-        data = read_object(topic_file(state, topic))
-        found = None if butler else projects.topic_project(state, topic)
+        label, title = ("", BUTLER_TITLE) if butler else ("", LEAD_TITLE) if project else self.label_of(state, topic)
+        data, stamp = self.kept_json(topic_file(state, topic))
+        found = None if butler else project_of(data)  # projects.topic_project's reading of the same topic.json.
         turns, count = self.turns(state, topic, records, latest, word, project, now, questions, form=form, butler=butler)
         self.put_ran_with(turns, records, data)
         number = int(label[1:]) if label[1:].isdigit() else 0
@@ -682,6 +800,11 @@ class Collector:
         if live is not None:  # Its running turn's progress (core/progress.py), from the record the task monitor keeps.
             body["progress"] = turn_progress.progress(live, now=now or time.time(), history=turn_progress.turn_seconds(
                 records, exclude=live.get("job_id")))
+        if (butler and butler_on()) or project:  # Data contract v47: 会话体检, how far its session is from a compaction or a new one (app/web_session.py).
+            found_session = web_session.health(state, topic, records, butler=butler, model=choice["model"], running=live is not None,
+                                               now=now or time.time())
+            if found_session:
+                body["session"] = found_session
         body["tone"] = self.tone(records, latest, questions, body["unseen"], body.get("progress"), starts, subagents=subagents_only)
         # 终结 on the page (core/web_ended.py): 已停止 until a newer task, whatever the board's switches.
         if not (butler or project) and body["tone"] in web_ended.ENDABLE:
@@ -696,11 +819,11 @@ class Collector:
             config = web_switch.topic_config(data, self.menu())
             if config:
                 body["config"] = config
-        gist = self.gist(state, topic) if not (butler or project) else None
+        gist = self.kept_gist(state, topic) if not (butler or project) else None
         if gist:
             body["gist"] = gist
         if not (butler or project):  # Data contract v34: what comes back to it at a time it set, and what waits for the owner to send.
-            body.update(later_and_drafts(state, topic))
+            body.update(self.later_of(state, topic, stamp))
         # The page drops this topic's turns past it (data contract v12): a turn pushed as running at count + 1 whose answer came in
         # at a lower seq (the answer's row and a stale "running" row of the same task) was never replaced,
         # so the 专项报告 counted that task's tokens twice and drew it as still running.
@@ -806,9 +929,94 @@ class Collector:
 
         if not project_proposals.enabled():
             return None
-        record = topic_gist.read(state, topic)
-        found = topic_gist.gist_of(record)
-        return {**found, "updated_at": record.get("updated_at") or 0} if found else None
+        return gist_view(topic_gist.read(state, topic))
+
+    def kept_gist(self, state, topic):
+        """``gist``, its gist.json read again only when its stamp moved (``kept_json``)."""
+        from covey.core import project_proposals, topic_gist
+
+        if not project_proposals.enabled() or not topic or "/" in str(topic):
+            return None
+        return gist_view(self.kept_json(topic_gist.path(state, topic))[0])
+
+    def first_came(self, state, member):
+        """web_pairing.first_came of ``member``, kept once it has run (it never changes then) for FIRST_SECONDS; a member that has not
+        run yet is asked again each time."""
+        clock = time.monotonic()
+        kept = self.shared.recall(self.shared.firsts, member)
+        if kept is not None and clock - kept[1] < FIRST_SECONDS:
+            return kept[0]
+        came = web_pairing.first_came(state, member)
+        if came is not None:
+            self.shared.keep(self.shared.firsts, member, (came, clock), META_KEPT)
+        return came
+
+    def label_of(self, state, topic) -> tuple:
+        """board_read.topic_label of ``topic``, kept as long as its topic.json's stamp (what its number and title are read from,
+        core/topics.py label_title); a project's lead's (its project's name) is read each time."""
+        if topic in self.leads:
+            return board_read.topic_label(state, topic)
+        stamp = file_stamp(topic_file(state, topic))
+        kept = self.shared.recall(self.shared.labels, topic)
+        if kept is not None and stamp is not None and kept[0] == stamp:
+            return kept[1]
+        found = board_read.topic_label(state, topic)
+        if stamp is not None and not projects.is_lead_topic(state, topic):
+            self.shared.keep(self.shared.labels, topic, (stamp, found), META_KEPT)
+        return found
+
+    def inbox_of(self, state, pid) -> list:
+        """app/project_lead.py inbox_items of project ``pid`` (every receipt, oldest first), a receipt read again only when its file
+        changed (every writer renames a whole new one in)."""
+        try:
+            paths = sorted(project_lead.inbox_dir(state, pid).glob("*.json"))
+        except OSError:
+            return []
+        out = []
+        for path in paths:
+            stamp = file_stamp(path)
+            kept = self.shared.recall(self.shared.receipt_files, str(path))
+            if kept is not None and stamp is not None and kept[0] == stamp:
+                item = kept[1]
+            else:
+                item = read_object(path)
+                if stamp is not None and item.get("id"):
+                    self.shared.keep(self.shared.receipt_files, str(path), (stamp, item), RECEIPT_FILES_KEPT)
+            if item.get("id"):
+                out.append(copy.deepcopy(item))
+        return out
+
+    def project_of(self, state, pid) -> dict:
+        """The record of project ``pid`` as this look read it (Collector.read_projects), else from its file."""
+        found = self.projects.get(str(pid))
+        return found if found is not None else projects.read_record(state, pid)
+
+    def kept_json(self, path) -> tuple:
+        """(read_object(path), its stamp), the file read again only when its stamp moved (Shared.meta, META_KEPT kept): a copy
+        the caller may change. ({}, None) without the file, read not at all; one that reads as nothing is not kept."""
+        stamp = file_stamp(path)
+        if stamp is None:
+            return {}, None
+        kept = self.shared.recall(self.shared.meta, str(path))
+        if kept is not None and kept[0] == stamp:
+            return copy.deepcopy(kept[1]), stamp
+        data = read_object(path)
+        if data:
+            self.shared.keep(self.shared.meta, str(path), (stamp, data), META_KEPT)
+        return copy.deepcopy(data), stamp
+
+    def later_of(self, state, topic, stamp) -> dict:
+        """``later_and_drafts`` of ``topic``, made again only when what it is made from moved: its 定时回看's file and its drafts as
+        this look's folders say them (``look_inputs``: each folder listed again when its stamp moved), its topic.json (``stamp``:
+        whether it may have one), the switches; and LATER_SECONDS after it was made, whatever they say."""
+        key = (revisits.enabled(), owner_send.enabled(), topic_first.enabled(), self.later.get(topic), self.drafts.get(topic), stamp)
+        clock = time.monotonic()
+        kept = self.shared.recall(self.shared.later, topic)
+        if kept is not None and kept[0] == key and clock - kept[1] < LATER_SECONDS:
+            return copy.deepcopy(kept[2])
+        made = later_and_drafts(state, topic)
+        self.shared.keep(self.shared.later, topic, (key, clock, made), META_KEPT)
+        return copy.deepcopy(made)
 
     @staticmethod
     def live_subagents(topic) -> int:
@@ -889,7 +1097,9 @@ class Collector:
         rows = self.rows(state, topic)
         wakes = {}
         if project is not None:
-            wakes = web_pairing.lead_starts(state, project, records)
+            wakes = web_pairing.lead_starts(state, project, records, came=lambda member: self.first_came(state, member),
+                                            label=lambda member: self.label_of(state, member),
+                                            topic=lambda member: self.kept_json(topic_file(state, member))[0])
         answered = web_pairing.answered(questions, records)
         entries = (self.lead_entries(state, topic, project, rows, records, wakes, answered, questions) if project is not None
                    else self.entries(rows, records, answered, questions, topic=topic))
@@ -913,7 +1123,10 @@ class Collector:
                 if files:
                     turn["artifacts"] = files
             if job is not None:
-                turn.update(self.ended_extras(state, job) if seq > total - EXTRA_TURNS else self.ended_figures(state, job))
+                extra = self.ended_extras(state, job) if seq > total - EXTRA_TURNS else self.ended_figures(state, job)
+                if "steps" in extra and steps_expired(turn, self.now):
+                    extra = {key: value for key, value in extra.items() if key != "steps"}  # Not the cached dict: others read it.
+                turn.update(extra)
                 self.fold_usage(state, turn, before.get(id(job)) or ())
                 # The memory notes are written after the turn has ended (app/memory_collect.py), maybe within the same
                 # second as its end: read them from the record every time, not from the cache.
@@ -1224,7 +1437,8 @@ class Collector:
         """The private chat's fields of an answer turn (data contract v23, app/web_room.py): a butler turn's ``handed``, an ordinary topic
         turn's ``relayed_at``; neither on a lead's (its answers are at the top level already)."""
         if butler:
-            handed = self.room.handed(state, job)
+            handed = self.room.handed(state, job, label=lambda topic: self.label_of(state, topic), project=lambda pid: self.project_of(state, pid),
+                                      member=lambda topic: project_of(self.kept_json(topic_file(state, topic))[0]))
             if handed:
                 turn["handed"] = handed
         elif not lead:
@@ -1266,7 +1480,8 @@ class Collector:
 
     def project_items(self, state, chat, records=None, force=False) -> list:
         """An item per project. One is built again only when what it is built from changed (its record, its state word, the files of
-        its folder: memory, meta, library), or with ``force`` (a pass started): a quick look every second reads no project's memory."""
+        its folder: memory, meta, library), or with ``force`` (a pass started: True, every one; a set, those projects): a quick look
+        every second reads no project's memory."""
         out = []
         for record in projects.records(state, chat) if records is None else records:
             pid = record["id"]
@@ -1275,7 +1490,7 @@ class Collector:
             word, why = self.project_state(record, [lead, *members])
             basis = (web_sync.rev(record), word, why, project_stamp(state, str(pid)))
             kept = self.shared.project_rows.get(pid)
-            if kept is not None and kept[0] == basis and not force:
+            if kept is not None and kept[0] == basis and not (force is True or (isinstance(force, (set, frozenset)) and str(pid) in force)):
                 out.append(kept[1])
                 continue
             try:
@@ -1383,6 +1598,14 @@ def file_stamp(path):
     return stat.st_ino, stat.st_mtime_ns, stat.st_size
 
 
+def settled(stamp, now=None) -> bool:
+    """Whether a folder's ``stamp`` (``file_stamp``) is SETTLE_SECONDS old or older: a write after it moves its mtime on (None, no
+    folder: its making moves the stamp)."""
+    if stamp is None:
+        return True
+    return (time.time() if now is None else now) - stamp[1] / 1e9 >= SETTLE_SECONDS
+
+
 def limit(topic) -> float:
     """How long after its last build the pass builds ``topic`` again whatever its inputs say: REBUILD_SECONDS less up to half of it, by
     the topic's id, so the topics of a big chat built in one pass do not all come due in the same pass again."""
@@ -1462,6 +1685,24 @@ def start_link(state, topic, card) -> str:
 def never_started(records) -> bool:
     """Whether a topic's last task was cancelled before it started (a launch card closed by a stop, one taken out of the queue)."""
     return bool(records) and records[-1].get("status") == "cancelled" and bool(records[-1].get("never_started"))
+
+
+def gist_view(record):
+    """A gist.json record (core/topic_gist.py) as the page shows it: {essence, goal, involves, related, changed, updated_at}; None
+    without an essence."""
+    from covey.core import topic_gist
+
+    found = topic_gist.gist_of(record)
+    return {**found, "updated_at": record.get("updated_at") or 0} if found else None
+
+
+def project_of(data):
+    """The ``TopicProject`` of a topic whose topic.json is ``data``, as core/projects.py topic_project reads it from the same file:
+    a well formed ``project`` field {id, role}, else None."""
+    field = data.get("project") if isinstance(data, dict) else None
+    if isinstance(field, dict) and projects.valid_id(field.get("id")) and field.get("role") in projects.ROLES:
+        return projects.TopicProject(field["id"], field["role"], str(data.get("chat_id") or ""))
+    return None
 
 
 def later_and_drafts(state, topic) -> dict:

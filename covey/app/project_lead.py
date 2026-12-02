@@ -706,48 +706,84 @@ def state_pack(state_dir, record, key, *, full, receipts=None, since=None, redac
 
 # The session.
 
-def previous_turn(state_dir, topic_id, key):
-    """The lead topic's last turn before ``key`` that started (its job record), or None."""
-    found = [record for record in topic_job_records(state_dir, topic_id)
+REBUILD_CODES = ("", "tokens", "idle", "model", "binding", "prev_failed")  # A lead turn's ``session_rebuild_reason``.
+REBUILD_TURNS_FALLBACK = 20
+
+
+def previous_turn(state_dir, topic_id, key, records=None):
+    """The lead topic's last turn before ``key`` that started (its job record), or None. ``records``: the topic's job records
+    when the caller has read them (app/web_session.py), else read here."""
+    found = [record for record in (topic_job_records(state_dir, topic_id) if records is None else records)
              if record.get("key") != key and record.get("status") not in {"waiting_workspace"}
              and (record.get("status") in ENDED or record.get("status") in {"waiting_user"} or record.get("session_id"))]
     return max(found, key=lambda record: int(record.get("job_id") or 0), default=None)
 
 
-def rebuild_reason(state_dir, topic_id, key, model, now=None) -> str:
-    """Why the lead's session must be built again ('' when it may go on): the previous turn's context window
-    exceeded RESET_TOKENS (falling back to per-step/single-step input_tokens when context_tokens is absent),
-    the topic was idle over RESET_IDLE, or the model is not the previous turn's."""
-    last = previous_turn(state_dir, topic_id, key)
+def session_turns(state_dir, topic_id, key, session_id, records=None) -> int:
+    """How many of the lead topic's turns before ``key`` in a row, newest first, ran on ``session_id`` and ended well."""
+    if not session_id:
+        return 0
+    found = sorted((record for record in (topic_job_records(state_dir, topic_id) if records is None else records)
+                    if record.get("key") != key),
+                   key=lambda record: int(record.get("job_id") or 0), reverse=True)
+    count = 0
+    for record in found:
+        if board_read.unrun(record):
+            continue
+        if record.get("session_id") != session_id or record.get("status") not in ("done", "continued", "waiting_user"):
+            break
+        count += 1
+    return count
+
+
+def rebuild(state_dir, topic_id, key, model, now=None, session_id="", records=None) -> tuple[str, str]:
+    """(code, words) of why the lead's session must be built again (('', '') when it may go on; ``code`` one of
+    ``REBUILD_CODES``): the previous turn ended with its conversation over RESET_TOKENS, the topic was idle over
+    RESET_IDLE, or the model is not the previous turn's."""
+    last = previous_turn(state_dir, topic_id, key, records)
     if last is None:
-        return ""
+        return "", ""
     tokens = last.get("context_tokens")
     if type(tokens) is not int:
         raw = last.get("input_tokens")
         steps = last.get("tool_calls")
         tokens = raw // max(1, steps + 1) if type(raw) is int and type(steps) is int and steps > 0 else raw
-    if type(tokens) is int and tokens > RESET_TOKENS:
-        return f"上一轮结束时对话有 {tokens} token"
+    if type(tokens) is int:
+        if tokens > RESET_TOKENS:
+            return "tokens", f"上一轮结束时对话有 {tokens} token"
+    elif session_id:
+        turns = session_turns(state_dir, topic_id, key, session_id, records)
+        if turns >= REBUILD_TURNS_FALLBACK:
+            return "tokens", f"上一轮没有记下上下文大小，这个会话已连着 {turns} 轮"
     ended = board_read.ended_at(last)
     if ended and now_of(now) - ended > RESET_IDLE:
-        return "空闲超过 24 小时"
+        return "idle", "空闲超过 24 小时"
     before = str(last.get("model") or "")
     if before and model and before != model:
-        return f"换了模型（{before} → {model}）"
-    return ""
+        return "model", f"换了模型（{before} → {model}）"
+    return "", ""
+
+
+def rebuild_reason(state_dir, topic_id, key, model, now=None, session_id="", records=None) -> str:
+    """Why the lead's session must be built again ('' when it may go on)."""
+    return rebuild(state_dir, topic_id, key, model, now=now, session_id=session_id, records=records)[1]
 
 
 def settle_session(ctx, job, sessions, runtime, revision, session_id, now=None):
     """(revision, session_id) a lead's turn starts with (app/worker.py ``_start_turn``): the pointer cleared when
-    ``rebuild_reason`` says so, so the turn starts a new session and the pack goes in whole. Other topics, and a lead
+    ``rebuild`` says so, so the turn starts a new session and the pack goes in whole. Other topics, and a lead
     topic with the switch off, are not touched."""
     if not session_id or not butler.is_lead(job.topic_id, job.chat_id):
         return revision, session_id
-    reason = rebuild_reason(ctx.state_dir, job.topic_id, job_key(job.message_id, job.job_id), job.model or ctx.model, now)
+    key = job_key(job.message_id, job.job_id)
+    code, reason = rebuild(ctx.state_dir, job.topic_id, key, job.model or ctx.model, now, session_id=session_id)
     if not reason:
         return revision, session_id
     with runtime.session_lock:
         cleared = sessions.clear_session(ctx, revision, session_id)
+    if cleared:
+        from covey.core.jobs import upsert_job_record
+        upsert_job_record(ctx.state_dir, key, session_rebuild_reason=code)
     runtime.log(f"lead session rebuilt job=#{job.job_id} topic={job.topic_id[:12]}: {reason}")
     return sessions.capture_session(ctx) if cleared else (revision, session_id)
 
