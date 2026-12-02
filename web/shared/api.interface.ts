@@ -1,7 +1,7 @@
 /* 前后端共享的类型。字段名照 CONTRACT.md（snake_case 保持不变）。 */
 
 /** 这份网页（服务端和页面同一个构建）实现到的数据约定版本 */
-export const CONTRACT_VERSION = 59;
+export const CONTRACT_VERSION = 60;
 
 /** 大厅分页单次上限（K3，T1082） */
 export const ROOM_LIMIT_MAX = 200;
@@ -13,7 +13,7 @@ export const TOPIC_STATES = ['等你', '在做', '做完', '已停止', '失败'
 export type TopicState = (typeof TOPIC_STATES)[number];
 
 /** memory_fix（v31）：三层记忆的纠正（改条件、只限当次、确认长期），见 MemoryFixPayload；topic_pin（v59）：置顶或取消置顶普通话题 */
-export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'edit_resend', 'end', 'council', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh', 'project_join', 'topic_pin'] as const;
+export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'edit_resend', 'end', 'council', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh', 'project_join', 'topic_pin', 'topic_archive'] as const;
 export type OutboxKind = (typeof OUTBOX_KINDS)[number];
 export const isOutboxKind = (v: string): v is OutboxKind =>
   (OUTBOX_KINDS as readonly string[]).includes(v);
@@ -541,8 +541,10 @@ export interface SnapshotTopic {
   councils?: CouncilView[];
   /** 话题内可编辑的待发消息队列（Codex 风格：当前轮执行期间暂存，执行前可改/可删/可改为插入本轮） */
   queued_inputs?: QueuedInputView[];
-  /** 是否已被主人归档（跨设备持久化在服务端 sync_state） */
+  /** 是否已被归档（v60 起由 Covey 在 <state>/web/archived.json 持久化并支持新轮次自动恢复，兼容网页本地记录） */
   archived?: boolean;
+  /** v60：归档时刻（秒） */
+  archived_at?: number;
   /** v59：主人置顶的时刻（秒，Covey core/topic_pins.py）；只有普通话题（kind=topic）有，侧栏置顶区按它从早到晚排 */
   pinned_at?: number;
   /** v47 会话体检：管家（kind=butler）和负责人（kind=lead）的会话离压缩或新开还有多远；跑过一轮才有（covey app/web_session.py） */
@@ -648,6 +650,7 @@ export interface CouncilStopPayload {
 
 export interface ArchiveTopicRequest {
   archived: boolean;
+  why?: string;
 }
 
 export interface ArchiveTopicResponse {

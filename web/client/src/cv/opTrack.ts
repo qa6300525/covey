@@ -54,7 +54,7 @@ export function pullPlan(
 ): { all: Pull[]; follow: Pull[]; done?: Pull[] } {
   const kind: string = body.kind;
   // seen、topic_pin（v59 置顶）：回执前 Covey 已把话题条目推上来，乐观更新也先改好了，不用再取
-  if (kind === 'seen' || kind === 'topic_pin') return { all: [], follow: [] };
+  if (kind === 'seen' || kind === 'topic_pin' || (kind === 'topic_archive' && body.topic_key)) return { all: [], follow: [] };
   const own: Pull[] = [];
   if (body.topic_key) own.push({ t: 'turns', key: body.topic_key });
   if (body.payload?.room === true) own.push({ t: 'room' });
@@ -167,6 +167,19 @@ export function optimisticTopic(
       return rest;
     }
     return { ...t, pinned_at: typeof p.at === 'number' && p.at > 0 ? p.at : now };
+  }
+  if (body.kind === 'topic_archive') {
+    const p: Record<string, unknown> = (body.payload ?? {}) as Record<string, unknown>;
+    if (t.kind !== 'topic' || typeof p.archived !== 'boolean') return null;
+    const cur: boolean = !!t.archived;
+    if (p.archived === cur) return null;
+    if (!p.archived) {
+      const rest: SnapshotTopic = { ...t };
+      delete rest.archived;
+      delete rest.archived_at;
+      return rest;
+    }
+    return { ...t, archived: true, archived_at: now };
   }
   return null;
 }

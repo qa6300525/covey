@@ -223,6 +223,7 @@ ACTIONS = {
     "bridge_board_recover": CardAction("在看板上检查并继续", bot_only=True),
     # 你反复说的 on the evening digest (cards/digest.py REMEMBER_KIND, COVEY_MEMORY=1): 记下 writes a principle (app/digest.py).
     "bridge_digest_remember": CardAction("记下或不用汇总里的候选"),
+    "bridge_digest_archive_undo": CardAction("撤销汇总里的网页话题归档"),
     # 飞书应用待补 (cards/app_setup.py): the owner's, in the private chat (app/app_setup.py).
     "bridge_app_setup": CardAction("补齐飞书应用配置"),
     "bridge_app_setup_skip": CardAction("先不补飞书应用配置"),

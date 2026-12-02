@@ -68,6 +68,7 @@
     "test:peer": "node --import ./scripts/alias.mjs --test scripts/peer.test.mjs",
     "test:op-track": "node --import ./scripts/alias.mjs --test scripts/op-track.test.mjs",
     "test:topic-pins": "node --import ./scripts/alias.mjs --test scripts/topic-pins.test.mjs",
+    "test:topic-archive": "node --import ./scripts/alias.mjs --test scripts/topic-archive.test.mjs",
     "test:selfhost-logic": "node --import ./scripts/alias.mjs --test scripts/selfhost-logic.test.mjs",
     "test:selfhost-tls": "npm run build:selfhost:server && node --test scripts/selfhost-tls.test.mjs",
     "test:selfhost-api": "npm run build:selfhost:server && node --test scripts/selfhost-api.test.mjs"

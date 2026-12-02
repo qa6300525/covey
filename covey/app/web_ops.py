@@ -93,7 +93,7 @@ from covey.app.web_settings import WebSettings
 from covey.app import web_quota
 from covey.app.web_turns import STOP_AUTO_RETRY
 from covey.core import (board_read, collab, collab_records, failure, look, project_memory, projects, queued_inputs,
-                        revisits, topic_pins, triage, turn_source, turn_words, web_sync)
+                        revisits, topic_pins, triage, turn_source, turn_words, web_archive as core_web_archive, web_sync)
 from covey.core.metrics import timings_of
 from covey.core.attachments import message_words
 from covey.core.butler import is_butler_root, is_butler_topic
@@ -158,7 +158,7 @@ class Ops:
                        "council": self.council, "council_stop": self.council_stop,
                        "queue_edit": self.queue_edit, "queue_remove": self.queue_remove, "queue_steer": self.queue_steer,
                        "quota_refresh": self.quota_refresh, "project_join": self.project_join,
-                       "topic_pin": self.topic_pin}.get(kind)
+                       "topic_pin": self.topic_pin, "topic_archive": self.topic_archive}.get(kind)
             if handler is None:
                 raise ValueError(f"不认识的操作：{kind[:20]}")
             chat = self.runtime.access.owner_chat()
@@ -678,6 +678,54 @@ class Ops:
         if pinned:
             return "已置顶" if changed else "已经置顶了"
         return "已取消置顶" if changed else "本来就没置顶"
+
+    # -- topic_archive -----------------------------------------------------------------------------------------------------
+
+    def topic_archive(self, state, chat, row, payload) -> str:
+        """归档、取消归档或一键扫描闲置话题 (v60, core/web_archive.py & app/web_archive.py). Only the owner's private chat."""
+        from covey.app import card_lanes, web_archive as app_web_archive
+        if self.runtime.access.is_owner(self.runtime.owner_open_id or "") is not True:
+            raise ValueError("只有主人能整理归档话题")
+        archiver = getattr(self.env, "web_archive", None) or app_web_archive.WebArchive(
+            self.runtime, self.env.topics, on_touch=self.on_touch)
+        if payload.get("scan") is True:
+            batch = archiver.run_scan(state, chat, by="owner")
+            if not batch:
+                return "没有需要归档的闲置话题"
+            labels = "、".join((batch.get("labels") or ())[:6])
+            more = f" 等 {len(batch['topics'])} 个" if len(batch.get("topics") or ()) > 6 else f" 共 {len(batch['topics'])} 个"
+            return f"已归档闲置话题：{labels}{more}（补齐要点，批次 {batch['id']}）" if labels else f"已归档 {len(batch['topics'])} 个闲置话题（批次 {batch['id']}）"
+        undo_id = str(payload.get("undo_batch") or "").strip()
+        if undo_id:
+            batch = archiver.undo(state, undo_id)
+            if batch is None:
+                raise ValueError("找不到这批归档记录")
+            n = len(batch.get("restored") or batch.get("topics") or ())
+            return f"已撤销归档：恢复 {n} 个话题并记为保留"
+        topic = str(row.get("topic_key") or "")
+        archived = payload.get("archived")
+        if not TOPIC_ID.fullmatch(topic):
+            raise ValueError("没有话题编号")
+        if not isinstance(archived, bool):
+            raise ValueError("归档还是取消归档没说清")
+        data = read_object(topic_file(state, topic))
+        if not data or data.get("chat_id") != chat:
+            raise ValueError("这个话题不认识，或不在你的私聊里")
+        found = projects.topic_project(state, topic)
+        if is_butler_root(topic, chat) or (found is not None and found.role == projects.LEAD) or data.get("proxy") or data.get("retired"):
+            raise ValueError("这个话题不能归档")
+        if archived and self.runtime.jobs.topic_jobs(topic, chat):
+            raise ValueError("话题还在做，先停下或等这轮结束再归档")
+        why = str(payload.get("why") or "").strip()
+        changed = core_web_archive.set_archived(state, chat, topic, archived, by="owner", why=why)
+        if archived:
+            card_lanes.after_ack(lambda: archiver.ensure_single_gist(state, chat, topic))
+            if self.on_touch is not None:
+                self.on_touch(topic)
+            return "已归档" if changed else "已经归档了"
+        if self.on_touch is not None:
+            self.on_touch(topic)
+        return "已取消归档（后续不再自动归档）" if changed else "已记为保留（后续不再自动归档）"
 
     # -- forget ------------------------------------------------------------------------------------------------------------
 

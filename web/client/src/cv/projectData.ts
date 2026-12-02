@@ -42,9 +42,9 @@ export interface Asks {
 export function asks(snap: Pick<SnapshotResponse, 'topics' | 'projects' | 'questions'>, now: number): Asks {
   const qKeys = new Set<string>(snap.questions.map((q) => q.topic_key));
   const waits = (t: SnapshotTopic): boolean => isWaiting(t) || qKeys.has(t.key);
-  const topics: SnapshotTopic[] = snap.topics.filter((t: SnapshotTopic) => t.kind === 'topic');
+  const topics: SnapshotTopic[] = snap.topics.filter((t: SnapshotTopic) => t.kind === 'topic' && !t.archived);
   return {
-    waiting: snap.topics.filter(waits).sort(byAsked),
+    waiting: snap.topics.filter((t: SnapshotTopic) => !t.archived && waits(t)).sort(byAsked),
     stopped: topics.filter((t: SnapshotTopic) => !waits(t) && isStopped(t, now)).sort(byRecent),
     stuck: topics.filter((t: SnapshotTopic) => !waits(t) && toneOf(t) === 'stuck').sort(byNumberDesc),
     projects: snap.projects.filter(isHalted).sort((a: SnapshotProject, b: SnapshotProject) => b.updated_at - a.updated_at || a.key.localeCompare(b.key)),

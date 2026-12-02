@@ -84,6 +84,7 @@ export const OP_NAME: Record<string, string> = {
   revisit_cancel: '取消定时回看',
   project_join: '收进专项',
   topic_pin: '置顶',
+  topic_archive: '归档',
   edit_resend: '修改并重发',
   council: '多模型讨论',
   council_stop: '停止多模型讨论',

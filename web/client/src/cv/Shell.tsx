@@ -6,7 +6,8 @@ import { toast } from 'sonner';
 import { Skeleton } from '@/components/ui/skeleton';
 import type { SnapshotProject, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { prefetchRoom, prefetchTurns, useArchiveTopic, useMe, usePeerSettings, useRenameTopic, useSettings, useSnapshot, useWarmup } from '@client/src/hooks/use-workbench';
+import { newOpId, prefetchRoom, prefetchTurns, useArchiveTopic, useMe, usePeerSettings, useRenameTopic, useSettings, useSnapshot, useWarmup } from '@client/src/hooks/use-workbench';
+import { sendOp } from './sendOp';
 import { mergeLaunchWorkspaces } from '@client/src/api/peer';
 import { errorText } from '@client/src/lib/workbench-format';
 import { byRecent, hhmm, isRunning, isWaiting, pref, setPref, staleWords, toneOf, toneWord, topicNumberOf, type ToneKey } from './lib';
@@ -137,7 +138,7 @@ const TopicRow = React.memo(function TopicRow({
             <Link
               to={`/topics/${encodeURIComponent(t.key)}`}
               className={`a-tp${active ? ' on' : ''}${t.unseen ? ' unseen' : ''}${(!bright && (tn === 'cancelled' || tn === 'idle')) || archived ? ' dim' : ''}`}
-              title={name}
+              title={archived && t.gist?.essence ? `${name}\n要点：${t.gist.essence}` : name}
               aria-label={t.unseen ? `${name}（做完还没看）` : name}
               onMouseEnter={() => prefetchTurns(qc, t.key)}
               onTouchStart={() => prefetchTurns(qc, t.key)}
@@ -616,12 +617,15 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
     setSideW(SIDE_DEF);
     setPref('side_width', String(SIDE_DEF));
   };
+  const qc = useQueryClient();
   const settingsQuery = useSettings();
   const peerSettingsQuery = usePeerSettings();
   const meQuery = useMe();
   const localOps: readonly string[] | undefined = settingsQuery.data?.data?.ops;
   const peerOps: readonly string[] | undefined = peerSettingsQuery.data?.data?.ops;
   const canPinFor = useCallback((t: SnapshotTopic): boolean => canPinTopic(t, localOps, peerOps), [localOps, peerOps]);
+  const canAutoArchive: boolean = canDo(localOps, 'topic_archive');
+  const [scanningArch, setScanningArch] = useState<boolean>(false);
   // 桌面上展开的侧栏里，普通话题能拖到专项上（v38，Covey 认 project_join 才开）；手机抽屉不开，不和滑动、侧栏手势抢
   const dragOn: boolean = !mini && !drawer && canDo(settingsQuery.data?.data?.ops, 'project_join');
   const launchData = settingsQuery.data?.data?.launch;
@@ -654,7 +658,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
       { key: t.key, archived },
       {
         onSuccess: () => {
-          toast.message(archived ? `已归档「${label}」` : `已恢复「${label}」`, {
+          toast.message(archived ? `已归档「${label}」` : `已恢复「${label}」（后续不再自动归档）`, {
             action: {
               label: '撤销',
               onClick: () => archiveTopic({ key: t.key, archived: !archived }),
@@ -677,6 +681,32 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
   const toggleArch = (): void => {
     setPref('ws.__archived__', archOpen ? '0' : '1');
     setArchOpen(!archOpen);
+  };
+  const runArchiveScan = (): void => {
+    if (scanningArch) return;
+    setScanningArch(true);
+    void sendOp({ op_id: newOpId(), kind: 'topic_archive', payload: { scan: true } }, qc).then((r) => {
+      setScanningArch(false);
+      if (r.phase === 'done') {
+        const m = /批次\s+(a[0-9a-f]{8})/u.exec(r.message || '');
+        const batchId: string = m?.[1] ?? '';
+        toast.message(r.message || '已完成闲置话题整理', batchId ? {
+          action: {
+            label: '撤销',
+            onClick: () => {
+              void sendOp({ op_id: newOpId(), kind: 'topic_archive', payload: { undo_batch: batchId } }, qc).then((u) => {
+                if (u.phase === 'done') toast.message(u.message || '已撤销本次归档');
+                else toast.error(u.message || '撤销没办成');
+              });
+            },
+          },
+        } : undefined);
+      } else if (r.phase === 'timeout') {
+        toast.message('整理请求还在处理中，稍后自动刷新');
+      } else {
+        toast.error(r.message || '闲置话题整理没办成');
+      }
+    });
   };
   const toggleIdle = (): void => {
     setPref('ws.__idle__', idleOpen ? '0' : '1');
@@ -901,14 +931,27 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
               ) : null}
               <div className="sec a-sech" id="side-topics" title={groups.length ? '不属于专项的话题' : undefined}>
                 <span>{topicMode === 'ws' ? '工作区与会话' : '最近话题'} <b className="a-secn">{numbered.length}</b></span>
-                <button
-                  type="button"
-                  className="a-modebtn"
-                  onClick={toggleTopicMode}
-                  title={topicMode === 'ws' ? '切换为按最近时间平铺' : '切换为按工作区分组'}
-                >
-                  {topicMode === 'ws' ? '按时间' : '按工作区'}
-                </button>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  {canAutoArchive && idleNumbered.length > 0 ? (
+                    <button
+                      type="button"
+                      className="a-modebtn"
+                      disabled={scanningArch}
+                      onClick={runArchiveScan}
+                      title="扫描并归档闲置话题（自动补齐要点，随时可恢复）"
+                    >
+                      {scanningArch ? '整理中…' : '整理归档'}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="a-modebtn"
+                    onClick={toggleTopicMode}
+                    title={topicMode === 'ws' ? '切换为按最近时间平铺' : '切换为按工作区分组'}
+                  >
+                    {topicMode === 'ws' ? '按时间' : '按工作区'}
+                  </button>
+                </span>
               </div>
               {topicMode === 'ws' ? (
                 <>

@@ -193,6 +193,7 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
         from covey.app.patrol import Patrol
         from covey.app.devices import Devices
         from covey.app.nodes import Nodes
+        from covey.app.web_archive import WebArchive
         from covey.app.web_sync import WebSync
         from covey.app.web_login import WebLogin
         from covey.app.group_boards import GroupBoards
@@ -304,6 +305,8 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             self.web_login = WebLogin(self.runtime, self.messenger, self.voice,
                                       lambda *args, **kwargs: self.web_sync.client.request(*args, **kwargs))
             self.web_sync = WebSync(self.runtime, self.butler_env, self.web_message, login=self.web_login)
+            self.butler_env.web_archive = WebArchive(self.runtime, self.topics, on_touch=self.web_sync._touch_topic)
+            self.digest.archiver = self.butler_env.web_archive
             # The owner's recalled or edited messages (app/source_watch.py): one thread unless COVEY_SOURCE_WATCH=0.
             self.source_watch = SourceWatch(self.runtime, self.topics, self.messenger, self.voice)
             # 到点回来看 (app/revisits.py): the thread that queues a topic's turn at the time it asked, COVEY_REVISIT=1.

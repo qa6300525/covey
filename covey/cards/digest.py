@@ -44,6 +44,8 @@ ICON = "waiting_outlined"
 
 ORIGIN = "digest"  # The stale line's button value's ``from`` (app/overview.py claim hands such a click on).
 REMEMBER_KIND = "bridge_digest_remember"  # 「记下」 / 「不用」 on one of 你反复说的: ``id`` of the candidate, ``op`` save or drop.
+ARCHIVE_UNDO_KIND = "bridge_digest_archive_undo"  # 「撤销」 on 网页闲置归档: ``id`` of the archive batch.
+ARCHIVE_TITLE = "网页闲置归档"
 REMEMBER_TITLE = "你反复说的"
 REMEMBER_HINT = ("从今天结束的话题里找的、你在不同话题里说过不止一次的话。点「记下」才记进记忆，以后每一轮都带上；"
                  "不点不生效，开了脱敏的话题不看。")
@@ -175,6 +177,7 @@ def _drawn(view, shown):
     lines = daily_lines(view)
     if lines:
         elements.append(md("\n".join(lines)))
+    elements += archive_elements(view)
     elements += remember_elements(view)
     elements += knowledge_elements(view)
     elements += wanted_elements(view)
@@ -210,6 +213,22 @@ def remember_meta(row, *, plain=False):
     else:
         sources, where = row.get("sources") or "、".join(literal(label) for label in labels), literal(where)
     return (f"来源：{sources} · " if sources else "") + f"记到{where}"
+
+
+def archive_elements(view):
+    batch = view.get("archived") if isinstance(view.get("archived"), dict) else None
+    if not batch or not batch.get("count"):
+        return []
+    count = int(batch.get("count") or 0)
+    labels = [str(label) for label in batch.get("labels") or () if label]
+    shown = batch.get("sources") or "、".join(literal(label) for label in labels[:8])
+    more = f" 等 {count} 个" if count > len(labels[:8]) and labels else f" {count} 个"
+    if batch.get("state") == "undone":
+        text = f"已撤销本次归档（{shown}{more if not shown else ''} 已恢复到网页列表并记为保留）"
+        return [part_heading(ARCHIVE_TITLE, count), note(text)]
+    line_text = f"已在网页列表归档闲置话题：{shown}{more}" if shown else f"已在网页列表归档 {count} 个闲置话题"
+    btn = callback_button("撤销", {"kind": ARCHIVE_UNDO_KIND, "id": str(batch.get("id") or "")}, style="default", size="small")
+    return [part_heading(ARCHIVE_TITLE, count), item(md(line_text), btn), note("飞书看板不动；在原话题继续发消息也会自动恢复。")]
 
 
 def remember_elements(view):
@@ -286,6 +305,13 @@ def digest_text(view):
     if len(lines) == 1:
         lines.append(EMPTY.format(clock(view["slot"]), clock(view["since"])))
     lines += daily_lines(view)
+    batch = view.get("archived") if isinstance(view.get("archived"), dict) else None
+    if batch and batch.get("count"):
+        labels = "、".join(str(x) for x in (batch.get("labels") or ())[:8] if x)
+        if batch.get("state") == "undone":
+            lines.append(f"**{ARCHIVE_TITLE}**：已撤销归档（{labels or batch['count']}）")
+        else:
+            lines.append(f"**{ARCHIVE_TITLE}（{batch['count']}）**：{labels or '闲置话题'} 已收进网页归档区")
     rows = view.get("remember") or []
     if rows:
         lines.append(f"**{REMEMBER_TITLE}（{len(rows)}）**")

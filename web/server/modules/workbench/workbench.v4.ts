@@ -327,6 +327,32 @@ export function topicPinShape(payload: Record<string, unknown>, topicKey: string
   return { pinned: payload.pinned, at: payload.at };
 }
 
+/** v60：网页侧栏话题归档、取消归档（记保留偏好）或一键扫描/撤销批次 */
+export function topicArchiveShape(
+  payload: Record<string, unknown>,
+  topicKey: string,
+  projectKey: string,
+): { ok: true } | { error: string } {
+  if (projectKey) return { error: 'topic_archive 不带 project_key' };
+  if (payload.scan === true) {
+    if (topicKey || Object.keys(payload).some((k: string) => k !== 'scan')) return { error: 'topic_archive 的 scan 不带其他参数' };
+    return { ok: true };
+  }
+  if (typeof payload.undo_batch === 'string' && payload.undo_batch.trim()) {
+    if (topicKey || Object.keys(payload).some((k: string) => k !== 'undo_batch')) return { error: 'topic_archive 的 undo_batch 不带其他参数' };
+    if (!/^a[0-9a-f]{8}$/u.test(payload.undo_batch.trim())) return { error: 'undo_batch 格式不合法' };
+    return { ok: true };
+  }
+  if (!topicKey) return { error: 'topic_archive 要 topic_key' };
+  const extra = Object.keys(payload).filter((k: string) => k !== 'archived' && k !== 'why');
+  if (extra.length) return { error: `topic_archive 不认识 ${extra[0]}` };
+  if (typeof payload.archived !== 'boolean') return { error: 'topic_archive 的 archived 要是 true 或 false' };
+  if (payload.why !== undefined && (typeof payload.why !== 'string' || Array.from(payload.why).length > 120)) {
+    return { error: '保留原因最多 120 字' };
+  }
+  return { ok: true };
+}
+
 /** v34：Covey 算好的要你处理 {waiting, stopped, stuck}（settings 类条目 asks）：三个都是非负整数才认 */
 export function asksOf(v: unknown): SettingsAsks | undefined {
   if (!isObj(v)) return undefined;

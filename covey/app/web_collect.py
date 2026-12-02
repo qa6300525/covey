@@ -17,7 +17,7 @@ from pathlib import Path
 from covey.app import owner_send, pins, project_lead, project_loop, revisits as revisit_rules, topic_links, web_images, web_live_events, web_pairing, web_room, web_said, web_session, web_switch, web_turns
 from covey.core import board_read, collab, collab_records, fast_json, look, model_council as core_council, project_library, project_memory, projects, queued_inputs as core_queued, revisits, store, subagents as core_subagents, topic_first, turn_source, web_ended, web_sync
 from covey.core import owner_send as owner_send_records
-from covey.core import topic_pins
+from covey.core import topic_pins, web_archive as core_web_archive
 from covey.core import memory as core_memory
 from covey.core import progress as turn_progress
 from covey.core.history_storage import history_lines
@@ -213,6 +213,7 @@ class Collector:
         # and the 代发 drafts by topic (``folder``: path -> (the folder's stamp, when listed, what was made of it)).
         self.look_rev, self.later, self.drafts, self.folders = "", {}, {}, {}
         self.pinned = {}  # This look's 置顶 of the chat (core/topic_pins.py read): topic id -> when it was pinned.
+        self.archived = {}  # This look's 归档 of the chat (core/web_archive.py read_chat): topic id -> archive entry.
 
     # What the two collectors share, as attributes of each.
     stuck = property(lambda self: self.shared.stuck, lambda self, value: setattr(self.shared, "stuck", value))
@@ -482,10 +483,11 @@ class Collector:
         and ``chat``'s 置顶 (core/topic_pins.py: one small file; without ``chat``, as the last look read them)."""
         if chat is not None:
             self.pinned = topic_pins.read(state, chat)
+            self.archived = core_web_archive.read_chat(state, chat)["archived"]
         from covey.core import project_proposals
 
-        self.look_rev = web_sync.rev([projects.enabled(), project_proposals.enabled(), revisits.enabled(), owner_send.enabled(),
-                                      turn_source.enabled(), pins.laid(), self.images is not None, self.menu()])
+        self.look_rev = web_sync.rev([projects.enabled(), project_proposals.enabled(), core_web_archive.enabled(), revisits.enabled(),
+                                      owner_send.enabled(), turn_source.enabled(), pins.laid(), self.images is not None, self.menu()])
         self.later = self.folder(Path(state) / revisits.FOLDER, stamps_by_name) if revisits.enabled() else {}
         self.drafts = self.folder(owner_send_records.folder(state), drafts_by_topic) if owner_send.enabled() else {}
 
@@ -525,7 +527,8 @@ class Collector:
             file_stamp(topic_file(state, topic)),
             file_stamp(state / "topics" / topic / "codex_session_id"),
         ]
-        if project_proposals.enabled():
+        archived_entry = self.archived.get(topic)
+        if project_proposals.enabled() or core_web_archive.enabled() or archived_entry:
             files.append(file_stamp(topic_gist.path(state, topic)))
         involved = sorted((cid, web_sync.rev(record)) for cid, record in self.collab_now.items()
                           if topic in parties(record)) if topic in self.collab_topics else []
@@ -540,7 +543,8 @@ class Collector:
         return web_sync.rev([records, questions, files, involved, joined, [self.room.relayed_at(record) for record in records],
                              self.board.get(topic, "") if self.board is not None else None, topic in self.unseen,
                              self.later.get(topic), self.drafts.get(topic), self.pinned.get(topic), self.look_rev,
-                             ended_entry, sub_stamp, council_stamp, queue_stamp])
+                             ended_entry, sub_stamp, council_stamp, queue_stamp]
+                            + ([archived_entry] if archived_entry else []))
 
     def hot_inputs(self, state, chat, topic, records):
         """What a hot topic that only waits is built from (``inputs``'s reading, and the stamps of its waiting turns' traces and
@@ -564,7 +568,8 @@ class Collector:
             file_stamp(topic_file(state, topic)),
             file_stamp(state / "topics" / topic / "codex_session_id"),
         ]
-        if project_proposals.enabled():
+        archived_entry = self.archived.get(topic)
+        if project_proposals.enabled() or core_web_archive.enabled() or archived_entry:
             files.append(file_stamp(topic_gist.path(state, topic)))
         for record in records:
             if record.get("status") in ENDED:
@@ -586,7 +591,8 @@ class Collector:
         return web_sync.rev([records, questions, files, involved, joined, [self.room.relayed_at(record) for record in records],
                              self.board.get(topic, "") if self.board is not None else None, topic in self.unseen,
                              self.later.get(topic), self.drafts.get(topic), self.pinned.get(topic), self.look_rev,
-                             ended_entry, sub_stamp, council_stamp, queue_stamp])
+                             ended_entry, sub_stamp, council_stamp, queue_stamp]
+                            + ([archived_entry] if archived_entry else []))
 
     def unchanged(self, topic, inputs, now, sent) -> bool:
         """Whether the pass leaves ``topic`` unbuilt: its ``inputs`` (not None) are those of its last build, that build is not due again
@@ -826,6 +832,12 @@ class Collector:
             body["board"] = self.board.get(topic, "")
         if topic in self.pinned and not (butler or project):
             body["pinned_at"] = self.pinned[topic]  # v59: 置顶 on the page's sidebar, when (core/topic_pins.py).
+        if not (butler or project) and topic in self.archived and not starts and live is None and not subagents_only \
+                and not any(row.get("status", "pending") in OPEN_QUESTIONS for row in questions):
+            newest_job = max((board_read.job_number(r) for r in records), default=0)
+            if core_web_archive.holds(self.archived[topic], newest_job):
+                body["archived"] = True
+                body["archived_at"] = float(self.archived[topic].get("at") or 0)
         # What it runs with, for 换配置 on the page (data contract v21, app/web_switch.py; a project's lead's too, v36); none while
         # it waits for 开始, its launch card's to choose (a switch now would bind it to what the card is about to replace).
         if not (butler or starts):
@@ -936,11 +948,11 @@ class Collector:
 
     @staticmethod
     def gist(state, topic):
-        """The topic's 话题要点 (core/topic_gist.py) as the page shows it, COVEY_PROJECT_TIDY on: {essence, goal, involves, related,
+        """The topic's 话题要点 (core/topic_gist.py) as the page shows it: {essence, goal, involves, related,
         changed, updated_at}; None without one."""
         from covey.core import project_proposals, topic_gist
 
-        if not project_proposals.enabled():
+        if not (project_proposals.enabled() or core_web_archive.enabled()):
             return None
         return gist_view(topic_gist.read(state, topic))
 
@@ -948,7 +960,7 @@ class Collector:
         """``gist``, its gist.json read again only when its stamp moved (``kept_json``)."""
         from covey.core import project_proposals, topic_gist
 
-        if not project_proposals.enabled() or not topic or "/" in str(topic):
+        if not topic or "/" in str(topic) or not (project_proposals.enabled() or core_web_archive.enabled() or topic in self.archived):
             return None
         return gist_view(self.kept_json(topic_gist.path(state, topic))[0])
 
