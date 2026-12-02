@@ -362,6 +362,31 @@ class PreDispatchAndInTurnFailoverTest(UnifiedCase):
             self.assertNotEqual(before_stamp, after_stamp)
             self.assertEqual(model_health.badge(state, "codex", "trial/opus")["state"], "healthy")
 
+    def test_model_probe_delegates_to_backend_probe_model_hook(self):
+        from covey.app import model_probe
+
+        seen = []
+
+        class CustomBackend:
+            def probe_model(self, ctx, model, *, timeout=35):
+                seen.append((ctx.options["port"], model, timeout))
+                return (True, "") if model == "good" else (False, "rate_limited")
+
+        custom_ctx = SimpleNamespace(options={"port": 19999})
+        topics = SimpleNamespace(apps={
+            "ext": SimpleNamespace(harness=SimpleNamespace(backend=CustomBackend(), context=custom_ctx)),
+        })
+        state = self.ctx.state_dir
+        ok_res = model_probe.probe_one(topics, state, "ext", "good", timeout=12)
+        self.assertTrue(ok_res["ok"])
+        self.assertEqual(ok_res["error"], "")
+        self.assertEqual(model_health.badge(state, "ext", "good")["state"], "healthy")
+
+        bad_res = model_probe.probe_one(topics, state, "ext", "limited", timeout=12)
+        self.assertFalse(bad_res["ok"])
+        self.assertEqual(bad_res["error"], "rate_limited")
+        self.assertEqual(seen, [(19999, "good", 12), (19999, "limited", 12)])
+
 
 if __name__ == "__main__":
     unittest.main()

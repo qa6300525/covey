@@ -8,6 +8,7 @@ import re
 import socket
 import threading
 import time
+import urllib.parse
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,6 +17,9 @@ from covey.core.harness import (BackendConfig, BackendRuntime, HARNESS_REGISTRY,
                                 turn_context_note)
 from covey.core.reply_state import ReplyError, ReplyState
 from covey.core.state import write_private_text
+from covey.core.steps import AnswerNotes, Steps
+from covey.core.text import tool_detail
+from covey.core.ttft import FirstToken
 
 
 MASO_SPEC = HarnessSpec("maso", "MASO Cowork", "MASO Cowork", "maso-lark", "COVEY_MASO",
@@ -60,7 +64,113 @@ def post(port, path, body):
     return send_json(port, "POST", path, body)
 
 
-EVENTS = {"message_injected", "post_llm_response", "turn_end", "agent_end", "agent_error"}
+EVENTS = {
+    "message_injected",
+    "agent_start",
+    "turn_start",
+    "context_stats",
+    "llm_token",
+    "llm_tool_stream",
+    "tool_use",
+    "tool_result",
+    "post_llm_response",
+    "turn_end",
+    "agent_end",
+    "agent_error",
+}
+
+TTFT_SOURCE = "maso_delta"
+SNAPSHOT_INTERVAL = 0.35
+SIGNAL_INTERVAL = 1.0
+MAX_STREAM_CHARS = 4 * 1024 * 1024
+
+TOOL_NAMES = {
+    "bash": "bash",
+    "terminal": "bash",
+    "exec": "bash",
+    "read": "read",
+    "edit": "edit",
+    "write": "write",
+    "glob": "glob",
+    "grep": "grep",
+    "webfetch": "webfetch",
+    "websearch": "websearch",
+    "task": "agent",
+    "agent": "agent",
+    "createagentsession": "agent",
+    "forkagentsession": "agent",
+    "createagentgroup": "agent",
+    "askuserquestion": "question",
+}
+
+DETAIL_KEYS = ("command", "file_path", "path", "pattern", "url", "query", "description", "session_name", "agent_name", "skill")
+
+_QUOTA_RE = re.compile(r"quota|insufficient|balance|billing|budget|usage limit reached", re.I)
+_RATE_RE = re.compile(r"\b429\b|rate.?limit|too many requests|throughput limit", re.I)
+_AUTH_RE = re.compile(r"\b(?:401|403)\b|unauthorized|forbidden|invalid.?api.?key|authentication", re.I)
+_FAULT_RE = re.compile(r"\b(?:408|500|502|503|504|529)\b|timeout|timed? out|overloaded|unavailable|connection|reset|refused", re.I)
+
+
+def _timestamp(value, fallback=None):
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+        return float(value)
+    return float(fallback) if isinstance(fallback, (int, float)) else time.time()
+
+
+def _normalize_tool_name(raw):
+    name = str(raw or "").strip()
+    return TOOL_NAMES.get(name.lower(), name or "tool")
+
+
+def _extract_tool_detail(args):
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return args.strip()[:500]
+    detail = tool_detail(args, DETAIL_KEYS)
+    if not detail and isinstance(args, dict) and isinstance(args.get("code"), str):
+        first_line = next((line.strip() for line in args["code"].splitlines() if line.strip()), "")
+        detail = first_line[:200]
+    return detail[:500]
+
+
+def _classify_probe_error(status: int, error: str) -> str:
+    text = str(error or "")
+    if status == 401:
+        return "authentication_error"
+    if status == 403:
+        return "quota_exhausted" if _QUOTA_RE.search(text) else "authentication_error"
+    if status == 429:
+        return "quota_exhausted" if _QUOTA_RE.search(text) else "rate_limited"
+    if status in (408, 500, 502, 503, 504, 529):
+        return "server_fault"
+    if status == 404:
+        return "root_failed"
+    if _QUOTA_RE.search(text):
+        return "quota_exhausted"
+    if _RATE_RE.search(text):
+        return "rate_limited"
+    if _AUTH_RE.search(text):
+        return "authentication_error"
+    if _FAULT_RE.search(text):
+        return "server_fault"
+    return "root_failed"
+
+
+def _probe_post(port, path, body, timeout):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request("POST", path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        raw = response.read(64 * 1024).decode("utf-8", "replace")
+        try:
+            payload = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            payload = {"error": raw}
+        return response.status, payload if isinstance(payload, dict) else {}
+    finally:
+        conn.close()
 
 
 @contextmanager
@@ -110,35 +220,191 @@ def subscribe(port, path):
 
 
 class Turn:
-    def __init__(self, root, input_id):
+    def __init__(self, root, input_id, emit=None):
         self.root = root
         self.input_id = input_id
+        self.emit = emit or (lambda kind, data: None)
+        self.steps = Steps(self.emit)
+        self.notes = AnswerNotes(self.emit)
+        self.ttft = FirstToken(self.emit, TTFT_SOURCE)
         self.injected = False
+        self.requested = False
+        self.sent_at = None
         self.message_id = None
         self.last_response = None
         self.counts = {}
+        self.cached = {}
+        self.context_window = None
+        self.last_context_tokens = None
+        self.stream_text = ""
+        self.last_snapshot_at = 0.0
+        self.last_reasoning_at = 0.0
+        self.last_output_at = 0.0
+        self.subagents = {}
 
     def usage(self):
         if self.counts and all(value is not None for value in self.counts.values()):
             return {"input_tokens": sum(value[0] for value in self.counts.values()),
                     "output_tokens": sum(value[1] for value in self.counts.values())}
 
-    def receive(self, event, data):
-        if data.get("agent_id") != self.root:
-            return
-        if event == "message_injected":
+    def token_event(self):
+        base = self.usage()
+        if base is None:
+            return None
+        payload = dict(base)
+        if self.cached and len(self.cached) == len(self.counts) and all(v is not None for v in self.cached.values()):
+            cached_total = sum(self.cached.values())
+            if 0 <= cached_total <= payload["input_tokens"]:
+                payload["cache_read_tokens"] = cached_total
+        if type(self.last_context_tokens) is int and self.last_context_tokens > 0:
+            payload["context_tokens"] = self.last_context_tokens
+        if type(self.context_window) is int and self.context_window > 0:
+            payload["context_window"] = self.context_window
+        return payload
+
+    def _ensure_subagent(self, agent_id, name, ts):
+        info = self.subagents.get(agent_id)
+        if info is None:
+            info = {"name": str(name or agent_id)[:80], "started_at": ts, "status": "running"}
+            self.subagents[agent_id] = info
+            self.emit("agent_state", {"id": agent_id, **info})
+        elif name and info["name"] == agent_id and str(name) != info["name"]:
+            info["name"] = str(name)[:80]
+            self.emit("agent_state", {"id": agent_id, **info})
+        return info
+
+    def _receive_subagent(self, agent_id, event, data, ts):
+        if event == "agent_start":
+            self._ensure_subagent(agent_id, data.get("agent_name"), ts)
+        elif event == "tool_use":
+            call_id = data.get("tool_call_id")
+            if isinstance(call_id, str) and call_id:
+                self._ensure_subagent(agent_id, data.get("agent_name"), ts)
+                self.steps.start(call_id, _normalize_tool_name(data.get("tool")),
+                                 _extract_tool_detail(data.get("args")), ts, child_id=agent_id)
+        elif event == "tool_result":
+            call_id = data.get("tool_call_id")
+            if isinstance(call_id, str) and call_id in self.steps:
+                ok = bool(data.get("success", True))
+                meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+                extra = {"exit_code": meta["exit_code"]} if type(meta.get("exit_code")) is int else {}
+                self.steps.finish(call_id, ok, ts, **extra)
+        elif event == "agent_end":
+            info = self._ensure_subagent(agent_id, data.get("agent_name"), ts)
+            reason = data.get("stop_reason")
+            status = "completed" if reason == "completed" else ("interrupted" if reason == "aborted" else "errored")
+            info["status"] = status
+            info["ended_at"] = ts
+            self.emit("agent_state", {"id": agent_id, **info})
+        elif event == "agent_error":
+            info = self._ensure_subagent(agent_id, data.get("agent_name"), ts)
+            info["status"] = "errored"
+            info["ended_at"] = ts
+            self.emit("agent_state", {"id": agent_id, **info})
+
+    def _append_stream_text(self, chunk, offset):
+        if type(offset) is int and 0 <= offset <= len(self.stream_text):
+            self.stream_text = (self.stream_text[:offset] + chunk)[-MAX_STREAM_CHARS:]
+        else:
+            self.stream_text = (self.stream_text + chunk)[-MAX_STREAM_CHARS:]
+
+    def receive(self, event, data, now=None):
+        ts = _timestamp(data.get("ts"), now)
+        agent_id = data.get("agent_id")
+        if agent_id == self.root and event == "message_injected":
             ids = [item["id"] for item in data["injected"]]
             if self.input_id in ids:
                 self.injected = True
+                self.sent_at = ts
             elif self.injected:
                 raise ReplyError("会话在运行期间收到其他输入", "identity_mismatch")
+            return
         if not self.injected:
             return
-        if event == "post_llm_response":
-            self.last_response = (data["id"], data.get("content"))
+        if agent_id != self.root:
+            if isinstance(agent_id, str) and agent_id:
+                self._receive_subagent(agent_id, event, data, ts)
+            return
+        if event == "turn_start":
+            self.sent_at = ts
+            self.stream_text = ""
+            self.last_snapshot_at = 0.0
+            if not self.requested:
+                self.requested = True
+                self.emit("model_request", {"received_at": ts})
+        elif event == "context_stats":
+            window = data.get("context_window")
+            if type(window) is int and window > 0:
+                self.context_window = window
+        elif event == "llm_token":
+            reasoning = data.get("reasoning")
+            content = data.get("content")
+            if isinstance(reasoning, str) and reasoning:
+                self.ttft.output(self.sent_at, ts)
+                if ts - self.last_reasoning_at >= SIGNAL_INTERVAL or self.last_reasoning_at == 0.0:
+                    self.last_reasoning_at = ts
+                    self.emit("model_reasoning", {})
+            if isinstance(content, str) and content:
+                self.ttft.output(self.sent_at, ts)
+                if ts - self.last_output_at >= SIGNAL_INTERVAL or self.last_output_at == 0.0:
+                    self.last_output_at = ts
+                    self.emit("model_output", {"received_at": ts})
+                self._append_stream_text(content, data.get("content_offset"))
+                if ts - self.last_snapshot_at >= SNAPSHOT_INTERVAL or self.last_snapshot_at == 0.0:
+                    self.last_snapshot_at = ts
+                    self.emit("answer_snapshot", {"text": self.stream_text})
+        elif event == "llm_tool_stream":
+            if data.get("state") in ("start", "update") and (ts - self.last_output_at >= SIGNAL_INTERVAL or self.last_output_at == 0.0):
+                self.last_output_at = ts
+                self.emit("model_output", {"received_at": ts})
+        elif event == "tool_use":
+            self.ttft.skip()
+            if self.notes.held:
+                self.notes.to_notes(ts)
+            elif self.stream_text:
+                self.stream_text = ""
+                self.emit("answer_snapshot", {"text": ""})
+            call_id = data.get("tool_call_id")
+            if isinstance(call_id, str) and call_id:
+                self.steps.start(call_id, _normalize_tool_name(data.get("tool")),
+                                 _extract_tool_detail(data.get("args")), ts)
+        elif event == "tool_result":
+            call_id = data.get("tool_call_id")
+            if isinstance(call_id, str) and call_id in self.steps:
+                ok = bool(data.get("success", True))
+                meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+                extra = {"exit_code": meta["exit_code"]} if type(meta.get("exit_code")) is int else {}
+                self.steps.finish(call_id, ok, ts, **extra)
+        elif event == "post_llm_response":
+            msg_id = data["id"]
+            content = data.get("content")
+            self.last_response = (msg_id, content)
             usage = data.get("usage") or {}
             counts = (usage.get("prompt_tokens"), usage.get("completion_tokens"))
-            self.counts[data["id"]] = counts if all(type(n) is int and n >= 0 for n in counts) else None
+            valid_counts = all(type(n) is int and n >= 0 for n in counts)
+            self.counts[msg_id] = counts if valid_counts else None
+            cached = usage.get("cached_tokens")
+            self.cached[msg_id] = cached if type(cached) is int and cached >= 0 else None
+            if valid_counts:
+                ctx_prompt = usage.get("context_prompt_tokens")
+                prompt_used = ctx_prompt if type(ctx_prompt) is int and ctx_prompt >= 0 else counts[0]
+                if prompt_used + counts[1] > 0:
+                    self.last_context_tokens = prompt_used + counts[1]
+            token_payload = self.token_event()
+            if token_payload is not None:
+                self.emit("token_usage", token_payload)
+            has_tools = bool(data.get("has_tool_calls") or data.get("tool_calls"))
+            if isinstance(content, str) and content.strip():
+                if has_tools:
+                    self.notes.text(msg_id, content, show=False)
+                    self.notes.to_notes(ts)
+                    self.stream_text = ""
+                else:
+                    self.notes.text(msg_id, content, show=True)
+                    self.stream_text = content
+            elif has_tools and self.stream_text:
+                self.stream_text = ""
+                self.emit("answer_snapshot", {"text": ""})
         elif event == "turn_end":
             self.message_id = data.get("message_id") if data.get("outcome") == "completed" else None
         elif event == "agent_error":
@@ -157,7 +423,8 @@ class Turn:
 class MasoBackend(BackendRuntime):
     def capabilities(self, ctx):
         # A session stopped with action=abort goes on in its next turn, so a stopped turn keeps it.
-        return HarnessCapabilities(system_instructions=True, managed_system_instructions=True, resume_interrupted=True)
+        return HarnessCapabilities(system_instructions=True, managed_system_instructions=True,
+                                   resume_interrupted=True, model_requests=True)
 
     def local_preflight(self, ctx):
         try:
@@ -167,6 +434,29 @@ class MasoBackend(BackendRuntime):
         if health.get("status") == "ok" and health.get("master_ready") is True:
             return {"status": "configured", "scope": "local_service"}
         return {"status": "unavailable", "reason": "service_unavailable", "scope": "local_service"}
+
+    def probe_model(self, ctx, model, *, timeout=35):
+        port = ctx.options["maso_port"]
+        key = str(model or "").strip()
+        if not key or key == "default":
+            try:
+                default_info = get(port, "/api/models/default")
+            except (ValueError, RuntimeError):
+                return False, "server_fault"
+            key = str((default_info or {}).get("key") or "").strip()
+            if not key:
+                return False, "root_failed"
+        probe_timeout = min(max(float(timeout or 35), 1.0), 60.0)
+        encoded = urllib.parse.quote(key, safe="")
+        try:
+            status, payload = _probe_post(port, f"/api/providers/{encoded}/test",
+                                          {"timeout_s": probe_timeout}, probe_timeout + 5.0)
+        except (OSError, TimeoutError, http.client.HTTPException):
+            return False, "server_fault"
+        if 200 <= status < 300 and payload.get("ok") is True:
+            return True, ""
+        error_text = payload.get("error") or payload.get("detail") or ""
+        return False, _classify_probe_error(status, error_text)
 
     def add_cli_args(self, parser):
         parser.add_argument("--maso-port", type=int, default=19009)
@@ -223,7 +513,7 @@ class MasoBackend(BackendRuntime):
                 send_json(port, "PUT", endpoint, {"extra_system_prompt": extra})
             write_private_text(context_file, request.prompt)
         request.observers.session(pointer)
-        turn = Turn(root, input_id)
+        turn = Turn(root, input_id, emit=request.emit)
         deadline = time.monotonic() + ctx.timeout if ctx.timeout else None
         with subscribe(port, path) as events:
             request.check_cancelled()
@@ -248,7 +538,7 @@ class MasoBackend(BackendRuntime):
                     if answer:
                         sent = False
                         message_id, text = answer
-                        usage = turn.usage()
+                        usage = turn.token_event()
                         if usage is not None:
                             request.emit("token_usage", usage)
                         state.preserve(pointer, (input_id,), (message_id,), text)
@@ -257,6 +547,7 @@ class MasoBackend(BackendRuntime):
             except ReplyError as exc:
                 return state.result("", pointer, status="failed", code=exc.code)
             finally:
+                request.emit("trace_finished", {})
                 if sent:
                     post(port, path + "/control", {"action": "abort", "agent_id": root})
 

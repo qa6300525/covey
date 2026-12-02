@@ -145,41 +145,50 @@ def probe_one(topics, state_dir, harness: str, model: str, *, timeout: int = DEF
     if gateway is not None:
         ok, error = _probe_gateway(gateway, model, timeout=min(timeout, GATEWAY_TIMEOUT))
     else:
-        base_env = child_process_env(Path.cwd())
-        exe, workdir = _executable(topics, harness, base_env)
-        env = child_process_env(workdir)
-        if not exe:
-            ok, error = False, "root_failed"
-        elif harness == "agy":
-            if not agy_home.signed_in(env):
-                ok, error = False, "authentication_error"
-            else:
-                with agy_home.ScratchHome(state / "tmp", env) as home:
-                    ok, error = _run_cli(
-                        [exe, "-p", PROMPT, "--output-format", "text", "--disable-slash-commands", "--model", model],
-                        harness="agy",
-                        env={**env, "HOME": str(home)},
-                        cwd=workdir,
-                        timeout=timeout,
-                    )
-        elif harness == "codex":
-            ok, error = _run_cli(
-                [exe, "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-m", model, PROMPT],
-                harness="codex",
-                env=env,
-                cwd=workdir,
-                timeout=timeout,
-            )
-        elif harness == "claude":
-            ok, error = _run_cli(
-                [exe, "-p", PROMPT, "--output-format", "text", "--no-session-persistence", "--model", model],
-                harness="claude",
-                env=env,
-                cwd=workdir,
-                timeout=timeout,
-            )
+        app = getattr(topics, "apps", {}).get(harness)
+        harness_obj = getattr(app, "harness", None)
+        backend = getattr(harness_obj, "backend", None)
+        ctx = getattr(harness_obj, "context", None)
+        probe_fn = getattr(backend, "probe_model", None)
+        custom = probe_fn(ctx, model, timeout=timeout) if callable(probe_fn) and ctx is not None else None
+        if custom is not None:
+            ok, error = bool(custom[0]), "" if custom[0] else str(custom[1] or "root_failed")
         else:
-            ok, error = False, "root_failed"
+            base_env = child_process_env(Path.cwd())
+            exe, workdir = _executable(topics, harness, base_env)
+            env = child_process_env(workdir)
+            if not exe:
+                ok, error = False, "root_failed"
+            elif harness == "agy":
+                if not agy_home.signed_in(env):
+                    ok, error = False, "authentication_error"
+                else:
+                    with agy_home.ScratchHome(state / "tmp", env) as home:
+                        ok, error = _run_cli(
+                            [exe, "-p", PROMPT, "--output-format", "text", "--disable-slash-commands", "--model", model],
+                            harness="agy",
+                            env={**env, "HOME": str(home)},
+                            cwd=workdir,
+                            timeout=timeout,
+                        )
+            elif harness == "codex":
+                ok, error = _run_cli(
+                    [exe, "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-m", model, PROMPT],
+                    harness="codex",
+                    env=env,
+                    cwd=workdir,
+                    timeout=timeout,
+                )
+            elif harness == "claude":
+                ok, error = _run_cli(
+                    [exe, "-p", PROMPT, "--output-format", "text", "--no-session-persistence", "--model", model],
+                    harness="claude",
+                    env=env,
+                    cwd=workdir,
+                    timeout=timeout,
+                )
+            else:
+                ok, error = False, "root_failed"
 
     elapsed_ms = int(round((time.monotonic() - started) * 1000))
     row = model_health.observe(

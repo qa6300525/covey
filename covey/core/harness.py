@@ -325,6 +325,11 @@ class BackendRuntime:
         fourth item, a dict, adds its fields to the refused result's ``limit`` (agy's model ``group``)."""
         return None
 
+    def probe_model(self, ctx: BridgeContext, model: str, *, timeout: int = 35):
+        """Optional lightweight availability check for ``model``: returns ``(ok, error_code)``, or ``None`` to fall
+        back to app/model_probe.py's built-in gateway / CLI probing."""
+        return None
+
 
 class HarnessRegistry:
     def __init__(self):
