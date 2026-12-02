@@ -306,6 +306,22 @@ class WebArchiveTests(unittest.TestCase):
         self.assertEqual(web_archive.active(self.state, CHAT), {})
         self.assertIn(t_arch, web_archive.read_chat(self.state, CHAT)["keep"])
 
+        # Fallback daily check when COVEY_DIGEST_TIMES is unset
+        from covey.app import digest as digest_mod
+        from covey.core import env as cenv
+        t_daily = "7" * 16
+        self.make_topic(t_daily, 33, title="兜底日扫测试")
+        self.add_turn(t_daily, ago=9 * DAY)
+        self.mark_seen(t_daily)
+        with (
+            mock.patch.dict(os.environ, {"COVEY_WEB": "1", "COVEY_WEB_ARCHIVE": "1", "COVEY_DIGEST_TIMES": ""}),
+            mock.patch("covey.app.track_judge.ask", side_effect=fake_judge),
+        ):
+            self.assertEqual(digest_mod.parse_times(cenv.get("COVEY_DIGEST_TIMES", "").strip()), [])
+            b2 = archiver.maybe_daily(self.state, CHAT, now=self.now + 2 * DAY)
+            self.assertIsNotNone(b2)
+            self.assertIn(t_daily, web_archive.active(self.state, CHAT))
+
 
 if __name__ == "__main__":
     unittest.main()
