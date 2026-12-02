@@ -689,12 +689,14 @@ class Ops:
         archiver = getattr(self.env, "web_archive", None) or app_web_archive.WebArchive(
             self.runtime, self.env.topics, on_touch=self.on_touch)
         if payload.get("scan") is True:
-            batch = archiver.run_scan(state, chat, by="owner")
+            batch = archiver.run_scan(state, chat, by="owner", defer_backfill=True)
             if not batch:
                 return "没有需要归档的闲置话题"
+            batch_topics = list(batch.get("topics") or ())
+            card_lanes.after_ack(lambda: archiver.ensure_batch_gists(state, chat, batch_topics))
             labels = "、".join((batch.get("labels") or ())[:6])
-            more = f" 等 {len(batch['topics'])} 个" if len(batch.get("topics") or ()) > 6 else f" 共 {len(batch['topics'])} 个"
-            return f"已归档闲置话题：{labels}{more}（补齐要点，批次 {batch['id']}）" if labels else f"已归档 {len(batch['topics'])} 个闲置话题（批次 {batch['id']}）"
+            more = f" 等 {len(batch_topics)} 个" if len(batch_topics) > 6 else f" 共 {len(batch_topics)} 个"
+            return f"已归档闲置话题：{labels}{more}（后台补齐要点，批次 {batch['id']}）" if labels else f"已归档 {len(batch_topics)} 个闲置话题（批次 {batch['id']}）"
         undo_id = str(payload.get("undo_batch") or "").strip()
         if undo_id:
             batch = archiver.undo(state, undo_id)

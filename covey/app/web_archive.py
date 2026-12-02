@@ -259,10 +259,15 @@ class WebArchive:
 
     def ensure_single_gist(self, state_dir, chat: str, topic_id: str) -> None:
         """Best-effort gist backfill for a single owner-archived topic (called after ack)."""
-        backfill_missing_gists(self.runtime, self.topics, state_dir, chat, [topic_id])
-        self.touch_all([topic_id])
+        if backfill_missing_gists(self.runtime, self.topics, state_dir, chat, [topic_id]):
+            self.touch_all([topic_id])
 
-    def run_scan(self, state_dir, chat: str, *, by="auto", slot=None, now=None) -> dict | None:
+    def ensure_batch_gists(self, state_dir, chat: str, topic_ids: list[str]) -> None:
+        """Best-effort gist backfill after a fast manual scan ack so the UI never waits ~90 s on model reads."""
+        if backfill_missing_gists(self.runtime, self.topics, state_dir, chat, list(topic_ids or ())):
+            self.touch_all(topic_ids)
+
+    def run_scan(self, state_dir, chat: str, *, by="auto", slot=None, now=None, defer_backfill: bool = False) -> dict | None:
         """Scan, backfill missing gists, and record an archive batch; None when busy or nothing eligible."""
         if not self.busy.acquire(blocking=False):
             return None
@@ -277,7 +282,8 @@ class WebArchive:
             if not found:
                 web_archive.mark_scanned(state, chat, slot=slot, now=now)
                 return None
-            backfilled = backfill_missing_gists(self.runtime, self.topics, state, chat, [row["topic"] for row in found], now=now)
+            backfilled = 0 if defer_backfill else backfill_missing_gists(
+                self.runtime, self.topics, state, chat, [row["topic"] for row in found], now=now)
             batch = web_archive.record_batch(state, chat, found, by=by, slot=slot, now=now)
             if batch:
                 self.touch_all(batch.get("topics") or ())

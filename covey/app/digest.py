@@ -110,6 +110,10 @@ RECOVER_ACTIONS = (failure.CONTINUE, failure.RETRY)  # What a stopped row's own 
 TOPIC_ID = re.compile(r"[0-9a-f]{16,128}")
 
 
+def has_times() -> bool:
+    return bool(parse_times(cenv.get(ENV, "").strip()))
+
+
 def parse_times(raw, log=lambda _: None):
     """The minutes after midnight that ``raw`` lists, sorted and each once; a part that is not HH:MM is logged."""
     minutes = set()
