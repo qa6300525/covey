@@ -583,10 +583,9 @@ class WebSync:
         self.push_tidy(now, full=full)
         if passer.pass_done and core_web_archive.enabled():
             from covey.app import digest as digest_mod
-            from covey.core import env as cenv
             archiver = getattr(self.env, "web_archive", None)
-            if archiver is not None and not digest_mod.parse_times(cenv.get("COVEY_DIGEST_TIMES", "").strip()):
-                archiver.maybe_daily(self.env.state_dir, chat, now=now)
+            if archiver is not None and not digest_mod.has_times():
+                archiver.start_daily(self.env.state_dir, chat, now=now)
         passer.mark("images")
         self.push_images(passer, now)
         passer.mark("saving")

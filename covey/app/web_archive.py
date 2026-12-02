@@ -301,6 +301,15 @@ class WebArchive:
             return None
         return self.run_scan(state_dir, chat, by="auto", now=now)
 
+    def start_daily(self, state_dir, chat: str, now: float | None = None) -> bool:
+        """Kick off ``maybe_daily`` in a daemon thread so gist backfills (~90 s for 10 topics) never trip WebSync's 60 s stuck guard."""
+        if not (web_sync.enabled() and web_archive.enabled() and chat) or self.busy.locked():
+            return False
+        if not web_archive.daily_due(state_dir, chat, now=now):
+            return False
+        threading.Thread(target=self.maybe_daily, args=(state_dir, chat, now), name="web-archive-daily", daemon=True).start()
+        return True
+
     def undo(self, state_dir, batch_id: str, now: float | None = None) -> dict | None:
         batch = web_archive.undo_batch(state_dir, batch_id, now=now)
         if batch:
