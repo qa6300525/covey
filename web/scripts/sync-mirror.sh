@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Idempotently sync /Users/bytedance/covey/web source files into the local build/typecheck
-# mirror (/Users/bytedance/covey-data/web/app) without wiping node_modules or triggering interactive npx.
+# Idempotently sync web source files into the local build/typecheck
+# mirror ($HOME/covey-data/web/app) without wiping node_modules or triggering interactive npx.
 set -euo pipefail
 
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DEST_DIR="${1:-/Users/bytedance/covey-data/web/app}"
+DEST_DIR="${1:-${COVEY_DATA_HOME:-$HOME/covey-data}/web/app}"
 
 if [[ ! -d "$DEST_DIR/node_modules" ]]; then
   echo "Error: $DEST_DIR/node_modules not found. Initialize mirror once with web/scripts/build.sh first." >&2

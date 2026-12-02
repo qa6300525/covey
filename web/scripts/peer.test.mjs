@@ -23,22 +23,22 @@ import {
 } from '../client/src/api/peer.ts';
 import { joinBlock, joinable } from '../client/src/cv/joinPlan.ts';
 
-const PEER = { label: '数据机 rubrics', url: 'https://bytedance.feishuapp.com/app/app_17k469jbdc0' };
+const PEER = { label: '数据机 peer-node', url: 'https://example.invalid/app/app_peer_demo' };
 
 test('peerWorkspaceName / isPeerWorkspace / rawPeerWorkspace 往返一致', () => {
-  assert.equal(peerWorkspaceName(PEER.label, 'workspace'), '数据机 rubrics');
-  assert.equal(peerWorkspaceName(PEER.label, ''), '数据机 rubrics');
-  assert.equal(peerWorkspaceName(PEER.label, 'chengmaoyu'), '数据机 rubrics / chengmaoyu');
-  assert.equal(peerWorkspaceName(PEER.label, '数据机 rubrics'), '数据机 rubrics');
-  assert.equal(peerWorkspaceName(PEER.label, '数据机 rubrics / chengmaoyu'), '数据机 rubrics / chengmaoyu');
+  assert.equal(peerWorkspaceName(PEER.label, 'workspace'), '数据机 peer-node');
+  assert.equal(peerWorkspaceName(PEER.label, ''), '数据机 peer-node');
+  assert.equal(peerWorkspaceName(PEER.label, 'demo-user'), '数据机 peer-node / demo-user');
+  assert.equal(peerWorkspaceName(PEER.label, '数据机 peer-node'), '数据机 peer-node');
+  assert.equal(peerWorkspaceName(PEER.label, '数据机 peer-node / demo-user'), '数据机 peer-node / demo-user');
 
-  assert.equal(isPeerWorkspace('数据机 rubrics', PEER), true);
-  assert.equal(isPeerWorkspace('数据机 rubrics / chengmaoyu', PEER), true);
+  assert.equal(isPeerWorkspace('数据机 peer-node', PEER), true);
+  assert.equal(isPeerWorkspace('数据机 peer-node / demo-user', PEER), true);
   assert.equal(isPeerWorkspace('workspace', PEER), false);
   assert.equal(isPeerWorkspace('covey', PEER), false);
 
-  assert.equal(rawPeerWorkspace('数据机 rubrics', PEER), 'workspace');
-  assert.equal(rawPeerWorkspace('数据机 rubrics / chengmaoyu', PEER), 'chengmaoyu');
+  assert.equal(rawPeerWorkspace('数据机 peer-node', PEER), 'workspace');
+  assert.equal(rawPeerWorkspace('数据机 peer-node / demo-user', PEER), 'demo-user');
   assert.equal(rawPeerWorkspace('covey', PEER), 'covey');
 });
 
@@ -86,8 +86,8 @@ test('mergeSnapshots 将数据机普通话题与问题合并进快照，并保�
 
   assert.equal(merged.topics.length, 3);
   const peerTopic = merged.topics.find((t) => t.key === 'peer-t1');
-  assert.equal(peerTopic?.workspace, '数据机 rubrics');
-  assert.equal(peerTopic?.config?.workspace, '数据机 rubrics');
+  assert.equal(peerTopic?.workspace, '数据机 peer-node');
+  assert.equal(peerTopic?.config?.workspace, '数据机 peer-node');
   assert.equal(peerTopic?.pinned_at, 456.7);
   assert.equal(merged.topics.some((t) => t.key === 'peer-butler'), false);
   assert.deepEqual(merged.questions.map((q) => q.token), ['q-peer']);
@@ -109,11 +109,11 @@ test('mergeLaunchWorkspaces 与 normalizePeerLaunchData 映射数据机工作区
     preselect: { model: 'm2', effort: '', work_mode: '', redaction: 'off', workspace: 'workspace', run_mode: 'direct' },
   };
   const norm = normalizePeerLaunchData(peerLaunch, PEER);
-  assert.equal(norm.preselect.workspace, '数据机 rubrics');
-  assert.deepEqual(norm.workspaces.map((w) => w.name), ['数据机 rubrics', '数据机 rubrics / data']);
+  assert.equal(norm.preselect.workspace, '数据机 peer-node');
+  assert.deepEqual(norm.workspaces.map((w) => w.name), ['数据机 peer-node', '数据机 peer-node / data']);
 
   const all = mergeLaunchWorkspaces(localLaunch, peerLaunch, PEER);
-  assert.deepEqual(all.map((w) => w.name), ['workspace', 'covey', '数据机 rubrics', '数据机 rubrics / data']);
+  assert.deepEqual(all.map((w) => w.name), ['workspace', 'covey', '数据机 peer-node', '数据机 peer-node / data']);
 });
 
 test('registerPeerSnapshot / registerPeerTurns 登记归属并禁止将数据机话题收进本机专项', () => {
@@ -143,7 +143,7 @@ test('registerPeerSnapshot / registerPeerTurns 登记归属并禁止将数据机
     },
     PEER,
   );
-  assert.equal(turns.topic.workspace, '数据机 rubrics');
+  assert.equal(turns.topic.workspace, '数据机 peer-node');
   assert.equal(peerUrlForImage('img-9'), PEER.url);
   assert.equal(peerUrlForSubagent('sa-2'), PEER.url);
 
@@ -169,7 +169,7 @@ test('mergeStats / mergeSearchHits 合并排序并去重', () => {
 
 test('registerPeerSubagent / registerPeerTopic（M2）：深链直接打开子 Agent 时按 parent.node 登记归属', () => {
   resetPeerRegistry();
-  const nodePeer = { label: '数据机 rubrics', url: 'node:rubrics' };
+  const nodePeer = { label: '数据机 peer-node', url: 'node:rubrics' };
   registerPeerSubagent('sa-deep-1', nodePeer.url);
   registerPeerTopic('peer-parent-1', nodePeer.url);
   assert.equal(peerUrlForSubagent('sa-deep-1'), 'node:rubrics');

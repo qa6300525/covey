@@ -81,7 +81,7 @@ export function parseLocalHref(rawHref: string | undefined): FileTarget | null {
   return { path: pathPart, ...lines };
 }
 
-/** 判断一段行内代码/纯文本是否像本机文件路径（如 /Users/bytedance/foo/bar.py:12 或 ~/a/b.md） */
+/** 判断一段行内代码/纯文本是否像本机文件路径（如 /Users/alice/foo/bar.py:12 或 ~/a/b.md） */
 export function parseLocalTextPath(raw: string): FileTarget | null {
   const s: string = raw.trim();
   if (!s || s.includes('\n') || s.length > 512) return null;

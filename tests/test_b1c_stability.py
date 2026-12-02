@@ -143,14 +143,14 @@ class B1CStabilityTests(unittest.TestCase):
 
         scrubbed = failure.said_of(
             "responseStreamConnectionFailed: user@example.com at /Users/alice/secret/file.py "
-            "https://internal.example.com/v1 sk-1234567890abcdef token_abc123456789 10.20.30.40"
+            "https://internal.example.com/v1 sk-1234567890abcdef token_abc123456789 198.51.100.40"
         )
         self.assertIn("responseStreamConnectionFailed", scrubbed)
         self.assertNotIn("user@example.com", scrubbed)
         self.assertNotIn("/Users/alice", scrubbed)
         self.assertNotIn("https://internal", scrubbed)
         self.assertNotIn("sk-123456", scrubbed)
-        self.assertNotIn("10.20.30.40", scrubbed)
+        self.assertNotIn("198.51.100.40", scrubbed)
 
         view = failure.failure_view({
             "status": "failed",

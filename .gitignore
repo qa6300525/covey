@@ -7,7 +7,10 @@ __pycache__/
 
 # Local bridge/review runtime state is private and must not be committed.
 .local-state/
+reports/
+unused-test-state/
 node_modules/
+*.tsbuildinfo
 *.orig
 *.rej
 

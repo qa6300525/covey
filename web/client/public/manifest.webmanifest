@@ -2,7 +2,7 @@
   "name": "Covey 网页工作台",
   "short_name": "Covey",
   "description": "Covey 网页工作台：查看专项、话题与对话，随时回复与协作",
-  "start_url": "/app/app_17jp5f780md",
+  "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait",

@@ -29,9 +29,19 @@ from covey.core.history_storage import history_lines
 from covey.core.logs import append_private_text
 from covey.core.state import read_object, write_json, write_private_text
 
+def _default_state_dir(data_home: pathlib.Path) -> pathlib.Path:
+    raw = os.environ.get("COVEY_STATE_DIR", "").strip()
+    if raw:
+        return pathlib.Path(raw).expanduser()
+    matches = sorted(p for p in data_home.glob("harness-*") if p.is_dir())
+    if len(matches) == 1:
+        return matches[0]
+    return data_home / "state"
+
+
 CODEX_HOME = pathlib.Path.home() / ".codex"
-DATA_HOME = pathlib.Path(os.environ.get("COVEY_DATA_HOME") or "/Users/bytedance/covey-data")
-STATE_DIR = DATA_HOME / "harness-cli_ab8e43e719b89cc3"
+DATA_HOME = pathlib.Path(os.environ.get("COVEY_DATA_HOME") or (pathlib.Path.home() / "covey-data")).expanduser()
+STATE_DIR = _default_state_dir(DATA_HOME)
 TOOLS_DIR = DATA_HOME / "tools"
 SYNC_STATE_FILE = TOOLS_DIR / "codex-sync-state.json"
 LOCK_FILE = TOOLS_DIR / "codex-sync.lock"

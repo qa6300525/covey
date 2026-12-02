@@ -111,7 +111,7 @@ _BOILERPLATE_PREFIXES = (
 )
 
 _ARTIFACT_RE = re.compile(
-    r"(?:`([^`\n]{4,220})`|((?:/Users/|/home/|/tmp/|hdfs://|https?://bytedance\.feishu|R/|[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})[^\s`\"'<>()，。；、）]*))"
+    r"(?:`([^`\n]{4,220})`|((?:/Users/|/home/|/tmp/|hdfs://|https?://[a-z0-9-]+\.feishu|R/|[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})[^\s`\"'<>()，。；、）]*))"
 )
 
 
