@@ -768,6 +768,23 @@ class BridgeSideTests(UnifiedCase):
         self.assertEqual(find_job_record(ctx.state_dir, "task-7")["status"], "failed")
         self.assertEqual(detached.restart_blockers(ctx.state_dir), [])
 
+    def test_a_runner_that_exited_before_a_look_saw_it_done_still_tells_the_page(self):
+        """T1130: a stopped turn with nothing to upload exits within the 0.5 s between two looks, so the Bridge settles it in
+        finish_detached and never in release_done; the page is told there too, and the index of jobs/ reads its record again first."""
+        app, ctx, directory, _ = self.running_job(runner=False)
+        upsert_job_record(ctx.state_dir, "task-7", status="cancelled")
+        job = BridgeReplyJob(job_id=7, user_text="hi", chat_id="chat", message_id="task-7", timeout=0,
+                             topic_id=ctx.topic_id, harness_id=app.spec.name, reply_to_message_id="task")
+        told, order = [], []
+        sync = SimpleNamespace(task_ended=lambda topic: (told.append(topic), order.append("told")))
+        with mock.patch.object(self.app, "web_sync", sync, create=True), \
+                mock.patch.object(detached, "invalidate_directory", side_effect=lambda path, name: order.append(("again", path.name, name))):
+            detached.finish_detached(self.app, app, job, ctx, directory)
+        self.assertEqual(told, [ctx.topic_id])
+        self.assertEqual(order, [("again", "jobs", "task-7.json"), "told"])
+        with mock.patch.object(self.app, "web_sync", None, create=True):
+            detached.finish_detached(self.app, app, job, ctx, directory)
+
     def test_a_runner_that_cannot_be_started_again_ends_its_job_too(self):
         app, ctx, job = self.unstarted_job()
         handoffs, recovery, record = self.launches(app, ctx, job, "crashed", "raise")
@@ -800,10 +817,12 @@ class BridgeSideTests(UnifiedCase):
         self.assertFalse(detached.job_done(ctx, job, directory))  # Its record has not ended: still its runner's.
         upsert_job_record(ctx.state_dir, "task-7", status="done")
         self.assertTrue(detached.job_done(ctx, job, directory))
-        returned = threading.Event()
-        threading.Thread(target=lambda: (detached.run_detached(self.app, app, job, ctx), returned.set()),
-                         daemon=True).start()
-        self.assertTrue(returned.wait(5))
+        returned, told = threading.Event(), []
+        with mock.patch.object(self.app, "web_sync", SimpleNamespace(task_ended=told.append), create=True):
+            threading.Thread(target=lambda: (detached.run_detached(self.app, app, job, ctx), returned.set()),
+                             daemon=True).start()
+            self.assertTrue(returned.wait(5))
+        self.assertEqual(told, [job.topic_id])  # The page is told at once (T1130), not at its next quick look.
         self.assertIsNone(stub.process.poll())  # It still uploads.
         self.assertIsNone(app.runtime.jobs.find(7))
         self.assertTrue(app.runtime.jobs.settling("task-7"))

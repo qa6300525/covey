@@ -67,6 +67,24 @@ class ReceiveFlowTest(TopicFixture, unittest.TestCase):
         self.app.controls.cancel_reply_job_from_card(ctx, {'job_id': str(job.job_id), 'message_id': 'om_old'}, 'oc_chat', 'om_card_old')
         self.assertFalse(job.cancel_event.is_set())
 
+    def test_a_stop_from_the_page_says_nothing_in_feishu(self):
+        """T1130: the page's stop (by web) has its receipt on the page; a task without a card got a message of its own at the top of
+        the private chat for it. A stop without ``by`` (a card, a stop word) still says it."""
+        texts = lambda: [str(call.args[2]) for call in self.app.messenger.send_message.call_args_list]
+        for by, said in (("web", False), (None, True)):
+            self.app.messenger.send_message.reset_mock()
+            self.receive(f'om_{by}', 'run')
+            job = next(j for j in self.app.runtime.jobs.queue.queue if j.message_id == f'om_{by}')
+            job.progress = None
+            job.execution_started = True
+            action = {'job_id': str(job.job_id), 'message_id': job.message_id, **({'by': by} if by else {})}
+            self.app.controls.cancel_reply_job_from_card(context_for_job(self.ctx, job), action, 'oc_chat', f'web-op-{by}')
+            self.assertTrue(job.cancel_event.is_set())
+            self.assertEqual(any('已请求停止任务' in text for text in texts()), said, by)
+            self.app.messenger.send_message.reset_mock()
+            self.app.controls.cancel_reply_job_from_card(context_for_job(self.ctx, job), action, 'oc_chat', f'web-op-{by}-2')
+            self.assertEqual(any('已经收到停止请求' in text for text in texts()), said, by)  # A second stop.
+
     def test_card_cannot_cancel_another_topic(self):
         self.receive('om_a', 'A')
         job = next(iter(self.app.runtime.jobs.queue.queue))

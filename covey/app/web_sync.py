@@ -48,7 +48,7 @@ from covey.app import card_lanes, web_images
 from covey.app.web_collect import Collector, Shared
 from covey.app.web_ops import Ops
 from covey.app.web_push_client import TIMEOUT, Client, Stuck, WebError, Worker
-from covey.core import avatars, queued_inputs, store, web_sync
+from covey.core import avatars, queued_inputs, store, topic_pins, web_sync
 from covey.core.state import epoch_seconds, read_object, write_json
 
 FULL_SECONDS = web_sync.FULL_SECONDS  # A full pass starts this long after the last one ended (its own thread reads it a slice a step).
@@ -77,6 +77,7 @@ INBOX_WAIT_MS = 8000  # Long-poll window on /sync/inbox when idle so page action
 INBOX_QUEUE_WAIT_MS = 400  # Shorter wait when a topic has queued_inputs waiting to drain on job completion.
 PACE_SECONDS = 60.0  # A quick look's and a touch's step times are logged once this often (Pace).
 PACED = ("push",)  # The loops whose step times are logged by loop(); a touch logs its own (from its wake, not its wait).
+PATCHES = ("seen", "dismiss", "topic_pin")
 
 
 class Pace:
@@ -156,6 +157,7 @@ class WebSync:
         self.images_ready()
         self.ops = Ops(env, hear, fetch=self.client.request, login=login, on_touch=self._touch_topic)
         self.sent = {}  # (type, key) -> the rev pushed last.
+        self.topic_items = {}  # topic id -> the topic item last posted (its ``sent`` rev): what ``patch_topic`` changes a field of.
         # (type, key) -> (item, whose, seq): what a pass read and the page has not got, the newest read of each; sent a batch a quick look.
         self.backlog, self.backlog_lock = {}, threading.Lock()
         # whose (a topic id, "project:<id>", "collab:<id>") -> the seq of its newest read handed to the page: an older read of it is
@@ -398,6 +400,8 @@ class WebSync:
                     for each in batch:
                         name = (each["type"], each["key"])
                         sent[name] = each["rev"]
+                        if each["type"] == "topic":
+                            self.topic_items[each["key"]] = each
                         if (self.backlog.get(name) or (None,))[0] is each:
                             del self.backlog[name]
                 count += len(batch)
@@ -420,6 +424,8 @@ class WebSync:
             with self.backlog_lock:
                 for each in deleted:
                     sent.pop((each["type"], each["key"]), None)
+                for key in gone:
+                    self.topic_items.pop(key, None)
                 for name, (each, whose, _) in list(self.backlog.items()):  # Nothing of a topic deleted goes after it.
                     if whose in gone or each["key"] in gone or str((each.get("data") or {}).get("topic_key") or "") in gone:
                         del self.backlog[name]
@@ -445,6 +451,13 @@ class WebSync:
                 if self.sent.get(name) != each["rev"]:
                     out.append(each)
         return out
+
+    def task_ended(self, topic) -> None:
+        """``topic``'s task ended in its task runner (app/detached.py release_done): its record is the runner's write, which ``heard``
+        does not hear, so the page got it only at the next quick look (p50 1.3 s, p90 2.3 s): a stop took that much longer to show
+        (T1130). Built and pushed by the touch thread at once, while COVEY_WEB=1."""
+        if topic and web_sync.enabled():
+            self.touch_soon([topic])
 
     def touch_soon(self, topics) -> None:
         """The page acted on ``topics``: the touch thread builds and pushes them at once (touch_once)."""
@@ -491,6 +504,8 @@ class WebSync:
                     with self.backlog_lock:
                         for each in batch:
                             self.sent[(each["type"], each["key"])] = each["rev"]
+                            if each["type"] == "topic":
+                                self.topic_items[each["key"]] = each
                     count += len(batch)
                     self.sent_changed = True
         except Exception:
@@ -529,7 +544,9 @@ class WebSync:
         full = not passer.pass_left and now - self.last_full >= FULL_SECONDS  # A full pass is due and none is under way.
         if full and (self.sent_since is None or now - self.sent_since >= SENT_KEEP_SECONDS):
             if self.sent_since is not None:
-                sent.clear()  # A day on: everything once more, a step's worth at a time behind the hot topics.
+                with self.backlog_lock:
+                    sent.clear()  # A day on: everything once more, a step's worth at a time behind the hot topics.
+                    self.topic_items.clear()
                 self.sent_changed = True
             self.sent_since = now
         # ``sent``: a topic whose inputs did not change is left unbuilt when the page has what its last build made (Collector.unchanged);
@@ -632,6 +649,12 @@ class WebSync:
         for row in rows:
             if isinstance(row, list) and len(row) == 3 and all(isinstance(part, str) for part in row):
                 self.sent.setdefault((row[0], row[1]), row[2])
+        # The topics the page has count as pushed (Shared.pushed_topics), so the first pass's end deletes those it no longer takes:
+        # one that left the TOPIC_DAYS window while no process ran a pass to its end stayed on the page for good (2026-12-02 T1155:
+        # 62 month-old topics, their times put right minutes before a restart).
+        topics = {name for name in self.sent if name[0] == "topic"}
+        with self.shared.lock:
+            self.shared.pushed_topics |= topics
 
     def save_sent(self, now=None) -> None:
         """``sent`` to <state>/web/sent.json for the next process (load_sent); a failure to write is only a slower next start."""
@@ -749,6 +772,52 @@ class WebSync:
             self.tidy_lock.release()
 
     # -- inbox ----------------------------------------------------------------------------------------------------------
+
+    def patch_topic(self, topic, kind) -> int:
+        """The topic item the page has, with what a 看过 (``seen``: not unseen, 有结果 now 做完), a 置顶 (``topic_pin``: its ``pinned_at`` as
+        core/topic_pins.py has it now) or a 不管了 (``dismiss``: off the board) changed in it, posted before the ack: the page that sees
+        done shows it at once, not after the touch's whole build, which follows and puts right anything else. Nothing when the item
+        the page has is not the one kept (``topic_items``). How many went (0 or 1); never raises."""
+        with self.backlog_lock:
+            kept = self.topic_items.get(topic)
+            if kept is None or self.sent.get(("topic", topic)) != kept["rev"]:
+                return 0
+        data = dict(kept.get("data") or {})
+        if kind == "seen":
+            data["unseen"] = False
+            if data.get("tone") == "result":
+                data["tone"] = "done"
+        elif kind == "dismiss" and "board" in data:
+            data["board"] = ""
+        elif kind == "topic_pin" and data.get("kind") == "topic":
+            at = topic_pins.read(self.env.state_dir, self.runtime.access.owner_chat()).get(topic)
+            if at is None:
+                data.pop("pinned_at", None)
+            else:
+                data["pinned_at"] = at
+        made = web_sync.item("topic", topic, data)
+        if made["rev"] == kept["rev"]:
+            return 0
+        seq = self.shared.next_seq()
+        if not self.post_lock.acquire(blocking=False):
+            return 0  # Another read of it is going up: the touch's, after the ack, puts it right.
+        try:
+            with self.backlog_lock:
+                if self.topic_items.get(topic) is not kept or self.sent.get(("topic", topic)) != kept["rev"] or seq < self.fresh.get(topic, 0):
+                    return 0
+                self.fresh[topic] = seq
+                self.backlog.pop(("topic", topic), None)
+            self.client.request("POST", "/sync/upsert", {"items": [made], "deleted": []})
+            with self.backlog_lock:
+                self.sent[("topic", topic)] = made["rev"]
+                self.topic_items[topic] = made
+            self.sent_changed = True
+            return 1
+        except Exception as exc:  # noqa: BLE001 - the ack goes on; the touch builds the topic all the same
+            self.runtime.log(f"web sync topic before ack failed: {self.why(exc) or type(exc).__name__}")
+            return 0
+        finally:
+            self.post_lock.release()
 
     def prune_rewound_turns(self, topic_key: str, payload: Any) -> None:
         """Delete stale turn rows above the rewound seq from the web store immediately so discarded trajectory never reappears."""
@@ -950,6 +1019,8 @@ class WebSync:
                     self.settings_due = True  # Preselect refresh runs asynchronously so launch ack is not blocked.
                 if kind_name == "tidy_decide":
                     self.tidy_stamps, wanted = None, True  # Pushed below, before the ack, as the settings are.
+                if kind_name in PATCHES and state == "done" and row.get("topic_key"):
+                    self.patch_topic(str(row["topic_key"]), kind_name)  # 看过, 不管了, 置顶: the topic's flag on the page with the ack.
             elif known.get("state") == "received":
                 ledger.finish(op_id, "failed", "这条执行到一半没有结果（Covey 重启或卡住了），结果不确定，没有重发")
             saved = ledger.get(op_id)

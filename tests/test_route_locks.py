@@ -55,23 +55,33 @@ class Threads:
         return thread
 
     def hang(self, path):
-        """Reads of ``path`` (Path.read_text, what topic.json's readers call) hang, as the open of 2026-11-23 did, until
-        the test ends or ``release``. Its ``entered`` is set once a thread waits in one; ``reads`` counts them."""
+        """Reads of ``path`` (Path.read_text / Path.read_bytes, what topic.json's and state.py's readers call) hang, as
+        the open of 2026-11-23 did, until the test ends or ``release``. Its ``entered`` is set once a thread waits in
+        one; ``reads`` counts them."""
         hung = SimpleNamespace(path=Path(path), gate=threading.Event(), entered=threading.Event(), reads=0)
         hung.release = hung.gate.set
         self.gates.append(hung.gate)
-        original = Path.read_text
+        original_text = Path.read_text
+        original_bytes = Path.read_bytes
 
         def read_text(path_, *args, **kwargs):
             if Path(path_) == hung.path:
                 hung.reads += 1
                 hung.entered.set()
                 hung.gate.wait(60)
-            return original(path_, *args, **kwargs)
+            return original_text(path_, *args, **kwargs)
 
-        patch = mock.patch.object(Path, "read_text", read_text)
-        patch.start()
-        self.addCleanup(patch.stop)
+        def read_bytes(path_, *args, **kwargs):
+            if Path(path_) == hung.path:
+                hung.reads += 1
+                hung.entered.set()
+                hung.gate.wait(60)
+            return original_bytes(path_, *args, **kwargs)
+
+        for name, fn in (("read_text", read_text), ("read_bytes", read_bytes)):
+            patch = mock.patch.object(Path, name, fn)
+            patch.start()
+            self.addCleanup(patch.stop)
         return hung
 
     def finishes(self, call, timeout=PATIENCE):
@@ -328,6 +338,41 @@ class ContextTest(Threads, unittest.TestCase):
         self.assertTrue(ended, "finding a topic that is there waited for _LOCK")
         self.assertEqual(found.topic_id, made.topic_id)
         write.assert_not_called()
+
+
+class StopRouteTest(unittest.TestCase):
+    """T1130: a stop of a task registered in this process (a task runner's own) goes to the task's own Harness without reading jobs/,
+    whose listing once a minute took 4-6 s on the network disk and held the stop back that long; anything else reads the record."""
+
+    def routing(self, job):
+        from covey.app.card_routing import CardRouting
+        own, now = SimpleNamespace(name="maso"), SimpleNamespace(name="agy")
+        own.submission = SimpleNamespace(event_context=lambda context, event: ("ctx of", event["message_id"]))
+        own.harness = SimpleNamespace(context=None)
+        routing = SimpleNamespace(apps={"maso": own, "agy": now},
+                                  runtime=SimpleNamespace(jobs=SimpleNamespace(find=lambda job_id, message_id="": job if job_id == 9 else None)))
+        routing.live_route = lambda *args: CardRouting.live_route(routing, *args)
+        return CardRouting, routing, own, now
+
+    def test_a_stop_of_a_registered_task_goes_to_its_harness_and_reads_no_record(self):
+        from covey.core.jobs import JOB_STOP_ACTION_KIND
+        job = SimpleNamespace(harness_id="maso", topic_id="t1", chat_id="oc_chat")
+        cls, routing, own, now = self.routing(job)
+        target = SimpleNamespace(topic_id="t1", state_dir=Path("/nonexistent"))
+        event = {"chat_id": "oc_chat", "message_id": "web-op-1"}
+        with mock.patch("covey.app.card_routing.directory_store", side_effect=AssertionError("read jobs/")):
+            self.assertEqual(cls.job_route(routing, now, target, event, {"kind": JOB_STOP_ACTION_KIND, "job_id": "9"}),
+                             (own, ("ctx of", "web-op-1")))
+            self.assertEqual(cls.job_route(routing, own, target, event, {"kind": JOB_STOP_ACTION_KIND, "job_id": "9"}), (own, target))
+        for raw, found in (({"kind": JOB_STOP_ACTION_KIND, "job_id": "8"}, job),
+                           ({"kind": JOB_STOP_ACTION_KIND, "job_id": "9"},
+                            SimpleNamespace(harness_id="maso", topic_id="t2", chat_id="oc_chat")),
+                           ({"kind": "bridge_job_retry", "job_id": "9"}, job)):
+            cls, routing, own, now = self.routing(found)
+            with mock.patch("covey.app.card_routing.directory_store") as store:
+                store.return_value.query.return_value = iter(())
+                self.assertEqual(cls.job_route(routing, now, target, event, raw), (now, target))
+            store.assert_called_once()
 
 
 if __name__ == "__main__":

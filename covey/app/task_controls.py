@@ -423,7 +423,9 @@ class TaskControls(Redelivery):
         goes out (it would quote a message that is gone)."""
         also = f"还有 {others} 件事在做。" if others > 0 else ""
         recalled = action.get("by") == RECALLED
-        quiet_web_stop = action.get("by") == "web" and placement.feishu_quiet()
+        # The page's stop (app/web_ops.py Ops.stop) has its own receipt there and the page reads the record: no text in Feishu,
+        # where it was a message of its own at the top of the private chat for a topic opened on the page (T1130).
+        quiet = recalled or action.get("by") == "web"
         try:
             job_id = int(action.get("job_id") or "0")
         except ValueError:
@@ -431,7 +433,9 @@ class TaskControls(Redelivery):
         if job_id <= 0:
             return False
         job = self.runtime.jobs.find(job_id, action.get("message_id") or "")
-        if job is None and (recalled or quiet_web_stop):
+        if job is None and quiet:
+            if not recalled:
+                self.runtime.log(f"job stop from the page: #{job_id} not running nor queued here")
             return True
         if job is None:
             self.messenger.reply(
@@ -446,7 +450,7 @@ class TaskControls(Redelivery):
             self.runtime.log(f"ignored job stop action for mismatched chat job=#{job.job_id} chat={chat_id}")
             return True
         ctx = context_for_job(ctx, job)
-        if job.cancel_event.is_set() and (recalled or quiet_web_stop):
+        if job.cancel_event.is_set() and quiet:
             return True
         if job.cancel_event.is_set():
             self.messenger.reply(
@@ -473,8 +477,8 @@ class TaskControls(Redelivery):
                                      "你撤回了这条消息，它不会执行；其他任务继续。" if recalled else "本条消息不会执行；其他任务继续。",
                                      self.voice.key("cancel-queued", message_id))
             butler_reactions.unqueue(self.messenger, ctx.state_dir, ctx.profile, job, self.runtime.log)
-            if recalled or quiet_web_stop:
-                self.runtime.log(f"job cancelled ({'recalled' if recalled else 'web quiet'}) job=#{job.job_id}")
+            if quiet:
+                self.runtime.log(f"job cancelled {'for its recalled message' if recalled else 'from the page'} job=#{job.job_id}")
                 return True
             self.messenger.reply(ctx, chat_id, f"已取消排队任务 #{job.job_id}，其他任务继续。{also}",
                                  self.voice.key("cancel-queued-ack", message_id), voice=self.voice)
@@ -497,7 +501,7 @@ class TaskControls(Redelivery):
                     allow_replacement=False,
                 )
             self.steering.close_task_controls(ctx, job)
-        elif not recalled and not quiet_web_stop:
+        elif not quiet:
             self.messenger.reply(
                 ctx,
                 chat_id,
