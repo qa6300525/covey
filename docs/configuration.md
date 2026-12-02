@@ -559,6 +559,9 @@
 | `COVEY_LOCK_ROOT` | `core/file_lock.py`、`service/install.py`、`backends/codex/appserver.py` | 不设：不用本机运行锁（见[本机运行锁](runtime-locks.md)） | 否 |
 | `COVEY_MAX_WORKERS` | `core/scheduler.py`（`worker_limit`） | `32`（上限 `512`；给管家和负责人留 `2` 个槽位，普通话题任务用完其余槽位时排队） | 否 |
 | `COVEY_AGY_STALL_MINUTES` | `backends/agy/bridge.py`（`stall_seconds`） | `10`：Antigravity 模型请求无输出且无工具步骤在跑时的空闲超时分钟数，触发后在同一会话续接最多 2 次；`0` 关闭 | 否 |
+| `COVEY_AGY_ACCOUNTS` | `backends/agy/accounts.py`（`config_path`：多账号配置文件路径） | 数据根的 `agy-accounts.json`；配置两个及以上账号时开启按最早恢复时间轮换 | 否 |
+| `AGY_ACCOUNTS_DIR` | `backends/agy/accounts.py`（`accounts_dir`：`agy-as` 账号目录根路径） | `~/.agy-accounts` | 否 |
+| `AGY_CMD` | `backends/agy/accounts.py`（`main`：`agy-as` 调用的 `agy` 可执行文件） | `agy`（PATH 上的） | 否 |
 | `COVEY_MANAGED` | `app/unified.py` | Manager 启动 Bridge 时设成 `1`，不要手设 | 否 |
 | `COVEY_REQUIRED_MOUNT` | `service/manager.py` | 开机守护设置，不要手设 | 否 |
 | `COVEY_RUNNER_PYTHONPATH` | `app/runner.py` | Bridge 交给任务进程，不要手设 | 否 |

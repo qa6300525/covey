@@ -470,6 +470,7 @@
 | `core/topic_first.py` | 话题优先 (COVEY_TOPIC_FIRST=1, off unset |
 | `core/topic_gist.py` | 话题要点: a few lines each topic keeps of what it is about at heart, written by the topic's own model at the end … |
 | `core/topic_memory.py` | The memory of one topic |
+| `core/topic_pins.py` | The topics the owner pinned (置顶) on the web workbench, top of its sidebar |
 | `core/topic_seen.py` | When the owner last saw each topic |
 | `core/topics.py` | Durable, chat-scoped Feishu topic -> Harness session bindings, and the readers and writers of a topic's … |
 | `core/trace.py` | A turn's execution trace as data (ToolTrace) |
@@ -543,10 +544,13 @@
 
 | 文件 | 管什么 |
 | --- | --- |
+| `backends/agy/accounts.py` | Several Google accounts for Antigravity on this machine |
 | `backends/agy/bridge.py` | Antigravity (Google's `agy` CLI): Gemini and the other models of the owner's Google account, headless |
+| `backends/agy/consult_hook.py` | agy's PreToolUse command for a 协作 ask's turn: only agy's built-in tools that read and search (`READ`) run |
 | `backends/agy/custom_agents.py` | Antigravity's custom agents, which agy bills at four times the quota of its default agent since 1.5.17 … |
-| `backends/agy/home.py` | agy's private home for one turn that takes the Bridge's tools (`options["mcp_config"]`, the butler's) or the … |
+| `backends/agy/home.py` | agy's private home for one turn that takes a topic's own conversation store, the Bridge's tools … |
 | `backends/agy/judge.py` | One question to Antigravity and nothing else |
+| `backends/agy/trajectory.py` | What an Antigravity (agy) conversation did, read from its local database for a 协作 ask |
 
 ### backends/claude
 
