@@ -26,6 +26,20 @@ export function missingTable(e: unknown): boolean {
   return err?.code === '42P01' || err?.cause?.code === '42P01';
 }
 
+/** 查询参数里的整数：不是整数、超出 [lo, hi] 就是 null（调用方用默认） */
+export function intParam(raw: unknown, lo: number, hi: number): number | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const n: number = Number(raw);
+  return Number.isInteger(n) && n >= lo && n <= hi ? n : null;
+}
+
+/** 查询参数里的数（秒、seq 这类）：不是有限数就是 null */
+export function numParam(raw: unknown): number | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const n: number = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
 /** 多台机器共用一个后端（docs/web.md 多台机器）：机器名。主节点（老地址 /openapi/sync 来的 Bridge）是空串，
  * 别的机器走 /openapi/node/<机器名>/sync，页面读它的数据时带请求头 x-covey-node */
 export const NODE_HEADER = 'x-covey-node';

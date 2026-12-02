@@ -70,6 +70,8 @@ export function progressOf(v: unknown): TopicProgress | undefined {
   if ('slow_step' in d) p.slow_step = slowStepOf(d.slow_step);
   const command: TopicCommand | undefined = commandOf(d.command);
   if (command) p.command = command;
+  // v58：已请求停止、还没停下
+  if (d.stopping === true) p.stopping = true;
   return Object.keys(p).length ? p : undefined;
 }
 
@@ -312,6 +314,17 @@ export function revisitCancelShape(payload: Record<string, unknown>, topicKey: s
   const at: number | undefined = finite(payload.set_at);
   if (at === undefined || at <= 0) return { error: 'revisit_cancel 要预约时刻 set_at' };
   return { set_at: at };
+}
+
+/** v59：置顶、取消置顶（网页侧栏的「置顶」）：要 topic_key、不带 project_key，payload 是 pinned（真假）和可选的 at（撤销时放回原位，正数秒） */
+export function topicPinShape(payload: Record<string, unknown>, topicKey: string, projectKey: string): { pinned: boolean; at?: number } | { error: string } {
+  if (!topicKey || projectKey) return { error: 'topic_pin 要 topic_key、不带 project_key' };
+  const extra = Object.keys(payload).filter((k: string) => k !== 'pinned' && k !== 'at');
+  if (extra.length) return { error: `topic_pin 不认识 ${extra[0]}` };
+  if (typeof payload.pinned !== 'boolean') return { error: 'topic_pin 的 pinned 要是 true 或 false' };
+  if (payload.at === undefined) return { pinned: payload.pinned };
+  if (typeof payload.at !== 'number' || !Number.isFinite(payload.at) || payload.at <= 0) return { error: 'topic_pin 的 at 要是正数（秒）' };
+  return { pinned: payload.pinned, at: payload.at };
 }
 
 /** v34：Covey 算好的要你处理 {waiting, stopped, stuck}（settings 类条目 asks）：三个都是非负整数才认 */

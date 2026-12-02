@@ -473,6 +473,304 @@ test('额度启用后，主人能提交刷新并读到发布的额度', async ()
   assert.ok(inbox.items.some((item) => item.op_id === body.op_id && item.kind === body.kind));
 });
 
+test('多台机器（M1 + M2）：拒绝数据机推来的管家/负责人轮次与问题、禁止跨机器同 key 覆盖、支持同批先推轮次后推话题、子 Agent 返回 parent.node', async () => {
+  const cookie = approved.session;
+  const now = Math.floor(Date.now() / 1000) + 100;
+
+  // 1) 数据机推管家或负责人的 turn / question（含指向主节点管家 b-main 的）：一律拒绝，upserted === 0
+  const peerSpecial = await (await openNode('rubrics', 'upsert', {
+    method: 'POST',
+    body: {
+      items: [
+        { type: 'topic', key: 'b-rubrics-2', rev: 'r1', data: { title: '数据机管家', state: '空闲', kind: 'butler', updated_at: now } },
+        { type: 'turn', key: 'b-rubrics-2:1', rev: 'r1', data: { topic_key: 'b-rubrics-2', seq: 1, role: 'agent', status: 'done', body: '不该落库', ended_at: now } },
+        { type: 'question', key: 'q-rubrics-butler', rev: 'r1', data: { topic_key: 'b-rubrics-2', questions: [], state: 'open' } },
+        { type: 'turn', key: 'b-main:99', rev: 'r1', data: { topic_key: 'b-main', seq: 99, role: 'agent', status: 'done', body: '抢写主管家', ended_at: now } },
+        { type: 'question', key: 'q-hijack-main-butler', rev: 'r1', data: { topic_key: 'b-main', questions: [], state: 'open' } },
+      ],
+    },
+  })).json();
+  assert.equal(peerSpecial.upserted, 0, JSON.stringify(peerSpecial));
+  const mainRoom = await (await api('/api/room', { cookie })).json();
+  assert.equal(mainRoom.turns.some((t) => t.key === 'b-main:99' || t.key === 'b-rubrics-2:1'), false);
+
+  // 2) 跨机器同 key 防覆盖：主节点行不能被数据机改写，数据机行也不能被主节点改写
+  const seedMain = await (await open('upsert', {
+    method: 'POST',
+    key: SECOND_KEY,
+    body: {
+      items: [
+        { type: 'topic', key: 'm1-main-t', rev: 'v1', data: { title: '主节点原题', state: '在做', number: 501, updated_at: now } },
+        { type: 'turn', key: 'm1-main-t:1', rev: 'v1', data: { topic_key: 'm1-main-t', seq: 1, role: 'agent', status: 'done', body: '主节点正文', ended_at: now } },
+        { type: 'question', key: 'm1-main-q', rev: 'v1', data: { topic_key: 'm1-main-t', questions: [{ id: 'q1', header: 'H', question: '主节点问题' }], state: 'open' } },
+      ],
+    },
+  })).json();
+  assert.equal(seedMain.upserted, 3);
+
+  const collideFromPeer = await (await openNode('rubrics', 'upsert', {
+    method: 'POST',
+    body: {
+      items: [
+        { type: 'topic', key: 'm1-main-t', rev: 'v2', data: { title: '数据机篡改', state: '空闲', number: 501, updated_at: now + 10 } },
+        { type: 'turn', key: 'm1-main-t:1', rev: 'v2', data: { topic_key: 'm1-main-t', seq: 1, role: 'agent', status: 'done', body: '数据机篡改正文', ended_at: now + 10 } },
+        { type: 'question', key: 'm1-main-q', rev: 'v2', data: { topic_key: 'm1-main-t', questions: [{ id: 'q1', header: 'H', question: '篡改问题' }], state: 'open' } },
+      ],
+    },
+  })).json();
+  assert.equal(collideFromPeer.upserted, 0, JSON.stringify(collideFromPeer));
+
+  const mainSnapAfter = await (await api('/api/snapshot', { cookie })).json();
+  assert.equal(mainSnapAfter.topics.find((t) => t.key === 'm1-main-t')?.title, '主节点原题');
+  assert.equal(mainSnapAfter.questions.find((q) => q.token === 'm1-main-q')?.questions?.[0]?.question, '主节点问题');
+  const mainTurnsAfter = await (await api('/api/topics/m1-main-t/turns', { cookie })).json();
+  assert.equal(mainTurnsAfter.turns.find((t) => t.key === 'm1-main-t:1')?.body, '主节点正文');
+
+  // 3) 数据机同一批同时推新普通话题 + turn + question，且 turn/question 在 items 数组里排在 topic 前面：全部成功并标记 node=rubrics
+  const batchPeer = await (await openNode('rubrics', 'upsert', {
+    method: 'POST',
+    body: {
+      items: [
+        { type: 'turn', key: 'm1-peer-t:1', rev: 'p1', data: { topic_key: 'm1-peer-t', seq: 1, role: 'agent', status: 'done', body: '数据机首轮', ended_at: now + 20 } },
+        { type: 'question', key: 'm1-peer-q', rev: 'p1', data: { topic_key: 'm1-peer-t', questions: [{ id: 'q1', header: 'H', question: '数据机提问' }], state: 'open' } },
+        {
+          type: 'topic',
+          key: 'm1-peer-t',
+          rev: 'p1',
+          data: {
+            title: '数据机新话题',
+            state: '等你',
+            number: 502,
+            workspace: 'workspace',
+            updated_at: now + 20,
+            subagents: [{ thread_id: 'sa-rubrics-1', name: '探索器', status: 'completed', task: '查日志', updated_at: now + 20 }],
+          },
+        },
+        { type: 'turn', key: 'subagent:sa-rubrics-1:1', rev: 'p1', data: { topic_key: 'subagent:sa-rubrics-1', seq: 1, role: 'agent', status: 'done', body: '子 Agent 结论', ended_at: now + 20 } },
+      ],
+    },
+  })).json();
+  assert.equal(batchPeer.upserted, 4, JSON.stringify(batchPeer));
+
+  // 反向同 key 覆盖检查：主节点尝试写 m1-peer-t / m1-peer-t:1 / m1-peer-q 也必须被拒（0 覆盖）
+  const collideFromMain = await (await open('upsert', {
+    method: 'POST',
+    key: SECOND_KEY,
+    body: {
+      items: [
+        { type: 'topic', key: 'm1-peer-t', rev: 'p2', data: { title: '主节点反向篡改', state: '空闲', number: 502, updated_at: now + 30 } },
+        { type: 'turn', key: 'm1-peer-t:1', rev: 'p2', data: { topic_key: 'm1-peer-t', seq: 1, role: 'agent', status: 'done', body: '反向篡改正文', ended_at: now + 30 } },
+        { type: 'question', key: 'm1-peer-q', rev: 'p2', data: { topic_key: 'm1-peer-t', questions: [{ id: 'q1', header: 'H', question: '反向篡改问题' }], state: 'open' } },
+      ],
+    },
+  })).json();
+  assert.equal(collideFromMain.upserted, 0, JSON.stringify(collideFromMain));
+
+  const peerSnap = await (await api('/api/snapshot', { cookie, headers: RUBRICS })).json();
+  const peerTopic = peerSnap.topics.find((t) => t.key === 'm1-peer-t');
+  assert.equal(peerTopic?.title, '数据机新话题');
+  assert.equal(peerTopic?.node, 'rubrics');
+  assert.equal(peerSnap.questions.find((q) => q.token === 'm1-peer-q')?.questions?.[0]?.question, '数据机提问');
+  const peerTurns = await (await api('/api/topics/m1-peer-t/turns', { cookie, headers: RUBRICS })).json();
+  assert.equal(peerTurns.turns.find((t) => t.key === 'm1-peer-t:1')?.body, '数据机首轮');
+
+  // 4) M2：GET /api/subagents/:threadId 返回数据机父话题的 parent.node === 'rubrics' 及其轮次
+  const saRes = await api('/api/subagents/sa-rubrics-1', { cookie });
+  assert.equal(saRes.status, 200, await saRes.clone().text());
+  const saBody = await saRes.json();
+  assert.equal(saBody.parent.key, 'm1-peer-t');
+  assert.equal(saBody.parent.node, 'rubrics');
+  assert.equal(saBody.turns.length, 1);
+  assert.equal(saBody.turns[0].body, '子 Agent 结论');
+});
+
+test('专项页的负责人对话（T1144）：/api/room?project= 只取该专项分页与增量，且严格保持主节点隔离', async () => {
+  const cookie = approved.session;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const t1 = Math.floor(Date.now() / 1000) + 1000;
+  const turn = (key, topic, seq, role, at, extra = {}) => ({
+    type: 'turn',
+    key,
+    rev: 'r',
+    data: {
+      topic_key: topic,
+      seq,
+      role,
+      status: 'done',
+      body: key,
+      ...(role === 'owner' ? { started_at: at } : { started_at: at - 2, ended_at: at }),
+      ...extra,
+    },
+  });
+  const toLead = [{ key: 'lead9', kind: 'lead', number: 0, title: '专项九 负责人', project_key: 'p9', how: '' }];
+  const up = await (await open('upsert', {
+    method: 'POST',
+    key: SECOND_KEY,
+    body: {
+      items: [
+        { type: 'project', key: 'p9', rev: 'r', data: { title: '专项九', status: '在做', lead_topic_key: 'lead9', updated_at: t1 } },
+        { type: 'topic', key: 'lead9', rev: 'r', data: { title: '专项九 负责人', state: '空闲', kind: 'lead', project_key: 'p9', updated_at: t1 } },
+        { type: 'topic', key: 't91', rev: 'r', data: { title: '专项九的话题', state: '空闲', number: 91, project_key: 'p9', updated_at: t1 } },
+        { type: 'topic', key: 't81', rev: 'r', data: { title: '别的专项的话题', state: '空闲', number: 81, project_key: 'p8', updated_at: t1 } },
+        turn('lead9:1', 'lead9', 1, 'owner', t1 + 10),
+        turn('lead9:2', 'lead9', 2, 'agent', t1 + 20),
+        turn('lead9:3', 'lead9', 3, 'event', t1 + 25),
+        turn('t91:1', 't91', 1, 'agent', t1 + 28, { relayed_at: t1 + 30 }),
+        turn('t91:2', 't91', 2, 'agent', t1 + 35),
+        turn('t81:1', 't81', 1, 'agent', t1 + 38, { relayed_at: t1 + 40 }),
+        turn('b-main:11', 'b-main', 11, 'owner', t1 + 50),
+        turn('b-main:12', 'b-main', 12, 'agent', t1 + 55, { handed: toLead }),
+        turn('b-main:13', 'b-main', 13, 'owner', t1 + 60),
+        turn('b-main:14', 'b-main', 14, 'agent', t1 + 65, { handed: [{ key: 't81', kind: 'topic', number: 81, title: '', project_key: 'p8', how: '' }] }),
+        ...[2, 3, 4].map((n) => turn(`t81:${n}`, 't81', n, 'agent', t1 + 98 + n, { relayed_at: t1 + 100 + n })),
+        { type: 'collab', key: 'c91', rev: 'r', data: { integrator: 't91', helpers: [], state: 'open', updated_at: t1 } },
+        { type: 'collab', key: 'c92', rev: 'r', data: { integrator: 't81', helpers: ['lead9'], state: 'open', updated_at: t1 } },
+        { type: 'collab', key: 'c81', rev: 'r', data: { integrator: 't81', helpers: ['t9'], state: 'open', updated_at: t1 } },
+      ],
+    },
+  })).json();
+  assert.equal(up.upserted, 20, JSON.stringify(up));
+
+  // 数据机推同 project_key=p9 的普通话题和 relayed_at 轮次：绝不能漏进大厅或 /api/room?project=p9
+  const peerLeak = await (await openNode('rubrics', 'upsert', {
+    method: 'POST',
+    body: {
+      items: [
+        { type: 'topic', key: 'peer-p9-t', rev: 'r', data: { title: '数据机伪专项话题', state: '空闲', number: 99, project_key: 'p9', updated_at: t1 + 120 } },
+        turn('peer-p9-t:1', 'peer-p9-t', 1, 'agent', t1 + 118, { relayed_at: t1 + 120 }),
+      ],
+    },
+  })).json();
+  assert.equal(peerLeak.upserted, 2);
+
+  for (const [id, topic] of [['say-p9', 'lead9'], ['say-p8', 't81']]) {
+    const r = await api('/api/outbox', { method: 'POST', cookie, body: { op_id: id, kind: 'say', topic_key: topic, payload: { text: id, room: true } } });
+    assert.ok(r.ok, await r.text());
+  }
+
+  const hall = await (await api('/api/room?limit=3', { cookie })).json();
+  assert.deepEqual(hall.turns.map((t) => t.key), ['t81:4', 't81:3', 't81:2']);
+  assert.equal(hall.turns.some((t) => t.key === 'peer-p9-t:1'), false);
+
+  const p1 = await (await api('/api/room?project=p9&limit=3', { cookie })).json();
+  assert.deepEqual([p1.turns.map((t) => t.key), p1.has_more], [['b-main:12', 'b-main:11', 't91:1'], true]);
+  assert.equal(p1.butler_key, 'b-main');
+  assert.ok(typeof p1.cursor === 'string');
+  assert.deepEqual(p1.outbox.map((o) => o.op_id), ['say-p9']);
+  assert.deepEqual(p1.collabs.map((c) => c.key).sort(), ['c91', 'c92']);
+  const p2 = await (await api(`/api/room?project=p9&limit=3&before=${t1 + 30}`, { cookie })).json();
+  assert.deepEqual([p2.turns.map((t) => t.key), p2.has_more, p2.cursor], [['lead9:2', 'lead9:1'], false, null]);
+  const whole = await (await api('/api/room?project=p9', { cookie })).json();
+  assert.deepEqual([whole.turns.map((t) => t.key), whole.has_more], [['b-main:12', 'b-main:11', 't91:1', 'lead9:2', 'lead9:1'], false]);
+
+  await open('upsert', { method: 'POST', key: SECOND_KEY, body: { items: [turn('b-main:15', 'b-main', 15, 'owner', t1 + 200)] } });
+  const head = await (await api('/api/room?project=p9&limit=40', { cookie })).json();
+  assert.ok(!head.turns.some((t) => t.key === 'b-main:15'));
+  const mark = (await (await api('/api/room?limit=40', { cookie })).json()).cursor;
+  assert.ok(mark >= head.cursor);
+  await sleep(50);
+  await open('upsert', {
+    method: 'POST',
+    key: SECOND_KEY,
+    body: {
+      items: [
+        turn('b-main:16', 'b-main', 16, 'agent', t1 + 210, { handed: toLead }),
+        turn('lead9:4', 'lead9', 4, 'agent', t1 + 205),
+        turn('lead9:5', 'lead9', 5, 'event', t1 + 206),
+        turn('t81:5', 't81', 5, 'agent', t1 + 207, { relayed_at: t1 + 208 }),
+      ],
+    },
+  });
+  const inc = await (await api(`/api/room?project=p9&after=${encodeURIComponent(mark)}`, { cookie })).json();
+  assert.deepEqual(inc.turns.map((t) => t.key).sort(), ['b-main:15', 'b-main:16', 'lead9:4']);
+  assert.equal('has_more' in inc, false);
+  assert.ok(inc.cursor > mark);
+
+  const none = await (await api('/api/room?project=nope&limit=5', { cookie })).json();
+  assert.deepEqual([none.turns, none.outbox, none.has_more], [[], [], false]);
+  assert.equal((await api('/api/room?project=', { cookie })).status, 400);
+  assert.equal((await api('/api/room?project=a&project=b', { cookie })).status, 400);
+  assert.equal((await api(`/api/room?project=${'x'.repeat(129)}`, { cookie })).status, 400);
+});
+
+test('停止状态与话题置顶（v58 stopping + v59 topic_pin / pinned_at）：快照透传、参数校验、多节点路由', async () => {
+  const cookie = approved.session;
+  const now = Math.floor(Date.now() / 1000) + 2000;
+
+  await open('upsert', {
+    method: 'POST',
+    key: SECOND_KEY,
+    body: {
+      items: [
+        {
+          type: 'topic',
+          key: 'stop-pin-main',
+          rev: 's1',
+          data: {
+            title: '正在停且置顶的话题',
+            state: '在做',
+            number: 601,
+            pinned_at: 1700000123.5,
+            progress: { phase: '跑单测', stopping: true },
+            updated_at: now,
+          },
+        },
+        {
+          type: 'turn',
+          key: 'stop-pin-main:1',
+          rev: 's1',
+          data: { topic_key: 'stop-pin-main', seq: 1, role: 'agent', status: 'running', stopping: true, body: '', started_at: now - 5 },
+        },
+      ],
+    },
+  });
+  await openNode('rubrics', 'upsert', {
+    method: 'POST',
+    body: {
+      items: [
+        {
+          type: 'topic',
+          key: 'pin-peer-1',
+          rev: 'sp1',
+          data: { title: '数据机置顶话题', state: '空闲', number: 602, pinned_at: 1700000456, updated_at: now },
+        },
+      ],
+    },
+  });
+
+  const mainSnap = await (await api('/api/snapshot', { cookie })).json();
+  const mainT = mainSnap.topics.find((t) => t.key === 'stop-pin-main');
+  assert.equal(mainT?.pinned_at, 1700000123.5);
+  assert.equal(mainT?.progress?.stopping, true);
+  const turnsRes = await (await api('/api/topics/stop-pin-main/turns', { cookie })).json();
+  assert.equal(turnsRes.turns[0]?.stopping, true);
+
+  const peerSnap = await (await api('/api/snapshot', { cookie, headers: RUBRICS })).json();
+  assert.equal(peerSnap.topics.find((t) => t.key === 'pin-peer-1')?.pinned_at, 1700000456);
+
+  // stop 的 payload.room 校验
+  assert.ok((await api('/api/outbox', { method: 'POST', cookie, body: { op_id: 'stop-room-ok', kind: 'stop', topic_key: 'lead9', payload: { room: true } } })).ok);
+  assert.equal((await api('/api/outbox', { method: 'POST', cookie, body: { op_id: 'stop-room-bad', kind: 'stop', topic_key: 'lead9', payload: { room: 'yes' } } })).status, 400);
+
+  // topic_pin 校验与多节点路由
+  assert.ok((await api('/api/outbox', { method: 'POST', cookie, body: { op_id: 'pin-ok-1', kind: 'topic_pin', topic_key: 'stop-pin-main', payload: { pinned: true } } })).ok);
+  assert.ok((await api('/api/outbox', { method: 'POST', cookie, body: { op_id: 'pin-ok-2', kind: 'topic_pin', topic_key: 'stop-pin-main', payload: { pinned: true, at: 120 } } })).ok);
+  assert.ok((await api('/api/outbox', { method: 'POST', cookie, body: { op_id: 'pin-ok-3', kind: 'topic_pin', topic_key: 'stop-pin-main', payload: { pinned: false } } })).ok);
+  assert.ok((await api('/api/outbox', { method: 'POST', cookie, headers: RUBRICS, body: { op_id: 'pin-peer-op', kind: 'topic_pin', topic_key: 'pin-peer-1', payload: { pinned: true } } })).ok);
+
+  for (const badPayload of [{}, { pinned: 'yes' }, { pinned: true, at: -5 }, { pinned: false, extra: 1 }]) {
+    const r = await api('/api/outbox', { method: 'POST', cookie, body: { op_id: `pin-bad-${Math.random()}`, kind: 'topic_pin', topic_key: 'stop-pin-main', payload: badPayload } });
+    assert.equal(r.status, 400, JSON.stringify(badPayload));
+  }
+  assert.equal((await api('/api/outbox', { method: 'POST', cookie, body: { op_id: 'pin-no-topic', kind: 'topic_pin', payload: { pinned: true } } })).status, 400);
+  assert.equal((await api('/api/outbox', { method: 'POST', cookie, body: { op_id: 'pin-with-proj', kind: 'topic_pin', topic_key: 'stop-pin-main', project_key: 'p9', payload: { pinned: true } } })).status, 400);
+
+  const mainInbox = (await (await open('inbox', { key: SECOND_KEY })).json()).items.map((i) => i.op_id);
+  const peerInbox = (await (await openNode('rubrics', 'inbox')).json()).items.map((i) => i.op_id);
+  assert.ok(mainInbox.includes('pin-ok-1') && !peerInbox.includes('pin-ok-1'));
+  assert.ok(peerInbox.includes('pin-peer-op') && !mainInbox.includes('pin-peer-op'));
+});
+
 test('登录后：已登录的浏览器列表标出当前这个', async () => {
   const res = await api('/api/auth/sessions', { cookie: approved.session });
   const { sessions } = await res.json();

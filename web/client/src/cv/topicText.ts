@@ -1,6 +1,7 @@
 /* 话题页（样张 A）用的纯函数：把轮次分成“你问 → 结论”，取结论第一段、第一句，概括主人那句话。 */
 import type { SnapshotTopic, TopicProgress, TurnFailure, TurnView } from '@shared/api.interface';
 import { isRunningTone, toneOf, waitText, type ToneKey } from './lib';
+import { STOPPING_WORD } from './opWords';
 
 /** 一轮：主人的几句话 + Covey 的回答（还没回答时 agent 为 null）；event 行单独成一组 */
 export interface Round {
@@ -112,6 +113,8 @@ export const FALLBACK_FAILURE: TurnFailure = { title: '上一轮没做完', acti
  * 都没有是空串。stuck：这句说的是可能卡住（橙色） */
 export function progressNote(p: TopicProgress | undefined, now: number): { text: string; stuck: boolean } {
   if (!p) return { text: '', stuck: false };
+  // 已请求停止、还没停下（v58，T1130）：别的都不说了，只说在停
+  if (p.stopping) return { text: STOPPING_WORD, stuck: false };
   const since = (at: number | null | undefined, secs: number): number => (at ? Math.max(secs, now - at) : secs);
   if (p.command) return { text: `在等一条命令跑完 · 已 ${waitText(since(p.command.since, p.command.seconds))}`, stuck: false };
   if (p.maybe_stuck) {

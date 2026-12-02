@@ -10,6 +10,7 @@ import { ConfirmButton, useTick } from './ui';
 import { fmtDur, fmtTok, isRunning, topicHref } from './lib';
 import { isLayered } from './memoryLayers';
 import { MemoryPanel } from './MemoryPanel';
+import { STOPPING_WORD } from './opWords';
 import './rail.css';
 
 /** 专项右栏（T550 评审第 11 条）：此刻、记忆、文件三块，整栏一起滚，哪块都不裁。
@@ -64,7 +65,7 @@ const NowBlock: React.FC<{ live: SnapshotTopic[] }> = ({ live }) => {
         shown.map((t: SnapshotTopic) => (
           <Link key={t.key} to={topicHref(t)} className="nowrow">
             <Loader2 className="sp" />
-            <span className="tx"><b>T{t.number} {t.title}</b><small>{t.running?.step_label || '在做…'}</small></span>
+            <span className="tx"><b>T{t.number} {t.title}</b><small>{t.progress?.stopping ? STOPPING_WORD : t.running?.step_label || '在做…'}</small></span>
             <span className="tm">{t.running?.started_at ? fmtDur(now - t.running.started_at) : ''}</span>
           </Link>
         ))

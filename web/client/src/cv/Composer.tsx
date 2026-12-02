@@ -17,6 +17,7 @@ import { RichText, type EditHandle, type Trigger } from './RichText';
 import { mentionAt } from './room';
 import { mentionToken, plainMentions } from './mention';
 import type { MentionAttrs } from './mention';
+import { STOPPING_WORD } from './opWords';
 import { ThemeLayer } from './ThemeLayer';
 import './composer.css';
 
@@ -789,8 +790,8 @@ export const Composer: React.FC<{
               onClick={stopping ? undefined : onStop}
               disabled={stopping}
               aria-busy={stopping}
-              aria-label={stopping ? '停止中' : stopTitle || '停止'}
-              title={stopping ? '停止中…' : `${stopTitle || '停止这一轮'}（打字后这里变回发送）`}
+              aria-label={stopping ? '正在停' : stopTitle || '停止'}
+              title={stopping ? STOPPING_WORD : `${stopTitle || '停止这一轮'}（打字后这里变回发送）`}
               style={{ border: 0 }}
             >
               <Square />
@@ -833,9 +834,10 @@ export const Composer: React.FC<{
               onClick={stopping ? undefined : onStop}
               disabled={stopping}
               aria-busy={stopping}
+              aria-label={stopping ? '正在停' : undefined}
               title={stopTitle}
             >
-              <Square /> {stopping ? '停止中…' : '停止'}
+              <Square /> {stopping ? STOPPING_WORD : '停止'}
             </button>
           ) : null}
           <button type="button" className="send" onClick={submit} disabled={!sendable} aria-label={sendLabel} title={route?.blocked || `${route?.title ? `${route.title}：` : ''}${sendLabel}（${SEND_KEY}）`} style={{ border: 0 }}>

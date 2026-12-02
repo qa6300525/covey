@@ -6,6 +6,7 @@ import {
   MEMORY_FIXES,
   PROXY_OPS,
   LAUNCH_RUN_MODES,
+  ROOM_LIMIT_MAX,
   UPLOAD_MAX_BYTES,
   UPLOAD_MAX_FILES,
   type SayFile,
@@ -58,7 +59,7 @@ import { WAKE_FALLBACK_MS } from './workbench.wake.logic';
 import { collabOf, turnCollabOf } from '@shared/collab';
 import { arr, asRows, missingTable, nodeName, nodeStateName, num, obj, oneLine, str, unescapeHtml } from './workbench.util';
 import {
-  answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectOpShape, recoverShape, revisitCancelShape, revisitOf, sessionOf,
+  answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectOpShape, recoverShape, revisitCancelShape, revisitOf, sessionOf, topicPinShape,
 } from './workbench.v4';
 
 interface ProjectRow {
@@ -108,6 +109,7 @@ interface SnapTopicRow {
   revisit: unknown;
   owner_send: unknown;
   session: unknown;
+  pinned_at: number | string | null;
   subagents: unknown;
   councils: unknown;
   queued_inputs: unknown;
@@ -148,6 +150,7 @@ const SNAP_TOPICS = sql`select t.key, t.number, t.title, t.project_key, t.state,
   case when jsonb_typeof(t.data->'started_at') = 'number' then (t.data->>'started_at')::float8 end as started_at,
   t.data->'context' as context, t.data->'gist' as gist, t.data->'progress' as progress, t.data->>'tone' as tone, t.data->>'board' as board,
   case when jsonb_typeof(t.data->'joined_at') = 'number' then (t.data->>'joined_at')::float8 end as joined_at, t.data->'config' as config,
+  case when jsonb_typeof(t.data->'pinned_at') = 'number' then (t.data->>'pinned_at')::float8 end as pinned_at,
   t.data->'revisit' as revisit, t.data->'owner_send' as owner_send, t.data->'session' as session, t.data->'subagents' as subagents, t.data->'councils' as councils, t.data->'queued_inputs' as queued_inputs, r.data as rdata
   from topics t left join lateral (
     select ${SHOWN} as body, role, status, u.key as lkey, u.data->>'job_id' as ljob, u.data->'failure' as failure from turns u where u.topic_key = t.key and ${OWN_TURN}
@@ -159,7 +162,7 @@ const SNAP_TOPICS = sql`select t.key, t.number, t.title, t.project_key, t.state,
   ) r on (t.state = '在做' or t.data->>'tone' in ('running', 'stuck'))`;
 
 /** 这一行属于哪台机器（data.node，主节点没有）：alias 是表别名 */
-const onNode = (alias: 't' | 'q' | 'u', node: string) => sql`coalesce(${sql.raw(alias)}.data->>'node', '') = ${node}`;
+const onNode = (alias: 't' | 'q' | 'u' | 'a' | 'p', node: string) => sql`coalesce(${sql.raw(alias)}.data->>'node', '') = ${node}`;
 
 const UPLOAD_ID = /^[0-9a-f]{32}$/u;
 /** 话题、协作、记忆条目的 key：Covey 给的 id（十六进制哈希、web-<op_id> 之类），不含空白和斜杠 */
@@ -265,6 +268,8 @@ function v4Topic(r: SnapTopicRow): Partial<SnapshotTopic> {
   if (r.tone) out.tone = r.tone;
   if (typeof r.board === 'string') out.board = r.board;
   if (r.joined_at !== null && r.joined_at !== undefined && Number(r.joined_at) > 0) out.joined_at = Number(r.joined_at);
+  // v59 置顶：只有普通话题有
+  if ((r.kind === 'topic' || !r.kind) && r.pinned_at !== null && r.pinned_at !== undefined && Number(r.pinned_at) > 0) out.pinned_at = Number(r.pinned_at);
   // v20 话题现在的配置；v36 起负责人也带（它的换配置）。管家的不在这里换
   const config = r.kind === 'topic' || r.kind === 'lead' || !r.kind ? configOf(r.config) : undefined;
   if (config) out.config = config;
@@ -343,6 +348,64 @@ function handedOf(v: unknown): HandedTarget[] {
 const ROOM_BUTLER = 160;
 const ROOM_LEAD = 60;
 const ROOM_RELAYED = 80;
+const ROOM_PAGE = 40;
+/** 发到私聊的话题结论：relayed_at 是数的行，按它排 */
+const RELAYED = sql.raw(`jsonb_typeof(u.data->'relayed_at') = 'number'`);
+const RELAYED_AT = sql.raw(`((u.data->>'relayed_at')::double precision)`);
+/** K3：一行在大厅时间线上的时刻（秒），同页面 room.ts 的 turnAt：发到私聊的按 relayed_at，你说的按开始，回答按结束（在跑的按开始） */
+const ROOM_AT = sql.raw(`coalesce(
+    case when jsonb_typeof(u.data->'relayed_at') = 'number' and (u.data->>'relayed_at')::double precision <> 0 then (u.data->>'relayed_at')::double precision end,
+    case when u.role = 'owner'
+      then coalesce(case when jsonb_typeof(u.data->'started_at') = 'number' then (u.data->>'started_at')::double precision end,
+        case when jsonb_typeof(u.data->'ended_at') = 'number' then (u.data->>'ended_at')::double precision end)
+      else coalesce(nullif(case when jsonb_typeof(u.data->'ended_at') = 'number' then (u.data->>'ended_at')::double precision end, 0),
+        nullif(case when jsonb_typeof(u.data->'started_at') = 'number' then (u.data->>'started_at')::double precision end, 0)) end,
+    0)`);
+const OUT_PAYLOAD = sql.raw(`payload - '_patched' as payload`);
+type RoomRow = TurnRow & { topic_key: string; at: string | Date };
+type Frag = ReturnType<typeof sql>;
+
+export interface PageOptions {
+  limit?: number | null;
+  before?: number | null;
+}
+
+/** 专项页的负责人对话（T1144）：大厅里只和一个专项有关的那部分（仅限主节点） */
+interface RoomScope {
+  lead: string;
+  topics: string[];
+}
+const keyList = (keys: string[]): Frag => sql.join(keys.map((k: string) => sql`${k}`), sql`, `);
+const inKeys = (col: Frag, keys: string[]): Frag => (keys.length ? sql`${col} in (${keyList(keys)})` : sql`false`);
+const scopeKeys = (s: RoomScope): string[] => (s.lead ? [s.lead, ...s.topics] : s.topics);
+
+/** 管家交给这位负责人的那几轮（仅限主节点轮次） */
+function butlerToLead(butler: string, lead: string): Frag {
+  const handed: Frag = sql`jsonb_build_array(jsonb_build_object('key', ${lead}::text))`;
+  return sql`turns u join (select a.key, a.seq, a._updated_at as at,
+        (select max(p.seq) from turns p where p.topic_key = ${butler} and ${onNode('p', '')} and p.role <> 'owner' and p.seq < a.seq) as prev
+      from turns a where a.topic_key = ${butler} and ${onNode('a', '')} and a.role <> 'owner' and a.data->'handed' @> ${handed}) ans
+    on u.topic_key = ${butler} and ${onNode('u', '')} and (u.key = ans.key or (u.role = 'owner' and u.seq < ans.seq and u.seq > coalesce(ans.prev, -1)))`;
+}
+/** 协作：汇总方或协助方是这几位之一 */
+function collabIn(keys: string[]): Frag {
+  if (!keys.length) return sql`false`;
+  return sql`(integrator in (${keyList(keys)}) or exists (select 1 from jsonb_array_elements_text(case when jsonb_typeof(data->'helpers') = 'array'
+    then data->'helpers' else '[]'::jsonb end) h(k) where h.k in (${keyList(keys)})))`;
+}
+
+function safeJson(s: string): unknown {
+  try {
+    return JSON.parse(s);
+  } catch {
+    return null;
+  }
+}
+
+function jsonRows<T>(v: unknown): T[] {
+  const raw: unknown = typeof v === 'string' ? safeJson(v) : v;
+  return Array.isArray(raw) ? (raw as T[]) : [];
+}
 
 /** Covey 的本周用量快照 → 看板右栏的数：总 token = input + output（input 已含缓存读），缓存命中 = cache_read / input，每日取 daily 最后 7 天 */
 function weekFromUsage(u: Record<string, unknown>): {
@@ -442,6 +505,8 @@ export class WorkbenchQueryService {
         ? { started_topics: arr<NonNullable<TurnView['started_topics']>[number]>(d.started_topics) }
         : {}),
       ...(Array.isArray(d.images) ? { images: turnImages(d.images) } : {}),
+      // v58：在跑的这一轮已请求停止、还没停下
+      ...(d.stopping === true ? { stopping: true } : {}),
       ...v4Turn(d),
       ...v31Turn(d),
       ...v34Turn(d),
@@ -593,39 +658,52 @@ export class WorkbenchQueryService {
   async subagent(threadId: string): Promise<SubagentDetailResponse> {
     const tid: string = str(threadId).trim();
     if (!isId(tid)) throw new BadRequestException('threadId 不合法');
-    const [parentRes, turnRes, syncedAt] = await Promise.all([
-      this.db.execute(sql`select key, number, title, data->>'workspace' as workspace, data->'subagents' as subagents
+    const [parentRes, turnRes] = await Promise.all([
+      this.db.execute(sql`select key, number, title, data->>'workspace' as workspace, data->>'node' as node,
+          coalesce(nullif(data->>'kind', ''), 'topic') as kind, data->'subagents' as subagents
         from topics where jsonb_typeof(data->'subagents') = 'array'`),
       this.db.execute(sql`select key, seq, role, status, body, data from turns
         where topic_key = ${`subagent:${tid}`} order by seq asc`),
-      this.syncedAt(),
     ]);
     let card: SubagentCard | null = null;
     let parent: SubagentDetailResponse['parent'] = null;
-    for (const row of asRows<{ key: string; number: number | null; title: string; workspace: string | null; subagents: unknown }>(parentRes)) {
+    let parentNode = '';
+    for (const row of asRows<{ key: string; number: number | null; title: string; workspace: string | null; node: string | null; kind: string; subagents: unknown }>(parentRes)) {
+      const rNode: string = str(row.node);
+      if (rNode && (row.kind === 'butler' || row.kind === 'lead')) continue;
       const list: SubagentCard[] = arr<SubagentCard>(row.subagents);
       const hit: SubagentCard | undefined = list.find((c: SubagentCard) => c && c.thread_id === tid);
       if (hit) {
         card = hit;
-        parent = { key: row.key, number: row.number, title: row.title, workspace: row.workspace ?? '' };
+        parentNode = rNode;
+        parent = {
+          key: row.key,
+          number: row.number,
+          title: row.title,
+          workspace: row.workspace ?? '',
+          ...(rNode ? { node: rNode } : {}),
+        };
         break;
       }
     }
     if (!card) throw new NotFoundException('没有找到这个子 Agent');
-    const turns: SubagentTurnView[] = asRows<TurnRow>(turnRes).map((r: TurnRow): SubagentTurnView => {
-      const d: Record<string, unknown> = obj(r.data);
-      return {
-        key: r.key,
-        seq: r.seq,
-        role: r.role,
-        status: r.status,
-        body: r.body,
-        started_at: typeof d.started_at === 'number' ? d.started_at : null,
-        ended_at: typeof d.ended_at === 'number' ? d.ended_at : null,
-        thinking: arr<string>(d.thinking).filter((x: unknown): x is string => typeof x === 'string' && !!x.trim()),
-        tool_calls: arr<SubagentToolCall>(d.tool_calls),
-      };
-    });
+    const syncedAt: string | null = await this.syncedAt(parentNode);
+    const turns: SubagentTurnView[] = asRows<TurnRow>(turnRes)
+      .filter((r: TurnRow) => str(obj(r.data).node) === parentNode)
+      .map((r: TurnRow): SubagentTurnView => {
+        const d: Record<string, unknown> = obj(r.data);
+        return {
+          key: r.key,
+          seq: r.seq,
+          role: r.role,
+          status: r.status,
+          body: r.body,
+          started_at: typeof d.started_at === 'number' ? d.started_at : null,
+          ended_at: typeof d.ended_at === 'number' ? d.ended_at : null,
+          thinking: arr<string>(d.thinking).filter((x: unknown): x is string => typeof x === 'string' && !!x.trim()),
+          tool_calls: arr<SubagentToolCall>(d.tool_calls),
+        };
+      });
     return { card, parent, turns, synced_at: syncedAt };
   }
 
@@ -676,36 +754,69 @@ export class WorkbenchQueryService {
   }
 
   /** 大厅：管家的对话、各负责人的对话、结论发到私聊的话题轮次，一条时间线（前端按时间排）。
-   * after 省略 = 各取最近一段；after 是上次的 cursor（行的 _updated_at），只取这之后改过的和在跑的 */
-  async room(after: string | null): Promise<RoomResponse> {
+   * after 省略 = 各取最近一段；after 是上次的 cursor（行的 _updated_at），只取这之后改过的和在跑的。
+   * K3（T1082）：不带 after、带 limit 或 before 时按一条时间线分页（roomPage）。
+   * project（T1144）：专项页的负责人对话，只取这个专项的那部分（RoomScope）；分页和增量都只在这部分里算，且始终严格只读主节点数据 */
+  async room(after: string | null, page: PageOptions = {}, project: string | null = null): Promise<RoomResponse> {
     const since = after && !Number.isNaN(Date.parse(after)) ? new Date(after).toISOString() : null;
+    const [butlerRes, scope] = await Promise.all([
+      this.db.execute(sql`select key from topics t
+        where t.data->>'kind' = 'butler' and ${onNode('t', '')} order by t.updated_at desc limit 1`),
+      project ? this.roomScope(project) : Promise.resolve(null),
+    ]);
+    const butler: string | null = asRows<{ key: string }>(butlerRes)[0]?.key ?? null;
+    const paged: boolean = !since && (typeof page.limit === 'number' || typeof page.before === 'number' || !!scope);
+    if (paged) return this.roomPage(butler, page, scope);
     const fresh = since ? sql`and (u._updated_at > ${since}::timestamptz or u.status = 'running')` : sql``;
-    const butlerRow = asRows<{ key: string }>(await this.db.execute(sql`select key from topics t
-      where t.data->>'kind' = 'butler' and ${onNode('t', '')} order by t.updated_at desc limit 1`))[0];
-    const butler: string | null = butlerRow?.key ?? null;
-    const freshCollab = since ? sql`where _updated_at > ${since}::timestamptz` : sql``;
+    const keys: string[] = scope ? scopeKeys(scope) : [];
+    const collabWhere: Frag[] = [...(since ? [sql`_updated_at > ${since}::timestamptz`] : []), ...(scope ? [collabIn(keys)] : [])];
+    const cols = sql`u.topic_key, u.key, u.seq, u.role, u.status, u.body, u.data, u._updated_at as at`;
+    const butlerTurns = (): Promise<unknown> => {
+      if (!butler || (scope && !scope.lead)) return Promise.resolve([]);
+      // 专项：你说的那句没变、它的回答刚交给这位负责人时，你说的那句也要带上（页面靠回答认出它的去向）
+      if (scope) {
+        return this.db.execute(sql`select ${cols} from ${butlerToLead(butler, scope.lead)}
+          ${since ? sql`where (u._updated_at > ${since}::timestamptz or ans.at > ${since}::timestamptz or u.status = 'running')` : sql``}
+          order by u.seq desc limit ${ROOM_BUTLER}`);
+      }
+      return this.db.execute(sql`select * from (select ${cols} from turns u where u.topic_key = ${butler} and ${onNode('u', '')} ${fresh} order by u.seq desc limit ${ROOM_BUTLER}) x`);
+    };
     const [mine, leads, relayed, outRes, collabRes] = await Promise.all([
-      butler
-        ? this.db.execute(sql`select * from (select u.topic_key, u.key, u.seq, u.role, u.status, u.body, u.data, u._updated_at as at
-            from turns u where u.topic_key = ${butler} ${fresh} order by u.seq desc limit ${ROOM_BUTLER}) x`)
-        : Promise.resolve([]),
-      this.db.execute(sql`select * from (select u.topic_key, u.key, u.seq, u.role, u.status, u.body, u.data, u._updated_at as at,
-          row_number() over (partition by u.topic_key order by u.seq desc) as rn
-          from turns u where u.topic_key in (select key from topics t where t.data->>'kind' = 'lead' and ${onNode('t', '')}) ${fresh}) x where x.rn <= ${ROOM_LEAD}`),
-      this.db.execute(sql`select u.topic_key, u.key, u.seq, u.role, u.status, u.body, u.data, u._updated_at as at from turns u
-          where u.data->>'relayed_at' is not null and ${onNode('u', '')} ${fresh} order by (u.data->>'relayed_at')::float desc limit ${ROOM_RELAYED}`),
-      this.db.execute(sql`select seq::int as seq, op_id, kind, topic_key, project_key, payload, state, message, _created_at as created_at
+      butlerTurns(),
+      scope
+        ? this.db.execute(sql`select ${cols} from turns u where u.topic_key = ${scope.lead} and ${onNode('u', '')} and u.role <> 'event' ${fresh}
+            order by u.seq desc limit ${ROOM_LEAD}`)
+        : this.db.execute(sql`select * from (select ${cols}, row_number() over (partition by u.topic_key order by u.seq desc) as rn
+            from turns u where u.topic_key in (select key from topics t where t.data->>'kind' = 'lead' and ${onNode('t', '')}) and ${onNode('u', '')} ${fresh}) x where x.rn <= ${ROOM_LEAD}`),
+      this.db.execute(sql`select ${cols} from turns u
+          where ${RELAYED} and ${onNode('u', '')}${scope ? sql` and ${inKeys(sql`u.topic_key`, scope.topics)}` : sql``} ${fresh} order by ${RELAYED_AT} desc limit ${ROOM_RELAYED}`),
+      this.db.execute(sql`select seq::int as seq, op_id, kind, topic_key, project_key, ${OUT_PAYLOAD}, state, message, _created_at as created_at
           from outbox o where o.kind = 'say' and coalesce(o.payload->>'_node', '') = ''
             and (o.topic_key is null or o.topic_key = '' or not exists (
               select 1 from topics t where t.key = o.topic_key and coalesce(t.data->>'node', '') <> ''))
-            and (o.payload->>'room' = 'true' or o.topic_key = ${butler ?? ''}) order by o.seq desc limit 40`),
+            and (o.payload->>'room' = 'true' or o.topic_key = ${butler ?? ''})${scope ? sql` and ${inKeys(sql`o.topic_key`, keys)}` : sql``}
+          order by o.seq desc limit 40`),
       // v31：最近的协作，和轮次一样按 cursor（行的 _updated_at）增量取
-      this.db.execute(sql`select key, data, _updated_at as at from collabs ${freshCollab} order by updated_at desc limit 40`)
+      this.db.execute(sql`select key, data, _updated_at as at from collabs${collabWhere.length ? sql` where ${sql.join(collabWhere, sql` and `)}` : sql``}
+          order by updated_at desc limit 40`)
         .catch((e: unknown) => { if (missingTable(e)) return []; throw e; }),
     ]);
-    type RoomRow = TurnRow & { topic_key: string; at: string | Date };
     const rows: RoomRow[] = [...asRows<RoomRow>(mine), ...asRows<RoomRow>(leads), ...asRows<RoomRow>(relayed)];
-    let cursor: string | null = since;
+    const { turns, cursor: turnCursor } = this.roomTurns(rows, since);
+    let cursor: string | null = turnCursor;
+    const collabs: CollabView[] = [];
+    for (const r of asRows<{ key: string; data: unknown; at: string | Date }>(collabRes)) {
+      const at: string = new Date(r.at).toISOString();
+      if (!cursor || at > cursor) cursor = at;
+      const c: CollabView | null = collabOf(r.key, r.data);
+      if (c) collabs.push(c);
+    }
+    return { butler_key: butler, turns, outbox: asRows<OutboxView>(outRes), cursor, ...(collabs.length ? { collabs } : {}) };
+  }
+
+  /** 大厅的行 → TurnView（带 topic_key），按 key 去重；cursor 是这些行里最晚的 _updated_at（没有行就是 start） */
+  private roomTurns(rows: RoomRow[], start: string | null): { turns: TurnView[]; cursor: string | null } {
+    let cursor: string | null = start;
     const seen = new Set<string>();
     const turns: TurnView[] = [];
     for (const r of rows) {
@@ -715,14 +826,107 @@ export class WorkbenchQueryService {
       seen.add(r.key);
       turns.push({ ...this.turnView(r), topic_key: r.topic_key });
     }
+    return { turns, cursor };
+  }
+
+  /**
+   * K3：大厅按一条时间线分页。先只取 key 和时刻（三类各取 limit+1 条候选，合起来按时刻倒序取 limit+1），再按 key 取这几行的全部列。
+   * scope（T1144）：专项页的负责人对话，三类都只取这个专项的那部分（仅限主节点），一页 n 条全是它的。
+   */
+  private async roomPage(butler: string | null, page: PageOptions, scope: RoomScope | null = null): Promise<RoomResponse> {
+    const n: number = Math.min(Math.max(Math.floor(page.limit ?? ROOM_PAGE), 1), ROOM_LIMIT_MAX);
+    const before: number | null = typeof page.before === 'number' && Number.isFinite(page.before) && page.before >= 0 && page.before < 1e11 ? page.before : null;
+    const older = before === null ? sql`` : sql` and ${ROOM_AT} < ${before}`;
+    const olderRelayed = before === null ? sql`` : sql` and ${RELAYED_AT} < ${before}`;
+    const pick = (at: Frag, olderThan: Frag, cap: number): Frag => {
+      const parts: Frag[] = [];
+      if (!scope) {
+        parts.push(sql`(select u.key, ${ROOM_AT} as room_at from turns u where u.topic_key = ${butler ?? ''} and ${onNode('u', '')}${olderThan}${at} order by ${ROOM_AT} desc, u.key desc limit ${cap})`);
+        parts.push(sql`(select x.key, x.room_at from (select u.key, ${ROOM_AT} as room_at,
+            row_number() over (partition by u.topic_key order by ${ROOM_AT} desc, u.key desc) as rn
+          from turns u where u.topic_key in (select key from topics t where t.data->>'kind' = 'lead' and ${onNode('t', '')}) and ${onNode('u', '')}${olderThan}${at}) x where x.rn <= ${cap})`);
+      } else {
+        if (butler && scope.lead) {
+          parts.push(sql`(select u.key, ${ROOM_AT} as room_at from ${butlerToLead(butler, scope.lead)} where true${olderThan}${at}
+            order by ${ROOM_AT} desc, u.key desc limit ${cap})`);
+        }
+        parts.push(sql`(select u.key, ${ROOM_AT} as room_at from turns u where u.topic_key = ${scope.lead} and ${onNode('u', '')} and u.role <> 'event'${olderThan}${at}
+          order by ${ROOM_AT} desc, u.key desc limit ${cap})`);
+      }
+      const mine: Frag = scope ? sql` and ${inKeys(sql`u.topic_key`, scope.topics)}` : sql``;
+      parts.push(sql`(select u.key, ${RELAYED_AT} as room_at from turns u where ${RELAYED} and ${onNode('u', '')}${mine}${olderRelayed}${at} order by ${RELAYED_AT} desc, u.key desc limit ${cap})`);
+      return sql`select key, room_at from (${sql.join(parts, sql` union all `)}) z order by room_at desc, key desc`;
+    };
+    const ranked = (rows: { key: string; room_at: number }[]): { key: string; at: number }[] => {
+      const seen = new Set<string>();
+      const out: { key: string; at: number }[] = [];
+      for (const r of rows) {
+        if (seen.has(r.key)) continue;
+        seen.add(r.key);
+        out.push({ key: r.key, at: Number(r.room_at) || 0 });
+      }
+      return out;
+    };
+    const cands = ranked(asRows<{ key: string; room_at: number }>(await this.db.execute(pick(sql``, older, n + 1))));
+    const hasMore: boolean = cands.length > n;
+    let take: string[] = cands.slice(0, n).map((c) => c.key);
+    if (hasMore) {
+      const edge: number = cands[n].at;
+      if (cands[n - 1].at === edge) {
+        take = cands.slice(0, n).filter((c) => c.at !== edge).map((c) => c.key);
+        if (!take.length) {
+          const same = sql` and ${ROOM_AT} = ${edge}`;
+          take = ranked(asRows<{ key: string; room_at: number }>(await this.db.execute(pick(same, older, ROOM_LIMIT_MAX * 2)))).map((c) => c.key);
+        }
+      }
+    }
+    const outOlder = before === null ? sql`` : sql` and o._created_at < to_timestamp(${before})`;
+    const keys: string[] = scope ? scopeKeys(scope) : [];
+    const [rowRes, outRes, collabRes] = await Promise.all([
+      take.length
+        ? this.db.execute(sql`select u.topic_key, u.key, u.seq, u.role, u.status, u.body, u.data, u._updated_at as at from turns u
+            where u.key in (${keyList(take)}) and ${onNode('u', '')}`)
+        : Promise.resolve([]),
+      this.db.execute(sql`select seq::int as seq, op_id, kind, topic_key, project_key, ${OUT_PAYLOAD}, state, message, _created_at as created_at
+          from outbox o where o.kind = 'say' and coalesce(o.payload->>'_node', '') = ''
+            and (o.topic_key is null or o.topic_key = '' or not exists (
+              select 1 from topics t where t.key = o.topic_key and coalesce(t.data->>'node', '') <> ''))
+            and (o.payload->>'room' = 'true' or o.topic_key = ${butler ?? ''})${scope ? sql` and ${inKeys(sql`o.topic_key`, keys)}` : sql``}${outOlder}
+          order by o.seq desc limit ${before === null ? 40 : n}`),
+      before === null
+        ? this.db.execute(sql`select key, data, _updated_at as at from collabs${scope ? sql` where ${collabIn(keys)}` : sql``} order by updated_at desc limit 40`)
+            .catch((e: unknown) => { if (missingTable(e)) return []; throw e; })
+        : Promise.resolve([]),
+    ]);
+    const order = new Map<string, number>(take.map((k: string, i: number) => [k, i]));
+    const rows: RoomRow[] = asRows<RoomRow>(rowRes).sort((a: RoomRow, b: RoomRow) => (order.get(a.key) ?? 0) - (order.get(b.key) ?? 0));
+    const { turns, cursor: turnCursor } = this.roomTurns(rows, null);
+    let cursor: string | null = before === null ? turnCursor : null;
     const collabs: CollabView[] = [];
     for (const r of asRows<{ key: string; data: unknown; at: string | Date }>(collabRes)) {
       const at: string = new Date(r.at).toISOString();
-      if (!cursor || at > cursor) cursor = at;
+      if (before === null && (!cursor || at > cursor)) cursor = at;
       const c: CollabView | null = collabOf(r.key, r.data);
       if (c) collabs.push(c);
     }
-    return { butler_key: butler, turns, outbox: asRows<OutboxView>(outRes), cursor, ...(collabs.length ? { collabs } : {}) };
+    return { butler_key: butler, turns, outbox: asRows<OutboxView>(outRes), cursor, ...(collabs.length ? { collabs } : {}), has_more: hasMore };
+  }
+
+  /** T1144：专项页负责人对话的范围：负责人（专项条目的 lead_topic_key）和专项里的主节点普通话题 */
+  private async roomScope(project: string): Promise<RoomScope> {
+    const row = asRows<{ lead: string | null; topics: unknown }>(await this.db.execute(sql`select
+        (select p.data->>'lead_topic_key' from projects p where p.key = ${project} limit 1) as lead,
+        (select json_agg(t.key) from topics t where t.project_key = ${project}
+          and ${onNode('t', '')}
+          and coalesce(t.data->>'kind', '') not in ('butler', 'lead')) as topics`))[0];
+    const rawLead: string = str(row?.lead);
+    const peerLead = rawLead
+      ? asRows<{ ok: number }>(await this.db.execute(sql`select 1 as ok from topics t where t.key = ${rawLead} and coalesce(t.data->>'node', '') <> '' limit 1`))[0]
+      : undefined;
+    return {
+      lead: peerLead ? '' : rawLead,
+      topics: jsonRows<unknown>(row?.topics).filter((k: unknown): k is string => typeof k === 'string' && k !== ''),
+    };
   }
 
   /** v31：记忆的“查看原文”：一道题（question 是它的 token）或一条消息（message_id）在哪个话题的哪一轮。
@@ -1263,6 +1467,11 @@ export class WorkbenchQueryService {
       if (!isId(payload.item_id)) throw new BadRequestException(`${kind} 要 item_id`);
       return;
     }
+    if (kind === 'topic_pin') {
+      const shape = topicPinShape(payload, str(req.topic_key), str(req.project_key));
+      if ('error' in shape) throw new BadRequestException(shape.error);
+      return;
+    }
     if (kind === 'dismiss' || kind === 'end') {
       if (!str(req.topic_key)) throw new BadRequestException(`${kind} 要 topic_key`);
       if (Object.keys(payload).length) throw new BadRequestException(`${kind} 的 payload 要是空的`);
@@ -1350,8 +1559,9 @@ export class WorkbenchQueryService {
     if (!str(req.topic_key)) throw new BadRequestException(`${kind} 要 topic_key`);
     if (kind === 'seen') return;
     if (kind === 'stop') {
-      // v31：带 collab 时只停这次协作排队和在跑的咨询轮
+      // v31：带 collab 时只停这次协作排队和在跑的咨询轮；专项页负责人对话可带 room: true
       if (payload.collab !== undefined && !isId(payload.collab)) throw new BadRequestException('stop 的 collab 不合法');
+      if (payload.room !== undefined && typeof payload.room !== 'boolean') throw new BadRequestException('stop 的 room 要是布尔');
       return;
     }
     if (kind === 'say') {

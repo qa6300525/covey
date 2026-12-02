@@ -9,7 +9,7 @@ import { newOpId, SNAPSHOT_KEY, turnsKey, useMe, useSettingsForTopic } from '@cl
 import { LaunchPanel, type PanelBox } from './LaunchPanel';
 import { HealthDot } from './CustomSelect';
 import { engineText } from './lib';
-import { opWords } from './opWords';
+import { opWords, STOPPING_WORD } from './opWords';
 import { sendOp, type OpResult } from './sendOp';
 import { onOpenSwitch } from './switchOpen';
 import { changedFields, fromConfig, leadData, switchBlock, type SwitchSel } from './switchConfig';
@@ -217,7 +217,7 @@ export const ConfigBar: React.FC<{
       </div>
       {busy && onStop ? (
         <button type="button" className="btn sm" onClick={stopping ? undefined : onStop} disabled={stopping}>
-          {stopping ? '停止中…' : '先停止当前任务'}
+          {stopping ? STOPPING_WORD : '先停止当前任务'}
         </button>
       ) : null}
     </div>

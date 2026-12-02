@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, Outlet, useLocation, useNavigate, useMatch } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, FolderOpen, LayoutDashboard, ListTree, Palette, PanelLeft, Pencil, Plus, Search, Settings, Share2, Sparkles } from 'lucide-react';
@@ -26,6 +26,9 @@ import { TopicDragOn, topicDragProps, useJoinDrop } from './ProjectJoin';
 import { joinable } from './joinPlan';
 import { canDo } from './v34';
 import { useStaleReload } from './staleReload';
+import { canPinTopic, PinButton, usePinIntents } from './PinBits';
+import { useFlip } from './flip';
+import { isPinned, pinnedTopics, pinsShown, withPinIntents, type PinIntent } from '@client/src/data/topicPins';
 import './covey.css';
 import './tags.css';
 import './unify.css';
@@ -51,10 +54,11 @@ const TopicLogo: React.FC<{ n: number | null; tone: ToneKey }> = ({ n, tone }) =
 const LogoSpace: React.FC = () => <span className="a-tlogo a-tspace" aria-hidden="true"><span className="a-tbadge" /></span>;
 
 /** 侧栏里一个话题：一行一条。最近话题能有几百行、快照两秒一刷：没变的话题（快照里同一个对象）不重画 */
+/** pin：行尾悬停（或键盘停到）露出图钉，置顶、取消置顶（v59，PinBits.tsx）；bright：置顶区里的行，静着、做完的也不发灰（长期话题静着是常态） */
 const TopicRow = React.memo(function TopicRow({
-  t, active, stopped, mini, onArchive, onRename,
+  t, active, stopped, mini, pin, bright, onArchive, onRename,
 }: {
-  t: SnapshotTopic; active: boolean; stopped?: boolean; mini?: boolean;
+  t: SnapshotTopic; active: boolean; stopped?: boolean; mini?: boolean; pin?: boolean; bright?: boolean;
   onArchive?: (t: SnapshotTopic, archived: boolean) => void;
   onRename?: (t: SnapshotTopic, title: string) => void;
 }) {
@@ -103,7 +107,7 @@ const TopicRow = React.memo(function TopicRow({
   const archived: boolean = !!t.archived;
   const subLive: number = subs.filter((s) => s.status === 'preparing' || s.status === 'running' || s.status === 'waiting').length;
   return (
-    <div className="a-tpwrap">
+    <div className={`a-tpwrap a-tpw${isPinned(t) ? ' pinned' : ''}`}>
       <div className={`a-tprow${active ? ' on' : ''}`}>
         {editing ? (
           <div className={`a-tp a-tp-edit${active ? ' on' : ''}`}>
@@ -132,7 +136,7 @@ const TopicRow = React.memo(function TopicRow({
           <>
             <Link
               to={`/topics/${encodeURIComponent(t.key)}`}
-              className={`a-tp${active ? ' on' : ''}${t.unseen ? ' unseen' : ''}${tn === 'cancelled' || tn === 'idle' || archived ? ' dim' : ''}`}
+              className={`a-tp${active ? ' on' : ''}${t.unseen ? ' unseen' : ''}${(!bright && (tn === 'cancelled' || tn === 'idle')) || archived ? ' dim' : ''}`}
               title={name}
               aria-label={t.unseen ? `${name}（做完还没看）` : name}
               onMouseEnter={() => prefetchTurns(qc, t.key)}
@@ -178,6 +182,7 @@ const TopicRow = React.memo(function TopicRow({
                 {archived ? <ArchiveRestore /> : <Archive />}
               </button>
             ) : null}
+            {pin && t.kind === 'topic' && !archived ? <PinButton t={t} className="a-pinb" /> : null}
           </>
         )}
       </div>
@@ -204,6 +209,67 @@ const TopicRow = React.memo(function TopicRow({
     </div>
   );
 });
+
+/** 侧栏最上面的「置顶」（v59，T1173；主人定的：在要你处理/专项上面，一行一条）：按置顶先后，超过 PIN_SHOWN 个时其余折成“其余 N 个置顶”，
+ *  展开与否记在这台浏览器上。没有置顶的话题时整块不画 */
+const PinnedGroup: React.FC<{
+  pins: SnapshotTopic[];
+  isOn: (t: SnapshotTopic) => boolean;
+  stoppedKeys: ReadonlySet<string>;
+  canPinFor: (t: SnapshotTopic) => boolean;
+}> = ({ pins, isOn, stoppedKeys, canPinFor }) => {
+  const [open, setOpen] = useState<boolean>(() => pref('grp.pinned', '0') === '1');
+  const n: number = pinsShown(pins.length, open);
+  const toggle = (): void => {
+    setPref('grp.pinned', open ? '0' : '1');
+    setOpen(!open);
+  };
+  return (
+    <div className="a-pins" aria-label="置顶">
+      <div className="sec ss-h">
+        <span>置顶</span>
+        <b>{pins.length}</b>
+      </div>
+      {pins.slice(0, n).map((t: SnapshotTopic) => (
+        <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} pin={canPinFor(t) || isPinned(t)} bright />
+      ))}
+      {pins.length > n ? (
+        <button type="button" className="ss-more" aria-expanded={false} onClick={toggle}>
+          <span>其余 {pins.length - n} 个置顶</span>
+          <span className="ss-ids">{pins.slice(n).map((t: SnapshotTopic) => (t.number ? `T${t.number}` : t.title)).join('、')}</span>
+          <ChevronRight aria-hidden="true" />
+        </button>
+      ) : open && pinsShown(pins.length, false) < pins.length ? (
+        <button type="button" className="ss-more" aria-expanded onClick={toggle}>收起</button>
+      ) : null}
+    </div>
+  );
+};
+
+/** 收起的窄条侧栏：先是等你、在做这些（最多 12 个），一条细线，再是其余置顶的话题（置顶区本身最多 10 个，已在上面的不重画） */
+const MiniTopics: React.FC<{
+  hotOnes: SnapshotTopic[];
+  pins: SnapshotTopic[];
+  isOn: (t: SnapshotTopic) => boolean;
+  stoppedKeys: ReadonlySet<string>;
+}> = ({ hotOnes, pins, isOn, stoppedKeys }) => {
+  const hotKeys = new Set<string>(hotOnes.map((t: SnapshotTopic) => t.key));
+  const rest: SnapshotTopic[] = pins.filter((t: SnapshotTopic) => !hotKeys.has(t.key));
+  return (
+    <>
+      {hotOnes.map((t: SnapshotTopic) => <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} mini />)}
+      {rest.length && hotOnes.length ? <i className="a-minisep" aria-hidden="true" /> : null}
+      {rest.map((t: SnapshotTopic) => <TopicRow key={`pin-${t.key}`} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} mini />)}
+    </>
+  );
+};
+
+/** 快照叠上还作数的置顶点击（PinBits.tsx）：抽屉关着或刚点完时，自己刚点的也马上画出来 */
+function withPins(snap: SnapshotResponse | undefined, intents: ReadonlyMap<string, PinIntent>): SnapshotResponse | undefined {
+  if (!snap || !intents.size) return snap;
+  const topics = withPinIntents(snap.topics, intents, Date.now());
+  return topics === snap.topics ? snap : { ...snap, topics: topics as SnapshotTopic[] };
+}
 
 interface SideProject {
   p: SnapshotProject;
@@ -234,9 +300,10 @@ const WorkspaceGroup: React.FC<{
   defaultOpen: boolean;
   stoppedKeys: ReadonlySet<string>;
   launchOn: boolean;
+  canPinFor: (t: SnapshotTopic) => boolean;
   onArchive: (t: SnapshotTopic, archived: boolean) => void;
   onRename: (t: SnapshotTopic, title: string) => void;
-}> = ({ x, now, defaultOpen, stoppedKeys, launchOn, onArchive, onRename }) => {
+}> = ({ x, now, defaultOpen, stoppedKeys, launchOn, canPinFor, onArchive, onRename }) => {
   const loc = useLocation();
   const activeTopic: SnapshotTopic | undefined = x.topics.find((t: SnapshotTopic) => loc.pathname === `/topics/${encodeURIComponent(t.key)}`);
   const attention: boolean = x.waiting > 0 || x.stopped > 0 || x.running > 0;
@@ -294,7 +361,7 @@ const WorkspaceGroup: React.FC<{
       {open ? (
         <div className="a-grpb a-wsb">
           {list.map((t: SnapshotTopic) => (
-            <TopicRow key={t.key} t={t} active={t === activeTopic} stopped={stoppedKeys.has(t.key)} onArchive={onArchive} onRename={onRename} />
+            <TopicRow key={t.key} t={t} active={t === activeTopic} stopped={stoppedKeys.has(t.key)} pin={canPinFor(t) || isPinned(t)} onArchive={onArchive} onRename={onRename} />
           ))}
           {hiddenCount > 0 || all ? (
             <button type="button" className="a-more" onClick={() => setAll(!all)}>
@@ -312,9 +379,10 @@ const ProjectGroup: React.FC<{
   x: SideProject;
   snap: SnapshotResponse;
   stoppedKeys: ReadonlySet<string>;
+  canPinFor: (t: SnapshotTopic) => boolean;
   onArchive: (t: SnapshotTopic, archived: boolean) => void;
   onRename: (t: SnapshotTopic, title: string) => void;
-}> = ({ x, snap, stoppedKeys, onArchive, onRename }) => {
+}> = ({ x, snap, stoppedKeys, canPinFor, onArchive, onRename }) => {
   const loc = useLocation();
   const { p } = x;
   const base: string = `/projects/${encodeURIComponent(p.key)}`;
@@ -371,7 +439,7 @@ const ProjectGroup: React.FC<{
       {show ? (
         <div className="a-grpb">
           {list.map((t: SnapshotTopic) => (
-            <TopicRow key={t.key} t={t} active={t === activeTopic} stopped={stoppedKeys.has(t.key)} onArchive={onArchive} onRename={onRename} />
+            <TopicRow key={t.key} t={t} active={t === activeTopic} stopped={stoppedKeys.has(t.key)} pin={canPinFor(t) || isPinned(t)} onArchive={onArchive} onRename={onRename} />
           ))}
           {ordered.length > list.length || all ? (
             <button type="button" className="a-more" onClick={() => setAll(!all)}>
@@ -511,6 +579,11 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
   const now: number = useTick(60000);
   const [shown, setShown] = useState<number>(LOOSE_PAGE);
   const scroller = React.useRef<HTMLDivElement>(null);
+  const flipRef = useFlip<HTMLDivElement>('.a-tpwrap, .a-grp, .sec, .ss-more', !mini);
+  const setScrollRef = useCallback((el: HTMLDivElement | null) => {
+    (scroller as React.MutableRefObject<HTMLDivElement | null>).current = el;
+    flipRef(el);
+  }, [flipRef]);
   const [sideW, setSideW] = useState<number>(savedSideW);
   const [resizing, setResizing] = useState<boolean>(false);
   const startResize = (e: React.PointerEvent<HTMLDivElement>): void => {
@@ -546,6 +619,9 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
   const settingsQuery = useSettings();
   const peerSettingsQuery = usePeerSettings();
   const meQuery = useMe();
+  const localOps: readonly string[] | undefined = settingsQuery.data?.data?.ops;
+  const peerOps: readonly string[] | undefined = peerSettingsQuery.data?.data?.ops;
+  const canPinFor = useCallback((t: SnapshotTopic): boolean => canPinTopic(t, localOps, peerOps), [localOps, peerOps]);
   // 桌面上展开的侧栏里，普通话题能拖到专项上（v38，Covey 认 project_join 才开）；手机抽屉不开，不和滑动、侧栏手势抢
   const dragOn: boolean = !mini && !drawer && canDo(settingsQuery.data?.data?.ops, 'project_join');
   const launchData = settingsQuery.data?.data?.launch;
@@ -611,6 +687,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
     if (drawer && open && ui.focus) document.getElementById(`side-${ui.focus}`)?.scrollIntoView({ block: 'start' });
   }, [drawer, open, ui.focus]);
   const topics: SnapshotTopic[] = data.topics.filter((t: SnapshotTopic) => t.kind === 'topic');
+  const pins: SnapshotTopic[] = pinnedTopics(topics.filter((t: SnapshotTopic) => !t.archived));
   // 话题头像一样宽（按最长的号码，至少 T 加三位）：一列标题对成一条线，T7 和 T645 不会让标题错开
   const logoChars: number = topics.reduce((most: number, t: SnapshotTopic) => Math.max(most, t.number ? String(t.number).length + 1 : 0), 4);
   const qKeys = new Set<string>(data.questions.map((q) => q.topic_key));
@@ -767,7 +844,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
         )}
       </div>
       <SideSearch mini={mini} />
-      <div ref={scroller} style={{ overflowY: 'auto', flex: 1, minHeight: 0 }} onClick={(e: React.MouseEvent) => e.stopPropagation()}>
+      <div ref={setScrollRef} className="side-scroll" style={{ overflowY: 'auto', flex: 1, minHeight: 0 }} onClick={(e: React.MouseEvent) => e.stopPropagation()}>
         <div onClick={go}>
           {launchOn ? (
             <Link to="/new" className={`row a-nav ${loc.pathname === '/new' ? 'on' : ''}`} title="新话题">
@@ -792,9 +869,10 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
             )}
           </Link>
           {mini ? (
-            topics.filter(hot).slice(0, 12).map((t: SnapshotTopic) => <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} mini />)
+            <MiniTopics hotOnes={topics.filter((t: SnapshotTopic) => !t.archived && hot(t)).slice(0, 12)} pins={pins} isOn={isOn} stoppedKeys={stoppedKeys} />
           ) : (
             <>
+              {pins.length ? <PinnedGroup pins={pins} isOn={isOn} stoppedKeys={stoppedKeys} canPinFor={canPinFor} /> : null}
               {groups.length ? (
                 <div className="sec" id="side-projects">
                   <span>专项</span>
@@ -802,7 +880,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
                 </div>
               ) : null}
               {live.map((x: SideProject) => (
-                <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} onArchive={handleArchive} onRename={handleRename} />
+                <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} canPinFor={canPinFor} onArchive={handleArchive} onRename={handleRename} />
               ))}
               {old.length ? (
                 <section className={`a-archive${oldOpen ? ' open' : ''}`} aria-label="更早的专项">
@@ -815,7 +893,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
                   {oldOpen ? (
                     <div className="a-archive-list" id={`${drawer ? 'drawer' : 'side'}-earlier-projects`}>
                       {old.map((x: SideProject) => (
-                        <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} onArchive={handleArchive} onRename={handleRename} />
+                        <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} canPinFor={canPinFor} onArchive={handleArchive} onRename={handleRename} />
                       ))}
                     </div>
                   ) : null}
@@ -835,7 +913,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
               {topicMode === 'ws' ? (
                 <>
                   {wsGroups.map((x: SideWorkspace, idx: number) => (
-                    <WorkspaceGroup key={x.name} x={x} now={now} defaultOpen={idx < 5} stoppedKeys={stoppedKeys} launchOn={launchOn} onArchive={handleArchive} onRename={handleRename} />
+                    <WorkspaceGroup key={x.name} x={x} now={now} defaultOpen={idx < 5} stoppedKeys={stoppedKeys} launchOn={launchOn} canPinFor={canPinFor} onArchive={handleArchive} onRename={handleRename} />
                   ))}
                   {configuredWs.length ? (
                     <section className={`a-archive a-ws-empty${emptyWsOpen ? ' open' : ''}`} aria-label="其他工作区">
@@ -870,7 +948,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
               ) : (
                 <>
                   {recentNumbered.slice(0, shownN).map((t: SnapshotTopic) => (
-                    <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} onArchive={handleArchive} onRename={handleRename} />
+                    <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} pin={canPinFor(t) || isPinned(t)} onArchive={handleArchive} onRename={handleRename} />
                   ))}
                   {recentNumbered.length > shownN ? (
                     <LoadMore root={scroller} at={shownN} left={recentNumbered.length - shownN} onMore={() => setShown(shownN + LOOSE_PAGE)} />
@@ -885,7 +963,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
                       {idleOpen ? (
                         <div className="a-archive-list">
                           {idleNumbered.map((t: SnapshotTopic) => (
-                            <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} onArchive={handleArchive} onRename={handleRename} />
+                            <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} pin={canPinFor(t) || isPinned(t)} onArchive={handleArchive} onRename={handleRename} />
                           ))}
                         </div>
                       ) : null}
@@ -921,7 +999,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
                     </div>
                     {unOpen ? (
                       <div className="a-grpb">
-                        {unnumbered.map((t: SnapshotTopic) => <TopicRow key={t.key} t={t} active={isOn(t)} onRename={handleRename} />)}
+                        {unnumbered.map((t: SnapshotTopic) => <TopicRow key={t.key} t={t} active={isOn(t)} pin={canPinFor(t) || isPinned(t)} onRename={handleRename} />)}
                       </div>
                     ) : null}
                   </div>
@@ -958,10 +1036,12 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
 /** 侧栏：电脑上常驻，跟着快照走；手机上是抽屉，关着时留着关上那一刻的快照（不跟着每秒的刷新重排分组），打开时换成最新的 */
 const Sidebar: React.FC<{ mini: boolean; drawer?: boolean; open?: boolean }> = ({ mini, drawer, open = true }) => {
   const { data } = useSnapshot();
+  const intents = usePinIntents();
   const [held, setHeld] = useState<SnapshotResponse | undefined>(data);
   // 只有抽屉用得着留一份：开着时跟着换，关着时不动（还没有留过就先留下第一份）
   if (drawer && (open || !held) && held !== data) setHeld(data);
-  const shown: SnapshotResponse | undefined = !drawer || open ? data : held ?? data;
+  const raw: SnapshotResponse | undefined = !drawer || open ? data : held ?? data;
+  const shown: SnapshotResponse | undefined = useMemo(() => withPins(raw, intents), [raw, intents]);
   if (!shown) return null;
   return <SidebarBody data={shown} mini={mini} drawer={drawer} open={open} />;
 };

@@ -215,7 +215,8 @@ const RunRow: React.FC<{ t: SnapshotTopic }> = ({ t }) => {
       <TopicBadge number={t.number} />
       <span className="nb-tt">
         <b>{t.title}</b>
-        <small>{wherePrefix}{note ? `${phase} · ${note}` : phase}</small>
+        {/* 正在停（v58）时没有阶段就只写“正在停…”，不拼成“在做 · 正在停…” */}
+        <small>{wherePrefix}{note ? (p?.stopping && !(p?.phase || r?.plan_doing) ? note : `${phase} · ${note}`) : phase}</small>
       </span>
       <span className="nb-eta">{eta}</span>
       {total ? <StepCells done={done} total={total} /> : <span />}

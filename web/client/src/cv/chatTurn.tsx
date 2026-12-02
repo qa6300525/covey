@@ -12,6 +12,7 @@ import { isTouchOnly } from './composerText';
 import { ctxLimitOk, fmtDur, fmtTok, fmtWindow, hhmm, turnStats } from './lib';
 import { isAnswerBody, saidLabel, shownText } from './topicText';
 import { Notes, StartedChips } from './turnBits';
+import { STOPPING_WORD } from './opWords';
 import { SentImages, ShownImages, withoutImageLine, type DrawnImage } from './TurnImages';
 import { useLocalImages, type LocalImage } from '@client/src/lib/conv-store';
 
@@ -267,7 +268,7 @@ const AgentTurnInner: React.FC<{
         <b>{who}</b>
         <span>{hhmm(turn.ended_at || turn.started_at)}</span>
         {live && turn.ran_with?.actual_model ? <span className="t3">{turn.ran_with.actual_model}</span> : null}
-        {live ? <Pill tone="running" /> : turn.failure?.auto_retry?.state === 'pending' ? <Pill tone="running" text="自动重试" /> : null}
+        {live ? <Pill tone="running" text={turn.stopping ? STOPPING_WORD : undefined} /> : turn.failure?.auto_retry?.state === 'pending' ? <Pill tone="running" text="自动重试" /> : null}
         {chip ? (
           <button type="button" className="fold fold-in" onClick={() => setOpen(!open)} aria-expanded={open} style={{ border: 0, cursor: 'pointer' }}>
             {open ? <ChevronDown /> : <ChevronRight />}
@@ -314,7 +315,7 @@ const AgentTurnInner: React.FC<{
       {live ? (
         <div className="typing">
           <span className="dots"><i /><i /><i /></span>
-          {turn.steps?.length ? '正在做' : '在做…'}
+          {turn.stopping ? STOPPING_WORD : turn.steps?.length ? '正在做' : '在做…'}
         </div>
       ) : null}
       {turn.notes?.length ? <Notes notes={turn.notes} topicKey={turn.topic_key ?? topicKey} jobId={turn.job_id} /> : null}

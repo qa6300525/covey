@@ -18,12 +18,14 @@ import type {
   TurnView,
   TurnsResponse,
 } from '@shared/api.interface';
-import { fetchMe, fetchPeerSettings, fetchReport, fetchRoom, fetchSearch, fetchSettings, fetchStats, fetchSubagent, fetchTidy, fetchSnapshot, fetchTurns, fetchUsage, isActionBurstWindow, postOutbox, postTopicArchive, postTopicTitle } from '@client/src/api/workbench';
+import { fetchMe, fetchPeerSettings, fetchReport, fetchRoom, fetchSearch, fetchSettings, fetchStats, fetchSubagent, fetchTidy, fetchSnapshot, fetchTurns, fetchUsage, isActionBurstWindow, postOutbox, postTopicArchive, postTopicTitle, ROOM_FIRST } from '@client/src/api/workbench';
 import { isPeerTopic } from '@client/src/api/peer';
 import { mergeCollabs } from '@client/src/cv/collab';
 import { ASIDE_TURNS_MS, subagentPollMs, type TurnsUse } from '@client/src/cv/pollPlan';
 import { applyPendingJoins } from '@client/src/cv/joinPlan';
 import { askCounts, asks } from '@client/src/cv/projectData';
+import { turnAt } from '@client/src/cv/room';
+import { trackOp } from '@client/src/cv/sendOp';
 
 /** 空闲时默认轮询间隔；运行中或刚发完指令 15s 内自动切换到高频丝滑轮询 */
 export const POLL_MS = 2500;
@@ -163,20 +165,43 @@ export function useTurns(key: string, use: TurnsUse = 'full') {
 }
 
 export const ROOM_KEY = ['room'] as const;
+/**
+ * 大厅（不给 project）或专项页负责人对话（T1144）的那一份：专项的单独一份缓存，有自己的游标、往上翻，服务端只回这个专项的部分。
+ * 键以 ROOM_KEY 开头：按 ROOM_KEY 刷新、作废、停取时连专项的几份一起
+ */
+export const roomKey = (project?: string | null): readonly unknown[] => (project ? [...ROOM_KEY, 'project', project] : ROOM_KEY);
 
-/** 大厅的几路轮次：按 cursor 增量取，按 key 合并（同一轮的新内容覆盖旧的），发件取最新的 */
-export function useRoomTurns(enabled = true) {
+function mergeRoomResponse(prev: RoomResponse | undefined, res: RoomResponse): RoomResponse {
+  if (!prev || prev.butler_key !== res.butler_key) return res;
+  const byKey = new Map<string, TurnView>(prev.turns.map((t: TurnView) => [t.key, t]));
+  for (const t of res.turns) byKey.set(t.key, t);
+  const collabs = prev.collabs || res.collabs ? mergeCollabs(prev.collabs, res.collabs) : undefined;
+  const { has_more: _hm, ...rest } = { ...res, turns: [...byKey.values()], cursor: res.cursor ?? prev.cursor, ...(collabs?.length ? { collabs } : {}) };
+  return prev.has_more === undefined ? rest : { ...rest, has_more: prev.has_more };
+}
+
+function olderRoomBefore(prev: RoomResponse | undefined): number | null {
+  if (!prev || !prev.turns.length) return null;
+  let min = Infinity;
+  for (const t of prev.turns) {
+    const at: number = turnAt(t);
+    if (at > 0 && at < min) min = at;
+  }
+  return Number.isFinite(min) ? min : null;
+}
+
+/** 大厅的几路轮次：按 cursor 增量取，按 key 合并（同一轮的新内容覆盖旧的），发件取最新的。第一次只取最近 ROOM_FIRST 条（K3），往上翻再取。
+ * project：专项页的负责人对话只取这个专项的（T1144） */
+export function useRoomTurns(enabled = true, project: string | null = null) {
   const qc: QueryClient = useQueryClient();
+  const key: readonly unknown[] = roomKey(project);
   return useQuery<RoomResponse>({
-    queryKey: ROOM_KEY,
+    queryKey: key,
     queryFn: async (): Promise<RoomResponse> => {
-      const prev: RoomResponse | undefined = qc.getQueryData<RoomResponse>(ROOM_KEY);
-      const res: RoomResponse = await fetchRoom(prev?.cursor ?? null);
-      if (!prev || prev.butler_key !== res.butler_key) return res;
-      const byKey = new Map<string, TurnView>(prev.turns.map((t: TurnView) => [t.key, t]));
-      for (const t of res.turns) byKey.set(t.key, t);
-      const collabs = prev.collabs || res.collabs ? mergeCollabs(prev.collabs, res.collabs) : undefined;
-      return { ...res, turns: [...byKey.values()], cursor: res.cursor ?? prev.cursor, ...(collabs?.length ? { collabs } : {}) };
+      const prev: RoomResponse | undefined = qc.getQueryData<RoomResponse>(key);
+      const after: string | null = prev?.cursor ?? null;
+      const res: RoomResponse = await fetchRoom(after, after ? { project } : { limit: ROOM_FIRST, project });
+      return mergeRoomResponse(qc.getQueryData<RoomResponse>(key) ?? prev, res);
     },
     enabled,
     refetchInterval: (q) => {
@@ -193,18 +218,44 @@ export function useRoomTurns(enabled = true) {
   });
 }
 
+/** 大厅（或专项页的负责人对话，T1144）往上翻到顶：取更早的一段（K3） */
+const roomOlder = new Map<string, Promise<boolean>>();
+export function loadOlderRoom(qc: QueryClient, project: string | null = null): Promise<boolean> {
+  const id: string = project ?? '';
+  const inFlight: Promise<boolean> | undefined = roomOlder.get(id);
+  if (inFlight) return inFlight;
+  const key: readonly unknown[] = roomKey(project);
+  const run = async (): Promise<boolean> => {
+    const cur: RoomResponse | undefined = qc.getQueryData<RoomResponse>(key);
+    if (!cur || cur.has_more !== true) return false;
+    const before: number | null = olderRoomBefore(cur);
+    if (before === null) {
+      qc.setQueryData<RoomResponse>(key, (c: RoomResponse | undefined) => (c ? { ...c, has_more: false } : c));
+      return false;
+    }
+    const res: RoomResponse = await fetchRoom(null, { limit: ROOM_FIRST, before, project });
+    qc.setQueryData<RoomResponse>(key, (c: RoomResponse | undefined) => {
+      if (!c) return c;
+      const byKey = new Map<string, TurnView>(res.turns.map((t: TurnView) => [t.key, t]));
+      for (const t of c.turns) byKey.set(t.key, t);
+      return { ...c, turns: [...byKey.values()], has_more: res.has_more === true && res.turns.length > 0 };
+    });
+    return res.turns.length > 0;
+  };
+  const p: Promise<boolean> = run().catch(() => false).finally(() => roomOlder.delete(id));
+  roomOlder.set(id, p);
+  return p;
+}
+
 /** 预取大厅对话（点「大厅」前或冷启动后静默拉取，先切再加载） */
 export function prefetchRoom(qc: QueryClient): void {
   void qc.prefetchQuery({
     queryKey: ROOM_KEY,
     queryFn: async (): Promise<RoomResponse> => {
       const prev: RoomResponse | undefined = qc.getQueryData<RoomResponse>(ROOM_KEY);
-      const res: RoomResponse = await fetchRoom(prev?.cursor ?? null);
-      if (!prev || prev.butler_key !== res.butler_key) return res;
-      const byKey = new Map<string, TurnView>(prev.turns.map((t: TurnView) => [t.key, t]));
-      for (const t of res.turns) byKey.set(t.key, t);
-      const collabs = prev.collabs || res.collabs ? mergeCollabs(prev.collabs, res.collabs) : undefined;
-      return { ...res, turns: [...byKey.values()], cursor: res.cursor ?? prev.cursor, ...(collabs?.length ? { collabs } : {}) };
+      const after: string | null = prev?.cursor ?? null;
+      const res: RoomResponse = await fetchRoom(after, after ? {} : { limit: ROOM_FIRST });
+      return mergeRoomResponse(qc.getQueryData<RoomResponse>(ROOM_KEY) ?? prev, res);
     },
     staleTime: 5000,
     gcTime: KEEP_MS,
@@ -340,10 +391,10 @@ export const useSendOutbox = () => {
     mutationFn: (body: OutboxRequest) => postOutbox(body),
     retry: false,
     onSuccess: (_res: OutboxResponse, vars: OutboxRequest) => {
-      // 只刷这个话题和快照，不动别的
+      void trackOp(qc, vars);
       if (vars.topic_key) void qc.invalidateQueries({ queryKey: turnsKey(vars.topic_key) });
       if (vars.payload?.room === true) void qc.invalidateQueries({ queryKey: ROOM_KEY });
-      void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
+      if (vars.kind !== 'seen' && vars.kind !== 'topic_pin') void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
     },
   });
 };
