@@ -196,9 +196,28 @@ CHANNEL_PREFIX = "collab-"
 # no reply quotes it (core/topics.py context_for_topic) and no 你问 block shows its words (app/answer_cards.py asked).
 MESSAGE_PREFIX = "collab-"
 RETRIES = 1  # An ask's turn that ended for a passing cause (a limit, a server fault) is queued again this many times.
-# What an answer is grounded on: a fork of the helper's own session, or its topic's record alone (no session to fork).
-FORKED, RECORD = "fork", "record"
-EVIDENCE_WORDS = {FORKED: "原会话分叉", RECORD: "话题记录（无原会话）"}
+# What an answer is grounded on: a fork of the helper's own session, its topic's record alone (no session to fork), or a
+# turn of the helper's own topic (交回, below).
+# TRAIL: the topic's record and its native conversation read off its local files, read only (a Harness with no fork:
+# Antigravity, app/collab_channel.py ``trail``).
+FORKED, RECORD, TOPIC_TURN, TRAIL = "fork", "record", "topic", "trail"
+EVIDENCE_WORDS = {FORKED: "原会话分叉", RECORD: "话题记录（无原会话）", TOPIC_TURN: "它自己话题里的一轮",
+                  TRAIL: "话题记录和原会话轨迹（只读读出）"}
+
+# 交回 (app/collab_flow.py hand_back): a topic handed the butler something with ``back`` (app/butler_asks.py: another topic
+# opened for a second look on another model, or work handed to a topic that is there), and the topic the butler opened or
+# handed it to answers in a turn of its own, in its own thread and on its own card: no channel, no fork, its own delivery.
+# Such an ask's ``mode`` is TOPIC_ASK (an ask without one runs in a channel, as before). The collaboration's id takes HAND_BACK
+# for its helpers, so each topic the butler's turn links joins the one record of the owner's message; its window is
+# TOPIC_WINDOW_SECONDS (the owner sees the helper work and stops it there).
+CHANNEL_ASK, TOPIC_ASK = "channel", "topic"
+HAND_BACK = "hand-back"
+TOPIC_WINDOW_SECONDS = 86400
+
+
+def topic_ask(ask) -> bool:
+    """Whether ``ask`` is answered by a turn of the helper's own topic (交回) rather than in a channel."""
+    return isinstance(ask, dict) and ask.get("mode") == TOPIC_ASK
 
 
 def channel_id(collab, helper) -> str:

@@ -26,7 +26,7 @@ from covey.core.look import owner_stopped
 from covey.core.redaction import topic_redaction
 from covey.core.state import read_object
 from covey.core.statuses import ENDED, RUNNING
-from covey.core.topics import label_title, retired_topic, topic_file, topic_label
+from covey.core.topics import label_title, retired_topic, topic_file, topic_files, topic_label
 
 IDLE, BUSY = "idle", "busy"
 
@@ -34,7 +34,7 @@ OFF = "协作没有打开（COVEY_COLLAB）"
 NOT_PRIVATE = "协作只在主人的私聊里发起"
 NOT_A_TOPIC = "这里不能发起协作（管家同时做的几件事、代答话题、咨询通道都不行）"
 INTEGRATOR_DEVICE = "这个话题在设备上，首版协作不支持"
-INTEGRATOR_HARNESS = "这个话题的 {title} 还不支持协作（汇总方要能跑协作续接轮）"
+INTEGRATOR_HARNESS = "这个话题的 {title} 在这台机器上没有启用"
 TOO_MANY = collab.TOO_MANY
 NOT_FOUND = "找不到 {name}"
 SELF = "不能请自己协助"
@@ -100,11 +100,7 @@ def resolve(state, chat, name, here="") -> str:
     number = NUMBER.fullmatch(text)
     if not number:
         return ""
-    try:
-        paths = list((Path(state) / "topics").glob("*/topic.json"))
-    except OSError:
-        return ""
-    for path in paths:
+    for path in topic_files(state):
         if collab.is_channel(path.parent.name):
             continue
         data = read_object(path)
@@ -151,10 +147,8 @@ def admission(access, topics, state, chat, integrator) -> str:
         return NOT_A_TOPIC
     if on_device(state, integrator.key):
         return INTEGRATOR_DEVICE
-    app, caps = capabilities(topics, state, integrator.key)
-    if app is None or not caps.collab:
-        title = app.harness.spec.title if app is not None else (_harness_of(state, integrator.key) or "Harness")
-        return INTEGRATOR_HARNESS.format(title=title)
+    if topics.apps.get(_harness_of(state, integrator.key)) is None:
+        return INTEGRATOR_HARNESS.format(title=_harness_of(state, integrator.key) or "Harness")
     return ""
 
 

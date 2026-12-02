@@ -25,6 +25,7 @@ from covey.core import extensions
 from covey.core import proxy as records
 from covey.core import timing
 from covey.core.state import read_json
+from covey.core.topics import topic_files
 from covey.core.workspaces import load_config
 from covey.feishu.transport import decode, lark_argv, last_json, run_cli
 
@@ -162,7 +163,7 @@ class ProxyCommands:
     def latest_binding(self, ctx):
         """Harness, model and effort of the most recently bound topic: what the owner works with now."""
         newest, binding = 0.0, {}
-        for path in (ctx.state_dir / "topics").glob("*/topic.json"):
+        for path in topic_files(ctx.state_dir):
             try:
                 mtime, data = path.stat().st_mtime, read_json(path)
             except (OSError, ValueError):

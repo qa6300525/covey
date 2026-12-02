@@ -413,6 +413,21 @@ def slim_finished_job_record(state_dir: Path, key: str) -> bool:
         return True
 
 
+def repoint_job_checkpoint(state_dir: Path, key: str, checkpoint: Path) -> bool:
+    """Point the record of ``key`` at its checkpoint's new file (maintenance gzipped it), under its lock. Not an
+    update: updated_at stays as it was, since the 看板, 手上的事 and the web page read it as the job's last move (the
+    compression stamping it put 84 month-old topics back on the page, 2026-12-02 T1155); ``revision`` moves, for the
+    readers that key on it. Whether the record was rewritten (False: no record)."""
+    path = job_path(state_dir, key)
+    with _lock_for_path(path):
+        current = read_job_record(path)
+        if current is None:
+            return False
+        record = {**current, "checkpoint_path": str(checkpoint), "revision": int(current.get("revision") or 0) + 1}
+        write_private_text(path, json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        return True
+
+
 def update_job_record_if(state_dir: Path, key: str, check: Any, **fields: Any) -> dict[str, Any] | None:
     """upsert_job_record only when ``check`` accepts the current record, under its lock: the
     updated record, or None when there is no record or ``check`` refused it."""

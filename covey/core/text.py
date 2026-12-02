@@ -261,15 +261,25 @@ def _sole(text):
     return inner if words and words[-1].strip() == inner else None
 
 
+# A command substitution only_names reads past: a temporary name or the time, which change nothing (tmp=$(mktemp …)).
+_QUIET_SUB = re.compile(r"\$\((?:mktemp|date)\b[^()`]*\)")
+_QUOTED = "quoted"  # _commands: a quote is still open at the end of what it read.
+QUOTED_LINES = 400  # How many lines only_names reads on for one quoted string before it gives up.
+
+
 def _commands(line):
     """(the commands of one line of a script, split at ``;``, ``&``, ``&&``, ``||`` and ``|`` outside quotes; the
     here-documents it opens, in order, as (the index of the command that opens it, its delimiter, tabs stripped)); None
-    when the line has what only_names does not read into: a subshell, a command or process substitution, a backquote,
-    a quote left open at its end (a string over several lines)."""
+    when the line has what only_names does not read into: a subshell, a command or process substitution (but
+    ``_QUIET_SUB``'s), a backquote;
+    _QUOTED when a quote is left open at its end (a string over several lines: only_names reads on to where it closes)."""
     parts, opens, start, i, quote = [], [], 0, 0, ""
     while i < len(line):
         char = line[i]
         if quote:
+            if quote == '"' and line.startswith("$(", i) and (quiet := _QUIET_SUB.match(line, i)):
+                i = quiet.end()
+                continue
             if quote == '"' and (char == "`" or line.startswith("$(", i)):
                 return None
             if char == "\\" and quote == '"':
@@ -284,6 +294,9 @@ def _commands(line):
             i += 1
         elif char == "#" and (i == 0 or line[i - 1] in " \t;&|"):
             break
+        elif line.startswith("$(", i) and (quiet := _QUIET_SUB.match(line, i)):
+            i = quiet.end()
+            continue
         elif char in "`()":
             return None
         elif line.startswith("<<<", i):
@@ -299,7 +312,7 @@ def _commands(line):
             continue
         i += 1
     if quote:
-        return None
+        return _QUOTED
     parts.append(line[start:i])
     return [part.strip() for part in parts], opens
 
@@ -321,26 +334,33 @@ def only_names(command, path):
     (``_quiet``), and one does name it. The bridge rules have a checkpoint write ride along with the next command
     (core/checkpoint.py CHECKPOINT_RULES, T1129): that step is the command's, not 更新检查点 (core/trace.py), or the
     status line would hide what runs and a long run read as stuck (core/progress.py running_command). So what it cannot
-    read counts as doing more: a wrapper with something after it, a subshell, a substitution, a here-document not closed
-    (a detail cut short), a string over several lines. A python here-document that writes the checkpoint and does more
-    reads as the checkpoint's: only its words are seen."""
+    read counts as doing more: a wrapper with something after it, a subshell, a substitution, a quote never closed.
+    A string over several lines (printf '{…}' > "$tmp", Codex's usual way) is read to where its quote closes.
+    A here-document never closed is a detail cut short: it is judged on what is seen (half of Antigravity's checkpoint
+    writes after 12-01 18:55 were cut so and read as 执行命令 when that counted as doing more). A python here-document
+    that writes the checkpoint and does more reads as the checkpoint's: only its words are seen."""
     text = _sole(str(command or ""))
     if text is None:
         return False
     names, lines, at, seen = [re.escape(path)], text.splitlines(), 0, False
     while at < len(lines):
-        read = _commands(lines[at])
+        line, start = lines[at], at
         at += 1
-        if read is None:
+        read = _commands(line)
+        while read is _QUOTED and at < len(lines) and at - start < QUOTED_LINES:
+            line, at = line + "\n" + lines[at], at + 1  # printf '{\n"phase": …\n}' > "$tmp": the string goes on.
+            read = _commands(line)
+        if read is None or read is _QUOTED:
             return False
-        parts, opens, bodies = *read, {}
+        parts, opens, bodies, cut = *read, {}, False
         for index, end, tabs in opens:
             start = at
             while at < len(lines) and (lines[at].lstrip("\t") if tabs else lines[at]).rstrip() != end:
                 at += 1
-            if at == len(lines):
-                return False
             bodies.setdefault(index, []).append("\n".join(lines[start:at]))
+            if at == len(lines):
+                cut = True  # Never closed: the detail was cut short (Antigravity keeps 4000 characters of it).
+                break
             at += 1
         for index, part in enumerate(parts):
             named = re.compile("|".join(names))
@@ -351,6 +371,8 @@ def only_names(command, path):
                     names.append(rf"\$(?:{assigned.group(1)}(?!\w)|\{{{assigned.group(1)}\}})")
             elif not _quiet(part):
                 return False
+        if cut:
+            return seen
     return seen
 
 

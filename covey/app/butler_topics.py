@@ -45,8 +45,8 @@ from covey.core import criteria, devices, butler, butler_settings, dispatch_reco
 from covey.core.attachments import attachment_block
 from covey.core.card_sequence import file_card, reserve
 from covey.core.harness import backend_capabilities
-from covey.core.jobs import find_job_record
-from covey.core.statuses import RUNNING
+from covey.core.jobs import find_job_record, topic_job_records
+from covey.core.statuses import ENDED, RUNNING
 from covey.core.locks import LOCK, topic_lock
 from covey.core.butler_opened import by_token, done, record_path, request_token, save
 from covey.core.butler import is_butler_topic
@@ -55,7 +55,7 @@ from covey.core.state import read_object, write_json
 from covey.core.history_storage import append_history
 from covey.core.steer import SteerRefused, SteerUncertain
 from covey.core.topics import (claim_area_root, load_topic, message_topic, read_topic, topic_label,
-                                       retired_topic, topic_title, workspace_locked)
+                                       retired_topic, topic_file, topic_files, topic_title, workspace_locked)
 from covey.core.workspaces import RUN_MODES, load_config, topic_context, touch_workspace
 
 NO_CHAT = "还不知道主人和机器人的私聊（主人还没在私聊里发过消息），没有执行。"
@@ -72,6 +72,38 @@ def lead_of(env, request):
         return None
     found = projects.topic_project(Path(env.state_dir), topic)
     return (found.id, projects.read_record(Path(env.state_dir), found.id).get("name") or "") if found else None
+
+
+def link_back(env, request, ctx, topic_id, *, text, after=None) -> str:
+    """交回 (T1142): the topic ``topic_id`` this call of the butler's opened or handed work to (``text``: what it was asked)
+    answers the topic whose ask the butler's turn answers, when that ask said ``back`` and 协作 is on (app/butler_asks.py
+    back_of, app/collab_flow.py hand_back; ``env.collab`` is None with it off). What the call's answer says of it ('' when
+    nothing is linked: no such ask, a lead's call, the asking topic itself). ``after``: the topic's latest ended task, which
+    does not answer it (the topic's ended tasks now when not given); 0 for a topic just opened."""
+    feature = getattr(env, "collab", None)
+    if feature is None or lead_of(env, request) is not None:
+        return ""
+    from covey.app import butler_asks
+
+    back = butler_asks.back_of(env.state_dir, request.job_key)
+    if not back or back["topic"] == topic_id:
+        return ""
+    chat = back["chat"] or env.chat()
+    if after is None:
+        after = max((int(row.get("job_id") or 0) for row in topic_job_records(Path(env.state_dir), topic_id, chat_id=chat)
+                     if row.get("status") in ENDED), default=0)
+    root = {"message_id": back["message_id"], "job_key": back["job_key"], "job_id": back["job_id"], "words": back["words"]}
+    found = feature.hand_back(ctx, chat, root=root, integrator=back["topic"], helper=topic_id, text=text or back["ask"],
+                              after=after)
+    label = topic_label(Path(env.state_dir), back["topic"]) or "发起的话题"
+    if found.get("refused"):
+        return f"没能约好做完交回 {label}（{found['refused']}）：回复里告诉主人结论要到这个话题里看"
+    return f"它做完 Bridge 会把结论交回 {label}，{label} 接着合起来交给主人，你不用转述、不用等"
+
+
+def joined(text, more) -> str:
+    """``text`` (a call's answer) with ``more`` after it as a sentence of its own ('' adds nothing)."""
+    return f"{text.rstrip('。')}。{more}。" if more else text
 
 
 def dispatch_card(env, request, topic_id, **how):
@@ -100,17 +132,33 @@ def find_topic(env, chat, name):
     return found if isinstance(found, str) else found[1]
 
 
+_numbered = {}  # (state dir, chat, T number) -> topic id: a topic's number never changes once given (numbered_topic).
+
+
+def numbered_topic(state_dir, chat, number) -> str:
+    """The topic id of T``number`` in ``chat``, '' when there is none. One look at every topic.json fills the index for all
+    of them (T1037: a lead's project_checklist naming 43 topics read the 1100 topic.json files once a topic, 836 s on the
+    network disk, while every other call to the Bridge's tools waited); a later name is one read of its topic.json, to
+    make sure it is still that topic, and a number not in the index looks again (a new topic)."""
+    key = (str(state_dir), str(chat or ""), int(number))
+    known = _numbered.get(key)
+    if known and read_object(topic_file(Path(state_dir), known)).get("topic_number") == key[2]:
+        return known
+    for path in topic_files(state_dir):
+        data = read_object(path)
+        seen, topic = data.get("topic_number"), data.get("topic_id") or path.parent.name
+        if type(seen) is int and isinstance(topic, str) and topic:
+            _numbered[(key[0], str(data.get("chat_id") or ""), seen)] = topic
+    return _numbered.get(key, "")
+
+
 def topic_ref(env, chat, name):
     """(topic id, (app, context, topic.json)) of the owner's topic ``name`` as ``find_topic`` finds it; a str saying why not."""
     text = arg_text(name)
     found = None
     number = re.fullmatch(r"[Tt]?(\d+)", text)
     if number:
-        for path in (Path(env.state_dir) / "topics").glob("*/topic.json"):
-            data = read_object(path)
-            if data.get("topic_number") == int(number.group(1)) and data.get("chat_id") == chat:
-                found = data.get("topic_id")
-                break
+        found = numbered_topic(env.state_dir, chat, int(number.group(1))) or None
     elif re.fullmatch("[0-9a-f]{16,128}", text):
         found = text
     if not found:
@@ -455,6 +503,7 @@ def _open(env, request, path, record, chat, prompt, args):
         why_fb = model_health.error_label(fb.get("error", ""))
         how_fb = "实测不可用" if fb.get("probed") else "冷却中"
         text += f"。原定模型 {fb.get('harness') or plan['harness']}:{fb['model']} {why_fb}（{how_fb}），已自动改用 {plan['harness']}:{plan['model']}"
+    text = joined(text, link_back(env, request, app.harness.context, record["topic_id"], text=prompt, after=0))
     return done(path, record, reply(True, text, topic_id=record["topic_id"], label=label, root_message_id=root,
                                      started=bool(plan["start"])))
 
@@ -685,32 +734,38 @@ def topic_send(env, request):
     title = arg_text(request.args.get("title"), 40) or topic_title(Path(env.state_dir), ctx.topic_id)
     owner, items = handed(env, request, ctx)
     job = live_turn(app, ctx, chat)
+
+    def end(answer):
+        if answer.get("ok"):  # Handed on: it may be the topic whose result goes back to the asking one (交回).
+            answer = {**answer, "text": joined(answer["text"], link_back(env, request, ctx, ctx.topic_id, text=text))}
+        return done(path, record, answer)
+
     if job is not None:
         steer = butler_handoff.handoff_prompt(butler_handoff.STEER, label=label, title=title, task=text, owner=owner,
                                             items=items, extra=note)
         try:
             saved = app.steering.deliver_steer(ctx, job, steer, mid, shown=butler_handoff.shown(owner, text, items))
         except SteerUncertain as exc:
-            return done(path, record, reply(False, f"补充可能已送到 {label} 的任务 #{job.job_id}，送达没有确认（{exc}）；"
-                                             "不会重发，别再转一次。", **data, job_id=job.job_id, uncertain=True))
+            return end(reply(False, f"补充可能已送到 {label} 的任务 #{job.job_id}，送达没有确认（{exc}）；"
+                                    "不会重发，别再转一次。", **data, job_id=job.job_id, uncertain=True))
         except SteerRefused as exc:  # Nothing was sent (rule 6).
-            return done(path, record, reply(False, f"没有送进 {label} 正在跑的任务 #{job.job_id}：{exc}。没有发出；"
-                                             "等这一轮结束后再转，或者告诉主人。", **data, job_id=job.job_id))
+            return end(reply(False, f"没有送进 {label} 正在跑的任务 #{job.job_id}：{exc}。没有发出；"
+                                    "等这一轮结束后再转，或者告诉主人。", **data, job_id=job.job_id))
         hand_line(env, ctx, chat, request, record, butler_handoff.STEER, owner, text, items, token)
         dispatch_card(env, request, ctx.topic_id, mid=job.message_id, **project_hint(request))
-        return done(path, record, reply(True, f"已转给 {label}：{steered_words(job, saved)}。",
-                                         **data, job_id=job.job_id, steered=True))
+        return end(reply(True, f"已转给 {label}：{steered_words(job, saved)}。",
+                         **data, job_id=job.job_id, steered=True))
     if not workspace_locked(ctx):
-        return done(path, record, reply(False, f"{label} 还在等主人点启动卡上的开始，没有转；等它开工后再转。", **data))
+        return end(reply(False, f"{label} 还在等主人点启动卡上的开始，没有转；等它开工后再转。", **data))
     hand_line(env, ctx, chat, request, record, butler_handoff.NEXT, owner, text, items, token)
     # As a message written in the topic: its open question takes it, and a topic whose result or question card
     # has not arrived takes nothing.
     waiting = len(app.questions.pending_questions(ctx, chat))
     if app.workspace_command(ctx, words, chat, mid, "\n".join(attachment_block(items))):
         if waiting:
-            return done(path, record, reply(True, f"已转给 {label}：它在等主人回答问题，这条没有开下一轮，按话题里的消息处理"
-                                             "（只有一道题时作为回答，否则留给下一次回答），结果看话题。", **data, steered=False))
-        return done(path, record, reply(False, f"{label} 没有开下一轮：它的结果或问题卡还没送达，话题里有说明。", **data))
+            return end(reply(True, f"已转给 {label}：它在等主人回答问题，这条没有开下一轮，按话题里的消息处理"
+                                   "（只有一道题时作为回答，否则留给下一次回答），结果看话题。", **data, steered=False))
+        return end(reply(False, f"{label} 没有开下一轮：它的结果或问题卡还没送达，话题里有说明。", **data))
     if not (find_job_record(Path(env.state_dir), mid) or app.runtime.jobs.settling(mid)):
         content = butler_handoff.shown(owner, text, items)
         append_history(ctx.history_path, "user", content, {"message_id": mid})
@@ -718,9 +773,9 @@ def topic_send(env, request):
                                            items=items, extra=note)
         # Its card is headed by the topic's title, not the owner's words about where it goes.
         if app.submission.enqueue_chat_job(ctx, content, chat, mid, prompt_content=sent, title=title) is None:
-            return done(path, record, reply(False, f"{label} 的下一轮没有提交：模型配置无法确认。", **data))
+            return end(reply(False, f"{label} 的下一轮没有提交：模型配置无法确认。", **data))
     dispatch_card(env, request, ctx.topic_id, **project_hint(request))
-    return done(path, record, reply(True, f"已转给 {label}：它已经停了，开了下一轮。", **data, steered=False))
+    return end(reply(True, f"已转给 {label}：它已经停了，开了下一轮。", **data, steered=False))
 
 
 # topic_fork ----------------------------------------------------------------------------------------------------

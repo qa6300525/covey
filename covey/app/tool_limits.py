@@ -16,7 +16,9 @@ before.
 - CONSULT: a 协作 ask's turn (core/turn_source.py ``behavior(job).read_only``, COVEY_COLLAB=1), in its channel
   (app/collab_channel.py). Claude Code gets Read, Grep and Glob and no MCP server at all, whatever the turn's options say
   (the Bridge's tools, a lead's tool list); Codex runs read-only in a private CODEX_HOME with its apps, plugins, memories
-  and hooks off and none of the Bridge's tools (backends/codex/consult.py); any other Harness does not run it
+  and hooks off and none of the Bridge's tools (backends/codex/consult.py); Antigravity runs it in a scratch home with no
+  MCP server, hook, rule or plugin of the owner's, an allow list of its reading tools (backends/agy/consult_hook.py), its
+  deny rules and no automatic approval (backends/agy/bridge.py ``Homes``); any other Harness does not run it
   (``refusal``). Its message ends with CONSULT_NOTE. Apart from the others: READ and LOOK are as they were.
 
 - LEAD: a project lead's turn (app/project_lead.py ``held``, set there after ``limited``, not here): reading, searching and

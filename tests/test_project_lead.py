@@ -31,6 +31,7 @@ from covey.core.jobs import job_key
 from covey.core.harness import CONSULT, LEAD as HELD, READ, TOOL_LIMIT  # LEAD here is the lead topic's id.
 from covey.core.butler_requests import Request
 from covey.core.state import write_json
+from covey.core.topics import topic_file
 
 from test_butler_topics import ButlerTopicsCase
 
@@ -999,6 +1000,60 @@ class OffTest(Case):
             self.assertEqual([tool["name"] for tool in butler_mcp.tool_list({})], list(butler_tool_specs.NAMES))
             self.assertEqual(project_lead.settle_session(ctx, job, SimpleNamespace(), SimpleNamespace(), 1, "s"), (1, "s"))
             self.assertFalse(butler.is_lead(LEAD, CHAT))
+
+
+class RunnerContinuationTest(ToolsCase):
+    """T1170: the owner answered a lead's question while its task runner still ran, so the runner asked the Bridge to queue
+    the answer's continuation (app/runner_ipc.py serve_requests), which finds the topic by its topic.json (app/topics.py
+    topic_target). A lead's has no root message: the continuation got the context of no topic and was refused with
+    "任务未提交：模型配置无法确认。[Errno 2] No such file or directory: '<state>/topic.json'"."""
+
+    def setUp(self):
+        super().setUp()
+        self.claude = self.app.apps["claude"]
+        # The submission check as it runs live (UnifiedCase stubs it): it reads the topic's topic.json.
+        del self.claude.models.prepare_submission_context
+        base = self.claude.harness.context
+        self.model, self.effort = base.model, base.effort
+        # The lead's topic.json as app/projects.py step_lead writes it: no root message.
+        write_topic(self.state, {"topic_id": LEAD}, topic_id=LEAD, chat_id=CHAT, root_id="", thread_id="",
+                    harness_id="claude", binding_revision=1, project=projects.project_field(PID, projects.LEAD),
+                    workspace_locked=True, harness_locked=True, model_settings_snapshot=True, model=self.model,
+                    effort=self.effort, workspace_name="project", workdir=str(self.work))
+
+    def test_a_rootless_topic_is_entered_by_its_topic_json(self):
+        from covey.app.topics import topic_target
+
+        target = topic_target(self.claude, CHAT, json.loads(topic_file(self.state, LEAD).read_text()))
+        self.assertEqual(target.topic_id, LEAD)
+        self.assertEqual(target.history_path, topic_file(self.state, LEAD).parent / "history.jsonl")
+        self.assertEqual(target.reply_to_message_id, "")  # A new message at the chat's top level, as a lead's wake-up.
+        self.assertEqual((Path(target.workdir), target.workspace_name), (self.work.resolve(), "project"))
+        self.assertEqual(target.options.get("harness_id"), "claude")
+        with self.assertRaises(ValueError):
+            topic_target(self.claude, CHAT, {"root_id": "", "workdir": str(self.work), "workspace_name": "project"})
+
+    def test_an_answers_continuation_from_a_task_runner_is_queued_in_the_lead(self):
+        from covey.app import runner_ipc
+        from covey.core import run_dir
+        from covey.core.state import read_json
+
+        directory = self.state / "runner-requests"
+        (directory / run_dir.REQUESTS).mkdir(parents=True)
+        op = run_dir.post(directory / run_dir.REQUESTS, {
+            "kind": "enqueue_answer", "harness": "claude", "chat_id": CHAT, "topic_id": LEAD,
+            "message_id": "answer-" + "c" * 16, "text": "先适配，再开归档", "model": self.model, "effort": self.effort,
+            "recovery_context": None, "deadline": time.time() + 30, "title": "", "display": ""})
+        gateway = SimpleNamespace(apps=self.app.apps, runtime=self.app.runtime)
+        with mock.patch.object(self.claude.messenger, "reply") as said:
+            runner_ipc.serve_requests(gateway, None, SimpleNamespace(message_id="lead-job"), self.ctx, directory)
+        reply = read_json(directory / run_dir.REPLIES / (op + ".json"))
+        self.assertTrue(reply["ok"], reply)
+        self.assertNotIn("模型配置无法确认", repr(said.call_args_list))
+        job = self.app.runtime.jobs.find(reply["job_id"], "answer-" + "c" * 16)
+        self.assertIsNotNone(job)
+        self.assertEqual((job.topic_id, Path(job.history_path)), (LEAD, topic_file(self.state, LEAD).parent / "history.jsonl"))
+        self.assertEqual((job.model, job.effort), (self.model, self.effort))
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import os
 import re
 import threading
 from pathlib import Path
@@ -60,6 +61,20 @@ def _next_topic_number(state_dir: Path) -> int:
 def topic_file(state_dir: Path, topic_id: str) -> Path:
     """<state>/topics/<topic_id>/topic.json, the topic's binding."""
     return state_dir / "topics" / topic_id / "topic.json"
+
+
+def topic_files(state_dir) -> list[Path]:
+    """The topic.json path of each topic folder under <state>/topics, in name order, from one listing of topics/ (a folder
+    with none yet gives a path that is not there: its readers take that as an empty record). Not a listing of aliases/,
+    which holds a record for every message and card of every topic (26,395 on a live deployment, 2026-12-01), nor of each
+    topic's folder: ``Path.glob("*/topic.json")`` lists every one of them on Python 3.12 (T1138)."""
+    folder = Path(state_dir) / "topics"
+    try:
+        with os.scandir(folder) as entries:
+            names = sorted(entry.name for entry in entries if entry.name != "aliases" and entry.is_dir())
+    except OSError:
+        return []
+    return [folder / name / "topic.json" for name in names]
 
 
 def load_topic(state_dir: Path, topic_id: str) -> dict:
@@ -384,14 +399,33 @@ def context_for_topic(ctx: Any, event: dict[str, Any], sessions_dir: Any, *, leg
             ctx, defaulted = default(), True
         with _LOCK:
             place = _place(ctx, event, base, legacy_harness_id, write=True, make=defaulted)
-    topic_id, path, data = place.topic_id, place.path, place.data
+    return _entered(ctx, place.topic_id, place.path, place.data, message_id, sessions_dir)
+
+
+def rootless_context(ctx: Any, data: dict, sessions_dir: Any) -> Any:
+    """``ctx`` in the topic whose topic.json is ``data`` when it has no root message to address it by: a project's lead
+    (core/projects.py), the butler's (app/butler.py). No event finds such a topic by a message of it here: one with no
+    message id gets the default workspace's context, of no topic (core/workspaces.py topic_context), whose history sits
+    at the state directory's top and whose topic.json is not there (T1170: an answer's continuation of a lead's task,
+    queued for its task runner, was refused with "模型配置无法确认。[Errno 2] … <state>/topic.json"). Its answer is a new
+    message at the chat's top level. Nothing is read or written: ``data`` is the topic.json the caller read. ValueError
+    for one that names no topic."""
+    topic_id = str(data.get("topic_id") or "")
+    if Path(topic_id).name != topic_id or topic_id in {"", ".."}:
+        raise ValueError("话题记录没有写明是哪个话题，任务未提交")
+    return _entered(ctx, topic_id, topic_file(ctx.state_dir, topic_id), data, "", sessions_dir)
+
+
+def _entered(ctx: Any, topic_id: str, path: Path, data: dict, message_id: str, sessions_dir: Any) -> Any:
+    """``ctx`` in topic ``topic_id`` (its topic.json at ``path``, its contents ``data``), as the event of ``message_id``
+    ('' for none) reaches it."""
     # A device value (``gpu1:/home/me/proj``) becomes the stand-in and the device's directory; one for a device that
     # devices.json no longer lists still does (refused by name when a turn starts, app/runs.py).
     binding = devices.bind_workdir(ctx, data["workdir"], strict=False)
     workdir = binding.workdir
     # The butler's topic has no root: each message is answered quoting it, at the chat's top level.
     top_level = butler.traits(topic_id, data.get("chat_id")).top_level
-    reply_to = message_id if top_level else data["root_id"]
+    reply_to = message_id if top_level else str(data.get("root_id") or "")
     if (projects.own_message(reply_to) or web_sync.is_web_message(reply_to)
             or collab.own_message(reply_to) or synthetic_message(reply_to)):
         # A project's lead woken or handed the butler's words, words typed on the web page, a turn of 协作: Feishu has no

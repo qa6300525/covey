@@ -62,6 +62,27 @@ class ArchiveTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 restore_backup(archive, restored)
 
+    def test_compressing_a_checkpoint_keeps_the_jobs_updated_at(self):
+        # 2026-12-02 T1155: the compression stamped updated_at, and 84 month-old topics came back on the web page.
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            checkpoint = state / "checkpoints" / "old.json"
+            checkpoint.parent.mkdir()
+            checkpoint.write_text('{"phase":"done"}')
+            os.utime(checkpoint, (1, 1))
+            write_job(state, "old", job_id=1, topic_id="topic", status="done", checkpoint_path=str(checkpoint))
+            path = state / "jobs" / "old.json"
+            # Ended a month ago (write_job stamps now).
+            path.write_text(json.dumps({**json.loads(path.read_text()), "updated_at": "2026-10-29T14:32:29Z",
+                                        "revision": 7}))
+            maintain(state, apply=True)
+            record = json.loads(path.read_text())
+            self.assertTrue(record["checkpoint_path"].endswith(".json.gz"))
+            self.assertFalse(checkpoint.exists())
+            self.assertEqual(read_checkpoint(Path(record["checkpoint_path"]))["phase"], "done")
+            self.assertEqual(record["updated_at"], "2026-10-29T14:32:29Z")
+            self.assertEqual(record["revision"], 8)
+
     def test_active_topics_are_not_archived(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)

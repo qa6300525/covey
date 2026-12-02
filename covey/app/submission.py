@@ -18,7 +18,7 @@ from covey.core.scheduler import keeps_slot, room_for, topic_limit, worker_limit
 from covey.core.butler import HOLD_STATUS, traits_of
 from covey.core.state import write_json
 from covey.core.history_storage import recent_history
-from covey.core.topics import bind_topic, proxy_topic, read_topic, remember_topic_message, workspace_locked
+from covey.core.topics import bind_topic, proxy_topic, read_topic, remember_topic_message, rootless_context, workspace_locked
 from covey.core.locks import LOCK, topic_lock
 from covey.core.workspaces import load_config, resolve_selection, topic_context, touch_workspace
 from covey.app import butler_reactions, relay_stops
@@ -190,6 +190,12 @@ class Submission:
         ctx = self.models.configured_context(ctx)
         # Again inside the topic: its own snapshot overrides the Harness defaults.
         return self.models.configured_context(topic_context(ctx, event, self.harness.store.sessions_dir))
+
+    def rootless_context(self, ctx, topic):
+        """``event_context`` of a topic no message addresses (a project's lead, the butler's; core/topics.py
+        rootless_context), from its topic.json ``topic``."""
+        ctx = self.models.configured_context(ctx)
+        return self.models.configured_context(rootless_context(ctx, topic, self.harness.store.sessions_dir))
 
     def follow_up(self, ctx, event):
         """看原因 and 拆小再试 on a task card that did not succeed (core/failure.py actions): a turn of their own in the

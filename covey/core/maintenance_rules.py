@@ -16,8 +16,8 @@ from pathlib import Path
 from covey.core.backup import backup_paths, backup_sets, old_backups
 from covey.core.checkpoint import artifact_key, upload_ledger
 from covey.core.history_storage import HISTORY_LOCK
-from covey.core.jobs import (FINISHED_UNREAD_FIELDS, job_file, read_job_record, slim_finished_job_record,
-                                      upsert_job_record)
+from covey.core.jobs import (FINISHED_UNREAD_FIELDS, job_file, read_job_record, repoint_job_checkpoint,
+                             slim_finished_job_record)
 from covey.core.locks import LOCK, remove_unused_lock, shared_file_lock
 from covey.core.maintenance_report import mib, stale_lines, tree_bytes
 from covey.core.process import open_paths_under
@@ -166,7 +166,11 @@ def _compress_checkpoint(state, key, path):
     with gzip.open(gz, "wb") as out:
         out.write(path.read_bytes())
     gz.chmod(0o600)
-    upsert_job_record(state, key, checkpoint_path=str(gz))
+    # Housekeeping, not a move of the job: its updated_at stays (repoint_job_checkpoint), else every topic whose
+    # checkpoint turns 30 days old came back on the web page (TOPIC_DAYS) and the 看板 as just ended.
+    if not repoint_job_checkpoint(state, key, gz):
+        gz.unlink(missing_ok=True)  # The record went meanwhile: its checkpoint stays as it was.
+        return
     path.unlink()
 
 

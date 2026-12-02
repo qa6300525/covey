@@ -53,10 +53,39 @@ def started_with_system_rules(ctx, backend: str, sid: str | None) -> bool:
         return False
 
 
-def mark_system_rules(ctx, backend: str, sid: str) -> None:
+def pinned_system_rules(ctx, backend: str, sid: str | None) -> str | None:
+    """The exact system-level rules text ``sid`` was pinned to when started (or backfilled); None when unmarked,
+    unpinned (a v1 mark without ``rules_text``), or unreadable."""
+    if not sid:
+        return None
+    try:
+        saved = read_json(_rules_mark(ctx, backend, sid))
+    except (OSError, ValueError):
+        return None
+    if not (isinstance(saved, dict) and saved.get("backend") == backend and saved.get("session_id") == sid):
+        return None
+    text = saved.get("rules_text")
+    return text if isinstance(text, str) and text else None
+
+
+def mark_system_rules(ctx, backend: str, sid: str, rules_text: str = "") -> None:
     path = _rules_mark(ctx, backend, sid)
     if not path.is_file():
-        write_json(path, {"version": 1, "backend": backend, "session_id": sid, "marked_at": utc_now_iso()})
+        payload: dict[str, object] = {"version": 1, "backend": backend, "session_id": sid, "marked_at": utc_now_iso()}
+        if rules_text:
+            payload["rules_text"] = rules_text
+        write_json(path, payload)
+        return
+    if not rules_text:
+        return
+    try:
+        saved = read_json(path)
+    except (OSError, ValueError):
+        return
+    if not (isinstance(saved, dict) and saved.get("backend") == backend and saved.get("session_id") == sid):
+        return
+    if not (isinstance(saved.get("rules_text"), str) and saved["rules_text"]):
+        write_json(path, {**saved, "rules_text": rules_text})
 
 
 class Sessions:

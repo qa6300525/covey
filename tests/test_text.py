@@ -266,3 +266,54 @@ class CommandAndCheckpointWordsTests(unittest.TestCase):
         self.assertFalse(only_names(f"cat > {cp} <<'EOF'\n{{}}\nEOF\npytest -q tests", cp))
         for text, size in (("测" * 600, 600), ("abcd", 2), ("a", 1), ("第一批 迁完\n- T153 (1a2b3c4d)", 14), ("⚠️", 1)):
             self.assertEqual(zi_count(text), size, repr(text))
+
+
+class OnlyNamesTests(unittest.TestCase):
+    CP = "/state/checkpoints/om_1.json"
+
+    @staticmethod
+    def wrapped(script):
+        import shlex
+        return "/bin/bash -lc " + shlex.quote(script)
+
+    def test_a_command_that_only_writes_it(self):
+        cp = self.CP
+        for case in (f"# 写检查点\nmkdir -p /r\ncat > {cp}.tmp <<'EOF'\n{{\"phase\":\"x\"}}\nEOF\nmv {cp}.tmp {cp}",
+                     f"CP={cp}\ncat > \"$CP\" <<'EOF'\n{{}}\nEOF\necho ok",
+                     f"python3 - <<'PY'\nimport json\njson.dump({{}}, open('{cp}', 'w'))\nPY",
+                     "写检查点 · " + self.wrapped(f"# 写检查点\ncat > {cp} <<'EOF'\n{{}}\nEOF"),
+                     f"printf '%s' '{{}}' > {cp}",
+                     f"cat > {cp} <<\\EOF\n{{}}\nEOF",
+                     f"cat > {cp} <<-'END-CP'\n{{}}\n\tEND-CP",
+                     # A detail cut short (Antigravity keeps 4000 characters): judged on what is seen of it.
+                     f"# 原子写入检查点\npython3 - <<'PY'\nimport json, os\np = \"{cp}\"\ndata = {{\n  \"phase\": \"等待收尾",
+                     f"cat > {cp} <<'EOF'\n{{\"phase\":",
+                     # Codex's usual atomic write: a temporary name, the JSON in a string over several lines, a move.
+                     f"set -euo pipefail\ncheckpoint='{cp}'\ntmp=$(mktemp \"${{checkpoint}}.XXXXXX\")\n"
+                     f"printf '%s\\n' '{{\n  \"phase\": \"核对\",\n  \"updated_at\": \"x\"\n}}' > \"$tmp\"\nmv -f -- \"$tmp\" \"$checkpoint\"",
+                     f"cat > {cp} <<< \"$(date -Iseconds)\""):
+            self.assertTrue(only_names(case, cp), case)
+
+    def test_a_command_that_does_more_or_cannot_be_read(self):
+        cp = self.CP
+        for case in (f"cat > {cp} <<'EOF'\n{{}}\nEOF\npytest -q tests",
+                     self.wrapped(f"cat > {cp} <<'EOF'\n{{}}\nEOF\nrg foo src"),
+                     f"跑测试 · cat > {cp} <<'EOF'\n{{}}\nEOF\npython3 -m pytest",
+                     self.wrapped(f"cat > {cp} <<< '{{}}'") + " && pytest -q",  # After the wrapper.
+                     f"cat > {cp} <<< '{{}}' & python3 train.py",
+                     f"(cat > {cp} <<< '{{}}' && pytest -q)",
+                     f"cat > {cp} <<< '{{}}'\n{{ pytest -q; }}",
+                     f"cat > {cp} <<< '{{}}'\nOUT=$(pytest -q)",
+                     f"cat > {cp} <<< '{{}}' && echo bad > /repo/cfg.yaml",
+                     f"cat > {cp} <<< '{{}}' && source deploy.sh",
+                     "python3 - <<'PY'\nimport json\nprint(1)",  # Cut short before the checkpoint is named.
+                     f"python3 -c \"x = 1 << 2\"\ncat > {cp} <<< '{{}}'",
+                     f"更新 {cp} 并跑测试 · " + self.wrapped(f"cat > {cp} <<< '{{}}' && pytest"),
+                     f"pytest -q && echo \"状态 · 已写\" > {cp}",
+                     f"p={cp}\ncat > \"$p\" <<< '{{}}'\npytest \"$path\"",  # $path is not $p.
+                     f"python3 - <<'PY' && cat > /repo/out.txt <<< hi\nopen('{cp}', 'w')\nPY",
+                     f"printf '{{\n\"phase\": 1\n}}' > {cp}\npytest -q",  # A string over several lines, then more.
+                     f"cat > {cp} <<< \"$(pytest -q)\"",  # Only mktemp and date are read past.
+                     f"printf '{{\n\"phase\": 1 > {cp}",  # A quote never closed.
+                     "echo ok"):  # It never names the checkpoint.
+            self.assertFalse(only_names(case, cp), case)

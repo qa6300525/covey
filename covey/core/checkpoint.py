@@ -156,7 +156,8 @@ PARALLEL_RULE = (
 SECOND_LOOK_RULE = (
     "- 要另一家模型来做或审（换一家看实现、两家各出一版再比）时：这一轮带着“请别的话题帮忙”那条的，用检查点 collab_ask "
     "问一个跑在别家模型上的话题，它在自己会话的只读分叉里答；带着“要管家办的事”那条的，在检查点写 ask_butler，"
-    "请管家另开一个话题，写明用哪家模型、看什么、交回什么。两条都没带时，在结论里写明建议换哪家看、看什么。")
+    "请管家另开一个话题，写明用哪家模型、看什么；那条说了怎么让结论交回这里的，照它写。"
+    "两条都没带时，在结论里写明建议换哪家看、看什么。")
 TOPIC_FIRST_RULES = "\n".join((CHECKPOINT_RULES, PARALLEL_RULE, SECOND_LOOK_RULE, ASK_TIERS, PLAN_TIERS))
 LEAD_RULE = "- 负责人这一轮不写检查点、不用检查点问主人：要主人定的事用 project_ask（Bridge 在这一轮结束时出问题卡），进展用 project_note。"
 

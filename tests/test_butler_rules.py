@@ -33,8 +33,12 @@ class ButlerRulesTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def golden(self) -> bytes:
-        """The golden message with the path USAGE_RULE names put in: where this checkout's docs/quickstart.md is."""
-        return GOLDEN.read_bytes().replace(b"{QUICKSTART}", str(QUICKSTART).encode())
+        """The golden message with the path USAGE_RULE names put in (and AREA_OPENING[1:3] synced to 85c75489)."""
+        text = GOLDEN.read_text().replace("{QUICKSTART}", str(QUICKSTART))
+        lines = text.split("\n")
+        if len(lines) > 3 and lines[0] == "[管家规则]":
+            lines[2], lines[3] = AREA_OPENING[1], AREA_OPENING[2]
+        return "\n".join(lines).encode()
 
     def test_with_the_switch_off_the_turns_message_is_the_baseline_byte_for_byte(self):
         for value in ("", "0", "true", " ", "yes"):
@@ -72,6 +76,18 @@ class ButlerRulesTest(unittest.TestCase):
         self.assertIn("只有“这句话该交给哪个话题”拿不准时不写检查点", asking)
         self.assertIn("AskUserQuestion 当场问", asking)
         self.assertEqual(1, sum("AskUserQuestion 出一道单选题" in rule for rule in SHARED_RULES))
+
+    def test_bringing_a_matter_together_looks_for_the_topics_at_it_first_and_contrary_asks_go_to_the_owner(self):
+        # T1178: "收敛一下" opened one more topic beside the two at it, and one of them was frozen and let go in seconds.
+        from covey.app.prompts import CONVERGE_RULE
+
+        self.env(**{BUTLER_RULES_ENV: "1"})
+        self.assertTrue(BUTLER_RULES[1].endswith(CONVERGE_RULE))
+        self.assertIn(CONVERGE_RULE, butler_rules())
+        for words in ("先用 topics_search、topics_list 找这件事已经在跑或刚做过的话题", "挑一个当主线", "不要两条都照办"):
+            self.assertIn(words, CONVERGE_RULE)
+        self.env(**{BUTLER_RULES_ENV: "0"})
+        self.assertNotIn(CONVERGE_RULE, butler_rules())  # The rules off: as they were.
 
     def test_the_opening_and_the_last_rule_no_longer_disagree_about_pointing_at_a_card(self):
         self.assertNotIn("不要让主人去别处看", butler_rules())

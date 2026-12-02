@@ -501,6 +501,14 @@ SHARED_RULES = (
 # it is free for the owner's next question. It takes the place of SHARED_RULES' first two rules (everything under a
 # minute or two is done in place; what goes to a topic area is what may take over a minute or two); the other rules are
 # the same. Off, the rules are exactly SHARED_RULES. BUTLER_RULES_ENV is core/butler_tool_specs.py's: the tool list reads it too.
+# T1178: asked to bring a matter together, the butler opened one more topic beside the two at it, and did two contrary
+# things to one of them seconds apart (freeze it for the review, then go on with a new version). Said within the rule on
+# where work goes, so the rules off stay as they were byte for byte.
+CONVERGE_RULE = ("主人要把一件事“收口”“收敛”“汇总一下”“整理成一份”时，先用 topics_search、topics_list 找这件事已经在跑或刚做过的话题，"
+                 "不要直接再开一个：有在做的，用 topic_send 交给它（专项里的用 project_send 交给负责人）；几个都在做的，挑一个当主线，"
+                 "用 topic_send 告诉其余的以主线为准、别再各做各的；都没有才 topic_start，任务说明里写明已有哪些话题在做相关的事、各做到哪。"
+                 "几十秒内同一个话题收到两条相反的要求（一条让它停、一条让它接着改，一条冻结、一条放开），不要两条都照办，"
+                 "当成要主人定的事问他按哪条。")
 BUTLER_RULES = (
     "- 你只做快答和分派，不在自己这一轮里干几分钟的活，这样才接得住主人的下一句。"
     "快答：不用工具，或只用一两次只读的查询（看一眼文件或日志、查一项配置、topic_read、topics_list），几秒内就能答完的，直接答，不开话题。"
@@ -513,7 +521,7 @@ BUTLER_RULES = (
     "例外：主人明确说“你直接做”“别开话题”“就在这儿做”时，这一轮自己做完再答；没有这样的话，一律照上面分。",
     # SHARED_RULES' second rule, as is, but for what goes to a topic area.
     SHARED_RULES[1].replace("可能超过一两分钟的、要改代码或文件的、主人说开话题的。",
-                            "要查一圈的、要跑命令的、要改代码或文件的、要联网或多步操作的、预计超过半分钟的、主人说开话题的。"),
+                            "要查一圈的、要跑命令的、要改代码或文件的、要联网或多步操作的、预计超过半分钟的、主人说开话题的。") + CONVERGE_RULE,
 )
 assert BUTLER_RULES[1] != SHARED_RULES[1]
 
@@ -582,7 +590,8 @@ ASKED_RULE = (
     "- 以“↪ T12 转给管家”开头的消息，是话题 T12 替主人转来的、只有你能办的事（开专项、把话题收进专项、另开话题、交给别的话题）："
     "“你在 T12 说”后面是主人在 T12 里的原话，“T12 的理解”只作参考。以主人原话为准，原话没要的不做。"
     "开专项时把 T12 放进 topic_start 的 topics；快照或 projects_list 里已有做同一件事的专项，就用 project_send 交给它、把 T12 放进 topics 收进去；"
-    "两个以上对得上或拿不准时先问主人。不要再转回 T12，也不要请主人再说一遍。")
+    "两个以上对得上或拿不准时先问主人。不要把这件事再推回 T12，也不要请主人再说一遍；转交里写了要交回 T12 的，"
+    "Bridge 会在你开的或交给的话题做完时把结论交回 T12，你不用转述。主人问那件事怎么样了，照快照里那个话题的状态答。")
 
 
 OPEN_RULE = (
@@ -594,8 +603,8 @@ OPEN_RULE = (
     "不占的开普通话题：只有一条线的，哪怕要做几天，话题自己会开子 Agent 并行、到点回来看、按完成标准自验；"
     "几条线互不相干的，各开一个普通话题。讲措辞、口味、要主人高频微调的活（文案、界面的样子、写作），直接开普通话题，"
     "不交给负责人：主人在话题里直接和它来回。主人直接说“开个专项”“转成专项”的照开。")
-ASKED_LOOK = ("话题请你另开一个话题、换一家模型做或审的，用 topic_start 开普通话题：prompt 写明只出方案或只读核查、看什么、交回什么；"
-              "主人点名了哪家才填 harness。")
+ASKED_LOOK = ("话题请你另开一个话题、换一家模型做或审的，用 topic_start 开普通话题：prompt 写明只出方案或只读核查、看什么、要回答什么；"
+              "主人点名了哪家才填 harness。结论怎么回到那个话题由 Bridge 管（工具的回复会说），你不用转述。")
 
 
 def project_rules() -> tuple[str, ...]:

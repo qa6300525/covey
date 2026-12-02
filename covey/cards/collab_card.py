@@ -25,6 +25,7 @@ QUESTION_CHARS = 80
 ANSWER_CHARS = 200
 REASON_CHARS = 120
 LATE_NOTE = "答复到得太晚，只留档，没有交给汇总方。"
+HAND_BACK_ENDED = "这次不再等交回：协助方的话题照常在，它的结论在它自己的话题里看。"  # 交回 stopped or ended unanswered.
 
 # The title bar's tag by the collaboration's state: (word, colour), the words and colours of core/look.py STATES (docs/glossary.md
 # 状态词: 在做, 做完, 已停止), as on every other card and the web page.
@@ -79,7 +80,7 @@ def ask_elements(ask, view, names) -> list:
     """The lines of one ask: its speaker line, the question, then the answer or the reason."""
     word = ask.get("words") or collab.ASK_WORDS.get(ask.get("state"), "")
     color = ASK_COLORS.get(ask.get("state"), "grey")
-    which = "澄清" if int(ask.get("number") or 1) > 1 else "咨询"
+    which = "澄清" if int(ask.get("number") or 1) > 1 else "做完交回" if ask.get("mode") == collab.TOPIC_ASK else "咨询"
     who = f"{literal(name_of(view, ask.get('from'), names))} → {literal(name_of(view, ask.get('to'), names))}"
     lines = [md(f"**{who}** · {which} · <font color='{color}'>**{word}**</font>")]
     if ask.get("text"):
@@ -108,7 +109,9 @@ def collab_card(view, names=None) -> dict:
     elements = [md(f"**汇总方** {literal(boss)}　**协助方** {literal('、'.join(helpers)) if helpers else '（没有）'}")]
     for ask in view.get("asks") or ():
         elements.extend(ask_elements(ask, view, names))
-    if view.get("state") == collab.CANCELLED:
+    if view.get("state") == collab.CANCELLED and view.get("hand_back"):
+        elements.append(note(HAND_BACK_ENDED))
+    elif view.get("state") == collab.CANCELLED:
         elements.append(note("主人停了这次协作：还在排队或在跑的咨询已取消，协助方自己的话题没有动。"))
     elif view.get("state") == collab.DONE:
         elements.append(note("答复已交给汇总方，它做完了。"))

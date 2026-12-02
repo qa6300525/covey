@@ -26,7 +26,7 @@ from covey.app.butler import butler_turn
 from covey.app.prompts import (FULL_SHARE, MEMORY_FIX_RULE, REMEMBER_RULE, RESUME_RULES_SAME, bridge_rules, earlier_history,
                                         first_turn_message, principles_block, context_full, resume_message, resume_reminders,
                                         workspace_block)
-from covey.app.sessions import mark_system_rules, started_with_system_rules
+from covey.app.sessions import mark_system_rules, pinned_system_rules, started_with_system_rules
 from covey.app.recovery_cards import paint_answered
 from covey.app.switch_handoff import capped
 from covey.cards.trace_view import BRIDGE_NOTE
@@ -213,10 +213,11 @@ def resume_rules_whole(ctx, job, topic_id: str, digest: str) -> bool:
 @dataclasses.dataclass
 class _Live:
     """What a run's callbacks (Runs._callbacks) read when they are called, not when they are made: the context the
-    turn runs in, which a fork, the butler, a ↩️ 回退 and a compaction replace, and whether its session has the
-    bridge rules at system level."""
+    turn runs in, which a fork, the butler, a ↩️ 回退 and a compaction replace, whether its session has the bridge
+    rules at system level, and the pinned system-rules text to record on a newly observed session."""
     ctx: BridgeContext
     rules_session: bool = False
+    system_rules_text: str = ""
 
 
 class Runs:
@@ -276,19 +277,21 @@ class Runs:
             checkpoint=self.checkpoint_rules(ctx, job),
         )
 
-    def _changing_rules(self, ctx: BridgeContext, job: ReplyJob, *, fresh: bool) -> str:
+    def _changing_rules(self, ctx: BridgeContext, job: ReplyJob, *, fresh: bool, updated_fixed: str = "") -> str:
         """What of the rules changes from turn to turn, for a session with the rest at system level: the memory, the
         principles and the project's memory whole on a new session and when ``_rules_whole`` says so (else one line), the
         knowledge entries (since the previous turn when resumed), a new session's recent topics, and the rules for
-        writing entries and correcting memory when they apply."""
+        writing entries and correcting memory when they apply. When ``fixed_rules`` changed after the session was
+        pinned (``updated_fixed``), the updated fixed rules travel in the turn's context without altering the session's
+        system prompt."""
         owner = lambda: self.owner_turn(ctx, job)  # noqa: E731
         memory_text = memory_turn.block(ctx, job, owner_turn=owner)
         principles = self.principles(ctx, job)
         project = project_context.block(ctx, job, resumed=not fresh)
-        whole = self._rules_whole(ctx, job, (memory_text, principles, project)) or fresh
+        whole = self._rules_whole(ctx, job, (updated_fixed, memory_text, principles, project)) or fresh
         if whole:
             memory_turn.record(ctx, job, owner, self.runtime.log)  # COVEY_MEMORY=1: the numbers carried.
-        parts = [memory_text, principles, project] if whole else [RESUME_RULES_SAME]
+        parts = [updated_fixed, memory_text, principles, project] if whole else [RESUME_RULES_SAME]
         parts.append(knowledge_turn.block(ctx, job, owner_turn=owner, resumed=not fresh))
         if fresh:
             parts.append(workspace_gists.block(ctx, job, owner_turn=owner))
@@ -412,7 +415,7 @@ class Runs:
                 # Observation is not permission to activate a topic session.
                 if live.rules_session and sid != session_id:
                     try:
-                        mark_system_rules(live.ctx, self.harness.spec.name, sid)
+                        mark_system_rules(live.ctx, self.harness.spec.name, sid, live.system_rules_text)
                     except (OSError, ValueError) as exc:  # Unmarked only costs the fuller message.
                         self.runtime.log(f"session {sid} not marked: {type(exc).__name__}")
 
@@ -471,12 +474,34 @@ class Runs:
         source = session_id or ctx.options.get("fork_session")
         live.rules_session = system and (caps.managed_system_instructions or not source or (
             bool(session_id) and started_with_system_rules(ctx, self.harness.spec.name, session_id)))
-        # At system level only the part every turn of the topic shares; what changes goes in the turn's context.
-        rules = self.fixed_rules(ctx, job) if live.rules_session else self.bridge_rules(ctx, job, fresh=fresh)
-        prompt = self._with_rules(ctx, job, prompt, rules, fresh=fresh, rules_session=live.rules_session)
+        updated_fixed = ""
+        if live.rules_session:
+            # At system level only the part every turn of the topic shares, pinned per session so mid-session
+            # config/wording changes never bust the session's prompt cache; updates travel in the turn's context.
+            current_fixed = self.fixed_rules(ctx, job)
+            if session_id:
+                pinned = pinned_system_rules(ctx, self.harness.spec.name, session_id)
+                if pinned:
+                    rules = pinned
+                    if pinned != current_fixed:
+                        updated_fixed = current_fixed
+                else:
+                    rules = current_fixed
+                    try:
+                        mark_system_rules(ctx, self.harness.spec.name, session_id, current_fixed)
+                    except (OSError, ValueError) as exc:
+                        self.runtime.log(f"session {session_id} rules not backfilled: {type(exc).__name__}")
+            else:
+                rules = current_fixed
+            live.system_rules_text = rules
+        else:
+            live.system_rules_text = ""
+            rules = self.bridge_rules(ctx, job, fresh=fresh)
+        prompt = self._with_rules(ctx, job, prompt, rules, fresh=fresh, rules_session=live.rules_session,
+                                  updated_fixed=updated_fixed)
         if ctx.options.get(TOOL_LIMIT) == CONSULT:
             # A 协作 ask: no checkpoint file, no context or repository note; its limit's words last.
-            prompt += ("\n\n" + collab_channel.RECORD_NOTE if ctx.options.get(collab_channel.RECORD_ONLY) else "") + tool_limits.note(ctx)
+            prompt += collab_channel.record_note(ctx) + tool_limits.note(ctx)
         else:
             prompt += self._checkpoint_note(ctx, job) + self._context_note(ctx, job, session_id) + self._repo_note(ctx, job) + self._subagents_note(ctx, job) + tool_limits.note(ctx)
         attachments = self._image_attachments(ctx, prompt)
@@ -572,7 +597,7 @@ class Runs:
         except Exception as exc:  # noqa: BLE001 - a check never stops a turn
             self.runtime.log(f"start check of {self.harness.spec.name} failed: {type(exc).__name__}")
             return None
-        if (not isinstance(found, tuple) or len(found) != 3 or found[0] not in ERROR_CODES or not found[0]
+        if (not isinstance(found, tuple) or len(found) not in (3, 4) or found[0] not in ERROR_CODES or not found[0]
                 or not isinstance(found[1], str)):
             return None
         return found
@@ -729,11 +754,12 @@ class Runs:
         while True:
             found = self._backend_refusal(ctx)
             if found:
-                code, refused, reset = found
+                code, refused, reset, *more = found
                 outcome = ExecutionOutcome("failed", code, cleanup_confirmed=True, protection_confirmed=True,
                                            session_untouched=True)
+                said = more[0] if more and isinstance(more[0], dict) else {}
                 result = RunResult(outcome.summary(refused), session_id, True, None, outcome, failure_detail=refused,
-                                   limit={"reset_at": reset} if reset else None)
+                                   limit={**said, "reset_at": reset} if reset else (said or None))
                 job.session_touched = False
             else:
                 job.session_touched = True
@@ -868,10 +894,10 @@ class Runs:
             "id": f"{key}-{job.job_id}", "title": BRIDGE_NOTE, "text": f"机器人 {at}：{text}"}, None, from_backend=False)
 
     def _with_rules(self, ctx: BridgeContext, job: ReplyJob, prompt: str, rules: str, *,
-                    fresh: bool, rules_session: bool) -> str:
+                    fresh: bool, rules_session: bool, updated_fixed: str = "") -> str:
         if rules_session:
             # The rules are at system level (fixed_rules); what changes from turn to turn joins the turn's context.
-            return prompt + self._changing_rules(ctx, job, fresh=fresh)
+            return prompt + self._changing_rules(ctx, job, fresh=fresh, updated_fixed=updated_fixed)
         memory_turn.record(ctx, job, lambda: self.owner_turn(ctx, job), self.runtime.log)  # COVEY_MEMORY=1: the numbers carried.
         if fresh:
             prompt = rules + "\n\n" + prompt
@@ -1030,7 +1056,7 @@ class Runs:
 
         if not butler_asks.offered(self.runtime.access, ctx.state_dir, job, job.topic_id or ctx.topic_id):
             return ""
-        return "\n\n" + butler_asks.RULE
+        return "\n\n" + butler_asks.rule()
 
     def _collab_note(self, ctx: BridgeContext, job: ReplyJob) -> str:
         """协作 (app/collab_flow.py, COVEY_COLLAB=1): the rule for asking other topics in the owner's own turn of a topic
