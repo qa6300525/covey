@@ -401,6 +401,54 @@ test('多台机器：删数据只删自己机器的', async () => {
   assert.deepEqual(node.topics, []);
 });
 
+test('多台机器：数据机推来的管家和负责人不收，大厅管家始终归主节点', async () => {
+  const cookie = approved.session;
+  const now = Date.now() / 1000;
+  const mainUp = await open('upsert', {
+    method: 'POST',
+    key: SECOND_KEY,
+    body: {
+      items: [
+        { type: 'topic', key: 'b-main', rev: 'bm1', data: { title: '管家', state: '空闲', kind: 'butler', workspace: 'workspace', updated_at: now - 100 } },
+        { type: 'turn', key: 'b-main:1', rev: 'bm1', data: { topic_key: 'b-main', seq: 1, role: 'agent', status: 'done', body: '主节点管家在线', ended_at: now - 100 } },
+      ],
+    },
+  });
+  assert.equal(mainUp.status < 300, true, await mainUp.clone().text());
+  // 数据机推一个更新的管家和负责人：后端必须跳过，不能抢走大厅的管家
+  const peerUp = await openNode('rubrics', 'upsert', {
+    method: 'POST',
+    body: {
+      items: [
+        { type: 'topic', key: 'b-rubrics', rev: 'br1', data: { title: '管家', state: '空闲', kind: 'butler', workspace: 'workspace', updated_at: now + 100 } },
+        { type: 'topic', key: 'l-rubrics', rev: 'lr1', data: { title: '负责人', state: '空闲', kind: 'lead', workspace: 'workspace', updated_at: now + 100 } },
+      ],
+    },
+  });
+  assert.equal(peerUp.status < 300, true, await peerUp.clone().text());
+  const peerRes = await peerUp.json();
+  assert.equal(peerRes.upserted, 0);
+  assert.equal(peerRes.skipped, 2);
+
+  const room = await (await api('/api/room', { cookie })).json();
+  assert.equal(room.butler_key, 'b-main');
+  const nodeSnap = await (await api('/api/snapshot', { cookie, headers: RUBRICS })).json();
+  assert.equal(nodeSnap.butler_key, null);
+  assert.deepEqual(nodeSnap.topics, []);
+
+  // 网页在大厅给管家发话，必须进入主节点收件箱而非数据机
+  const post = await api('/api/outbox', {
+    method: 'POST',
+    cookie,
+    body: { op_id: 'node-butler-say', kind: 'say', topic_key: room.butler_key, payload: { text: '找一下文档', room: true } },
+  });
+  assert.equal(post.status < 300, true, await post.clone().text());
+  const mainIds = (await (await open('inbox', { key: SECOND_KEY })).json()).items.map((i) => i.op_id);
+  const peerIds = (await (await openNode('rubrics', 'inbox')).json()).items.map((i) => i.op_id);
+  assert.ok(mainIds.includes('node-butler-say'), JSON.stringify(mainIds));
+  assert.ok(!peerIds.includes('node-butler-say'), JSON.stringify(peerIds));
+});
+
 test('额度启用后，主人能提交刷新并读到发布的额度', async () => {
   const cookie = approved.session;
   const quota = { id: 'codex', name: 'Codex', status: 'ok', updatedAt: 1795900000, stale: false,

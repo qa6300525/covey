@@ -79,8 +79,13 @@ export class WorkbenchSyncService {
   private async upsertOne(it: SyncItem, node: string): Promise<number> {
     const d: Record<string, unknown> = obj(it.data);
     if (node) {
-      // 别的机器：只收它自己的话题、轮次、问题（打上机器名，读和删都按它分开）和两种设置
-      if (it.type === 'topic' || it.type === 'turn' || it.type === 'question') d.node = node;
+      // 别的机器：只收它自己的普通话题、轮次、问题（打上机器名，读和删都按它分开）和两种设置；
+      // 管家（butler）和专项负责人（lead）只归主节点，别的机器推来不收
+      if (it.type === 'topic') {
+        const kind: string = str(d.kind);
+        if (kind === 'butler' || kind === 'lead') return 0;
+        d.node = node;
+      } else if (it.type === 'turn' || it.type === 'question') d.node = node;
       else if (it.type === 'settings') {
         if (!NODE_SETTINGS.includes(it.key)) return 0;
       } else return 0;

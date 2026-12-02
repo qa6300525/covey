@@ -548,9 +548,11 @@ export class WorkbenchQueryService {
       if (!customTitle && !archived) return t;
       return { ...t, ...(customTitle ? { title: customTitle } : {}), ...(archived ? { archived: true } : {}) };
     });
-    // 网页里 kind=butler 的话题只留一个（updated_at 最新，已按它倒序）
-    const butler: SnapshotTopic | undefined = all.find((t: SnapshotTopic) => t.kind === 'butler');
-    const topics: SnapshotTopic[] = all.filter((t: SnapshotTopic) => t.kind !== 'butler' || t === butler);
+    // 网页里 kind=butler 的话题只留一个（updated_at 最新，已按它倒序）；别的机器不暴露管家和专项负责人
+    const butler: SnapshotTopic | undefined = node ? undefined : all.find((t: SnapshotTopic) => t.kind === 'butler');
+    const topics: SnapshotTopic[] = node
+      ? all.filter((t: SnapshotTopic) => t.kind !== 'butler' && t.kind !== 'lead')
+      : all.filter((t: SnapshotTopic) => t.kind !== 'butler' || t === butler);
     const projects: SnapshotProject[] = asRows<ProjectRow>(projectRes).map((p: ProjectRow): SnapshotProject => {
       const d: Record<string, unknown> = obj(p.data);
       const own: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key && t.kind !== 'lead');
@@ -678,8 +680,8 @@ export class WorkbenchQueryService {
   async room(after: string | null): Promise<RoomResponse> {
     const since = after && !Number.isNaN(Date.parse(after)) ? new Date(after).toISOString() : null;
     const fresh = since ? sql`and (u._updated_at > ${since}::timestamptz or u.status = 'running')` : sql``;
-    const butlerRow = asRows<{ key: string }>(await this.db.execute(sql`select key from topics
-      where data->>'kind' = 'butler' order by updated_at desc limit 1`))[0];
+    const butlerRow = asRows<{ key: string }>(await this.db.execute(sql`select key from topics t
+      where t.data->>'kind' = 'butler' and ${onNode('t', '')} order by t.updated_at desc limit 1`))[0];
     const butler: string | null = butlerRow?.key ?? null;
     const freshCollab = since ? sql`where _updated_at > ${since}::timestamptz` : sql``;
     const [mine, leads, relayed, outRes, collabRes] = await Promise.all([
@@ -689,11 +691,14 @@ export class WorkbenchQueryService {
         : Promise.resolve([]),
       this.db.execute(sql`select * from (select u.topic_key, u.key, u.seq, u.role, u.status, u.body, u.data, u._updated_at as at,
           row_number() over (partition by u.topic_key order by u.seq desc) as rn
-          from turns u where u.topic_key in (select key from topics where data->>'kind' = 'lead') ${fresh}) x where x.rn <= ${ROOM_LEAD}`),
+          from turns u where u.topic_key in (select key from topics t where t.data->>'kind' = 'lead' and ${onNode('t', '')}) ${fresh}) x where x.rn <= ${ROOM_LEAD}`),
       this.db.execute(sql`select u.topic_key, u.key, u.seq, u.role, u.status, u.body, u.data, u._updated_at as at from turns u
-          where u.data->>'relayed_at' is not null ${fresh} order by (u.data->>'relayed_at')::float desc limit ${ROOM_RELAYED}`),
+          where u.data->>'relayed_at' is not null and ${onNode('u', '')} ${fresh} order by (u.data->>'relayed_at')::float desc limit ${ROOM_RELAYED}`),
       this.db.execute(sql`select seq::int as seq, op_id, kind, topic_key, project_key, payload, state, message, _created_at as created_at
-          from outbox where kind = 'say' and (payload->>'room' = 'true' or topic_key = ${butler ?? ''}) order by seq desc limit 40`),
+          from outbox o where o.kind = 'say' and coalesce(o.payload->>'_node', '') = ''
+            and (o.topic_key is null or o.topic_key = '' or not exists (
+              select 1 from topics t where t.key = o.topic_key and coalesce(t.data->>'node', '') <> ''))
+            and (o.payload->>'room' = 'true' or o.topic_key = ${butler ?? ''}) order by o.seq desc limit 40`),
       // v31：最近的协作，和轮次一样按 cursor（行的 _updated_at）增量取
       this.db.execute(sql`select key, data, _updated_at as at from collabs ${freshCollab} order by updated_at desc limit 40`)
         .catch((e: unknown) => { if (missingTable(e)) return []; throw e; }),
