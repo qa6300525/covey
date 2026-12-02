@@ -86,17 +86,15 @@ class TurnDelivery(AnswerParts, QuietDelivery):
     delivered and the run's status once the card is finished (app/butler_relay.py after_turn). ``react``: puts a
     reaction on the owner's message of the job (app/butler_reactions.py finish), for a quiet butler turn. Its
     answer card sent on its own is AnswerParts (app/answer_delivery.py), a quiet turn's top-level notices QuietDelivery
-    (app/quiet_delivery.py). ``retry_promised``: its text promises a retry on an older model (app/policy_retry.py
-    at_stop): the record keeps the result as the card shows it, for the card to take the promise back if it does
-    not run. ``ledger``: called like ``relay`` once the result is delivered, to save what a track of the butler
+    (app/quiet_delivery.py). ``ledger``: called like ``relay`` once the result is delivered, to save what a track of the butler
     answered (app/track_digest.py record; never raises)."""
 
     def __init__(self, job, ctx, turn, *, prefix, cards, runtime, artifacts, questions, steering,
-                 record_job_state, send_text, retry=None, relay=None, react=None, retry_promised=False, ledger=None):
+                 record_job_state, send_text, retry=None, relay=None, react=None, ledger=None):
         self.job, self.ctx, self.turn, self.prefix = job, ctx, turn, prefix
         self.cards, self.runtime, self.artifacts, self.questions, self.steering = cards, runtime, artifacts, questions, steering
         self.record_job_state, self.send_text, self.retry = record_job_state, send_text, retry
-        self.relay, self.react, self.retry_promised, self.ledger = relay, react, retry_promised, ledger
+        self.relay, self.react, self.ledger = relay, react, ledger
         self.reacted = False  # A quiet butler turn's end reaction is on the owner's message (butler_reply.handed_quietly).
         self.cut = False  # The card took the result cut short (send): the full text went elsewhere.
         self.in_place = False  # A butler turn's verified reply is on its task card, no answer card (butler_reply).
@@ -122,6 +120,8 @@ class TurnDelivery(AnswerParts, QuietDelivery):
                              checkpoint_question_deferred=job.checkpoint_question_deferred,
                              checkpoint_question_error=job.checkpoint_question_error,
                              checkpoint_question_registration_pending=job.checkpoint_question_registration_pending,
+                             # A turn that did not complete but kept its native session (app/sessions.py keeps).
+                             **({"session_kept": True} if getattr(turn, "session_kept", False) is True else {}),
                              **({"policy_stop": turn.outcome.policy_event, "auto_retry_state": "cancelled"}
                                 if turn.outcome and turn.outcome.policy_event else {}),
                              **self.failure_fields())
@@ -141,6 +141,19 @@ class TurnDelivery(AnswerParts, QuietDelivery):
             # A 协作 ask's turn (app/collab_flow.py): whatever its end, nothing is sent; its saved reply counts as delivered
             # (rule 5: its record keeps it), and its collaboration record settles it once its runner is gone.
             self.silent = True
+        if not self.silent and placement.feishu_quiet():
+            # COVEY_FEISHU_QUIET=1: notify Feishu ONLY for actionable items:
+            # 1) questions waiting for user answer (waiting_user),
+            # 2) terminal failures/refusals where automatic retries are exhausted (retry is None),
+            # 3) direct replies to messages the owner sent inside Feishu (om_...).
+            retry_pending = self.retry is not None
+            if retry_pending and turn.status != "waiting_user":
+                self.silent = True
+            elif not placement.feishu_owner_turn(ctx.state_dir, job):
+                if (standalone_verified and not self.in_place and turn.status == "done") or (
+                    turn.status == "cancelled" and not self.refused()
+                ):
+                    self.silent = True
         self.note_standalone_result(standalone_verified and not self.in_place and not self.silent, standalone_question)
         mark(job, 'delivery_started')
         set_failure(None)
@@ -169,7 +182,6 @@ class TurnDelivery(AnswerParts, QuietDelivery):
                              delivery_error=delivery_failure.category if delivery_failure and not delivered else '',
                              delivery_retry_after=delivery_failure.retry_after if delivery_failure and not delivered else 0,
                              **({"answer_message_id": self.answer_message} if self.answer_message else {}),
-                             **({"policy_retry_card": final_card} if self.retry_promised and updated else {}),
                              **auto_retry.schedule_fields(self.retry))
         if standalone_verified and (execution_status != 'waiting_user' or not delivered):
             record_attempt(ctx.state_dir, job_key(job.message_id, job.job_id), delivery_failure, delivered=bool(delivered))
@@ -192,7 +204,8 @@ class TurnDelivery(AnswerParts, QuietDelivery):
         if not (turn.status == "failed" or (turn.status == "cancelled" and policy)) or turn.verified_delivery is not None:
             return {}  # Done, or stopped by the owner: no reason to give.
         code = str(getattr(outcome, "error_code", "") or "root_failed") if outcome is not None else "root_failed"
-        return {"failure_code": code, "failure_detail": str(getattr(turn, "failure_detail", "") or "")}
+        return {"failure_code": code, "failure_detail": str(getattr(turn, "failure_detail", "") or ""),
+                **({"failure_said": turn.failure_said} if getattr(turn, "failure_said", "") else {})}
 
     def card_text(self, display_text):
         """The body of a failed task card: the reason and what comes next in one line (core/failure.py), its old
@@ -217,7 +230,8 @@ class TurnDelivery(AnswerParts, QuietDelivery):
         question_omitted = display_text != turn.final_text
         delivery_text = turn.final_text
         if turn.verified_delivery is not None and turn.verified_outcome.status != "completed":
-            display_text = display_saved_reply(turn.verified_delivery, turn.verified_outcome)
+            display_text = display_saved_reply(turn.verified_delivery, turn.verified_outcome,
+                                               kept=getattr(turn, "session_kept", False) is True)
             delivery_text = display_text
         display_text = outgoing_markdown(display_text, ctx)
         if traits_of(job).linkify_body:

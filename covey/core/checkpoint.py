@@ -10,6 +10,7 @@ from pathlib import Path
 
 from covey.core.paths import expand_user
 from covey.core.state import read_object, utc_now_iso, write_private_text
+from covey.core.turn_words import UNSET_PHASES
 
 UPLOADS = "artifact-drive"  # <state>/artifact-drive/: each job's ledger of its artifacts' upload to the cloud space (app/artifacts.py).
 
@@ -68,11 +69,18 @@ def release_user_wait(path: Path, *, drop_questions: bool = False) -> None:
 
 # What every turn carries (5.9 row 7): when to write, the fields, how to ask the user, recovery and files. It names no
 # file: each turn's message gives the checkpoint file. The JSON is the same as before the split; only the words moved.
+# A write rides along with the next tool call (T1129): written as a step of its own at each phase and each step's end, it
+# cost one more round of thinking each time; a long turn at max effort wrote 4 on average, a third of them 5 or more. A
+# file tool's write goes beside the next call, not chained into a command: a command with ``mv`` in it is never stopped
+# for an urgent supplement (core/steer.py KEEP_RUNNING), and a long one would keep it waiting.
 CHECKPOINT_RULES = "\n".join((
     "这是执行约定（检查点）：",
-    "- 何时写：多阶段或长时间的任务，在开始执行、完成阶段、提交外部任务和等待用户时，把完整 JSON 写入本轮消息里"
-    "“本任务检查点文件”给出的文件。原生工具支持时优先用原子替换；用户禁止 CLI 或工具不支持原子替换时，用原生文件工具"
-    "完整覆盖并尽量回读核验，不要只为原子性请用户放开工具权限。检查点由桥接器读取、不在工作区内，写它不算修改工作区文件；"
+    "- 何时写：多阶段或长时间的任务，在开始执行、提交外部任务和等待用户时，把完整 JSON 写入本轮消息里"
+    "“本任务检查点文件”给出的文件；做完一个阶段不专门写，下一次本来就要调工具时顺手更新。"
+    "中途写检查点不单独占一次工具调用：有写文件工具的，用它完整覆盖，和下一个工具调用同时发出，不为回读核验单独再调一次；"
+    "只能跑命令的，写在下一条命令开头，用原子替换（先写临时文件再改名），命令的说明写这条命令本身在做什么。"
+    "收尾时后面没有工具要调了，就单独写一次，把要交的字段写全；要用户马上看的图片写好就写，不等下一次。"
+    "不要只为写检查点请用户放开工具权限。检查点由桥接器读取、不在工作区内，写它不算修改工作区文件；"
     "用户要求不改文件时也照常写检查点。",
     "- 字段：phase（当前阶段，用用户的语言写成一句短语，任务卡状态行会显示它，不要写 waiting_for_x 这类英文标识）、"
     "completed（已完成步骤列表；子 Agent 返回后记一句它的结论，长报告写成文件、登记进 artifacts）、artifacts（产物绝对路径列表）、external_tasks（外部任务 ID/查询方式列表）、"
@@ -101,7 +109,7 @@ CHECKPOINT_RULES = "\n".join((
 # topic's), ``show_images`` one that may have an image to show at once (a topic's; the butler's when its message is about
 # one, app/runs.py). The Bridge reads each the same whether its rule was given or not (``checkpoint_steps``,
 # ``checkpoint_delivery``, app/turn_images.py).
-STEPS_RULE = '- 长任务另写 steps 有序数组，每项 {"title":"短语","state":"done|doing|todo"}，同时只有一个 doing，开始和每完成一步都更新。'
+STEPS_RULE = '- 长任务另写 steps 有序数组，每项 {"title":"短语","state":"done|doing|todo"}，同时只有一个 doing；开始时列出，之后随检查点顺手更新，不为改一步的状态单独写一次。'
 DELIVERY_RULE = (
     '- 只有这一轮改了代码、有提交时才写 delivery：{"commit":"完整提交号（多个用空格分开）","deployed":"部署到哪里/第几代",'
     '"verified":"怎么验收的"}，没做的项留空；调研、报告、问答的轮次不写 delivery。'
@@ -119,11 +127,46 @@ IMAGES_RULE = (
     "这只在本轮还在执行时生效：等用户扫码或确认时让本轮保持运行。")
 
 
-def checkpoint_rules(*, steps=True, delivery=True, images=True) -> str:
+ASK_SHORT = "部署、删除、花钱、对外发送、占机器"
+ASK_KINDS = "部署、发布、删除、花钱、对外发送、占机器或其他撤不回的操作"
+ASK_TIERS = (
+    "- 什么时候问主人（问题卡、AskUserQuestion、request_user_input 都算），按猜错了的代价分三档。"
+    f"一档：{ASK_KINDS}照常问，主人这一轮明说要他自己定的也问。"
+    "二档：错了代价高、但开工前就能想清的（资源用多少，如几台机器、几个副本；实验的参数和设计；要花一天以上才看得出对错的"
+    "路线选择；找谁；对外的样子，如给谁看、写成什么样），动手之前一次问清：合成一张问题卡（最多 4 题，每题推荐项排第一），"
+    "主人答完再动手；不在做到一半时碎问，也不先做了再报。不等答案也能做的只读准备（查资料、读代码、核对现状）可以先做。"
+    "三档：错了代价低、能撤回的不问（实现细节、命名、默认值、先后顺序、几种做法挑一种、文档和界面文案、只读调研查多大范围、"
+    "需求有几种理解时挑最可能的一种），按推荐直接做，结论里写明替主人选了什么、要改回怎么做"
+    "（有开关、配置项、要 revert 的提交号就写那个）。这一轮没替主人做过这类取舍（纯解读、问答、调研）就不写，"
+    "结尾也不追加“要不要再做 X”。"
+    "能自己查清的事先查，不问。做到一半才冒出来、要问的：不等答案也能做的先做完，再把要问的合成一次问，不在半路停下来等。")
+PLAN_TIERS = (
+    "- 主人要的是方案、设计或提案（“出个方案”“怎么做好”“先讨论一下”）时，这一轮先交完整方案，不先发问题卡问细节："
+    "推荐的做法写全（做什么、怎么做、为什么、代价和风险、备选为什么不选），缺的信息按最合理的假设写并标明是假设；"
+    "长的写成文档登记进 artifacts，回复里写要点。待定项列在方案后面，每项写你的推荐和不选它的代价；"
+    "其中一档、二档的（照常要问的，和开工前要主人定的）写进 questions，就是开工前的那张问题卡（最多 4 题，推荐项排第一），"
+    "主人答完就能照方案开工；三档的照推荐写进方案，主人看完会在话题里接着说。")
+PARALLEL_RULE = (
+    "- 一轮里能并行的就并行：互不依赖的只读活（调研、对比几种做法、核查、读日志、跑只读的测试）交给你这个 Harness 自带的"
+    "子 Agent 同时做（没有子 Agent 的就自己依次做），交代时写明只读、查什么、交回什么；"
+    "改文件、提交、部署，以及对外发送和要主人拍板的事，只由你自己做，子 Agent 不做，也不问主人。"
+    "结束这一轮前等子 Agent 都交回、汇总进结论，不把还在跑的留到下一轮。"
+    "要跑几分钟以上的（训练、长测试、等部署或外部任务）不交给子 Agent 守着："
+    "能到点回来看的就约到点回来看。")
+SECOND_LOOK_RULE = (
+    "- 要另一家模型来做或审（换一家看实现、两家各出一版再比）时：这一轮带着“请别的话题帮忙”那条的，用检查点 collab_ask "
+    "问一个跑在别家模型上的话题，它在自己会话的只读分叉里答；带着“要管家办的事”那条的，在检查点写 ask_butler，"
+    "请管家另开一个话题，写明用哪家模型、看什么；那条说了怎么让结论交回这里的，照它写。"
+    "两条都没带时，在结论里写明建议换哪家看、看什么。")
+TOPIC_FIRST_RULES = "\n".join((CHECKPOINT_RULES, PARALLEL_RULE, SECOND_LOOK_RULE, ASK_TIERS, PLAN_TIERS))
+LEAD_RULE = "- 负责人这一轮不写检查点、不用检查点问主人：要主人定的事用 project_ask（Bridge 在这一轮结束时出问题卡），进展用 project_note。"
+
+
+def checkpoint_rules(*, steps=True, delivery=True, images=True, topic_first=False) -> str:
     """CHECKPOINT_RULES and, as asked, the parts only some turns use (STEPS_RULE, DELIVERY_RULE with ACCEPTANCE_RULE,
     IMAGES_RULE), in that order: the checkpoint contract a turn's rules carry. All of it by default, as a topic's turn
-    has it."""
-    return "\n".join((CHECKPOINT_RULES, *((STEPS_RULE,) if steps else ()),
+    has it. ``topic_first``: a topic's turn with 话题优先 on (TOPIC_FIRST_RULES in CHECKPOINT_RULES' place)."""
+    return "\n".join((TOPIC_FIRST_RULES if topic_first else CHECKPOINT_RULES, *((STEPS_RULE,) if steps else ()),
                       *((DELIVERY_PART,) if delivery else ()), *((IMAGES_RULE,) if images else ())))
 
 
@@ -330,6 +373,53 @@ def change_summary(delivery, width=CHANGE_LINE_WIDTH) -> str:
     return _fit(line, width)
 
 
+DELIVERY_LABELS = (("commit", "提交"), ("deployed", "部署"), ("verified", "验收"))
+COMMITS_LISTED = 3
+DELIVERY_SHOWN = {"commit": 40, "deployed": 40, "verified": 60}
+
+
+def delivery_line(delivery) -> str:
+    """``delivery`` ({commit, deployed, verified}, ``checkpoint_delivery``) in one line, each field cut alone."""
+    parts = []
+    for name, label in DELIVERY_LABELS:
+        value = " ".join(str((delivery or {}).get(name) or "").split())
+        if not value:
+            continue
+        words = [word for word in COMMIT_SPLIT.split(value) if word] if name == "commit" else []
+        if words and HEX.fullmatch(words[0]):
+            value = " ".join(word[:COMMIT_SHOWN] for word in words[:COMMITS_LISTED]) + (
+                f" +{len(words) - COMMITS_LISTED}" if len(words) > COMMITS_LISTED else "")
+        else:
+            value = _words(value, DELIVERY_SHOWN[name])
+        parts.append(f"{label} {value}")
+    return "；".join(parts)
+
+
+SUMMARY_CHARS = 300
+HEADING = re.compile(r"^(?:#{1,6}\s|\*\*[^*]+\*\*[:：]?$|[-*_]{3,}$|```|.{0,11}[:：]$)")
+
+
+def reply_opening(text) -> str:
+    """The first paragraph of ``text`` that says something, its lines that are not headings (``HEADING``) on one line."""
+    for block in re.split(r"\n\s*\n", str(text or "")):
+        lines = [line.strip() for line in block.splitlines()]
+        words = [line for line in lines if line and not HEADING.match(line)]
+        if words:
+            return " ".join(" ".join(words).split())
+    return ""
+
+
+def turn_summary(record, checkpoint=None, limit=SUMMARY_CHARS) -> str:
+    """What became of the turn of job ``record`` in at most ``limit`` characters: its checkpoint's ``phase`` and
+    ``delivery`` (``delivery_line``), else the first paragraph of its reply that is not a heading."""
+    record = record if isinstance(record, dict) else {}
+    cp = checkpoint if isinstance(checkpoint, dict) else {}
+    phase = " ".join(str(cp.get("phase") or record.get("phase") or "").split())
+    delivery = checkpoint_delivery(cp) or checkpoint_delivery({"delivery": record.get("delivery")})
+    said = "；".join(part for part in (phase if phase not in UNSET_PHASES else "", delivery_line(delivery)) if part)
+    return _words(said or reply_opening(record.get("final_text")), limit)
+
+
 def clock_steps(steps, times, now) -> dict:
     """{title: {started, ended}} (epoch seconds) after seeing ``steps`` at ``now``, from the ``times`` seen before: a
     step's first doing starts it, its first done ends it, doing again (a step taken back) drops its end, todo drops
@@ -489,3 +579,119 @@ def checkpoint_reply_display(reply: str, question: str, deferred: bool) -> str:
         if separator and body.strip() and tail.strip() == question.strip():
             return body.rstrip()
     return reply
+
+
+FREE_QUESTION_ID = "answer"  # The one question made of a checkpoint's ``question`` when it lists none.
+FREE_QUESTION_HEADER = "补充信息"
+MULTIPLE_ALIASES = ("multiSelect", "multi_select")  # Claude's own question tool, and its snake-case slip.
+LABEL_ALIASES = ("text", "title")
+
+
+def _label(value):
+    """An option's label as a string, '' for none (a bool is none: never a label a model meant)."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return ""
+    return str(value).strip()
+
+
+def _option(raw):
+    """``raw`` as an option ({"label", ...}), None when it has no label to show."""
+    if isinstance(raw, (str, int, float)) and not isinstance(raw, bool):
+        label = _label(raw)
+        return {"label": label} if label else None
+    if not isinstance(raw, dict):
+        return None
+    if _label(raw.get("label")):
+        return raw if isinstance(raw.get("label"), str) else {**raw, "label": _label(raw["label"])}
+    for alias in LABEL_ALIASES:
+        if _label(raw.get(alias)):
+            option = {key: value for key, value in raw.items() if key != alias}
+            option["label"] = _label(raw[alias])
+            return option
+    return None
+
+
+def _question(raw):
+    """``raw`` as a question with ``question`` words, None when it has none or asks for a secret (``isSecret``: a card
+    never collects one). Its id is left for ``normalize_questions``."""
+    if isinstance(raw, str):
+        return {"question": raw.strip()} if raw.strip() else None
+    if not isinstance(raw, dict) or raw.get("isSecret"):
+        return None
+    question = dict(raw)
+    words = raw.get("question")
+    if not (isinstance(words, str) and words.strip()):
+        header = raw.get("header")
+        if not (isinstance(header, str) and header.strip()):
+            return None
+        question["question"] = header.strip()
+    if "multiple" not in question:
+        for alias in MULTIPLE_ALIASES:
+            if alias in question:
+                question["multiple"] = question[alias] is True
+                break
+    for alias in MULTIPLE_ALIASES:
+        question.pop(alias, None)
+    if "options" in raw:
+        raws = raw.get("options")
+        options = [made for made in map(_option, raws if isinstance(raws, list) else ()) if made is not None]
+        if options != raws:
+            if options:
+                question["options"] = options
+            else:
+                question.pop("options")
+    return question
+
+
+def normalize_questions(questions, summary) -> list:
+    """A checkpoint's ``questions`` as a question card takes them (app/checkpoint_questions.py defer): each a dict with a
+    string ``id``, unique (a number as its digits, none ``q<n>``, a repeat with ``-2``, ``-3``…), and ``question`` words
+    (a string entry is them; else ``header``'s), its options each a dict with a ``label`` (a string is one; ``text`` or
+    ``title`` stands for it; one without is dropped), ``multiSelect``/``multi_select`` as ``multiple``; any other field
+    (``kind``, ``context``, ``multiple``, ``sample``…) kept as it is. A question without words, or one asking for a secret
+    (``isSecret``), is dropped. No list, or an empty one: one free question of ``summary`` (the checkpoint's
+    ``question``). ValueError when nothing is left to ask. Pure: reads and writes nothing."""
+    if not isinstance(questions, list) or not questions:
+        words = summary.strip() if isinstance(summary, str) else ""
+        if not words:
+            raise ValueError("检查点没有可问的问题")
+        return [{"id": FREE_QUESTION_ID, "header": FREE_QUESTION_HEADER, "question": words}]
+    made, taken = [], set()
+    for index, raw in enumerate(questions, 1):
+        question = _question(raw)
+        if question is None:
+            continue
+        given = question.get("id")
+        if isinstance(given, str) and given.strip():
+            base = given.strip()
+        elif isinstance(given, int) and not isinstance(given, bool):
+            base = str(given)
+        else:
+            base = f"q{index}"
+        name, n = base, 1
+        while name in taken:
+            n += 1
+            name = f"{base}-{n}"
+        taken.add(name)
+        if question.get("id") != name:
+            question["id"] = name
+        made.append(question)
+    if not made:
+        raise ValueError("检查点问题结构无效或不支持（没有题面，或要的是密钥）")
+    return made
+
+
+def question_summary(cp) -> str:
+    """What checkpoint ``cp`` asks in one text: its ``question``, else its questions' words one a line; '' for none."""
+    words = cp.get("question") if isinstance(cp, dict) else None
+    if isinstance(words, str) and words.strip():
+        return words.strip()
+    try:
+        return "\n".join(q["question"] for q in normalize_questions(cp.get("questions") if isinstance(cp, dict) else None, ""))
+    except ValueError:
+        return ""
+
+
+def needs_owner(cp) -> bool:
+    """Whether checkpoint ``cp`` waits for the owner: ``requires_user`` true and something to ask (``question_summary``)."""
+    return isinstance(cp, dict) and cp.get("requires_user") is True and bool(question_summary(cp))

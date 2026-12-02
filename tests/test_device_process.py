@@ -583,8 +583,16 @@ class StopTest(DeviceCase):
         child = int(Path(str(pidfile) + ".child").read_text())
         os.kill(child, 0)
         self.assertTrue(process.reap(1.0))
-        self.assertTrue(wait_for(lambda: not Path("/proc/%d" % child).exists() or
-                                 Path("/proc/%d/stat" % child).read_text().split()[2] == "Z"))
+
+        def child_gone():
+            if Path("/proc").is_dir():
+                return (not Path("/proc/%d" % child).exists()
+                        or Path("/proc/%d/stat" % child).read_text().rsplit(")", 1)[1].split()[0] in "ZX")
+            out = subprocess.run(["ps", "-o", "state=", "-p", str(child)], stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, text=True, timeout=5).stdout.strip()
+            return not out or out.startswith(("Z", "X"))
+
+        self.assertTrue(wait_for(child_gone))
         self.assertTrue(process.reaped)
         self.assertTrue(process.close())
 

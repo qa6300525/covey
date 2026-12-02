@@ -4,7 +4,7 @@ import { toast } from 'sonner';
 import type { FailureButton, TurnFailure } from '@shared/api.interface';
 import { newOpId, useSettings, useSnapshot } from '@client/src/hooks/use-workbench';
 import { boardOn } from './lib';
-import { useTick } from './ui';
+import { ConfirmButton, useTick } from './ui';
 import { autoRetryWords, recoverPayload, recoverPlan, type RecoverButton, type RecoverPlan } from './recover';
 import { useOutboxOp, type OpResult } from './sendOp';
 import { opWords } from './opWords';
@@ -133,13 +133,55 @@ export const DismissButton: React.FC<{ topicKey: string; className?: string }> =
   return (
     <>
       {op.busy || op.phase === 'done' ? null : (
-        <button
-          type="button"
+        <ConfirmButton
           className={className ?? 'btn sm txt'}
-          onClick={() => void op.run({ op_id: newOpId(), kind: 'dismiss', topic_key: topicKey, payload: {} })}
-          title="这一轮不再算进要你处理（告诉 Covey 从看板拿掉，同看板卡上的不管了）"
+          confirm="确认不管了"
+          onConfirm={() => void op.run({ op_id: newOpId(), kind: 'dismiss', topic_key: topicKey, payload: {} })}
+          title="这一轮不再算进要你处理（告诉 Covey 从看板拿掉，同看板卡上的不管了）。收不回来，要再点一下"
         >
           不管了
+        </ConfirmButton>
+      )}
+      {op.line ? <span className={`rc-said${failed ? ' bad' : ''}`} role={failed ? 'alert' : 'status'}>{op.line}</span> : null}
+    </>
+  );
+};
+
+/**
+ * 「终结」（看板的停住、可能卡住的卡）：发 end，Covey 停掉在做的任务、取消排着的自动重试，把话题记为终结：不再算进要你处理，
+ * 显示已停止，在话题里说一句就重新开始。不依赖飞书的 Pin 看板。点一下先变成「确认终结 / 取消」，再点才发。
+ */
+export const EndButton: React.FC<{ topicKey: string }> = ({ topicKey }) => {
+  const op = useOutboxOp();
+  const [ask, setAsk] = useState<boolean>(false);
+  const failed: boolean = op.phase === 'failed' || op.phase === 'unsent';
+  if (op.busy || op.phase === 'done') {
+    return op.line ? <span className={`rc-said${failed ? ' bad' : ''}`} role={failed ? 'alert' : 'status'}>{op.line}</span> : null;
+  }
+  return (
+    <>
+      {ask ? (
+        <>
+          <button
+            type="button"
+            className="btn sm danger"
+            onClick={() => {
+              setAsk(false);
+              void op.run({ op_id: newOpId(), kind: 'end', topic_key: topicKey, payload: {} });
+            }}
+          >
+            确认终结
+          </button>
+          <button type="button" className="btn sm txt" onClick={() => setAsk(false)}>取消</button>
+        </>
+      ) : (
+        <button
+          type="button"
+          className="btn sm txt rc-endbtn"
+          onClick={() => setAsk(true)}
+          title="停掉在做的任务和排着的自动重试，不再算进要你处理；在话题里说一句就重新开始"
+        >
+          终结
         </button>
       )}
       {op.line ? <span className={`rc-said${failed ? ' bad' : ''}`} role={failed ? 'alert' : 'status'}>{op.line}</span> : null}

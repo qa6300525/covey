@@ -1,56 +1,206 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { Share2 } from 'lucide-react';
+import { Archive, ArchiveRestore, PanelRight, Pencil, Share2 } from 'lucide-react';
+import { toast } from 'sonner';
 import type { SnapshotTopic, TurnView } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
-import { shortTime } from '@client/src/lib/workbench-format';
-import { ConfigBar } from './ConfigBar';
+import { useArchiveTopic, useRenameTopic, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
+import { errorText, shortTime } from '@client/src/lib/workbench-format';
 import { Conversation } from './Conversation';
-import { Head } from './Shell';
+import { Head } from './Head';
+import { setTopicRail, useUi } from './store';
+import { MarqueeTitle } from './MarqueeTitle';
 import { Pill } from './ui';
 import { engineText, harnessName, isRunning, isWaiting, toneOf, toneWord, type ToneKey } from './lib';
-import { MobileProgress, ProgressRail, TopicOverview } from './TopicOverview';
+import { liveSubagents, onlySubagents } from './subagentWords';
+import { MobileStatus, ProgressRail, TopicOverview } from './TopicOverview';
 import { TopicBadge } from './RoleAvatar';
 import { lastAgent, listTone, stopPressing } from './topicText';
+import { MoveToProjectButton, MoveToProjectSheet } from './ProjectJoin';
+import { PinButton, useCanPin } from './PinBits';
+import { isPinned } from '@client/src/data/topicPins';
 
 /** 页头：T 号、标题、状态和轮次；右边一行小字（Harness · 模型 · 工作区 · 几号起）。token 总数这类挪进每轮的“过程” */
-export const TopicHead: React.FC<{ t: SnapshotTopic | undefined; workspace: string; failed: boolean }> = ({ t, workspace, failed }) => {
+export const TopicHead: React.FC<{
+  t: SnapshotTopic | undefined;
+  workspace: string;
+  failed: boolean;
+  railOpen?: boolean;
+  railActive?: boolean;
+  onToggleRail?: () => void;
+}> = ({ t, workspace, failed, railOpen, railActive, onToggleRail }) => {
   const nav = useNavigate();
   const desktop: boolean = useIsDesktop();
+  const canPin: boolean = useCanPin(t?.key);
+  const archiveMut = useArchiveTopic();
+  const renameMut = useRenameTopic();
+  const [editing, setEditing] = useState<boolean>(false);
+  const [draft, setDraft] = useState<string>('');
+  // 手机上「移到专项」的面板：画在页头外面（手机顶栏是毛玻璃，里面的固定定位会被它框住）
+  const [moving, setMoving] = useState<boolean>(false);
+  const inpRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    setEditing(false);
+    setMoving(false);
+  }, [t?.key]);
+  useEffect(() => {
+    if (editing && inpRef.current) {
+      inpRef.current.focus();
+      inpRef.current.select();
+    }
+  }, [editing]);
   if (!t) return <Head title="话题" back="/" />;
+  // 置顶（v59）：普通话题才有；电脑放在右边那行小字里，手机放在页头右边
+  const pin = (canPin || isPinned(t)) && t.kind === 'topic' ? <PinButton t={t} className="btn sm a-hpin" label /> : null;
   // 停住的跟看板走：看板不列了（看过、点了不管了）就是灰的“已停止”，不再是红的“停住了”（T550 P1-4）
   const tn: ToneKey = failed && !isRunning(t) && !isWaiting(t) ? (stopPressing(t) ? 'stopped' : 'cancelled') : listTone(t);
   const word: string = toneWord(tn);
-  const stateText: string = t.round ? `${word} · 第 ${t.round} 轮` : word;
+  // 只有子 Agent 在做（v37）：页头写几个子 Agent，不写第几轮（那一轮已经结束了）
+  const stateText: string = onlySubagents(t) ? `${word} · ${liveSubagents(t)} 个子 Agent` : t.round ? `${word} · 第 ${t.round} 轮` : word;
   const started: string = t.started_at ? `${shortTime(t.started_at).split(' ')[0]} 起` : '';
   const meta: string = [engineText(t), workspace, started].filter(Boolean).join(' · ');
+  const archived: boolean = !!t.archived;
+  const beginRename = (): void => {
+    setDraft(t.title);
+    setEditing(true);
+  };
+  const commitRename = (): void => {
+    setEditing(false);
+    const next: string = draft.replace(/\s+/gu, ' ').trim();
+    if (!next || next === t.title) return;
+    renameMut.mutate(
+      { key: t.key, title: next },
+      {
+        onSuccess: () => toast.message(`已重命名为「${next}」`),
+        onError: (err: Error) => toast.error(errorText(err)),
+      },
+    );
+  };
+  const toggleArchive = (): void => {
+    const next: boolean = !archived;
+    archiveMut.mutate(
+      { key: t.key, archived: next },
+      {
+        onSuccess: () => toast.message(next ? '已归档此会话' : '已取消归档，恢复到工作区', {
+          action: {
+            label: '撤销',
+            onClick: () => archiveMut.mutate({ key: t.key, archived: !next }, { onError: (err: Error) => toast.error(errorText(err)) }),
+          },
+        }),
+        onError: (err: Error) => toast.error(errorText(err)),
+      },
+    );
+  };
+  const renameBtn = t.kind === 'topic' && !editing ? (
+    <button
+      type="button"
+      className="a-hd-edit"
+      onClick={beginRename}
+      disabled={renameMut.isPending}
+      title="重命名会话（也可双击标题）"
+      aria-label="重命名会话"
+    >
+      <Pencil />
+    </button>
+  ) : null;
+  const archiveBtn = t.kind === 'topic' ? (
+    <button
+      type="button"
+      className="btn sm"
+      onClick={toggleArchive}
+      disabled={archiveMut.isPending}
+      title={archived ? '取消归档，恢复到工作区列表' : '归档此会话'}
+    >
+      {archived ? <ArchiveRestore style={{ width: 13, height: 13 }} /> : <Archive style={{ width: 13, height: 13 }} />}
+      {desktop ? (archived ? '取消归档' : '归档') : null}
+    </button>
+  ) : null;
+  const titleNode: React.ReactNode = editing ? (
+    <input
+      ref={inpRef}
+      className="a-hd-inp"
+      value={draft}
+      maxLength={120}
+      aria-label="重命名会话"
+      onChange={(e: React.ChangeEvent<HTMLInputElement>) => setDraft(e.target.value)}
+      onBlur={commitRename}
+      onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => {
+        if (e.nativeEvent.isComposing) return;
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          commitRename();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          setEditing(false);
+        }
+      }}
+    />
+  ) : desktop ? (
+    <span className="a-hd-title" onDoubleClick={t.kind === 'topic' ? beginRename : undefined} title={`${t.title}（双击可重命名）`}>
+      <MarqueeTitle text={t.title} />
+      {renameBtn}
+    </span>
+  ) : !t.number ? (
+    t.title
+  ) : (
+    <>
+      <TopicBadge number={t.number} />
+      {t.title}
+    </>
+  );
   return (
+    <>
     <Head
-      title={desktop || !t.number ? t.title : <><TopicBadge number={t.number} />{t.title}</>}
+      title={titleNode}
+      docTitle={t.number ? `T${t.number} ${t.title}` : t.title}
       sub={desktop ? undefined : stateText}
       back={desktop ? undefined : t.project_key ? `/projects/${encodeURIComponent(t.project_key)}` : '/'}
       tags={t.number && desktop ? <TopicBadge number={t.number} /> : undefined}
-      badge={<Pill tone={tn} text={desktop ? stateText : word} />}
+      badge={desktop ? <Pill tone={tn} text={stateText} /> : undefined}
       right={
         desktop ? (
           <span className="a-hmeta">
             <span>{meta}</span>
+            {pin}
+            {archiveBtn}
             {t.project_key ? (
               <a className="btn sm" role="button" onClick={() => nav(`/projects/${encodeURIComponent(t.project_key ?? '')}/graph?sel=${encodeURIComponent(t.key)}`)}>
                 <Share2 /> 在全图里看
               </a>
             ) : null}
+            {onToggleRail ? (
+              <button
+                type="button"
+                className={`ib${railOpen ? ' on' : ''}`}
+                aria-pressed={!!railOpen}
+                aria-label={railOpen ? '收起进度栏' : '展开进度栏'}
+                title={railOpen ? '收起右侧进度与记忆栏' : '展开右侧进度与记忆栏'}
+                onClick={onToggleRail}
+              >
+                <PanelRight />
+                {!railOpen && railActive ? <i className="ib-dot" /> : null}
+              </button>
+            ) : null}
           </span>
-        ) : undefined
+        ) : (
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            {renameBtn}
+            {pin}
+            <MoveToProjectButton t={t} onOpen={() => setMoving(true)} />
+            {archiveBtn}
+          </span>
+        )
       }
     />
+    {moving && !desktop ? <MoveToProjectSheet t={t} onClose={() => setMoving(false)} /> : null}
+    </>
   );
 };
 
 const TopicPage: React.FC = () => {
   const { key = '' } = useParams();
   const desktop: boolean = useIsDesktop();
+  const ui = useUi();
   const { data: snap } = useSnapshot();
   const { data } = useTurns(key);
   const t: SnapshotTopic | undefined = snap?.topics.find((x: SnapshotTopic) => x.key === key);
@@ -63,39 +213,49 @@ const TopicPage: React.FC = () => {
   const placeholder: string = running
     ? desktop ? `补充一句，${hn}${/[A-Za-z0-9]$/u.test(hn) ? ' ' : ''}会在这一轮里看到` : '补充一句…'
     : desktop ? `说点什么，会作为新一轮发给 ${hn}` : '说点什么…';
-  // 往下滚时总览收成一行；点开、或滚回顶上时展开
-  const [compact, setCompact] = useState<boolean>(false);
-  useEffect(() => setCompact(false), [key]);
-  // 输入框下沿的配置栏：有 config（v20）时点开能换配置；在做或排队时面板里不能确认
-  const busy: boolean = running || (!!t && toneOf(t) === 'queued');
-  const config = <ConfigBar topic={t} workspace={workspace} busy={busy} />;
+  // 没有待答问题或报错停住时默认单行紧凑条，点开才展开完整总览；有阻塞时自动展开提醒
+  const hasOpenQuestion: boolean = !!data?.question && data.question.state === 'open';
+  const needsAttention: boolean = (failed && (!t || stopPressing(t))) || hasOpenQuestion || (!!t && isWaiting(t));
+  const [ovState, setOvState] = useState<'auto' | 'open' | 'closed'>('auto');
+  useEffect(() => setOvState('auto'), [key]);
+  const compact: boolean = ovState === 'open' ? false : ovState === 'closed' ? true : !needsAttention;
+  const hasRailInfo: boolean = (t?.progress?.plan_total ?? 0) > 0
+    || turns.some((x: TurnView) => (x.plan?.length ?? 0) > 0)
+    || (data?.memory?.length ?? 0) > 0;
+  const railOpen: boolean = ui.topicRail === '1' ? true : ui.topicRail === '0' ? false : hasRailInfo;
   return (
     <div className="a-topic">
       <div className="a-center">
-        <TopicHead t={t} workspace={workspace} failed={failed} />
+        <TopicHead
+          t={t}
+          workspace={workspace}
+          failed={failed}
+          railOpen={railOpen}
+          railActive={hasRailInfo}
+          onToggleRail={() => setTopicRail(!railOpen)}
+        />
         {desktop ? (
           <div className="a-ovwrap">
-            <TopicOverview key={key} topicKey={key} compact={compact} onExpand={() => setCompact(false)} />
+            <TopicOverview
+              key={key}
+              topicKey={key}
+              compact={compact}
+              onExpand={() => setOvState('open')}
+              onCollapse={() => setOvState('closed')}
+            />
           </div>
-        ) : null}
+        ) : (
+          <MobileStatus key={key} topicKey={key} />
+        )}
         <Conversation
           key={key}
           topicKey={key}
           mode="topic"
           placeholder={placeholder}
-          config={config}
-          onUserScroll={desktop ? setCompact : undefined}
-          lead={
-            desktop ? undefined : (
-              <>
-                <TopicOverview topicKey={key} mobile />
-                <MobileProgress topicKey={key} />
-              </>
-            )
-          }
+          onUserScroll={desktop ? (down: boolean) => { if (down) setOvState('closed'); } : undefined}
         />
       </div>
-      {desktop ? <ProgressRail topicKey={key} /> : null}
+      {desktop && railOpen ? <ProgressRail topicKey={key} /> : null}
     </div>
   );
 };

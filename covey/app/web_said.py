@@ -54,8 +54,9 @@ class Origins:
         job = find_job_record(self.state, key) if key else None
         if not job:
             return "owner", ""  # Its records are gone: the line stays the owner's, as the page had it.
-        role = "lead" if projects.is_lead_topic(self.state, str(job.get("topic_id") or ""), job.get("chat_id") or self.chat) else "butler"
-        return ("owner", role) if butler_job_owner_message(self.state, key) else (role, "")
+        if projects.is_lead_topic(self.state, str(job.get("topic_id") or ""), job.get("chat_id") or self.chat):
+            return "lead", ""
+        return ("owner", "butler") if butler_job_owner_message(self.state, key) else ("butler", "")
 
 
 def said(row, record=None, origins=None) -> dict:

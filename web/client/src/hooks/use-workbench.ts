@@ -1,6 +1,8 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import type {
+  ArchiveTopicResponse,
+  RenameTopicResponse,
   OutboxRequest,
   OutboxResponse,
   ReportResponse,
@@ -12,40 +14,97 @@ import type {
   UsageResponse,
   SnapshotResponse,
   SnapshotTopic,
+  SubagentDetailResponse,
   TurnView,
   TurnsResponse,
 } from '@shared/api.interface';
-import { fetchMe, fetchReport, fetchRoom, fetchSearch, fetchSettings, fetchStats, fetchTidy, fetchSnapshot, fetchTurns, fetchUsage, postOutbox } from '@client/src/api/workbench';
+import { fetchMe, fetchPeerSettings, fetchReport, fetchRoom, fetchSearch, fetchSettings, fetchStats, fetchSubagent, fetchTidy, fetchSnapshot, fetchTurns, fetchUsage, isActionBurstWindow, postOutbox, postTopicArchive, postTopicTitle, ROOM_FIRST } from '@client/src/api/workbench';
+import { isPeerTopic } from '@client/src/api/peer';
 import { mergeCollabs } from '@client/src/cv/collab';
+import { ASIDE_TURNS_MS, subagentPollMs, type TurnsUse } from '@client/src/cv/pollPlan';
+import { applyPendingJoins } from '@client/src/cv/joinPlan';
+import { askCounts, asks } from '@client/src/cv/projectData';
+import { turnAt } from '@client/src/cv/room';
+import { trackOp } from '@client/src/cv/sendOp';
 
-/** 所有列表来自同一份快照，每 2 秒轮询一次 */
-export const POLL_MS = 2000;
+/** 空闲时默认轮询间隔；运行中或刚发完指令 15s 内自动切换到高频丝滑轮询 */
+export const POLL_MS = 2500;
+export const FAST_TURNS_MS = 600;
+export const FAST_ROOM_MS = 800;
+export const FAST_SNAPSHOT_MS = 1000;
 const KEEP_MS = 30 * 60 * 1000;
 
 export const SNAPSHOT_KEY = ['snapshot'] as const;
+
+/** 取快照：刚在网页上收进专项、Covey 新数据还没到的话题先挂到专项下（cv/joinPlan.ts），不闪回原处 */
+const fetchSnapshotJoined = async (): Promise<SnapshotResponse> =>
+  applyPendingJoins(await fetchSnapshot((peerOnly) => askCounts(asks(peerOnly, Date.now() / 1000))));
 export const turnsKey = (key: string): readonly unknown[] => ['turns', key];
 
 /** 当前登录的人（头像用）；取不到就是 null，页面画中性图标 */
 export const useMe = () =>
-  useQuery<{ name: string | null }>({ queryKey: ['me'], queryFn: fetchMe, staleTime: Infinity, gcTime: Infinity, retry: 1 });
+  useQuery({ queryKey: ['me'], queryFn: fetchMe, staleTime: Infinity, gcTime: Infinity, retry: 1 });
 
 export const useSnapshot = () =>
   useQuery<SnapshotResponse>({
     queryKey: SNAPSHOT_KEY,
-    queryFn: fetchSnapshot,
-    refetchInterval: POLL_MS,
-    staleTime: 1000,
+    queryFn: fetchSnapshotJoined,
+    refetchInterval: (q) => {
+      const d = q.state.data;
+      const active = !!d && d.topics.some((t: SnapshotTopic) => t.state === '在做' || t.tone === 'running');
+      return active || isActionBurstWindow() ? FAST_SNAPSHOT_MS : POLL_MS;
+    },
+    staleTime: 500,
     gcTime: KEEP_MS,
   });
 
-/** 编号 → 话题（正文里 T12 链到它） */
+/** 编号 → 话题（正文里 T12 链到它，避免数据机同号覆盖本机 T 号） */
 export function useTopicByNumber(): Map<number, SnapshotTopic> {
   const { data } = useSnapshot();
   return useMemo(() => {
     const m = new Map<number, SnapshotTopic>();
-    for (const t of data?.topics ?? []) if (t.number !== null && t.kind === 'topic') m.set(t.number, t);
+    for (const t of data?.topics ?? []) if (t.number !== null && t.kind === 'topic' && !isPeerTopic(t.key)) m.set(t.number, t);
     return m;
   }, [data]);
+}
+
+let numbersFrom: SnapshotTopic[] | undefined;
+let numbersSig = '';
+let numbersMap: ReadonlyMap<number, string> = new Map<number, string>();
+const NO_NUMBERS: ReadonlyMap<number, string> = new Map<number, string>();
+
+/** 编号 → 话题 key 的表。同一份快照只算一次；编号和 key 都没变时还是原来那张表（同一个对象） */
+export function topicNumbers(snap: SnapshotResponse): ReadonlyMap<number, string> {
+  if (snap.topics === numbersFrom) return numbersMap;
+  numbersFrom = snap.topics;
+  const pairs: [number, string][] = [];
+  let sig = '';
+  for (const t of snap.topics) {
+    if (t.number === null || t.kind !== 'topic' || isPeerTopic(t.key)) continue;
+    pairs.push([t.number, t.key]);
+    sig += `${t.number}:${t.key}|`;
+  }
+  if (sig !== numbersSig) {
+    numbersSig = sig;
+    numbersMap = new Map<number, string>(pairs);
+  }
+  return numbersMap;
+}
+
+/**
+ * 编号 → 话题 key（正文里 T12 链到它）。只在话题增减、改号时才换一张表：
+ * 每个 Markdown 块都订阅它，跟着整份快照走的话，有任务在跑时每秒都要把对话里所有 Markdown 重新解析一遍。
+ * 自己不取数（enabled: false），快照由 useSnapshot 那一路刷新。
+ */
+export function useTopicKeyByNumber(): ReadonlyMap<number, string> {
+  const { data } = useQuery<SnapshotResponse, Error, ReadonlyMap<number, string>>({
+    queryKey: SNAPSHOT_KEY,
+    queryFn: fetchSnapshotJoined,
+    select: topicNumbers,
+    enabled: false,
+    gcTime: KEEP_MS,
+  });
+  return data ?? NO_NUMBERS;
 }
 
 /** 增量取数的起点：最大 seq；最近几轮里还有在跑/等回答的，从它前一轮开始，好让它的最终正文覆盖旧的 */
@@ -59,8 +118,14 @@ export function afterOf(prev: TurnsResponse | undefined): number | null {
 
 export async function fetchMerged(qc: QueryClient, key: string): Promise<TurnsResponse> {
   const prev: TurnsResponse | undefined = qc.getQueryData<TurnsResponse>(turnsKey(key));
-  const res: TurnsResponse = await fetchTurns(key, afterOf(prev));
-  if (!prev) return res;
+  const after: number | null = afterOf(prev);
+  // since：排在在跑那一轮前面、后来才补全的行（你那一行的图后传上来）也要换新的；只按 after 取，它们要刷新页面才看得到（2026-11-28 T932）
+  const res: TurnsResponse = await fetchTurns(key, after, prev?.cursor ?? null);
+  if (!prev || after === null) return res;
+  // 若服务端轮数回退（edit_resend / 回退），整份重拉，不保留已被删掉的旧轮次
+  if (res.topic.round < prev.topic.round) {
+    return fetchTurns(key, null);
+  }
   const byKey = new Map<string, TurnView>(prev.turns.map((t: TurnView) => [t.key, t]));
   for (const t of res.turns) byKey.set(t.key, t);
   const turns: TurnView[] = [...byKey.values()].sort((a: TurnView, b: TurnView) => a.seq - b.seq);
@@ -69,14 +134,25 @@ export async function fetchMerged(qc: QueryClient, key: string): Promise<TurnsRe
   return { ...res, turns, ...(collabs?.length ? { collabs } : {}) };
 }
 
-/** 一个话题的对话：合并进每话题自己的缓存；没有缓存时先拿快照里的头部当占位，不出骨架 */
-export function useTurns(key: string) {
+/** 一个话题的对话：合并进每话题自己的缓存；没有缓存时先拿快照里的头部当占位，不出骨架。use 见 cv/pollPlan.ts 的 TurnsUse */
+export function useTurns(key: string, use: TurnsUse = 'full') {
   const qc: QueryClient = useQueryClient();
   return useQuery<TurnsResponse>({
     queryKey: turnsKey(key),
     queryFn: () => fetchMerged(qc, key),
-    refetchInterval: POLL_MS,
-    staleTime: 1000,
+    enabled: use !== 'off',
+    refetchInterval: (q) => {
+      if (use === 'aside') return ASIDE_TURNS_MS;
+      const d = q.state.data;
+      const active =
+        !!d &&
+        (d.topic.state === '在做' ||
+          d.topic.tone === 'running' ||
+          d.turns.some((t: TurnView) => t.status === 'running') ||
+          d.outbox.some((o) => o.state === 'new'));
+      return active || isActionBurstWindow() ? FAST_TURNS_MS : POLL_MS;
+    },
+    staleTime: 400,
     gcTime: KEEP_MS,
     placeholderData: (prev: TurnsResponse | undefined): TurnsResponse | undefined => {
       if (prev && prev.topic.key === key) return prev;
@@ -89,24 +165,99 @@ export function useTurns(key: string) {
 }
 
 export const ROOM_KEY = ['room'] as const;
+/**
+ * 大厅（不给 project）或专项页负责人对话（T1144）的那一份：专项的单独一份缓存，有自己的游标、往上翻，服务端只回这个专项的部分。
+ * 键以 ROOM_KEY 开头：按 ROOM_KEY 刷新、作废、停取时连专项的几份一起
+ */
+export const roomKey = (project?: string | null): readonly unknown[] => (project ? [...ROOM_KEY, 'project', project] : ROOM_KEY);
 
-/** 大厅的几路轮次：按 cursor 增量取，按 key 合并（同一轮的新内容覆盖旧的），发件取最新的 */
-export function useRoomTurns(enabled = true) {
+function mergeRoomResponse(prev: RoomResponse | undefined, res: RoomResponse): RoomResponse {
+  if (!prev || prev.butler_key !== res.butler_key) return res;
+  const byKey = new Map<string, TurnView>(prev.turns.map((t: TurnView) => [t.key, t]));
+  for (const t of res.turns) byKey.set(t.key, t);
+  const collabs = prev.collabs || res.collabs ? mergeCollabs(prev.collabs, res.collabs) : undefined;
+  const { has_more: _hm, ...rest } = { ...res, turns: [...byKey.values()], cursor: res.cursor ?? prev.cursor, ...(collabs?.length ? { collabs } : {}) };
+  return prev.has_more === undefined ? rest : { ...rest, has_more: prev.has_more };
+}
+
+function olderRoomBefore(prev: RoomResponse | undefined): number | null {
+  if (!prev || !prev.turns.length) return null;
+  let min = Infinity;
+  for (const t of prev.turns) {
+    const at: number = turnAt(t);
+    if (at > 0 && at < min) min = at;
+  }
+  return Number.isFinite(min) ? min : null;
+}
+
+/** 大厅的几路轮次：按 cursor 增量取，按 key 合并（同一轮的新内容覆盖旧的），发件取最新的。第一次只取最近 ROOM_FIRST 条（K3），往上翻再取。
+ * project：专项页的负责人对话只取这个专项的（T1144） */
+export function useRoomTurns(enabled = true, project: string | null = null) {
   const qc: QueryClient = useQueryClient();
+  const key: readonly unknown[] = roomKey(project);
   return useQuery<RoomResponse>({
+    queryKey: key,
+    queryFn: async (): Promise<RoomResponse> => {
+      const prev: RoomResponse | undefined = qc.getQueryData<RoomResponse>(key);
+      const after: string | null = prev?.cursor ?? null;
+      const res: RoomResponse = await fetchRoom(after, after ? { project } : { limit: ROOM_FIRST, project });
+      return mergeRoomResponse(qc.getQueryData<RoomResponse>(key) ?? prev, res);
+    },
+    enabled,
+    refetchInterval: (q) => {
+      const d = q.state.data;
+      const active =
+        !!d &&
+        (d.turns.some((t: TurnView) => t.status === 'running') ||
+          d.outbox.some((o) => o.state === 'new'));
+      return active || isActionBurstWindow() ? FAST_ROOM_MS : POLL_MS;
+    },
+    staleTime: 2000,
+    gcTime: KEEP_MS,
+    placeholderData: keepPreviousData,
+  });
+}
+
+/** 大厅（或专项页的负责人对话，T1144）往上翻到顶：取更早的一段（K3） */
+const roomOlder = new Map<string, Promise<boolean>>();
+export function loadOlderRoom(qc: QueryClient, project: string | null = null): Promise<boolean> {
+  const id: string = project ?? '';
+  const inFlight: Promise<boolean> | undefined = roomOlder.get(id);
+  if (inFlight) return inFlight;
+  const key: readonly unknown[] = roomKey(project);
+  const run = async (): Promise<boolean> => {
+    const cur: RoomResponse | undefined = qc.getQueryData<RoomResponse>(key);
+    if (!cur || cur.has_more !== true) return false;
+    const before: number | null = olderRoomBefore(cur);
+    if (before === null) {
+      qc.setQueryData<RoomResponse>(key, (c: RoomResponse | undefined) => (c ? { ...c, has_more: false } : c));
+      return false;
+    }
+    const res: RoomResponse = await fetchRoom(null, { limit: ROOM_FIRST, before, project });
+    qc.setQueryData<RoomResponse>(key, (c: RoomResponse | undefined) => {
+      if (!c) return c;
+      const byKey = new Map<string, TurnView>(res.turns.map((t: TurnView) => [t.key, t]));
+      for (const t of c.turns) byKey.set(t.key, t);
+      return { ...c, turns: [...byKey.values()], has_more: res.has_more === true && res.turns.length > 0 };
+    });
+    return res.turns.length > 0;
+  };
+  const p: Promise<boolean> = run().catch(() => false).finally(() => roomOlder.delete(id));
+  roomOlder.set(id, p);
+  return p;
+}
+
+/** 预取大厅对话（点「大厅」前或冷启动后静默拉取，先切再加载） */
+export function prefetchRoom(qc: QueryClient): void {
+  void qc.prefetchQuery({
     queryKey: ROOM_KEY,
     queryFn: async (): Promise<RoomResponse> => {
       const prev: RoomResponse | undefined = qc.getQueryData<RoomResponse>(ROOM_KEY);
-      const res: RoomResponse = await fetchRoom(prev?.cursor ?? null);
-      if (!prev || prev.butler_key !== res.butler_key) return res;
-      const byKey = new Map<string, TurnView>(prev.turns.map((t: TurnView) => [t.key, t]));
-      for (const t of res.turns) byKey.set(t.key, t);
-      const collabs = prev.collabs || res.collabs ? mergeCollabs(prev.collabs, res.collabs) : undefined;
-      return { ...res, turns: [...byKey.values()], cursor: res.cursor ?? prev.cursor, ...(collabs?.length ? { collabs } : {}) };
+      const after: string | null = prev?.cursor ?? null;
+      const res: RoomResponse = await fetchRoom(after, after ? {} : { limit: ROOM_FIRST });
+      return mergeRoomResponse(qc.getQueryData<RoomResponse>(ROOM_KEY) ?? prev, res);
     },
-    enabled,
-    refetchInterval: POLL_MS,
-    staleTime: 1000,
+    staleTime: 5000,
     gcTime: KEEP_MS,
   });
 }
@@ -117,21 +268,112 @@ export function prefetchTurns(qc: QueryClient, key: string): void {
   void qc.prefetchQuery({ queryKey: turnsKey(key), queryFn: () => fetchMerged(qc, key), staleTime: 5000, gcTime: KEEP_MS });
 }
 
-/** 快照一到就把要紧的话题先取好（等你、在做、没看过的、最近的几个），点进去时已在缓存里 */
+const WARMUP_MAX = 8;
+
+/** 快照到达时仅对高优先级且 updated_at 有推进的前 WARMUP_MAX 个话题做增量预取，避免排序抖动引发预拉风暴 */
 export function useWarmup(): void {
   const qc: QueryClient = useQueryClient();
   const { data } = useSnapshot();
-  const keys: string = useMemo(() => {
+  const warmedAt = useRef<Map<string, number>>(new Map());
+  const tabsWarmed = useRef<boolean>(false);
+  useEffect(() => {
+    if (!data || tabsWarmed.current) return undefined;
+    tabsWarmed.current = true;
+    const t1: number = window.setTimeout(() => {
+      if (data.butler_key) prefetchRoom(qc);
+      void qc.prefetchQuery({ queryKey: SETTINGS_KEY, queryFn: fetchSettings, staleTime: 10000, gcTime: KEEP_MS });
+      void qc.prefetchQuery({ queryKey: PEER_SETTINGS_KEY, queryFn: fetchPeerSettings, staleTime: 10000, gcTime: KEEP_MS });
+    }, 300);
+    const t2: number = window.setTimeout(() => {
+      void qc.prefetchQuery({ queryKey: ['stats'], queryFn: fetchStats, staleTime: 10000, gcTime: KEEP_MS });
+      void qc.prefetchQuery({ queryKey: TIDY_KEY, queryFn: fetchTidy, staleTime: 5000, gcTime: KEEP_MS });
+    }, 700);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [data, qc]);
+  const candidates = useMemo(() => {
     const ts: SnapshotTopic[] = [...(data?.topics ?? [])].sort((a: SnapshotTopic, b: SnapshotTopic) => b.updated_at - a.updated_at);
-    const hot: SnapshotTopic[] = ts.filter((t: SnapshotTopic) => t.state === '等你' || t.state === '在做' || t.unseen || t.kind === 'butler');
-    const rest: SnapshotTopic[] = ts.filter((t: SnapshotTopic) => !hot.includes(t)).slice(0, 8);
-    return [...hot, ...rest].slice(0, 24).map((t: SnapshotTopic) => t.key).join(',');
+    // 管家不预取：大厅走 /api/room（上面 prefetchRoom 已经取了），管家的这一路只为放下的题 30 秒取一次；以前它在做时每次快照都预取一遍
+    const ts2: SnapshotTopic[] = ts.filter((t: SnapshotTopic) => t.kind !== 'butler');
+    const hot: SnapshotTopic[] = ts2.filter((t: SnapshotTopic) => t.state === '等你' || t.state === '在做' || t.unseen);
+    const rest: SnapshotTopic[] = ts2.filter((t: SnapshotTopic) => !hot.includes(t)).slice(0, 4);
+    return [...hot, ...rest].slice(0, WARMUP_MAX).map((t: SnapshotTopic) => ({ key: t.key, updatedAt: t.updated_at }));
   }, [data]);
   useEffect(() => {
-    const list: string[] = keys.split(',').filter(Boolean);
-    const timers: number[] = list.map((k: string, i: number) => window.setTimeout(() => prefetchTurns(qc, k), 150 * i));
+    const due = candidates.filter((item) => item.key && warmedAt.current.get(item.key) !== item.updatedAt);
+    if (!due.length) return undefined;
+    const timers: number[] = due.map((item, i: number) =>
+      window.setTimeout(() => {
+        warmedAt.current.set(item.key, item.updatedAt);
+        prefetchTurns(qc, item.key);
+      }, 180 * i),
+    );
     return () => timers.forEach((t: number) => window.clearTimeout(t));
-  }, [keys, qc]);
+  }, [candidates, qc]);
+}
+
+/** 子 Agent 详情：在做 3 秒一次，结束后补取一小会儿就停（cv/pollPlan.ts 的 subagentPollMs） */
+export const useSubagent = (threadId: string) =>
+  useQuery<SubagentDetailResponse>({
+    queryKey: ['subagent', threadId],
+    queryFn: () => fetchSubagent(threadId),
+    enabled: !!threadId,
+    refetchInterval: (q) => subagentPollMs(q.state.data?.card, Date.now() / 1000),
+    staleTime: 1500,
+    gcTime: KEEP_MS,
+  });
+
+/** 归档或取消归档话题（乐观更新快照，跨设备同步） */
+export function useArchiveTopic() {
+  const qc: QueryClient = useQueryClient();
+  return useMutation<ArchiveTopicResponse, Error, { key: string; archived: boolean }, { prev: SnapshotResponse | undefined }>({
+    mutationFn: ({ key, archived }) => postTopicArchive(key, archived),
+    onMutate: async ({ key, archived }) => {
+      await qc.cancelQueries({ queryKey: SNAPSHOT_KEY });
+      const prev: SnapshotResponse | undefined = qc.getQueryData<SnapshotResponse>(SNAPSHOT_KEY);
+      if (prev) {
+        qc.setQueryData<SnapshotResponse>(SNAPSHOT_KEY, {
+          ...prev,
+          topics: prev.topics.map((t: SnapshotTopic) => (t.key === key ? { ...t, archived: archived || undefined } : t)),
+        });
+      }
+      return { prev };
+    },
+    onError: (_err, _vars, ctx) => {
+      if (ctx?.prev) qc.setQueryData<SnapshotResponse>(SNAPSHOT_KEY, ctx.prev);
+    },
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
+    },
+  });
+}
+
+/** 重命名话题（乐观更新快照，跨设备同步） */
+export function useRenameTopic() {
+  const qc: QueryClient = useQueryClient();
+  return useMutation<RenameTopicResponse, Error, { key: string; title: string }, { prev: SnapshotResponse | undefined }>({
+    mutationFn: ({ key, title }) => postTopicTitle(key, title),
+    onMutate: async ({ key, title }) => {
+      await qc.cancelQueries({ queryKey: SNAPSHOT_KEY });
+      const prev: SnapshotResponse | undefined = qc.getQueryData<SnapshotResponse>(SNAPSHOT_KEY);
+      const clean: string = title.replace(/\s+/gu, ' ').trim().slice(0, 120);
+      if (prev && clean) {
+        qc.setQueryData<SnapshotResponse>(SNAPSHOT_KEY, {
+          ...prev,
+          topics: prev.topics.map((t: SnapshotTopic) => (t.key === key ? { ...t, title: clean } : t)),
+        });
+      }
+      return { prev };
+    },
+    onError: (_err, _vars, ctx) => {
+      if (ctx?.prev) qc.setQueryData<SnapshotResponse>(SNAPSHOT_KEY, ctx.prev);
+    },
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
+    },
+  });
 }
 
 export const useSearch = (q: string) =>
@@ -149,10 +391,10 @@ export const useSendOutbox = () => {
     mutationFn: (body: OutboxRequest) => postOutbox(body),
     retry: false,
     onSuccess: (_res: OutboxResponse, vars: OutboxRequest) => {
-      // 只刷这个话题和快照，不动别的
+      void trackOp(qc, vars);
       if (vars.topic_key) void qc.invalidateQueries({ queryKey: turnsKey(vars.topic_key) });
       if (vars.payload?.room === true) void qc.invalidateQueries({ queryKey: ROOM_KEY });
-      void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
+      if (vars.kind !== 'seen' && vars.kind !== 'topic_pin') void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
     },
   });
 };
@@ -170,11 +412,11 @@ export function postOutboxQuiet(body: OutboxRequest): void {
 }
 
 export const useStats = () =>
-  useQuery<StatsResponse>({ queryKey: ['stats'], queryFn: fetchStats, refetchInterval: 15000, staleTime: 10000, gcTime: KEEP_MS });
+  useQuery<StatsResponse>({ queryKey: ['stats'], queryFn: fetchStats, refetchInterval: 15000, staleTime: 10000, gcTime: KEEP_MS, placeholderData: keepPreviousData });
 
 /** v26：按天的用量。Covey 每分钟推一次，这里一分钟取一次 */
 export const useUsage = () =>
-  useQuery<UsageResponse | null>({ queryKey: ['usage'], queryFn: fetchUsage, refetchInterval: 60000, staleTime: 30000, gcTime: KEEP_MS });
+  useQuery<UsageResponse | null>({ queryKey: ['usage'], queryFn: fetchUsage, refetchInterval: 60000, staleTime: 30000, gcTime: KEEP_MS, placeholderData: keepPreviousData });
 
 export const useReport = (key: string) =>
   useQuery<ReportResponse>({
@@ -187,17 +429,61 @@ export const useReport = (key: string) =>
   });
 
 export const SETTINGS_KEY = ['settings'] as const;
-/** v7 设置页：打开时每 10 秒拉一次；改完另外隔 1.5 秒、4 秒各拉一次（见 Settings.tsx） */
-export const useSettings = () =>
-  useQuery<SettingsResponse | null>({
+export const PEER_SETTINGS_KEY = ['settings', 'peer'] as const;
+/** 看得见设置会变的地方开着时多久取一次 */
+export const SETTINGS_LIVE_MS = 10000;
+/** 别处读设置（开新话题的模型目录、斜杠命令、能做哪些操作、飞书链接）：挂上时离上次取过这么久才再取，不定时拉 */
+export const SETTINGS_STALE_MS = 60000;
+
+/** v7 设置。全站十几处在读，以前每处都带每 10 秒拉一次，外壳常驻就等于全站一直在拉；现在平时不定时拉，挂上时旧了才取。
+ * live：设置页、换配置/开新话题的面板、邀请模型的面板、@ 候选开着时传 true（模型可用的小绿点在设置里），
+ * 这时每 SETTINGS_LIVE_MS 取一次，打开那一下旧了就马上取。设置页改完另外隔 1.5 秒、4 秒各拉一次（见 Settings.tsx） */
+export function useSettings(live = false) {
+  const qc: QueryClient = useQueryClient();
+  const q = useQuery<SettingsResponse | null>({
     queryKey: SETTINGS_KEY,
     queryFn: fetchSettings,
-    refetchInterval: 10000,
-    staleTime: 3000,
+    refetchInterval: live ? SETTINGS_LIVE_MS : false,
+    staleTime: live ? SETTINGS_LIVE_MS : SETTINGS_STALE_MS,
     gcTime: KEEP_MS,
+    placeholderData: keepPreviousData,
   });
+  // 挂着的组件从不看到看（面板打开）：useQuery 不会因为换了 staleTime 就去取，这里补一下（正在取的不会再发一次）
+  useEffect(() => {
+    if (live) void qc.prefetchQuery({ queryKey: SETTINGS_KEY, queryFn: fetchSettings, staleTime: SETTINGS_LIVE_MS, gcTime: KEEP_MS });
+  }, [live, qc]);
+  return q;
+}
+
+/** 数据机的设置快照（只用于开新话题/换配置的工作区和模型目录，不混入本机设置页） */
+export function usePeerSettings(live = false) {
+  const qc: QueryClient = useQueryClient();
+  const { data: me } = useMe();
+  const enabled: boolean = !!me?.peer;
+  const q = useQuery<SettingsResponse | null>({
+    queryKey: PEER_SETTINGS_KEY,
+    queryFn: fetchPeerSettings,
+    enabled,
+    refetchInterval: enabled && live ? SETTINGS_LIVE_MS : false,
+    staleTime: live ? SETTINGS_LIVE_MS : SETTINGS_STALE_MS,
+    gcTime: KEEP_MS,
+    placeholderData: keepPreviousData,
+  });
+  useEffect(() => {
+    if (enabled && live) void qc.prefetchQuery({ queryKey: PEER_SETTINGS_KEY, queryFn: fetchPeerSettings, staleTime: SETTINGS_LIVE_MS, gcTime: KEEP_MS });
+  }, [enabled, live, qc]);
+  return q;
+}
+
+/** 按话题归属取对应机器的设置（换配置、斜杠命令、@模型用） */
+export function useSettingsForTopic(topicKey?: string | null, live = false) {
+  const peer: boolean = isPeerTopic(topicKey);
+  const localQ = useSettings(live && !peer);
+  const peerQ = usePeerSettings(live && peer);
+  return peer ? peerQ : localQ;
+}
 
 export const TIDY_KEY = ['tidy'] as const;
 /** v16 整理专项的建议：看板上每 10 秒拉一次；点完按钮另外隔 1.5 秒、4 秒各拉一次（见 Tidy.tsx） */
 export const useTidy = () =>
-  useQuery<TidyResponse>({ queryKey: TIDY_KEY, queryFn: fetchTidy, refetchInterval: 10000, staleTime: 3000, gcTime: KEEP_MS });
+  useQuery<TidyResponse>({ queryKey: TIDY_KEY, queryFn: fetchTidy, refetchInterval: 10000, staleTime: 5000, gcTime: KEEP_MS, placeholderData: keepPreviousData });

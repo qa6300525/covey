@@ -6,6 +6,8 @@ import {
   RECOVER_ACTIONS,
   type FailureAction,
   type OwnerSendDraft,
+  type SessionHealth,
+  type SessionNext,
   type SettingsAsks,
   type TopicRevisit,
   type TurnCriterion,
@@ -68,6 +70,8 @@ export function progressOf(v: unknown): TopicProgress | undefined {
   if ('slow_step' in d) p.slow_step = slowStepOf(d.slow_step);
   const command: TopicCommand | undefined = commandOf(d.command);
   if (command) p.command = command;
+  // v58：已请求停止、还没停下
+  if (d.stopping === true) p.stopping = true;
   return Object.keys(p).length ? p : undefined;
 }
 
@@ -204,6 +208,34 @@ export function revisitOf(v: unknown): TopicRevisit | undefined {
   return { at, what: clip(d.what, 200), ...(setAt !== undefined && setAt > 0 ? { set_at: setAt } : {}), ...(d.running === true ? { running: true } : {}) };
 }
 
+const SESSION_WHAT: readonly string[] = ['compact', 'rebuild', 'none'];
+const SESSION_WHEN: readonly string[] = ['now', 'idle', 'before_turn', 'after_turn', ''];
+
+/** v47 会话体检：形状不对（没有 mode、next）就不带；数都要是非负的有限数，时刻没有就是 null */
+export function sessionOf(v: unknown): SessionHealth | undefined {
+  if (!isObj(v)) return undefined;
+  const d: Record<string, unknown> = obj(v);
+  const n: Record<string, unknown> = obj(d.next);
+  if ((d.mode !== 'compact' && d.mode !== 'rebuild') || !isObj(d.next) || !SESSION_WHAT.includes(str(n.what)) || !SESSION_WHEN.includes(str(n.when))) {
+    return undefined;
+  }
+  const count = (x: unknown): number => Math.max(0, Math.round(finite(x) ?? 0));
+  const at = (x: unknown): number | null => {
+    const t: number | undefined = finite(x);
+    return t !== undefined && t > 0 ? t : null;
+  };
+  const next: SessionNext = { code: clip(n.code, 24), what: n.what as SessionNext['what'], when: n.when as SessionNext['when'] };
+  if (n.before !== undefined) next.before = clip(n.before, 60);
+  if (n.after !== undefined) next.after = clip(n.after, 60);
+  const tokens: number = count(d.tokens);
+  const reset: number = count(d.idle_reset);
+  return {
+    mode: d.mode, threshold: count(d.threshold), turns: count(d.turns), started_at: at(d.started_at), started_why: clip(d.started_why, 24),
+    compactions: count(d.compactions), compacted_at: at(d.compacted_at), tokens: tokens > 0 ? tokens : null, ended_at: at(d.ended_at),
+    ...(reset > 0 ? { idle_reset: reset } : {}), next,
+  };
+}
+
 /** 等你确认的代发草稿：只留认得的字段，链接只认 https；最多 5 条 */
 export function ownerSendOf(v: unknown): OwnerSendDraft[] | undefined {
   if (!Array.isArray(v)) return undefined;
@@ -257,6 +289,13 @@ export function projectOpShape(kind: string, payload: Record<string, unknown>, t
   return null;
 }
 
+/** v38：把普通话题收进专项（网页上拖到专项上，手机上「移到专项」）：topic_key 和 project_key 都要，payload 是空的；能不能收由 Covey 按记录定 */
+export function projectJoinShape(payload: Record<string, unknown>, topicKey: string, projectKey: string): string | null {
+  if (!topicKey || !projectKey) return 'project_join 要 topic_key 和 project_key';
+  if (Object.keys(payload).some((k: string) => k !== 'project_key')) return 'project_join 的 payload 要是空的';
+  return null;
+}
+
 /** v34：撤销刚记下的一条记忆（同答案卡上的「不对」）：要 topic_key，payload 是 job_id（任务号）和 entry_id */
 export function memoryUndoShape(payload: Record<string, unknown>, topicKey: string, projectKey: string): { job_id: string; entry_id: string } | { error: string } {
   if (!topicKey || projectKey) return { error: 'memory_undo 要 topic_key、不带 project_key' };
@@ -275,6 +314,17 @@ export function revisitCancelShape(payload: Record<string, unknown>, topicKey: s
   const at: number | undefined = finite(payload.set_at);
   if (at === undefined || at <= 0) return { error: 'revisit_cancel 要预约时刻 set_at' };
   return { set_at: at };
+}
+
+/** v59：置顶、取消置顶（网页侧栏的「置顶」）：要 topic_key、不带 project_key，payload 是 pinned（真假）和可选的 at（撤销时放回原位，正数秒） */
+export function topicPinShape(payload: Record<string, unknown>, topicKey: string, projectKey: string): { pinned: boolean; at?: number } | { error: string } {
+  if (!topicKey || projectKey) return { error: 'topic_pin 要 topic_key、不带 project_key' };
+  const extra = Object.keys(payload).filter((k: string) => k !== 'pinned' && k !== 'at');
+  if (extra.length) return { error: `topic_pin 不认识 ${extra[0]}` };
+  if (typeof payload.pinned !== 'boolean') return { error: 'topic_pin 的 pinned 要是 true 或 false' };
+  if (payload.at === undefined) return { pinned: payload.pinned };
+  if (typeof payload.at !== 'number' || !Number.isFinite(payload.at) || payload.at <= 0) return { error: 'topic_pin 的 at 要是正数（秒）' };
+  return { pinned: payload.pinned, at: payload.at };
 }
 
 /** v34：Covey 算好的要你处理 {waiting, stopped, stuck}（settings 类条目 asks）：三个都是非负整数才认 */

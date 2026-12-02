@@ -87,4 +87,7 @@ class Compaction:
             path.unlink(missing_ok=True)
         upsert_job_record(ctx.state_dir, job.message_id, compaction_requested=request)
         self.runtime.log(f"compaction taken by job=#{job.job_id} topic={ctx.topic_id[:12]}")
-        return dataclasses.replace(ctx, options={**ctx.options, "compact_first": True})
+        options = {**ctx.options, "compact_first": True}
+        if isinstance(request.get("why"), str) and request["why"].strip():
+            options["compact_why"] = request["why"].strip()  # What its step says instead of the card's arrangement.
+        return dataclasses.replace(ctx, options=options)

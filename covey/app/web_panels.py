@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from pathlib import Path
@@ -88,7 +89,8 @@ def node_add(ctx, panel, payload, start=None) -> str:
     def join():
         try:
             notice = panel.ssh_join(alias, args, command)
-        except Exception as exc:  # noqa: BLE001 - said on the page
+        except Exception as exc:  # said on the page
+            logging.getLogger(__name__).warning("ssh node install worker failed: %s", type(exc).__name__)
             notice = f"⚠️ 经 ssh 安装 {alias} 出错：{type(exc).__name__}"
         ok = notice.startswith("✅")
         write_join(ctx.state_dir, alias, state="done" if ok else "failed", message=notice.lstrip("✅⚠️ ").strip())

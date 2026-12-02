@@ -1,13 +1,19 @@
 /* 前后端共享的类型。字段名照 CONTRACT.md（snake_case 保持不变）。 */
 
+/** 这份网页（服务端和页面同一个构建）实现到的数据约定版本 */
+export const CONTRACT_VERSION = 59;
+
+/** 大厅分页单次上限（K3，T1082） */
+export const ROOM_LIMIT_MAX = 200;
+
 export const PROJECT_STATUSES = ['在做', '等你', '停住', '收起', '做完', '已取消'] as const;
 export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
 
 export const TOPIC_STATES = ['等你', '在做', '做完', '已停止', '失败', '空闲'] as const;
 export type TopicState = (typeof TOPIC_STATES)[number];
 
-/** memory_fix（v31）：三层记忆的纠正（改条件、只限当次、确认长期），见 MemoryFixPayload */
-export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel'] as const;
+/** memory_fix（v31）：三层记忆的纠正（改条件、只限当次、确认长期），见 MemoryFixPayload；topic_pin（v59）：置顶或取消置顶普通话题 */
+export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'edit_resend', 'end', 'council', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh', 'project_join', 'topic_pin'] as const;
 export type OutboxKind = (typeof OUTBOX_KINDS)[number];
 export const isOutboxKind = (v: string): v is OutboxKind =>
   (OUTBOX_KINDS as readonly string[]).includes(v);
@@ -86,6 +92,8 @@ export interface LibraryItem {
 /** 一轮的一个产物（Covey 数据约定 v32，和飞书答案卡的「产物」同一份）：只有文件名，没有本机路径 */
 export interface ArtifactItem {
   name: string;
+  /** 本机绝对路径（用于网页内右侧预览与本机打开） */
+  path?: string;
   /** 传到云空间后的链接（https） */
   link?: string;
   /** v32：传上去的字节数 */
@@ -96,7 +104,7 @@ export interface ArtifactItem {
   uploading?: boolean;
 }
 
-/** v32：服务端收下一轮的产物时只留认得的字段：文件名（必有，200 字内）、云空间链接（只认 https）、大小、没传上的原因、在传；最多 50 个 */
+/** v32：服务端收下一轮的产物时只留认得的字段：文件名（必有，200 字内）、本机路径、云空间链接（只认 https）、大小、没传上的原因、在传；最多 50 个 */
 export function artifactsOf(v: unknown): ArtifactItem[] {
   const out: ArtifactItem[] = [];
   for (const x of Array.isArray(v) ? v.slice(0, 50) : []) {
@@ -104,6 +112,13 @@ export function artifactsOf(v: unknown): ArtifactItem[] {
     const name: string = typeof o.name === 'string' ? o.name.trim().slice(0, 200) : '';
     if (!name) continue;
     const item: ArtifactItem = { name };
+    if (
+      typeof o.path === 'string' &&
+      o.path.length <= 1024 &&
+      (o.path.startsWith('/Users/') || o.path.startsWith('/tmp/') || o.path.startsWith('/private/tmp/') || o.path.startsWith('~/'))
+    ) {
+      item.path = o.path;
+    }
     if (typeof o.link === 'string' && /^https:\/\/[^\s]+$/u.test(o.link) && o.link.length <= 2000) item.link = o.link;
     if (typeof o.size === 'number' && Number.isFinite(o.size) && o.size >= 0) item.size = Math.round(o.size);
     if (typeof o.error === 'string' && o.error.trim()) item.error = o.error.trim().slice(0, 300);
@@ -143,51 +158,6 @@ export interface QuestionView {
   asked_at?: number | null;
 }
 
-export interface TopicBrief {
-  key: string;
-  number: number | null;
-  title: string;
-  project_key: string | null;
-  state: string;
-  unseen: boolean;
-  updated_at: number;
-  harness: string;
-  model: string;
-  /** v7：Covey 给的可读模型名（Opus 5.5） */
-  model_name?: string;
-  /** 最新一轮的一句摘要 */
-  latest: string;
-  latest_role: string;
-  latest_status: string;
-}
-
-export interface WaitingItem {
-  topic: TopicBrief;
-  question: QuestionView | null;
-}
-
-export interface ProjectBrief {
-  key: string;
-  title: string;
-  status: string;
-  status_reason: string;
-  goal: string;
-  topic_count: number;
-  waiting_count: number;
-  running_count: number;
-  updated_at: number;
-}
-
-export interface HomeResponse {
-  waiting: WaitingItem[];
-  running: TopicBrief[];
-  unseen: TopicBrief[];
-  projects: ProjectBrief[];
-  /** 不属于任何专项、也没出现在上面三栏的话题（契约外追加） */
-  loose: TopicBrief[];
-  synced_at: string | null;
-}
-
 export interface OutboxView {
   seq: number;
   op_id: string;
@@ -200,21 +170,6 @@ export interface OutboxView {
   created_at: string;
 }
 
-export interface ProjectDetailResponse {
-  key: string;
-  title: string;
-  goal: string;
-  status: string;
-  status_reason: string;
-  lead_topic_key: string | null;
-  memory: MemoryItem[];
-  library: LibraryItem[];
-  updated_at: number;
-  topics: TopicBrief[];
-  outbox: OutboxView[];
-  synced_at: string | null;
-}
-
 export interface StepView {
   id?: string;
   kind: string;
@@ -224,6 +179,13 @@ export interface StepView {
   started_at: number | null;
   ended_at: number | null;
   status: string;
+}
+
+/** 执行过程中带时间戳的模型中间回复 / 思考摘要，用于在过程流里按时间排在对应工具调用上方 */
+export interface LiveProcessEvent {
+  ts: number;
+  kind: 'content' | 'reasoning';
+  text: string;
 }
 export interface PlanItem {
   title: string;
@@ -286,6 +248,8 @@ export interface TopicProgress {
   slow_step?: TopicSlowStep | null;
   /** 最新一步是还在跑的命令时才有：几时开始、已跑几秒（到分钟）、是否已跑满卡住的分钟数 */
   command?: TopicCommand;
+  /** v58：已请求停止、任务还没停下（记录是 cancel_requested）：网页把“在做”写成“正在停…”；停下后这一轮不再推 progress */
+  stopping?: boolean;
 }
 export interface TopicSlowStep {
   number: number;
@@ -410,12 +374,16 @@ export interface TurnRanWith {
   harness?: string;
   provider?: string;
   model?: string;
+  /** 模型响应实际返回的真实 model ID（如 claude-opus-4-6-20250514） */
+  actual_model?: string;
   effort?: string;
   workspace?: string;
   redaction?: string;
 }
 
 export interface TurnView {
+  /** v58：在跑的这一轮已请求停止、还没停下（同话题 progress.stopping）：这一轮的“在做”写成“正在停…” */
+  stopping?: boolean;
   /** v31 新增，可选：这一轮属于哪次协作、是汇总方还是协助方 */
   collab?: TurnCollab;
   /** v31 新增，可选：这一轮主人那句话的消息 id（记忆的“查看原文”按它找） */
@@ -464,16 +432,8 @@ export interface TurnView {
   criteria?: TurnCriterion[];
   /** v34：这一轮检查点里的交付（提交号、部署到哪、怎么验的），没有就不带 */
   delivery?: TurnDelivery;
-}
-
-export interface TopicDetailResponse {
-  topic: TopicBrief;
-  workspace: string;
-  project_title: string | null;
-  turns: TurnView[];
-  question: QuestionView | null;
-  outbox: OutboxView[];
-  synced_at: string | null;
+  /** 执行过程中带时间戳的模型中间回复与思考摘要（用于过程流按时间与工具分组展示） */
+  live_events?: LiveProcessEvent[];
 }
 
 export interface OutboxRequest {
@@ -487,6 +447,7 @@ export interface OutboxResponse {
   seq: number;
   op_id: string;
   state: string;
+  message?: string;
 }
 /** 按 op_id 读一条发件的结果（看板「整理」这种不属于话题的动作用） */
 export interface OutboxStatus {
@@ -521,6 +482,8 @@ export interface SnapshotProject {
 
 export interface SnapshotTopic {
   key: string;
+  /** 多台机器共用一个后端：话题所在的机器（主节点不带） */
+  node?: string;
   number: number | null;
   title: string;
   kind: TopicKind;
@@ -532,6 +495,8 @@ export interface SnapshotTopic {
   model: string;
   /** v7：Covey 给的可读模型名（Opus 5.5） */
   model_name?: string;
+  /** 工作区名（用于侧栏按「工作区 + 会话」分组） */
+  workspace?: string;
   /** 最新一轮一句话，≤120 字 */
   latest: string;
   latest_role: string;
@@ -565,6 +530,237 @@ export interface SnapshotTopic {
   revisit?: TopicRevisit;
   /** v34：等你在飞书卡上确认的代发草稿（开了代发、有草稿才有）；网页只读，确认和发送都在飞书原卡上 */
   owner_send?: OwnerSendDraft[];
+  /** 独立跟踪的子 Agent 卡片列表（不依赖主任务这一轮生命周期） */
+  subagents?: SubagentCard[];
+  /** v37：话题里在做的子 Agent 有几个（preparing、running、waiting）；没有就不带。主模型在不在跑都算 */
+  subagents_live?: number;
+  /** v37：话题“在做”只是因为子 Agent 在跑（主模型这一轮已结束、没有排队或在做的任务）。这时 tone 是 running、running 为 null，
+   * 主人新发的话 Bridge 排进待发队列，等子 Agent 交回、主模型接手那一轮结束后再发；`queue_steer`（立即发送）不等 */
+  subagents_only?: boolean;
+  /** 话题内多模型讨论记录列表 */
+  councils?: CouncilView[];
+  /** 话题内可编辑的待发消息队列（Codex 风格：当前轮执行期间暂存，执行前可改/可删/可改为插入本轮） */
+  queued_inputs?: QueuedInputView[];
+  /** 是否已被主人归档（跨设备持久化在服务端 sync_state） */
+  archived?: boolean;
+  /** v59：主人置顶的时刻（秒，Covey core/topic_pins.py）；只有普通话题（kind=topic）有，侧栏置顶区按它从早到晚排 */
+  pinned_at?: number;
+  /** v47 会话体检：管家（kind=butler）和负责人（kind=lead）的会话离压缩或新开还有多远；跑过一轮才有（covey app/web_session.py） */
+  session?: SessionHealth;
+}
+
+/** v59：outbox kind=topic_pin 的 payload（只认主人、只对普通话题）；at 只在点「取消置顶」5 秒内「撤销」时带：放回原来的位置 */
+export interface TopicPinPayload {
+  pinned: boolean;
+  at?: number;
+}
+
+/** v47：下一轮对会话做什么。what 是 compact（压缩）、rebuild（新开会话）或 none；when 是 now（正在压）、idle（空闲时后台压）、
+ * before_turn（下一轮开头）、after_turn（这一轮还在做，结束时再定）或空串。code 见 docs/web.md「会话体检」 */
+export interface SessionNext {
+  code: string;
+  what: 'compact' | 'rebuild' | 'none';
+  when: 'now' | 'idle' | 'before_turn' | 'after_turn' | '';
+  /** code=model：换前、换后的模型名 */
+  before?: string;
+  after?: string;
+}
+
+/** v47 会话体检。mode=compact（管家：上下文到 threshold 后压缩，0 是不压）、rebuild（负责人：上一轮超过 threshold 就新开会话） */
+export interface SessionHealth {
+  mode: 'compact' | 'rebuild';
+  threshold: number;
+  /** 这个会话跑了几轮、第一轮开始的时刻（秒） */
+  turns: number;
+  started_at: number | null;
+  /** 为什么新开：tokens、idle、model、binding、prev_failed；空串是第一个会话或看不出来 */
+  started_why: string;
+  /** 这个会话压过几次（轮内、轮前、两轮之间），上一次在什么时候（秒） */
+  compactions: number;
+  compacted_at: number | null;
+  /** 上一轮结束时的上下文（token）和结束时刻（秒）；在跑时 ended_at 为 null */
+  tokens: number | null;
+  ended_at: number | null;
+  /** 负责人：空闲这么多秒，下一轮就新开 */
+  idle_reset?: number;
+  next: SessionNext;
+}
+
+export interface QueuedInputView {
+  id: string;
+  text: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export type CouncilAngle = 'balanced' | 'critique' | 'architecture';
+
+export interface CouncilParticipant {
+  key: string;
+  harness: string;
+  harness_title: string;
+  model: string;
+  label: string;
+}
+
+export interface CouncilEntry {
+  round: number;
+  key: string;
+  harness: string;
+  label: string;
+  status: 'pending' | 'running' | 'done' | 'failed' | 'skipped';
+  started_at: number | null;
+  ended_at: number | null;
+  seconds: number | null;
+  body: string;
+  error: string;
+}
+
+export interface CouncilView {
+  id: string;
+  message_id: string;
+  prompt: string;
+  rounds: number;
+  angle: CouncilAngle | string;
+  status: 'running' | 'synthesizing' | 'done' | 'stopped' | 'failed';
+  stage: 'briefing' | 'round_1' | 'round_2' | 'synthesizing' | 'done' | 'stopped' | 'failed';
+  current_round: number;
+  created_at: number | null;
+  updated_at: number | null;
+  ended_at: number | null;
+  synth_job_id: string;
+  brief?: string;
+  error: string;
+  participants: CouncilParticipant[];
+  entries: CouncilEntry[];
+}
+
+export interface CouncilPayload {
+  text: string;
+  models: string[];
+  rounds?: 1 | 2;
+  angle?: CouncilAngle;
+}
+
+export interface CouncilStopPayload {
+  council_id: string;
+}
+
+export interface ArchiveTopicRequest {
+  archived: boolean;
+}
+
+export interface ArchiveTopicResponse {
+  ok: boolean;
+  key: string;
+  archived: boolean;
+}
+
+export interface RenameTopicRequest {
+  title: string;
+}
+
+export interface RenameTopicResponse {
+  ok: boolean;
+  key: string;
+  title: string;
+}
+
+export interface FilePreviewDirEntry {
+  name: string;
+  is_dir: boolean;
+  size: number;
+}
+
+export interface FilePreviewData {
+  kind: 'text' | 'image' | 'binary' | 'dir';
+  path: string;
+  name: string;
+  ext: string;
+  size: number;
+  total_lines?: number;
+  truncated?: boolean;
+  content?: string;
+  mime?: string;
+  data_url?: string;
+  entries?: FilePreviewDirEntry[];
+}
+
+export interface SubagentStep {
+  name: string;
+  detail: string;
+  at: number;
+  status: 'running' | 'done' | 'failed';
+}
+
+export interface SubagentTokens {
+  input: number;
+  output: number;
+  cache_read: number;
+  total: number;
+}
+
+export interface SubagentCard {
+  thread_id: string;
+  parent_thread_id: string;
+  parent_agent_id: string;
+  name: string;
+  agent_path: string;
+  role: string;
+  depth: number;
+  model: string;
+  model_name: string;
+  task: string;
+  rollout_path: string;
+  status: 'preparing' | 'running' | 'waiting' | 'completed' | 'failed' | 'interrupted';
+  started_at: number;
+  last_activity_at: number;
+  ended_at: number;
+  tokens: SubagentTokens;
+  recent_steps: SubagentStep[];
+  step_count: number;
+  conclusion: string;
+  artifacts: string[];
+  /** v37：停住的原因，只在 failed 时带：timeout、rate_limited、quota_exhausted、server_fault、authentication_error、region_blocked、
+   * error（其他运行异常）。和 covey/app/model_council.py 的 `_ERROR_ZH` 同一套错误码；旧记录没有 */
+  end_reason?: string;
+  /** v37：这个子 Agent 的时限（秒，@模型 邀请的才有） */
+  time_limit?: number;
+}
+
+export interface SubagentToolCall {
+  id: string;
+  name: string;
+  detail: string;
+  status: 'running' | 'done' | 'failed';
+  at: number;
+  output: string;
+  error: boolean;
+}
+
+export interface SubagentTurnView {
+  key: string;
+  seq: number;
+  role: string;
+  status: string;
+  body: string;
+  started_at: number | null;
+  ended_at: number | null;
+  thinking: string[];
+  tool_calls: SubagentToolCall[];
+}
+
+export interface SubagentDetailResponse {
+  card: SubagentCard;
+  parent: {
+    key: string;
+    number: number | null;
+    title: string;
+    workspace: string;
+    node?: string;
+  } | null;
+  turns: SubagentTurnView[];
+  synced_at: string | null;
 }
 
 export interface RunningNow {
@@ -596,6 +792,8 @@ export interface TurnsResponse {
   collabs?: CollabView[];
   /** v31：话题自己的记忆（Covey 推在话题条目的 memory 里；没有就不带） */
   memory?: MemoryItem[];
+  /** 下次增量取数带回来的 since：这之后改过的轮次也一起回来（排在在跑那一轮前面、后来补上图的那一行）。旧服务端不带 */
+  cursor?: string;
 }
 
 /** 大厅：管家、各负责人的对话和发到私聊的话题结论排在一条时间线上（按 room_at 排）；cursor 是增量取数的起点 */
@@ -607,6 +805,8 @@ export interface RoomResponse {
   cursor: string | null;
   /** v31：最近的协作（按 cursor 增量，同 turns），页面按 key 合并 */
   collabs?: CollabView[];
+  /** K3（T1082）：不带 after 时才有；大厅更早处还有没有轮次 */
+  has_more?: boolean;
 }
 
 export interface SearchHit {
@@ -688,7 +888,17 @@ export interface UsageSpan extends UsageFigures {
   since: string;
   harnesses: UsageHarness[];
 }
+export interface ResourceQuota {
+  id: string;
+  name: string;
+  status: string;
+  updatedAt: number | null;
+  stale: boolean;
+  windows: { id: string; label: string; remainingPct: number | null; resetsAt: string | null }[];
+  balances: { label: string; remaining: number }[];
+}
 export interface UsageResponse {
+  resourceQuota?: ResourceQuota[];
   /** Covey 算这份数的时刻（秒） */
   at: number | null;
   /** 最近 90 天，旧的在前，最后一天是今天（还没过完）；没任务的天也在 */
@@ -836,25 +1046,6 @@ export interface SettingsRow {
 export interface SettingsError {
   error: string;
 }
-export interface SettingsTopicPage {
-  summary: string;
-  note: string;
-  rows: SettingsRow[];
-  start_note: string;
-  trusted: { key: string; text: string }[] | null;
-  more: SettingsRow[];
-  more_note: string;
-  locked: string;
-}
-export interface SettingsMainPage {
-  summary: string;
-  on: boolean;
-  harness?: string;
-  rows: SettingsRow[];
-  more?: SettingsRow[];
-  note?: string;
-  locked?: string;
-}
 /** 配置（v22，T619）：飞书设置卡的「配置」一页，分段：新话题、管家（部署允许管家时）、独立复核（开了 COVEY_REVIEW 时）、
  * 专项负责人（v36，开了 COVEY_PROJECTS 时）、更多。网页上各段都展开 */
 export interface SettingsConfigSection {
@@ -955,6 +1146,16 @@ export interface SettingsProxyPage {
   contacts: SettingsProxyContact[];
 }
 /* ---- v17：开新话题（settings.launch；页面用 outbox kind=launch 发，payload = LaunchPayload） ---- */
+export type ModelHealthState = 'healthy' | 'degraded' | 'cooldown' | 'half_open' | 'unknown';
+export interface ModelHealthBadge {
+  state: ModelHealthState;
+  label: string;
+  detail?: string;
+  error?: string;
+  cooldown_remaining?: number;
+  age_seconds?: number | null;
+  checked_at?: number | null;
+}
 export interface LaunchModel {
   key: string;
   harness: string;
@@ -962,6 +1163,7 @@ export interface LaunchModel {
   provider: string;
   provider_title: string;
   label: string;
+  health?: ModelHealthBadge;
   budgets: SettingsOption[];
   default_budget: string;
   start_budget: string;
@@ -985,9 +1187,19 @@ export interface LaunchPreselect {
   workspace: string;
   run_mode: string;
 }
+export interface SlashCommandItem {
+  id: string;
+  kind: 'command' | 'skill';
+  harness: string;
+  name: string;
+  label: string;
+  description: string;
+  insert: string;
+}
 export interface LaunchData {
   models: LaunchModel[];
   workspaces: LaunchWorkspace[];
+  commands?: SlashCommandItem[];
   run_modes: SettingsOption[];
   preselect: LaunchPreselect;
 }
@@ -1022,15 +1234,20 @@ export interface SayQuote {
 export interface SayPayload {
   text: string;
   files?: SayFile[];
+  /** true 时加入队列等本轮结束后执行，不插入正在跑的任务 */
+  queue?: boolean;
   /** 大厅发的（不是话题页） */
   room?: boolean;
   to?: string[];
   integrator?: string;
   quote?: SayQuote;
+  /** 话题页通过 @ 邀请作为完整子 Agent 工作的模型目录 key 列表 */
+  models?: string[];
 }
-/** outbox kind=stop 的 payload（v31）：带 collab 时只停这次协作排队和在跑的咨询轮，不停接收方别的工作 */
+/** outbox kind=stop 的 payload（v31）：带 collab 时只停这次协作排队和在跑的咨询轮，不停接收方别的工作；room 表示专项页负责人对话 */
 export interface StopPayload {
   collab?: string;
+  room?: boolean;
 }
 /** memory_fix 的 what：scope 改适用范围或条件（带 applies）、once 只限当次、confirm 确认长期（只认主人） */
 export const MEMORY_FIXES = ['scope', 'once', 'confirm'] as const;
@@ -1090,12 +1307,9 @@ export interface SettingsData {
   asks?: SettingsAsks;
   tabs: SettingsTab[];
   feishu: string;
-  /** v34：这个 Covey 认的网页操作；有 project_finish、project_stop、memory_undo 才画收尾、停止和记忆的「不对」，有 revisit_cancel（v35）才画定时回看的「取消」 */
+  /** v34：这个 Covey 认的网页操作；有 project_finish、project_stop、memory_undo 才画收尾、停止和记忆的「不对」，有 revisit_cancel（v35）才画定时回看的「取消」，有 project_join（v38）才能把话题拖进专项、手机上才有「移到专项」 */
   ops?: string[];
   config?: SettingsConfigPage | SettingsError;
-  /** v21 及以前：新话题、管家两页（v22 起并进 config） */
-  topic?: SettingsTopicPage | SettingsError;
-  main?: SettingsMainPage | SettingsError;
   workspace?: SettingsWorkspacePage | SettingsError;
   redaction?: SettingsRedactionPage | SettingsError;
   groups?: SettingsGroupsPage | SettingsError;
@@ -1111,13 +1325,13 @@ export interface SettingsResponse {
 /** outbox kind=settings 的 payload（v7；terms 是 v14：{add: string[], remove: string[]}） */
 export const SETTINGS_WHATS = [
   'row', 'untrust', 'note', 'redaction', 'terms', 'group',
-  'free', 'workspace_add', 'workspace_remove', 'workspace_prune', 'node_add', 'node_remove', 'refresh', 'proxy',
+  'free', 'workspace_add', 'workspace_remove', 'workspace_prune', 'node_add', 'node_remove', 'refresh', 'proxy', 'probe_model',
 ] as const;
 export type SettingsWhat = (typeof SETTINGS_WHATS)[number];
 /** v15：proxy 的 op */
 export const PROXY_OPS = ['enable', 'disable', 'row', 'pause', 'resume', 'remove'] as const;
 /** 同步条目 type=settings 的 key；settings 是设置快照，usage 是本周用量（v15），tidy 是整理专项的建议（v16） */
-export const SETTINGS_KEYS = ['settings', 'usage', 'tidy', 'asks'] as const;
+export const SETTINGS_KEYS = ['settings', 'usage', 'tidy', 'asks', 'resource_quota'] as const;
 export const isSettingsKey = (v: string): boolean => (SETTINGS_KEYS as readonly string[]).includes(v);
 
 /** v16：整理专项的建议。kind 对应的标签词、按钮字由 Covey 给（tag、verb），headline、from 也是 Covey 拼好的 */

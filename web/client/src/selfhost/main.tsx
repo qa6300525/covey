@@ -9,13 +9,14 @@ import { ErrorRender } from './ErrorRender';
 import RoutesComponent from '../app.tsx';
 import './index.css';
 import { Toaster } from '@client/src/components/ui/sonner';
+import { ThemeLayer } from '@client/src/cv/ThemeLayer';
 
 const MainApp = () => (
   <BrowserRouter basename="/">
     <AppContainer defaultTheme="light">
       <ErrorBoundary fallbackRender={({ error, resetErrorBoundary }) => <ErrorRender error={error as Error} resetErrorBoundary={resetErrorBoundary} />}>
         <RoutesComponent />
-        {createPortal(<Toaster />, document.body)}
+        {createPortal(<ThemeLayer><Toaster /></ThemeLayer>, document.body)}
       </ErrorBoundary>
     </AppContainer>
   </BrowserRouter>

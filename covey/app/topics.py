@@ -42,7 +42,11 @@ class RetiredHarness(ValueError):
 
 
 def topic_target(app, chat_id, topic):
-    """``app``'s context for the topic whose topic.json is ``topic``, as a message in its thread of ``chat_id``."""
+    """``app``'s context for the topic whose topic.json is ``topic``, as a message in its thread of ``chat_id``. A topic
+    with no root message (a project's lead, the butler's) is entered by its topic.json alone (Submission.rootless_context):
+    its root id of '' would give the context of no topic (T1170)."""
+    if not str(topic.get("root_id") or ""):
+        return app.submission.rootless_context(app.harness.context, topic)
     return app.submission.event_context(app.harness.context, {"chat_id": chat_id, "message_id": topic["root_id"]})
 
 

@@ -20,6 +20,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
+from covey.core.state import write_private_text
+
 # A session id that is a UUID (Codex's thread ids, pi's session ids): a HarnessSpec's session_pattern.
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
@@ -98,6 +100,8 @@ class HarnessCapabilities:
     # Sends RunRequest.instructions at system level on every turn. None does: the bridge rules
     # go in the user message, the model's own system prompt left as it is.
     system_instructions: bool = False
+    # The backend installs system instructions even when resuming a session that never had them.
+    managed_system_instructions: bool = False
     rate_limit_retry: bool = False  # a turn rate-limited with no reply is retried automatically (app/auto_retry.py)
     incomplete_retry: bool = False  # a turn ended incomplete (settle_timeout) with no reply is continued once, too
     fault_retry: bool = False  # tells a passing server fault (529, 5xx, a dropped connection: server_fault) from other failures
@@ -121,14 +125,19 @@ class HarnessCapabilities:
     read_only: bool = False
     # runs a 协作 turn (core/turn_source.py NEEDS): an ask in a temporary fork of the helper's native session, in a channel
     # topic of its own (app/collab_channel.py), held to CONSULT there; the helper's session, its pointer, history and 回退
-    # marker are never touched, and the fork's limits hold for that turn alone. Declared once a real write was refused in
-    # such a turn on the installed CLI (C8, docs/architecture.md 多参与者协作 · 能力与预检).
+    # marker are never touched, and the fork's limits hold for that turn alone. A Harness with no fork (``native_fork``
+    # off: Antigravity) answers in a new session from the helper's record and, where it reads it off this machine's files
+    # (``backend.session_digest``), its native conversation. Declared once a real write was refused in such a turn on the
+    # installed CLI (C8, docs/architecture.md 多参与者协作 · 能力与预检).
     collab: bool = False
     # Answers one question by itself (``backend.ask_once(ctx, system, data, *, heavy, limit, cwd)``, the answer's text, or
     # AskFailed): a system prompt and one JSON text in, in a process of its own with no tool that changes anything, no MCP
     # server, no hook and no saved session, its whole process group killed at the limit. The small model's questions go
     # there where no Claude Code is enabled (app/track_judge.py ``tools``); Claude Code's own one-shot is app/track_judge.py's.
     ask_once: bool = False
+    # A turn the owner stopped or a rate limit ended leaves its native session resumable: the Harness itself tidies the
+    # tool calls that never finished (app/sessions.py keeps).
+    resume_interrupted: bool = False
 
 
 class AskFailed(Exception):
@@ -165,9 +174,9 @@ def backend_capabilities(backend, ctx):
 # file snapshots) or runs the hub's relay, none of which exist there.
 # bridge_tools: the butler's tools are a process on this machine, its state directory too. collab: no device ran C8, and
 # its session store is the device's (app/collab_checks.py refuses a topic on a device). ask_once: its private home and
-# directory are this machine's.
+# directory are this machine's. resume_interrupted: no device turn was tried resuming after a stop.
 DEVICE_OFF = ("native_fork", "compaction", "turn_export", "redaction", "rewind", "command_stop", "bridge_tools", "collab",
-              "ask_once")
+              "ask_once", "resume_interrupted")
 
 
 def for_device(capabilities, ctx):
@@ -215,6 +224,9 @@ class RunRequest:
     # The bridge rules, for a backend whose capabilities declare system_instructions; "" otherwise
     # (the rules are then in the prompt).
     instructions: str = ""
+    # The submitted message by itself when the session has the rules at system level (``instructions``): the backend
+    # sends it as the turn's message and ``prompt`` as the turn's context file (turn_context_note). None otherwise.
+    user_message: str | None = None
 
     def __post_init__(self):
         if self.inputs is None:  # Started without inputs: nothing can stop it.
@@ -238,6 +250,26 @@ class RunRequest:
             raise JobCancelled(message)
 
 
+def turn_context_note(path) -> str:
+    """The system-level line that names a session's turn context file: what the Bridge gives each turn besides the
+    owner's words. A message that carries the rules itself (a fork's first one) is followed instead."""
+    return (f"Covey 每轮的上下文文件：{path}\n"
+            "用户消息里只有主人这一轮发来的原话。每轮开始先读这个文件：里面有当前时间、最近的对话、本任务检查点文件、"
+            "上次任务状态、附件和引用，以及新给的或有变化的记忆、原则、专项记忆和知识条目，照着办。"
+            "主人的原话以当前用户消息为准。当前用户消息自己带着 Covey 的规定和检查点文件时，以消息为准，不读这个文件。")
+
+
+def split_turn(request: "RunRequest", context_file: str) -> tuple[str, str]:
+    """A backend's system-level text and message for this turn. With the rules at system level (``user_message`` set)
+    the turn's context (``prompt``) goes in ``context_file`` of the topic, the system level gets the rules and the line
+    naming that file, and the message is the owner's words alone; otherwise (``instructions``, ``prompt``)."""
+    if request.user_message is None:
+        return request.instructions, request.prompt
+    path = request.context.session_path.parent / context_file
+    write_private_text(path, request.prompt)
+    return request.instructions + "\n\n" + turn_context_note(path), request.user_message
+
+
 @dataclasses.dataclass(frozen=True)
 class RunResult:
     text: str
@@ -249,6 +281,9 @@ class RunResult:
     # (Acme's 429 is its upstream's capacity, not the owner's quota). Replaces the shared
     # detail on the failure card; the label and recovery steps stay.
     failure_detail: str = ""
+    # The Harness's own words for the failure, as it said them (core/failure.py said_of: secrets, keys, paths, addresses
+    # hidden, one line, bounded): the failure card's 技术详情 shows them whatever the error (T872), "" for none.
+    backend_said: str = ""
     # What a limit or a passing server fault said of itself ({reset_at: epoch seconds, evidence: [rows]}), for the
     # automatic retry (app/auto_retry.py); None for a turn that ended otherwise.
     limit: dict | None = None
@@ -283,6 +318,12 @@ class BackendRuntime:
 
     def run(self, request: RunRequest) -> RunResult:
         raise NotImplementedError("a backend implements run(request)")
+
+    def start_refusal(self, ctx: BridgeContext):
+        """(error code, words, reset epoch or 0) when a turn on ``ctx`` would only fail the same way, so it is refused
+        before it starts (app/runs.py); None to start it. A backend that knows such a case says so (backends/agy). A
+        fourth item, a dict, adds its fields to the refused result's ``limit`` (agy's model ``group``)."""
+        return None
 
 
 class HarnessRegistry:

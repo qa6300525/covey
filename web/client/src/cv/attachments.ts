@@ -1,7 +1,9 @@
 import { useSyncExternalStore } from 'react';
 import { UPLOAD_MAX_BYTES, UPLOAD_MAX_FILES, UPLOAD_PART_BYTES, type SayFile } from '@shared/api.interface';
 import { uploadDone, uploadPart, uploadStart } from '@client/src/api/workbench';
+import { peerUrlForTopic } from '@client/src/api/peer';
 import { errorText } from '@client/src/lib/workbench-format';
+import { retryable } from './retryable';
 
 /** 输入框的一个附件（v20）：选好就开始传，传完才有 file（say 里带的编号） */
 export interface Attachment {
@@ -35,17 +37,16 @@ function base64Of(blob: Blob): Promise<string> {
   });
 }
 
+/** 出错了隔一会儿再试，最多再试 RETRIES 次；4xx（408、429 除外）不再试，直接报（T86 体检 #27b）。最后一次失败不再空等 */
 async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
-  let last: unknown;
-  for (let i = 0; i <= RETRIES; i += 1) {
+  for (let i = 0; ; i += 1) {
     try {
       return await fn();
     } catch (e) {
-      last = e;
+      if (i >= RETRIES || !retryable(e)) throw e;
       await new Promise<void>((r) => window.setTimeout(r, 600 * (i + 1)));
     }
   }
-  throw last;
 }
 
 /** 粘贴的截图没有名字（image.png），加上时刻免得几张同名 */
@@ -97,12 +98,44 @@ function setList(conv: string, f: (cur: Attachment[]) => Attachment[]): void {
 const patch = (conv: string, key: string, p: Partial<Attachment>): void =>
   setList(conv, (cur: Attachment[]) => cur.map((a: Attachment) => (a.key === key ? { ...a, ...p } : a)));
 
+/** 发出去的图在本页的样子（T933）：上传编号 -> 原文件（这次打开页面以来传的）；地址按需建、最多留 LOCAL_KEPT 个 */
+const LOCAL_KEPT = 40;
+const sentById = new Map<string, File>();
+const sizes = new WeakMap<File, [number, number]>();
+const localUrls = new Map<string, string>();
+
+/** 刚发出的一张图的本地地址和尺寸：Covey 的图传上来之前，气泡和你那一行先用它，不用等。没有原文件（刷新过）时用草稿里存的小图 */
+export function localImage(id: string): { src: string; w?: number; h?: number } | undefined {
+  const f: File | undefined = sentById.get(id);
+  if (!f) {
+    for (const list of lists.values()) {
+      const a: Attachment | undefined = list.find((x: Attachment) => x.file?.id === id && x.thumb);
+      if (a?.thumb) return { src: a.thumb };
+    }
+    return undefined;
+  }
+  let src: string | undefined = localUrls.get(id);
+  if (!src) {
+    src = URL.createObjectURL(f);
+    localUrls.set(id, src);
+    if (localUrls.size > LOCAL_KEPT) {
+      const [oldId, oldUrl] = localUrls.entries().next().value as [string, string];
+      localUrls.delete(oldId);
+      sentById.delete(oldId);
+      URL.revokeObjectURL(oldUrl);
+    }
+  }
+  const wh: [number, number] | undefined = sizes.get(f);
+  return wh ? { src, w: wh[0], h: wh[1] } : { src };
+}
+
 /** 图片缩成长边 THUMB_PX 的 JPEG data URL（存得下）；读不了就 undefined */
 function thumbOf(f: File): Promise<string | undefined> {
   return new Promise((resolve) => {
     const url: string = URL.createObjectURL(f);
     const img = new Image();
     img.onload = () => {
+      if (img.naturalWidth && img.naturalHeight) sizes.set(f, [img.naturalWidth, img.naturalHeight]);
       const k: number = Math.min(1, THUMB_PX / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
       const c = document.createElement('canvas');
       c.width = Math.max(1, Math.round(img.naturalWidth * k));
@@ -123,11 +156,12 @@ function thumbOf(f: File): Promise<string | undefined> {
   });
 }
 
-async function upload(conv: string, key: string, f: File, name: string): Promise<void> {
+async function upload(conv: string, key: string, f: File, name: string, peer?: string): Promise<void> {
   patch(conv, key, { phase: 'uploading', progress: 0, error: undefined });
   try {
     const mime: string = f.type || 'application/octet-stream';
-    const { id, parts } = await withRetry(() => uploadStart({ name, mime, size: f.size }));
+    const targetPeer: string | undefined = peer ?? peerUrlForTopic(conv);
+    const { id, parts } = await withRetry(() => uploadStart({ name, mime, size: f.size }, targetPeer ? { peer: targetPeer } : undefined));
     for (let n = 0; n < parts; n += 1) {
       if (!blobs.has(key)) return; // 删掉了
       const data: string = await base64Of(f.slice(n * UPLOAD_PART_BYTES, (n + 1) * UPLOAD_PART_BYTES));
@@ -135,6 +169,7 @@ async function upload(conv: string, key: string, f: File, name: string): Promise
       patch(conv, key, { progress: (n + 1) / parts });
     }
     const file: SayFile = await withRetry(() => uploadDone(id));
+    if (mime.startsWith('image/')) sentById.set(file.id, f);
     if (blobs.has(key)) patch(conv, key, { phase: 'done', progress: 1, file });
   } catch (e) {
     patch(conv, key, { phase: 'failed', error: errorText(e) });
@@ -145,7 +180,7 @@ async function upload(conv: string, key: string, f: File, name: string): Promise
 export const blobOf = (key: string): File | undefined => blobs.get(key);
 
 /** 一个对话（conv：话题、管家、负责人的 key）的草稿附件：add 选进来就开始传，remove 删掉，retry 重传失败的，clear 发出后清空 */
-export function useAttachments(conv: string): {
+export function useAttachments(conv: string, peerUrl?: string): {
   items: Attachment[];
   add: (files: FileList | File[]) => string;
   remove: (key: string) => void;
@@ -181,10 +216,15 @@ export function useAttachments(conv: string): {
       const name: string = nameOf(f);
       blobs.set(key, f);
       next.push({ key, name, mime: f.type || 'application/octet-stream', size: f.size, image, phase: 'uploading', progress: 0, at: Date.now() });
-      if (image) void thumbOf(f).then((thumb?: string) => thumb && blobs.has(key) && patch(conv, key, { thumb }));
-      void upload(conv, key, f, name);
     }
+    // 先放进列表再开始传（T86 体检 #27b）：以前先开传、后入列，upload 开头那次改状态找不到这一项，白写一遍存档；小图同理
     if (next.length) setList(conv, (cur: Attachment[]) => [...cur, ...next]);
+    for (const a of next) {
+      const f: File | undefined = blobs.get(a.key);
+      if (!f) continue;
+      if (a.image) void thumbOf(f).then((thumb?: string) => thumb && blobs.has(a.key) && patch(conv, a.key, { thumb }));
+      void upload(conv, a.key, f, a.name, peerUrl);
+    }
     return notes.join('；');
   };
   const remove = (key: string): void => {
@@ -194,7 +234,7 @@ export function useAttachments(conv: string): {
   const retry = (key: string): void => {
     const f: File | undefined = blobs.get(key);
     const a: Attachment | undefined = items.find((x: Attachment) => x.key === key);
-    if (f && a) void upload(conv, key, f, a.name);
+    if (f && a) void upload(conv, key, f, a.name, peerUrl);
   };
   const clear = (): void => {
     items.forEach((a: Attachment) => blobs.delete(a.key));

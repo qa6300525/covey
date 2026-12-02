@@ -54,6 +54,24 @@ def models_first(config, name):
     return tuple(first)
 
 
+def fallback_models(config, name=None):
+    """Optional fallback model list in harnesses.json (per-harness ``harnesses.<name>.fallback_models`` plus top-level
+    ``fallback_models``); () without one."""
+    items = []
+    if name:
+        own = config.get('harnesses', {}).get(name, {}).get('fallback_models', [])
+        if not isinstance(own, list) or not all(isinstance(x, str) and x for x in own):
+            raise ValueError('fallback_models must be a list of model ids: ' + name)
+        items.extend(own)
+    shared = config.get('fallback_models', [])
+    if not isinstance(shared, list) or not all(isinstance(x, str) and x for x in shared):
+        raise ValueError('fallback_models must be a list of model ids')
+    for x in shared:
+        if x not in items:
+            items.append(x)
+    return tuple(items)
+
+
 STARTUP_RETRY_SECONDS = 60  # A failed backend startup check is not run again sooner.
 
 
@@ -150,11 +168,7 @@ class Harness:
 
     def runs_jobs_of(self, record) -> bool:
         """Whether job ``record`` is this Harness's."""
-        backend = record.get("backend")
-        # compat(5535387): a job of the 豆包 Harness, folded into Claude as a provider and since removed, is
-        # Claude's, so the buttons on its card still find it; retire when no job record has backend "doubao"
-        # (compat_report: doubao-jobs)
-        return backend == self.spec.name or (backend == "doubao" and self.spec.name == "claude")
+        return record.get("backend") == self.spec.name
 
     def topic_records(self, ctx: BridgeContext, chat_id: str, **filters) -> list[dict[str, Any]]:
         """This Harness's chat jobs of the topic, newest first; ``filters`` (indexed fields, such as

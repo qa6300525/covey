@@ -8,6 +8,7 @@
  * - 跟随时（follow），新内容来了程序把滚动区拉到底；这次滚动是程序自己的（ownTop），不算你滚的。
  * - 你表示要往上看（滚轮向上、触控板往上推、手指往下拖、↑ / PageUp / Home）马上停止跟随，不等滚过一段距离。
  * - 你自己滚（含拖滚动条）往下回到底部附近（NEAR_BOTTOM 以内）再恢复跟随；点「回到最新」也恢复。
+ * - 进入对话停在最新一轮；从别的页后退回来的，回到离开时的位置（useScrollFollow.ts 记着），离底部远就不跟随。
  * - 话题页的总览只跟你滚的走：你往下滚收起（内容多出不到 COMPACT_ROOM 不收），滚到顶、或在顶上还往上滚时展开；程序的滚动不动它。
  */
 
@@ -107,8 +108,14 @@ export const pulled = (s: Follow, before: number, after: number): Follow =>
 /** 点「回到最新」 */
 export const home = (s: Follow): Follow => ({ ...s, follow: true, homing: true, ownTop: null, downBy: 0 });
 
+/** 你刚发出一句话：立刻恢复跟随到底（清除此前手动上翻或跳转的暂停状态） */
+export const sent = (s: Follow): Follow => ({ ...s, follow: true, homing: false, ownTop: null, downBy: 0 });
+
 /** 跳到某一轮（链接带 seq）或别的不是贴底的程序定位 */
 export const unfollow = (s: Follow): Follow => ({ ...s, follow: false, homing: false });
+
+/** 后退回到这个对话、程序把它滚回了离开时的位置（top）：离底部近就接着跟随，否则不跟随（下一次刷新不把你拉到底） */
+export const restored = (top: number, m: Metrics): Follow => ({ ...start(distance(m) < NEAR_BOTTOM, top), ownTop: top });
 
 /** 刚点了滚动区里的东西（展开一轮、展开全文），内容随之变了：不在底部附近就停止跟随，免得下一次刷新把你拉走 */
 export const clickedResize = (s: Follow, m: Metrics): Follow => (s.follow && distance(m) >= NEAR_BOTTOM ? { ...s, follow: false } : s);

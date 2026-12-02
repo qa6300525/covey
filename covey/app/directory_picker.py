@@ -10,6 +10,7 @@ key carries the device, and a directory chosen is ``alias:path``. An owner gets 
 search box, where the chat's ``spaces`` allow it (``DeviceGate``); the hub looks at no device path itself."""
 from __future__ import annotations
 
+import logging
 import copy
 import os
 from pathlib import Path
@@ -433,7 +434,8 @@ class DirectoryCache:
                 found = (read_device(device, path, query.strip(), state_dir) if device else
                          search_directories(path, query) if text else scan_directory(path))
                 result = {**found, 'stale': False}
-            except Exception:
+            except Exception as exc:  # Complete the future and release its slot even when a reader fails.
+                logging.getLogger(__name__).warning("directory scan worker failed: %s", type(exc).__name__)
                 result = {'entries': [], 'error': f'读取失败，{RETRY}。', 'stale': False}
             with self.lock:
                 self.pending.pop(key, None)

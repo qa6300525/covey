@@ -14,11 +14,14 @@ unreadable or lost mark means the rules must travel in the message.
 
 from __future__ import annotations
 
+import logging
 import hashlib
 import json
 from pathlib import Path
 
-from covey.core.harness import BridgeContext
+from covey.core.harness import BridgeContext, backend_capabilities
+from covey.core.jobs import RECALLED
+from covey.core.look import OWNER_STOPS
 from covey.core.session_guard import claim_native_session, finish_native_session, session_is_blocked
 from covey.core.state import read_json, utc_now_iso, write_json
 from covey.core.logs import append_private_text
@@ -26,6 +29,10 @@ from covey.core.session_state import capture_session_state, compare_and_set_sess
 from covey.core.session_state import read_session_id as state_read_session_id
 
 SYSTEM_RULES_DIR = "system-rules-sessions"
+# A turn ended by these keeps its native session where the Harness can resume it (``resume_interrupted``): the owner's
+# own stops (a recall is not one: its message is gone) and the failures below, which say nothing of the session.
+KEPT_STOPS = OWNER_STOPS - {RECALLED}
+KEPT_FAILURES = frozenset({"rate_limited", "server_fault"})
 
 
 def _rules_mark(ctx, backend: str, sid: str) -> Path:
@@ -46,10 +53,39 @@ def started_with_system_rules(ctx, backend: str, sid: str | None) -> bool:
         return False
 
 
-def mark_system_rules(ctx, backend: str, sid: str) -> None:
+def pinned_system_rules(ctx, backend: str, sid: str | None) -> str | None:
+    """The exact system-level rules text ``sid`` was pinned to when started (or backfilled); None when unmarked,
+    unpinned (a v1 mark without ``rules_text``), or unreadable."""
+    if not sid:
+        return None
+    try:
+        saved = read_json(_rules_mark(ctx, backend, sid))
+    except (OSError, ValueError):
+        return None
+    if not (isinstance(saved, dict) and saved.get("backend") == backend and saved.get("session_id") == sid):
+        return None
+    text = saved.get("rules_text")
+    return text if isinstance(text, str) and text else None
+
+
+def mark_system_rules(ctx, backend: str, sid: str, rules_text: str = "") -> None:
     path = _rules_mark(ctx, backend, sid)
     if not path.is_file():
-        write_json(path, {"version": 1, "backend": backend, "session_id": sid, "marked_at": utc_now_iso()})
+        payload: dict[str, object] = {"version": 1, "backend": backend, "session_id": sid, "marked_at": utc_now_iso()}
+        if rules_text:
+            payload["rules_text"] = rules_text
+        write_json(path, payload)
+        return
+    if not rules_text:
+        return
+    try:
+        saved = read_json(path)
+    except (OSError, ValueError):
+        return
+    if not (isinstance(saved, dict) and saved.get("backend") == backend and saved.get("session_id") == sid):
+        return
+    if not (isinstance(saved.get("rules_text"), str) and saved["rules_text"]):
+        write_json(path, {**saved, "rules_text": rules_text})
 
 
 class Sessions:
@@ -124,10 +160,60 @@ class Sessions:
             try:
                 confirmed = finish_native_session(ctx, self.harness.spec.name, sid, job.bridge_run_id,
                                                   allow_resume and not multiple_roots)
-            except Exception:
+            except Exception as exc:  # Unknown protection status must still seal every claim and clear the pointer.
+                logging.getLogger(__name__).warning("native session protection failed: %s", type(exc).__name__)
                 confirmed = False
             protected = protected and confirmed
-        if (not allow_resume or not protected) and clear_pointer and claims:
+        dropped_dirty = bool(getattr(job, "session_dropped", False) and not getattr(job, "session_dropped_untouched", False))
+        if (not allow_resume or not protected) and clear_pointer and (claims or dropped_dirty):
             # The native identity remains blocked even if /new changed this pointer.
             compare_and_set_session(ctx.session_path, self.harness.spec.session_pattern, revision, old_sid, None)
         return protected
+
+    def keeps(self, ctx, job, outcome, old_sid, new_sid) -> bool:
+        """Whether the turn's one native session stays resumable although the turn did not complete: the owner stopped
+        it (not by a recall) or a rate limit / transient server fault ended it (``KEPT_FAILURES``), on a Harness that
+        resumes such a session (``resume_interrupted``); never after a SIGTERM to the task runner, a paused native
+        question, a policy stop, or with more than one root session."""
+        try:
+            if not backend_capabilities(getattr(self.harness, "backend", None), ctx).resume_interrupted:
+                return False
+        except Exception as exc:  # a Harness that cannot say keeps nothing
+            logging.getLogger(__name__).warning("backend resume capabilities failed: %s", type(exc).__name__)
+            return False
+        if job.interrupted or job.native_question_deferred:
+            return False
+        if outcome is not None and outcome.policy_event is not None:
+            return False
+        if job.cancel_event.is_set():
+            if job.cancel_requested_by not in KEPT_STOPS:
+                return False
+        elif not (outcome is not None and outcome.status == "failed" and outcome.error_code in KEPT_FAILURES):
+            return False
+        return len({sid for sid in (*job.native_session_claims, old_sid, new_sid) if sid}) == 1
+
+    def keep_session_from_worker(self, ctx, job, old_sid, new_sid, revision) -> bool:
+        """Release the guard of the turn's one native session (``keeps``) without a verified reply, and point the topic
+        at it when the turn started it. Whether it was kept: when not, the caller blocks it as before."""
+        entered_sid = None if getattr(job, "session_dropped", False) else old_sid
+        roots = {sid for sid in (*job.native_session_claims, entered_sid, new_sid) if sid}
+        if len(roots) != 1:
+            return False
+        sid = next(iter(roots))
+        try:
+            claims = job.native_session_claims
+            if sid not in claims:
+                if not self.harness.spec.session_pattern.fullmatch(sid):
+                    return False
+                claim_native_session(ctx, self.harness.spec.name, sid, job.bridge_run_id)
+                claims.add(sid)
+                job.native_session_claims = claims
+            if not finish_native_session(ctx, self.harness.spec.name, sid, job.bridge_run_id, True):
+                return False
+            if sid != old_sid:
+                self.record_session_from_worker(ctx, old_sid, sid, revision)
+        except Exception as exc:  # noqa: BLE001 - the caller blocks the session instead
+            self.runtime.log(f"{self.harness.spec.name} session not kept: {type(exc).__name__}")
+            return False
+        self.runtime.log(f"kept {self.harness.spec.name} session {sid} after an unfinished turn")
+        return True

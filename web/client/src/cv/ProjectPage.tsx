@@ -1,23 +1,24 @@
 import React from 'react';
-import { Link, Navigate, useLocation, useParams } from 'react-router-dom';
-import { Play } from 'lucide-react';
+import { Link, useLocation, useParams } from 'react-router-dom';
+import { PanelRight, Play } from 'lucide-react';
 import type { SnapshotProject, SnapshotTopic } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { newOpId, useReport, useSnapshot } from '@client/src/hooks/use-workbench';
 import { shortTime } from '@client/src/lib/workbench-format';
 import { Conversation } from './Conversation';
+import { SessionChip } from './SessionChip';
 import ProjectGraph from './ProjectGraph';
 import ProjectRail from './ProjectRail';
 import ProjectReport from './ProjectReport';
 import { ToneBar } from './ProjectsPage';
-import { Head } from './Shell';
+import { Head } from './Head';
+import { setProjectRail, useUi } from './store';
 import { DurValue, Pill, Tile, useTick } from './ui';
 import { haltWords, isHalted, leadOf, metrics, ownTopics, projectNote, projectPill, toneCounts, type ProjectMetrics } from './projectData';
 import { TopicBadge } from './RoleAvatar';
 import { ProjectOps } from './V34Bits';
 import { useOutboxOp } from './sendOp';
 import './recover.css';
-import './mproj.css';
 import { STATES } from './look.gen';
 import { byUpdated, fmtTok, hhmm, isRunning, isWaiting, toneOf, type ToneKey } from './lib';
 import { listTone } from './topicText';
@@ -46,47 +47,6 @@ const ProjectTabs: React.FC<{ base: string; view: View; mobile?: boolean; rail?:
   );
 };
 
-/** 电脑：专项头部的五块磁贴（手机是 MetricLine 一行） */
-export const MetricStrip: React.FC<{ m: ProjectMetrics; topics: SnapshotTopic[] }> = ({ m, topics }) => {
-  const now: number = useTick(30000);
-  const waiting: number = topics.filter(isWaiting).length;
-  const run: number = topics.filter(isRunning).length;
-  return (
-    <div className="strip">
-      <div className="tiles" style={{ gridTemplateColumns: 'repeat(5,1fr)' }}>
-        <div className="tile">
-          <div className="k">话题</div>
-          <div className="v">{topics.length}</div>
-          <div className="seg">
-            {topics.map((t: SnapshotTopic) => (
-              <i key={t.key} className={`tone-${listTone(t)}`} style={{ flex: 1, background: 'var(--c)' }} />
-            ))}
-          </div>
-        </div>
-        <div className="tile" title="专项开张到现在过了多久（日历时间，不管有没有话题在干活）">
-          <div className="k">开张至今</div>
-          <div className="v">{m.startedAt ? <DurValue sec={Math.max(60, now - m.startedAt)} /> : '—'}</div>
-        </div>
-        <div className="tile" title="专项里每个话题实际在跑的时间加起来；几个话题同时跑会各算各的，所以可能比“开张至今”还长">
-          <div className="k">各话题干活合计</div>
-          <div className="v">{m.work ? <DurValue sec={m.work} /> : '—'}</div>
-        </div>
-        <div className={`tile${waiting ? ' c-wait' : ''}`}>
-          <div className="k">等你</div>
-          {/* 有话题在等你时先说几个（和看板一致）；没有时说你平时多久回 */}
-          <div className="v">{!waiting && m.avgWait !== null ? <DurValue sec={m.avgWait} /> : waiting}</div>
-          <div className="sub">{!waiting && m.avgWait !== null ? '现在没有 · 平均' : '个话题'}</div>
-        </div>
-        <div className="tile">
-          <div className="k">token</div>
-          <div className="v">{m.tokens ? fmtTok(m.tokens) : '—'}</div>
-          <div className="sub">{m.cachePct !== null ? `缓存命中 ${m.cachePct}%` : run ? `${run} 在做` : ''}</div>
-        </div>
-      </div>
-    </div>
-  );
-};
-
 /** 手机：标签下面一行——一条按状态排的色条、按状态的话题数（要紧的上色）、token。电脑上的五块磁贴在手机上占一屏的一成、还会折行，开张至今和等你的平均在报告里 */
 const MetricLine: React.FC<{ m: ProjectMetrics; topics: SnapshotTopic[] }> = ({ m, topics }) => {
   const tones: ToneKey[] = topics.map(listTone);
@@ -98,6 +58,29 @@ const MetricLine: React.FC<{ m: ProjectMetrics; topics: SnapshotTopic[] }> = ({ 
         {toneCounts(tones).map(([k, n]) => <span key={k} className={`pl-n tone-${k}`}> · {n} {STATES[k].word}</span>)}
       </span>
       {m.tokens ? <span className="pm-tok short">{fmtTok(m.tokens)} token</span> : null}
+    </div>
+  );
+};
+
+/** 电脑：紧凑单行指标带（把原 100px 五块大磁贴浓缩为 30px 一行，完整大磁贴保留在「报告」标签页） */
+const MetricBar: React.FC<{ m: ProjectMetrics; topics: SnapshotTopic[] }> = ({ m, topics }) => {
+  const now: number = useTick(30000);
+  const tones: ToneKey[] = topics.map(listTone);
+  const waiting: number = topics.filter(isWaiting).length;
+  return (
+    <div className="pm-bar">
+      <ToneBar tones={tones} />
+      <span className="pl-counts">
+        <b>{topics.length}</b> 个话题
+        {toneCounts(tones).map(([k, n]) => <span key={k} className={`pl-n tone-${k}`}> · {n} {STATES[k].word}</span>)}
+      </span>
+      {m.startedAt ? <span className="pm-kv">开张 <DurValue sec={Math.max(60, now - m.startedAt)} /></span> : null}
+      {m.work ? <span className="pm-kv">合计 <DurValue sec={m.work} /></span> : null}
+      {!waiting && m.avgWait !== null ? <span className="pm-kv">均回 <DurValue sec={m.avgWait} /></span> : null}
+      <span className="pm-right">
+        {m.tokens ? <span className="pm-tok short">{fmtTok(m.tokens)} tok</span> : null}
+        {m.cachePct !== null ? <span className="pm-kv">缓存 {m.cachePct}%</span> : null}
+      </span>
     </div>
   );
 };
@@ -150,18 +133,34 @@ const ProjectPage: React.FC = () => {
   const { key = '' } = useParams();
   const loc = useLocation();
   const desktop: boolean = useIsDesktop();
+  const ui = useUi();
   const { data: snap } = useSnapshot();
   const { data: rep } = useReport(key);
   const p: SnapshotProject | undefined = snap?.projects.find((x: SnapshotProject) => x.key === key);
   if (!snap) return null;
-  if (!p) return <Navigate to="/" replace />;
+  if (!p) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+        <Head title="专项" back="/projects" />
+        <div style={{ padding: 24 }}>
+          <p className="t2" style={{ margin: 0 }}>没找到这个专项。</p>
+          <p className="t3" style={{ margin: '6px 0 14px', fontSize: 13 }}>它可能已经结束，或者合并到别的专项里了；刚建的要等下一次同步才出现。</p>
+          <span style={{ display: 'inline-flex', gap: 8 }}>
+            <Link to="/projects" className="btn sm pri">看全部专项</Link>
+            <Link to="/" className="btn sm">去看板</Link>
+          </span>
+        </div>
+      </div>
+    );
+  }
   const rest: string = loc.pathname.slice(`/projects/${encodeURIComponent(key)}`.length);
   const asked: View = rest.startsWith('/graph') ? 'graph' : rest.startsWith('/report') ? 'report' : rest.startsWith('/rail') ? 'rail' : 'chat';
   const base: string = `/projects/${encodeURIComponent(key)}`;
   const topics: SnapshotTopic[] = ownTopics(snap, p);
   const lead: SnapshotTopic | undefined = leadOf(snap, p);
-  // 电脑上右栏常驻，“记忆与文件”只是对话；没有负责人那一路时也没有右栏
+  // 电脑上右栏可一键收起，“记忆与文件”只是对话；没有负责人那一路时也没有右栏
   const view: View = asked === 'rail' && (desktop || !lead) ? 'chat' : asked;
+  const railOpen: boolean = ui.projectRail;
   const m: ProjectMetrics = metrics(rep, p, topics);
   // 专项的胶囊：话题里最急的那件（话题按列表的颜色读，和专项一览、侧栏一致）；都不急时是专项自己的状态，灰色
   const { tone: pillTone, text: pillText } = projectPill(p, topics.map(listTone), lead);
@@ -179,18 +178,30 @@ const ProjectPage: React.FC = () => {
         right={
           desktop ? (
             <>
-              {p.counts.running ? <span className="t2" style={{ fontSize: 12 }}>{p.counts.running} 在做</span> : null}
+              {!isHalted(p) ? <ProjectOps key={p.key} p={p} /> : null}
               {started ? <span className="tag t">{started}</span> : null}
-              <span style={{ width: 12 }} />
               <ProjectTabs base={base} view={view} />
+              {view === 'chat' && lead ? (
+                <button
+                  type="button"
+                  className={`ib${railOpen ? ' on' : ''}`}
+                  aria-pressed={railOpen}
+                  aria-label={railOpen ? '收起右栏' : '展开右栏'}
+                  title={railOpen ? '收起右栏（此刻、记忆与文件）' : `展开右栏${p.counts.running ? `（${p.counts.running} 在做）` : '（此刻、记忆与文件）'}`}
+                  onClick={() => setProjectRail(!railOpen)}
+                >
+                  <PanelRight />
+                  {!railOpen && p.counts.running ? <i className="ib-dot" /> : null}
+                </button>
+              ) : null}
             </>
           ) : undefined
         }
       />
-      {isHalted(p) ? <HaltBar key={p.key} p={p} /> : <ProjectOps key={p.key} p={p} wrap />}
+      {isHalted(p) ? <HaltBar key={p.key} p={p} /> : !desktop ? <ProjectOps key={p.key} p={p} wrap /> : null}
       {desktop ? null : <ProjectTabs base={base} view={view} mobile rail={!!lead} />}
-      {view === 'chat' && !lead && !desktop ? null : view === 'report' || view === 'rail' ? null : desktop ? <MetricStrip m={m} topics={topics} /> : <MetricLine m={m} topics={topics} />}
-      <div style={{ display: 'flex', flex: 1, minHeight: 0, marginTop: view === 'report' || view === 'rail' ? 0 : desktop ? 10 : 4 }}>
+      {view === 'chat' && !lead && !desktop ? null : view === 'report' || view === 'rail' ? null : desktop ? <MetricBar m={m} topics={topics} /> : <MetricLine m={m} topics={topics} />}
+      <div style={{ display: 'flex', flex: 1, minHeight: 0, marginTop: desktop || view === 'report' || view === 'rail' ? 0 : 4 }}>
         {view === 'graph' ? (
           <ProjectGraph p={p} topics={topics} lead={lead} m={m} />
         ) : view === 'report' ? (
@@ -199,7 +210,6 @@ const ProjectPage: React.FC = () => {
           <ProjectRail p={p} topics={topics} mobile />
         ) : lead ? (
           <>
-            {/* 手机上输入框旁还有加号、停止和发送，长占位折成两行把输入框撑高：只留前半句 */}
             <Conversation
               key={lead.key}
               topicKey={lead.key}
@@ -207,16 +217,19 @@ const ProjectPage: React.FC = () => {
               who="负责人"
               room={{ lead: { key: lead.key, project: p.key } }}
               head={
-                desktop ? (
-                  <p className="t3 rm-lead-note">大厅里和这位负责人有关的部分；在这里说的话交给它，和在 <Link to="/butler">大厅</Link> 里 @ 它一样。</p>
-                ) : (
-                  // 手机上这句常驻在对话上面，两行太占地方：只留一行
-                  <p className="t3 rm-lead-note">这里说的话交给负责人，和在 <Link to="/butler">大厅</Link> 里 @ 它一样</p>
-                )
+                // 会话体检（v47）的胶囊在这句的右边：负责人的会话离新开还有多远
+                <div className="rm-lead-head">
+                  {desktop ? (
+                    <p className="t3 rm-lead-note">大厅里和这位负责人有关的部分；在这里说的话交给它，和在 <Link to="/butler">大厅</Link> 里 @ 它一样。</p>
+                  ) : (
+                    <p className="t3 rm-lead-note">这里说的话交给负责人，和在 <Link to="/butler">大厅</Link> 里 @ 它一样</p>
+                  )}
+                  <SessionChip topic={lead} />
+                </div>
               }
-              placeholder={desktop ? '对负责人说一句，它会协调这个专项' : '对负责人说一句'}
+              placeholder={desktop ? '对负责人说一句，它会协调这个专项（同在大厅里 @ 它）' : '对负责人说一句'}
             />
-            {desktop ? <ProjectRail p={p} topics={topics} /> : null}
+            {desktop && railOpen ? <ProjectRail p={p} topics={topics} /> : null}
           </>
         ) : (
           <Fallback topics={topics} sel={selTopic} desktop={desktop} />

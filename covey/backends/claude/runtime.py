@@ -9,6 +9,7 @@ backends/claude/control.py, the argv and environment backends/claude/argv.py.
 
 from __future__ import annotations
 
+import dataclasses
 import subprocess
 import time
 import uuid
@@ -20,11 +21,13 @@ from covey.backends.claude.completion import ClaudeReplyState, result_failure
 from covey.backends.claude.control import ClaudeControl
 from covey.backends.claude.events import ClaudeEventAdapter
 from covey.backends.claude.hooks import TurnHooks
-from covey.backends.claude.process import (ClaudeProcess, IMAGE_FRAME, failure_event, save_transport_details, transport_error,
-                                                    transport_failure_details)
+from covey.backends.claude.process import (ClaudeProcess, IMAGE_FRAME, failure_event, said_words,
+                                            save_transport_details, transport_error, transport_failure_details)
 from covey.core.attachments import MAX_IMAGE_BYTES, read_images
 from covey.core.completion import CompletionBudget
-from covey.core.harness import JobCancelled
+from covey.core.failure import said_of
+from covey.core.harness import JobCancelled, turn_context_note
+from covey.core.state import write_private_text
 from covey.core.model_policy import policy_where, stop_detail, tolerated_line
 
 # Seconds the CLI has to exit once its output ends; still running then, the run failed (process_exit).
@@ -175,6 +178,18 @@ def settle_subtasks(adapter, ctx, session_id, env):
         return
 
 
+# A session with the rules at system level (request.instructions) gets the turn's context in this file of its topic, the
+# owner's words alone as the message (core/harness.py turn_context_note).
+CONTEXT_FILE = "claude-turn.md"
+
+
+def system_prompt(request) -> str:
+    """What ``--append-system-prompt`` adds: the rules and the line naming the turn's context file; '' without rules."""
+    if not request.instructions:
+        return ""
+    return request.instructions + "\n\n" + turn_context_note(request.context.session_path.parent / CONTEXT_FILE)
+
+
 class _Uncounted:
     """No turn's usage: an idle compaction's request is counted nowhere."""
 
@@ -191,7 +206,7 @@ def compact_only(backend, request, env):
     ctx, child = request.context, turn_env(request.context, env)
 
     def spawn():
-        return ClaudeProcess(stream_argv(backend, ctx, request.session_id, instructions=request.instructions), ctx,
+        return ClaudeProcess(stream_argv(backend, ctx, request.session_id, instructions=system_prompt(request)), ctx,
                              child, cancel=request.inputs.cancel_event, observe=request.observers.process)
     return compact_before_turn(request, env, spawn, lambda kind, data: None, lambda: None, _Uncounted())
 
@@ -247,11 +262,19 @@ def run_stream(backend, request, env):
     adapter.subtasks.locate = lambda: (subagents_dir(ctx, state.session_id, env), adapter.usage.start)
     child_env = turn_env(ctx, env)
 
+    session_touched = False
+
     def spawn():
-        return ClaudeProcess(stream_argv(backend, ctx, session_id, instructions=request.instructions), ctx, child_env,
+        return ClaudeProcess(stream_argv(backend, ctx, session_id, instructions=system_prompt(request)), ctx, child_env,
                              cancel=request.inputs.cancel_event, observe=request.observers.process)
+
+    def spawn_for_compact():
+        nonlocal session_touched
+        session_touched = True
+        return spawn()
+
     try:
-        compact_before_turn(request, env, spawn, emit, flush_events, adapter.usage)
+        compact_before_turn(request, env, spawn_for_compact, emit, flush_events, adapter.usage)
         process = spawn()
         stage = "initialize"
         hooks = TurnHooks(ctx)  # The subagents' rules, the Bridge's tools refused to them, the butler's one reminder.
@@ -262,9 +285,12 @@ def run_stream(backend, request, env):
             state.accept(row)
         request.observers.control(control)
         stage = "build_input"
-        content = image_content(request.inputs.attachments, prompt)
+        if request.user_message is not None:
+            write_private_text(ctx.session_path.parent / CONTEXT_FILE, prompt)
+        content = image_content(request.inputs.attachments, prompt if request.user_message is None else request.user_message)
         adapter.usage.arm(time.time())
         stage = "send_input"
+        session_touched = True
         control.prompt_id = str(uuid.uuid4())
         control.send_user(content, control.prompt_id)
         stage = "receive_events"
@@ -285,7 +311,12 @@ def run_stream(backend, request, env):
         transport_details = transport_failure_details(exc, stage, process)
     finally:
         failure, cleanup, rc = close_stream(request, process, control, emit, flush_events, failure, rc)
-    result = state.finish(rc, cleanup=cleanup, failure=failure, stopped=stopped)
+    result = state.finish(rc, cleanup=cleanup, failure=failure, stopped=stopped, session_untouched=not session_touched)
+    if result.is_error and not result.backend_said and result.outcome is not None and result.outcome.status == "failed":
+        # No result row said why (a transport failure, an exit): the CLI's stderr or the transport's reason does (T872).
+        said = said_of(said_words(process, transport_details, stage, rc))
+        if said:
+            result = dataclasses.replace(result, backend_said=said)
     save_transport_details(state, transport_details)
     diagnosis = failure_event(result.outcome, transport_details, stage, process, rc)
     if diagnosis is not None:

@@ -4,7 +4,7 @@ At the start of an ordinary topic's turn ``note`` finds the repository of its wo
 holding ``.git``, a linked worktree counting as the repository its ``.git`` file points to; cached for ``TTL`` seconds, at
 most ``DEPTH`` levels up, nothing for a device) and the other topics with a running or queued task whose workdir is in the
 same repository and whose record changed within ``WINDOW`` seconds. With any it is one line naming them (T number and title)
-and the rule for pushing, merging and deploying; without, ''. Never blocks and never raises: a path that cannot be read is
+and the rule for pushing, merging and deploying; without, ''. A path that cannot be read is
 no repository.
 """
 from __future__ import annotations
@@ -116,10 +116,10 @@ def similar(a, b) -> float:
 
 def duplicates(state_dir, topic_id, workdir, title, now=None) -> list[str]:
     """``named`` of the topics working in ``workdir``'s repository with a title like ``title`` (SIMILAR), for the butler's
-    topic_start to say 可能重复; [] for none and on any failure. It only says so, never refuses."""
+    topic_start to say 可能重复; [] for none or an unreadable record. It only says so, never refuses."""
     try:
         return [named for named, other in others(state_dir, topic_id, workdir, now) if similar(title, other) >= SIMILAR][:SHOWN]
-    except Exception:  # noqa: BLE001 - a hint
+    except (OSError, ValueError):  # a hint
         return []
 
 
@@ -132,7 +132,7 @@ def note(ctx, job, now=None) -> str:
                 or getattr(job, "read_only", False)):
             return ""
         names = others(ctx.state_dir, topic, ctx.workdir, now)
-    except Exception:  # noqa: BLE001 - a hint, never a failed turn
+    except (OSError, ValueError):  # a hint, never a failed turn
         return ""
     if not names:
         return ""

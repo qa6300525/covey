@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
+import os
+import re
 import subprocess
 import threading
 import time
@@ -10,12 +12,92 @@ from pathlib import Path
 
 from covey.backends.claude.argv import stream_argv
 from covey.backends.claude.process import ClaudeProcess
+from covey.backends.claude.sessions import claude_projects_root
 from covey.core.defaults import ULTRACODE, ULTRACODE_RUNS_AS
 from covey.core.state import read_json, write_json
 
 _LOCK = threading.RLock()
 _CACHE = {}
 EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", ULTRACODE})
+_CONTEXT_TAG_RE = re.compile(r"\[[^\]]*\]$")
+
+
+def _strip_context_tag(slug: str) -> str:
+    return _CONTEXT_TAG_RE.sub("", str(slug or "").strip())
+
+
+def _parse_capability_efforts(raw_caps: str) -> dict[str, list[str]]:
+    """Parse ``CLAUDE_CODE_MODEL_CAPABILITIES`` (``slug=effort,xhigh_effort,max_effort;...``) into effort lists."""
+    parsed: dict[str, list[str]] = {}
+    for entry in str(raw_caps or "").split(";"):
+        slug, sep, flags_raw = entry.strip().partition("=")
+        slug = slug.strip()
+        if not sep or not slug:
+            continue
+        flags = {f.strip() for f in flags_raw.split(",") if f.strip()}
+        if "effort" not in flags:
+            continue
+        levels = ["low", "medium", "high"]
+        if "xhigh_effort" in flags:
+            levels.append("xhigh")
+        if "max_effort" in flags:
+            levels.append("max")
+        parsed[slug] = levels_with_ultracode(levels)
+        parsed[_strip_context_tag(slug)] = parsed[slug]
+    return parsed
+
+
+def merge_picker_settings(catalog: dict, env: dict | None = None) -> dict:
+    """Enrich ``catalog`` with channel labels and missing models from ``~/.claude/settings.json``'s ``modelPicker``."""
+    settings_file = claude_projects_root(env).parent / "settings.json"
+    try:
+        settings = read_json(settings_file)
+    except (OSError, ValueError):
+        return catalog
+    if not isinstance(settings, dict):
+        return catalog
+    picker = settings.get("modelPicker")
+    options = picker.get("options") if isinstance(picker, dict) else None
+    if not isinstance(options, list) or not options:
+        return catalog
+    settings_env = settings.get("env") if isinstance(settings.get("env"), dict) else {}
+    cap_efforts = _parse_capability_efforts(settings_env.get("CLAUDE_CODE_MODEL_CAPABILITIES", ""))
+    updated = dict(catalog)
+    ordered_keys: list[str] = []
+    for opt in options:
+        if not isinstance(opt, dict):
+            continue
+        raw_slug = str(opt.get("model") or "").strip()
+        if not raw_slug:
+            continue
+        bare_slug = _strip_context_tag(raw_slug)
+        label = str(opt.get("label") or "").strip()
+        desc = str(opt.get("description") or "").strip()
+        target_slug = bare_slug if bare_slug in updated else (raw_slug if raw_slug in updated else bare_slug)
+        existing = updated.get(target_slug)
+        if existing is not None:
+            updated[target_slug] = {
+                **existing,
+                "display_name": label or existing.get("display_name") or target_slug,
+                **({"description": desc} if desc else {}),
+            }
+        else:
+            levels = cap_efforts.get(raw_slug) or cap_efforts.get(bare_slug) or []
+            updated[target_slug] = catalog_row(target_slug, label or target_slug, desc, levels, "")
+        if target_slug not in ordered_keys:
+            ordered_keys.append(target_slug)
+    # Place non-picker entries first/after cleanly while keeping picker options in their configured order.
+    result: dict = {}
+    for k, v in updated.items():
+        if "/" not in k and k not in ordered_keys:
+            result[k] = v
+    for k in ordered_keys:
+        if k in updated:
+            result[k] = updated[k]
+    for k, v in updated.items():
+        if k not in result:
+            result[k] = v
+    return result
 
 
 def levels_with_ultracode(efforts):
@@ -98,7 +180,7 @@ def model_catalog(backend, ctx, env, *, refresh=False):
                                     options={"login_shell": True} if ctx.options.get("login_shell") else {})
         process = ClaudeProcess(stream_argv(backend, probe, catalog=True), probe, env)
         try:
-            catalog = keep_gateway_models(probe, normalize_catalog(process.initialize()))
+            catalog = keep_gateway_models(probe, merge_picker_settings(normalize_catalog(process.initialize()), env))
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError("Claude 模型目录查询超时，请稍后刷新") from exc
         finally:

@@ -76,7 +76,8 @@ def online_config(profile, app_id, *, runner=None):
     menus = [(str(item.get("event_key") or ""), str(item.get("default_name") or (item.get("i18n_name") or {}).get("zh_cn") or ""))
              for item in bot.get("bot_menus") or [] if isinstance(item, dict)]
     callbacks = (app.get("callback_info") or {}).get("subscribed_callbacks") or []
-    return {"scopes": {str(s.get("scope")) for s in app.get("scopes") or [] if isinstance(s, dict)},
+    return {"scopes": {str(s.get("scope")) for s in app.get("scopes") or [] if isinstance(s, dict)
+                       and ("token_types" not in s or "tenant" in (s.get("token_types") or ()))},
             "events": {str(e.get("event_type")) for e in version.get("event_infos") or [] if isinstance(e, dict)},
             "callbacks": {str(c) for c in callbacks},
             "bot": "bot" in (version.get("ability") or {}) or bool(bot),

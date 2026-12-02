@@ -6,10 +6,11 @@ import type { LibraryItem, MemoryItem, SnapshotProject, SnapshotTopic } from '@s
 import { newOpId, useTopicByNumber } from '@client/src/hooks/use-workbench';
 import { toDate } from '@client/src/lib/workbench-format';
 import { sendAndWait } from './sendOp';
-import { useTick } from './ui';
+import { ConfirmButton, useTick } from './ui';
 import { fmtDur, fmtTok, isRunning, topicHref } from './lib';
 import { isLayered } from './memoryLayers';
 import { MemoryPanel } from './MemoryPanel';
+import { STOPPING_WORD } from './opWords';
 import './rail.css';
 
 /** 专项右栏（T550 评审第 11 条）：此刻、记忆、文件三块，整栏一起滚，哪块都不裁。
@@ -64,7 +65,7 @@ const NowBlock: React.FC<{ live: SnapshotTopic[] }> = ({ live }) => {
         shown.map((t: SnapshotTopic) => (
           <Link key={t.key} to={topicHref(t)} className="nowrow">
             <Loader2 className="sp" />
-            <span className="tx"><b>T{t.number} {t.title}</b><small>{t.running?.step_label || '在做…'}</small></span>
+            <span className="tx"><b>T{t.number} {t.title}</b><small>{t.progress?.stopping ? STOPPING_WORD : t.running?.step_label || '在做…'}</small></span>
             <span className="tm">{t.running?.started_at ? fmtDur(now - t.running.started_at) : ''}</span>
           </Link>
         ))
@@ -86,7 +87,7 @@ const NowBlock: React.FC<{ live: SnapshotTopic[] }> = ({ live }) => {
   );
 };
 
-const MemRow: React.FC<{ m: MemoryItem; open: boolean; onToggle: () => void; onForget: (m: MemoryItem) => void }> = ({ m, open, onToggle, onForget }) => {
+const MemRow: React.FC<{ m: MemoryItem; open: boolean; busy: boolean; onToggle: () => void; onForget: (m: MemoryItem) => void }> = ({ m, open, busy, onToggle, onForget }) => {
   const byNum = useTopicByNumber();
   const n: number | undefined = m.origin?.topic_number;
   const from: SnapshotTopic | undefined = n ? byNum.get(n) : undefined;
@@ -108,7 +109,7 @@ const MemRow: React.FC<{ m: MemoryItem; open: boolean; onToggle: () => void; onF
             {src && src !== m.said_by ? <span>{src}</span> : null}
             {m.at ? <span>{when(m.at)} 记下</span> : null}
             <span className="sp" />
-            {m.id ? <button type="button" className="a-mwrong" onClick={() => onForget(m)} title="这条记错了：作废它，以后不再照着做">不对</button> : null}
+            {m.id ? <ConfirmButton className="a-mwrong" confirm="确认作废" disabled={busy} onConfirm={() => onForget(m)} title="这条记错了：作废它，以后不再照着做。要再点一下">不对</ConfirmButton> : null}
           </div>
         </div>
       ) : null}
@@ -125,8 +126,13 @@ const MemBlock: React.FC<{ p: SnapshotProject }> = ({ p }) => {
   const pick: MemoryItem[] = who === 'all' ? list : list.filter((m: MemoryItem) => isYou(m) === (who === 'you'));
   const shown: MemoryItem[] = all ? pick : pick.slice(0, MEM_FIRST);
   // 「不对」：作废这条专项记忆（同飞书专项卡上的删、三层记忆面板的不对），等 Covey 的回执（“已作废：…”）再说结果
+  // 发出去到有回执之间这一条不能再点（以前能连点，发出好几条）
+  const [forgetting, setForgetting] = useState<string | null>(null);
   const forget = (m: MemoryItem): void => {
-    void sendAndWait({ op_id: newOpId(), kind: 'forget', project_key: p.key, payload: { project_key: p.key, entry_id: m.id } }, '已发出：作废这条记忆');
+    if (!m.id || forgetting) return;
+    setForgetting(m.id);
+    void sendAndWait({ op_id: newOpId(), kind: 'forget', project_key: p.key, payload: { project_key: p.key, entry_id: m.id } }, '已发出：作废这条记忆')
+      .finally(() => setForgetting(null));
   };
   const keyOf = (m: MemoryItem, i: number): string => m.id ?? `i${i}`;
   return (
@@ -141,7 +147,7 @@ const MemBlock: React.FC<{ p: SnapshotProject }> = ({ p }) => {
       ) : null}
       {list.length ? (
         shown.map((m: MemoryItem, i: number) => (
-          <MemRow key={keyOf(m, i)} m={m} open={open === keyOf(m, i)} onToggle={() => setOpen(open === keyOf(m, i) ? null : keyOf(m, i))} onForget={forget} />
+          <MemRow key={keyOf(m, i)} m={m} open={open === keyOf(m, i)} busy={forgetting !== null} onToggle={() => setOpen(open === keyOf(m, i) ? null : keyOf(m, i))} onForget={forget} />
         ))
       ) : (
         <p className="t3 a-rempty">还没有记忆。你定下的事、负责人总结的约定会记在这里。</p>

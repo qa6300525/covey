@@ -4,7 +4,7 @@ import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import type { OutboxView, QuestionItem, QuestionOption, QuestionView } from '@shared/api.interface';
 import { newOpId, useSendOutbox } from '@client/src/hooks/use-workbench';
 import { errorText } from '@client/src/lib/workbench-format';
-import { SEND_KEY } from './composerText';
+import { NEWLINE_KEY, SEND_KEY } from './composerText';
 import { opWords } from './opWords';
 
 const REC = /[（(]?推荐[）)]?/u;
@@ -109,7 +109,7 @@ export interface QuestionForm {
 
 const free = (q: QuestionItem): boolean => q.options.length === 0;
 
-export function useQuestionForm(topicKey: string, question: QuestionView | null, ops: OutboxView[] = []): QuestionForm {
+export function useQuestionForm(topicKey: string, question: QuestionView | null, ops: OutboxView[] = [], standalone = false): QuestionForm {
   const token: string = question?.token ?? '';
   const [state, setState] = useState<{ token: string; choices: Record<string, Choice>; nudged: boolean }>({ token, choices: {}, nudged: false });
   // 换了一张题：选过的、写过的都清掉
@@ -125,7 +125,8 @@ export function useQuestionForm(topicKey: string, question: QuestionView | null,
   const closing: boolean = askedFor === token;
   const locked: boolean = (closing && (phase === 'sent' || phase === 'done')) || (ans.pending && askedFor === token);
   const items: QuestionItem[] = question?.questions ?? [];
-  const single: boolean = items.length === 1;
+  // standalone（大厅里的管家问题卡）不借用大厅底部的发送框，单道题也在面板内独立填写
+  const single: boolean = items.length === 1 && !standalone;
   const choice = (q: QuestionItem): Choice => cur.choices[q.id] ?? NONE;
   const set = (q: QuestionItem, c: Choice): void => setState({ ...cur, choices: { ...cur.choices, [q.id]: c } });
   const answered = (q: QuestionItem, text = ''): boolean => {
@@ -142,7 +143,8 @@ export function useQuestionForm(topicKey: string, question: QuestionView | null,
   const fire = (f: () => void): void => {
     setAskedFor(token);
     f();
-    setState({ token, choices: {}, nudged: false });
+    // 选过的、写过的留着：没发出去或没办成时接着改、再交，不用全部重选。办成后这张题收起，换下一张时按 token 清掉
+    setState({ ...cur, nudged: false });
   };
   const value = (q: QuestionItem): AnswerValue => {
     const c: Choice = choice(q);
@@ -216,7 +218,7 @@ export function useQuestionForm(topicKey: string, question: QuestionView | null,
 /** 有题在等时，底部输入框的占位文字和下面那行小字 */
 export function composerWords(form: QuestionForm, text: string): { placeholder: string; hint: string } {
   const q: QuestionView | null = form.question;
-  const enter = `${SEND_KEY} 提交回答 · Enter 换行`;
+  const enter = `${SEND_KEY} 提交回答 · ${NEWLINE_KEY} 换行`;
   if (!q || !q.questions.length) return { placeholder: '写你的回答', hint: enter };
   if (form.single) {
     const item: QuestionItem = q.questions[0];
@@ -262,8 +264,8 @@ const Lesser: React.FC<{ on: boolean; label: string; disabled: boolean; onClick:
   </button>
 );
 
-/** 话题页里的问题面板：编号选项、推荐标、背景，每题可以自己写或不回答；底下是提交回答、不处理和停止这个话题。 */
-export const QuestionPanel: React.FC<{ form: QuestionForm; text: string; onWrite: () => void }> = ({ form, text, onWrite }) => {
+/** 话题页与大厅里的问题面板：编号选项、推荐标、背景，每题可以自己写或不回答；底下是提交回答、不处理和停止这个话题。 */
+export const QuestionPanel: React.FC<{ form: QuestionForm; text: string; onWrite: () => void; butler?: boolean }> = ({ form, text, onWrite, butler = false }) => {
   const desktop: boolean = useIsDesktop();
   const [folded, setFolded] = useState<boolean>(false);
   const [confirmStop, setConfirmStop] = useState<boolean>(false);
@@ -301,7 +303,7 @@ export const QuestionPanel: React.FC<{ form: QuestionForm; text: string; onWrite
         等你 · 要你定
         {question.questions.length > 1 ? <span className="t3">· {question.questions.length} 道题</span> : null}
         <span style={{ flex: 1 }} />
-        <button type="button" aria-expanded="true" aria-label="收起问题" onClick={() => setFolded(true)} style={{ display: 'inline-flex', alignItems: 'center', gap: 2, background: 'none', border: 0, cursor: 'pointer', color: 'inherit', fontSize: 12 }}>
+        <button type="button" className="qc-fold" aria-expanded="true" aria-label="收起问题" onClick={() => setFolded(true)} style={{ display: 'inline-flex', alignItems: 'center', gap: 2, background: 'none', border: 0, cursor: 'pointer', color: 'inherit', fontSize: 12 }}>
           收起 <ChevronDown style={{ width: 13, height: 13 }} />
         </button>
       </div>
@@ -393,13 +395,13 @@ export const QuestionPanel: React.FC<{ form: QuestionForm; text: string; onWrite
         <button type="button" className="btn pri" disabled={!can} onClick={() => form.submit(text)}>
           提交回答
         </button>
-        {question.extras ? (
-          <button type="button" className="btn" disabled={locked} onClick={() => form.aside()} title={ASIDE_TIP}>
+        {question.extras || butler ? (
+          <button type="button" className="btn" disabled={locked} onClick={() => form.aside()} title={butler ? '不需要处理这道题：从要你处理里撤下' : ASIDE_TIP}>
             不处理
           </button>
         ) : null}
         <span style={{ flex: 1 }} />
-        {confirmStop ? (
+        {butler ? null : confirmStop ? (
           <span role="alertdialog" aria-label="确认停止" style={{ display: 'inline-flex', gap: 6, alignItems: 'center', fontSize: 12 }}>
             停止这个话题？在等你定的任务会结束。
             <button type="button" className="btn" disabled={form.pending} style={{ color: 'var(--fail)' }} onClick={() => { setConfirmStop(false); form.stop(); }}>
@@ -423,7 +425,8 @@ const PhaseLine: React.FC<{ form: QuestionForm }> = ({ form }) => {
   if (form.phase === 'failed') return <div role="alert" style={{ color: 'var(--fail)', fontSize: 12, marginTop: 6 }}>{opWords(form.unsent ? 'unsent' : 'failed', form.failedMsg)}，可以再试一次</div>;
   if (form.phase === 'sent') return <div role="status" className="t3" style={{ fontSize: 12, marginTop: 6 }}>{opWords('waiting')}</div>;
   if (form.phase !== 'done') return null;
-  const words: string = form.act === 'aside' ? '已先不管，等页面更新' : form.act === 'restore' ? '已撤销，等页面更新' : '已执行，等页面更新';
+  const words: string = form.act === 'aside' ? '已先不管，等页面更新' : form.act === 'restore' ? '已撤销，等页面更新'
+    : form.act === 'stop' ? '已请求停止，题一并收掉' : '已执行，等页面更新';
   return <div role="status" className="t3" style={{ fontSize: 12, marginTop: 6 }}>{words}</div>;
 };
 
@@ -433,10 +436,10 @@ const AsidePanel: React.FC<{ form: QuestionForm }> = ({ form }) => {
   if (!question || !question.restorable) return null;
   const busy: boolean = form.pending || (form.act === 'restore' && (form.phase === 'sent' || form.phase === 'done'));
   return (
-    <div className="qc" aria-label="先不管的题" style={{ borderColor: 'var(--line)', boxShadow: 'none' }}>
+    <div className="qc" aria-label="不处理的题" style={{ borderColor: 'var(--line)', boxShadow: 'none' }}>
       <div className="qh" style={{ color: 'var(--t2)' }}>
         <CircleHelp />
-        {hm(question.closed_at)}先不管了 · {question.questions.length} 道题
+        {hm(question.closed_at)}不处理 · {question.questions.length} 道题
         <span style={{ flex: 1 }} />
         <button type="button" className="btn" disabled={busy} onClick={() => form.restore()}>
           撤销

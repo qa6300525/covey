@@ -1,13 +1,17 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import type { OutboxRequest, OutboxStatus } from '@shared/api.interface';
+import type { OutboxRequest, OutboxStatus, RoomResponse, SnapshotResponse, TurnsResponse } from '@shared/api.interface';
 import { fetchOutboxStatus, postOutbox } from '@client/src/api/workbench';
-import { ROOM_KEY, SNAPSHOT_KEY, turnsKey } from '@client/src/hooks/use-workbench';
+import { ROOM_KEY, SETTINGS_KEY, SNAPSHOT_KEY, TIDY_KEY, turnsKey } from '@client/src/hooks/use-workbench';
 import { errorText } from '@client/src/lib/workbench-format';
-import { OP_TRIES, OP_WAIT_MS, opDelay, opWords, type OpPhase } from './opWords';
+import { OP_WAIT_MS, opDelay, opWords, type OpPhase } from './opWords';
+import {
+  applyOptimistic, expectation, isMemoryPullKey, patchedPulls, pullId, pullPlan, QUIET_MS, QUIET_WAIT_S, quietGap, settle, settleMs, shouldUndo, trackReceipt, undoOptimistic,
+  type Optimistic, type Pull, type TrackDeps, type View,
+} from './opTrack';
 
-/* 发件箱的操作统一从这里发、在这里等回执（T647 P1-C2）：说法在 opWords.ts，各处不再自己写一套。 */
+/* 发件箱的操作统一从这里发、在这里等回执和拉数据（T647 P1-C2，T765 F1）：说法在 opWords.ts，等法和拉数据的节奏在 opTrack.ts。 */
 
 const sleep = (ms: number): Promise<void> => new Promise<void>((r: () => void) => window.setTimeout(r, ms));
 
@@ -15,37 +19,221 @@ const sleep = (ms: number): Promise<void> => new Promise<void>((r: () => void) =
 export interface OpResult {
   phase: Extract<OpPhase, 'done' | 'failed' | 'unsent' | 'timeout'>;
   message: string;
+  settled?: Promise<boolean>;
 }
 
-/** 等 opId 的回执：先密后疏地问，问到 done/failed 就返回；问不到（网络抖）接着问；等满 ms（默认 OP_WAIT_MS）是 timeout。gone() 为真就不等了 */
-export async function waitOp(opId: string, gone: () => boolean = () => false, ms: number = OP_WAIT_MS): Promise<OpResult> {
-  const tries: number = ms === OP_WAIT_MS ? OP_TRIES : Math.ceil(OP_TRIES * (ms / OP_WAIT_MS));
-  for (let i = 0; i < tries; i += 1) {
-    await sleep(opDelay(i));
-    if (gone()) break;
-    let r: OutboxStatus;
+/** 长轮询一次最多挂多久（服务端 /api/outbox/:opId 的 wait_ms 上限是 10 秒） */
+export const LONG_WAIT_MS = 8000;
+
+/** 等 opId 的回执：用长轮询挂着等，回执到了立刻返回 */
+export async function waitOutbox(
+  opId: string,
+  { ms = OP_WAIT_MS, gone = () => false, signal, peer }: { ms?: number; gone?: () => boolean; signal?: AbortSignal; peer?: string } = {},
+): Promise<OutboxStatus | null> {
+  const deadline: number = Date.now() + ms;
+  let slow = 0;
+  while (Date.now() < deadline) {
+    if (gone() || signal?.aborted) return null;
+    const t0: number = Date.now();
     try {
-      r = await fetchOutboxStatus(opId);
+      const r: OutboxStatus = await fetchOutboxStatus(opId, { waitMs: Math.min(LONG_WAIT_MS, Math.max(1, deadline - t0)), signal, peer });
+      if (r.state === 'done' || r.state === 'failed') return r;
+      if (Date.now() - t0 >= 300) continue;
     } catch {
-      continue;
+      if (signal?.aborted) return null;
     }
-    if (r.state === 'done' || r.state === 'failed') return { phase: r.state, message: r.message || '' };
+    await sleep(opDelay(slow));
+    slow += 1;
   }
-  return { phase: 'timeout', message: '' };
+  return null;
 }
 
-/** 发一条操作并等回执；onSent 在请求发出去以后调一次（界面从“发送中”换成“等 Covey”） */
-export async function sendOp(body: OutboxRequest, onSent?: () => void, gone?: () => boolean, ms?: number): Promise<OpResult> {
+/** 等 opId 的回执：问到 done/failed 就返回；等满 ms（默认 OP_WAIT_MS）是 timeout */
+export async function waitOp(opId: string, gone: () => boolean = () => false, ms: number = OP_WAIT_MS, peer?: string): Promise<OpResult> {
+  const r: OutboxStatus | null = await waitOutbox(opId, { ms, gone, peer });
+  return r && (r.state === 'done' || r.state === 'failed') ? { phase: r.state, message: r.message || '' } : { phase: 'timeout', message: '' };
+}
+
+/* ---------- 跟踪器的小仓库：谁发的、等到哪一步，按 op_id 读 ---------- */
+
+export interface Tracked {
+  opId: string;
+  phase: 'waiting' | 'done' | 'failed' | 'timeout';
+  message: string;
+  settled: boolean;
+  at: number;
+}
+const tracked = new Map<string, Tracked>();
+const listeners = new Set<() => void>();
+const KEEP_TRACKED = 80;
+function setTracked(t: Tracked): void {
+  tracked.delete(t.opId);
+  tracked.set(t.opId, t);
+  while (tracked.size > KEEP_TRACKED) tracked.delete(tracked.keys().next().value as string);
+  listeners.forEach((l: () => void) => l());
+}
+const patchTracked = (opId: string, patch: Partial<Tracked>): void => {
+  const cur: Tracked | undefined = tracked.get(opId);
+  if (cur) setTracked({ ...cur, ...patch });
+};
+
+export const trackedOf = (opId: string): Tracked | undefined => tracked.get(opId);
+
+export function useTrackedOp(opId: string | undefined): Tracked | undefined {
+  return useSyncExternalStore(
+    (cb: () => void) => {
+      listeners.add(cb);
+      return () => listeners.delete(cb);
+    },
+    () => (opId ? tracked.get(opId) : undefined),
+  );
+}
+
+const no = { cancelRefetch: false } as const;
+
+const USAGE_KEY = ['usage'] as const;
+const MEMORY_KEY = ['memory'] as const;
+const UPGRADE_KEY = ['upgrade'] as const;
+const SCHEDULES_KEY = ['schedules'] as const;
+
+async function pullOf(qc: QueryClient, p: Pull): Promise<void> {
+  const key: readonly unknown[] =
+    p.t === 'snapshot' ? SNAPSHOT_KEY
+    : p.t === 'turns' ? turnsKey(p.key)
+    : p.t === 'room' ? ROOM_KEY
+    : p.t === 'settings' ? SETTINGS_KEY
+    : p.t === 'tidy' ? TIDY_KEY
+    : p.t === 'upgrade' ? UPGRADE_KEY
+    : p.t === 'quota' ? USAGE_KEY
+    : p.t === 'schedules' ? SCHEDULES_KEY
+    : MEMORY_KEY;
+  const filters =
+    p.t === 'memory'
+      ? ({ queryKey: key, type: 'active', predicate: (q: { queryKey: readonly unknown[] }): boolean => isMemoryPullKey(q.queryKey) } as const)
+      : ({ queryKey: key, type: 'active' } as const);
+  // 按前缀认（大厅连同专项页的那几份，T1144）：find 只认完全相同的键
+  const inflight: boolean = qc.getQueryCache().findAll(filters).some((q) => q.state.fetchStatus === 'fetching');
+  await qc.refetchQueries(filters, no);
+  if (inflight) await qc.refetchQueries(filters, no);
+}
+
+function depsFor(qc: QueryClient, body: Pick<OutboxRequest, 'topic_key'>, peer?: string): { deps: TrackDeps; before: Set<string> } {
+  const turns = (): TurnsResponse | undefined => (body.topic_key ? qc.getQueryData<TurnsResponse>(turnsKey(body.topic_key)) : undefined);
+  // 预期的新状态只看有页面在用的轮次（T1130）：话题页没开着时缓存里那份不会再取，停止的预期照它看就永远是“还在做”，改看快照
+  const liveTurns = (): TurnsResponse | undefined =>
+    body.topic_key && qc.getQueryCache().find({ queryKey: turnsKey(body.topic_key), type: 'active' }) ? turns() : undefined;
+  // 大厅和专项页负责人对话的几份（T1144：专项的那份单独缓存，键以 ROOM_KEY 开头）合起来看
+  const room = (): RoomResponse | undefined => {
+    const all: RoomResponse[] = qc.getQueriesData<RoomResponse>({ queryKey: ROOM_KEY })
+      .map(([, d]) => d).filter((d: RoomResponse | undefined): d is RoomResponse => !!d);
+    return all.length > 1 ? { ...all[0], turns: all.flatMap((d: RoomResponse) => d.turns) } : all[0];
+  };
+  const before = new Set<string>([...(turns()?.turns ?? []), ...(room()?.turns ?? [])].map((t: { key: string }) => t.key));
+  return {
+    before,
+    deps: {
+      now: Date.now,
+      sleep,
+      status: (opId: string, waitSec: number) => fetchOutboxStatus(opId, { waitMs: waitSec > 0 ? waitSec * 1000 : 0, peer }),
+      pull: (p: Pull) => pullOf(qc, p),
+      view: (): View => ({ turns: liveTurns(), room: room(), snap: qc.getQueryData(SNAPSHOT_KEY) }),
+    },
+  };
+}
+
+function putOptimistic(qc: QueryClient, body: OutboxRequest): Optimistic | null {
+  const box: { mark: Optimistic | null } = { mark: null };
+  qc.setQueryData<SnapshotResponse>(SNAPSHOT_KEY, (prev: SnapshotResponse | undefined) => {
+    const got = applyOptimistic(prev, body);
+    if (!got) return prev;
+    box.mark = got.mark;
+    return got.snap;
+  });
+  return box.mark;
+}
+
+function dropOptimistic(qc: QueryClient, mark: Optimistic): void {
+  qc.setQueryData<SnapshotResponse>(SNAPSHOT_KEY, (prev: SnapshotResponse | undefined) => undoOptimistic(prev, mark) ?? prev);
+}
+
+export async function trackOp(
+  qc: QueryClient,
+  body: OutboxRequest,
+  o: { gone?: () => boolean; ms?: number; quiet?: boolean; peer?: string } = {},
+): Promise<OpResult> {
+  const { deps, before } = depsFor(qc, body, o.peer);
+  setTracked({ opId: body.op_id, phase: 'waiting', message: '', settled: false, at: Date.now() });
+  const mark: Optimistic | null = putOptimistic(qc, body);
+  const r = await trackReceipt(deps, body.op_id, o.quiet
+    ? { ms: o.ms ?? QUIET_MS, gone: o.gone, waitSec: QUIET_WAIT_S, gap: quietGap }
+    : { ms: o.ms, gone: o.gone });
+  if (mark && shouldUndo(r.phase, !!o.gone?.())) dropOptimistic(qc, mark);
+  if (r.phase === 'timeout') {
+    patchTracked(body.op_id, { phase: 'timeout', settled: true });
+    return { phase: 'timeout', message: '' };
+  }
+  patchTracked(body.op_id, { phase: r.phase, message: r.message });
+  const turnsActive: boolean = !body.topic_key || !!qc.getQueryCache().find({ queryKey: turnsKey(body.topic_key), type: 'active' });
+  const plan = pullPlan(body, turnsActive);
+  if (r.patchedItems?.length) {
+    const have = new Set<string>(plan.all.map(pullId));
+    for (const p of patchedPulls(r.patchedItems, body.topic_key)) if (!have.has(pullId(p))) plan.all.push(p);
+  }
+  const settled: Promise<boolean> = settle(deps, plan, r, expectation(body, before, r.message), settleMs(body.kind)).catch(() => false);
+  void settled.then(() => patchTracked(body.op_id, { settled: true }));
+  return { phase: r.phase, message: r.message, settled };
+}
+
+export function sendQuiet(qc: QueryClient, body: OutboxRequest): void {
+  postOutbox(body).then(
+    () => void trackOp(qc, body, { quiet: true }),
+    () => undefined,
+  );
+}
+
+function isQueryClient(v: unknown): v is QueryClient {
+  return !!v && typeof v === 'object' && 'getQueryCache' in v;
+}
+
+/** 发一条操作并等回执；传入 QueryClient 时交给 trackOp 乐观更新与跟踪，否则走 waitOp 兼容旧调用方 */
+export async function sendOp(body: OutboxRequest, qc: QueryClient, onSent?: () => void, gone?: () => boolean, ms?: number, peer?: string): Promise<OpResult>;
+export async function sendOp(body: OutboxRequest, onSent?: () => void, gone?: () => boolean, ms?: number, peer?: string): Promise<OpResult>;
+export async function sendOp(
+  body: OutboxRequest,
+  qcOrOnSent?: QueryClient | (() => void),
+  onSentOrGone?: (() => void) | (() => boolean),
+  goneOrMs?: (() => boolean) | number,
+  msOrPeer?: number | string,
+  maybePeer?: string,
+): Promise<OpResult> {
+  if (isQueryClient(qcOrOnSent)) {
+    const qc: QueryClient = qcOrOnSent;
+    const onSent = onSentOrGone as (() => void) | undefined;
+    const gone = goneOrMs as (() => boolean) | undefined;
+    const ms = msOrPeer as number | undefined;
+    const peer = maybePeer;
+    try {
+      await postOutbox(body, peer ? { peer } : undefined);
+    } catch (e) {
+      return { phase: 'unsent', message: errorText(e) };
+    }
+    onSent?.();
+    return trackOp(qc, body, { gone, ms, peer });
+  }
+  const onSent = qcOrOnSent;
+  const gone = onSentOrGone as (() => boolean) | undefined;
+  const ms = goneOrMs as number | undefined;
+  const peer = msOrPeer as string | undefined;
   try {
-    await postOutbox(body);
+    await postOutbox(body, peer ? { peer } : undefined);
   } catch (e) {
     return { phase: 'unsent', message: errorText(e) };
   }
   onSent?.();
-  return waitOp(body.op_id, gone, ms);
+  return waitOp(body.op_id, gone, ms, peer);
 }
 
-/** 办好了：刷新这条操作碰到的话题、大厅和快照（Covey 回执前已推了新数据） */
+/** 办好了：刷新这条操作碰到的话题、大厅和快照 */
 export function refreshAfter(qc: QueryClient, body: Pick<OutboxRequest, 'topic_key' | 'payload'>): void {
   if (body.topic_key) void qc.invalidateQueries({ queryKey: turnsKey(body.topic_key) });
   if (body.payload?.room === true) void qc.invalidateQueries({ queryKey: ROOM_KEY });
@@ -53,24 +241,44 @@ export function refreshAfter(qc: QueryClient, body: Pick<OutboxRequest, 'topic_k
 }
 
 export interface OutboxOp {
-  /** 现在走到哪；还没发过是 null */
   phase: OpPhase | null;
-  /** Covey 的回执或没发出去的原因 */
   message: string;
-  /** 给人看的那一行（opWords） */
   line: string;
-  /** 在发或在等回执 */
   busy: boolean;
-  /** keep：组件卸了也接着等回执（调用方要回执另记，如 RecoverBits 写在停住的那一轮下面） */
   run: (body: OutboxRequest, keep?: boolean) => Promise<OpResult>;
   reset: () => void;
 }
 
-/** 一个按钮一条操作：发出去、等回执、办好了刷新数据；状态和那句话按 opWords 写。组件卸了就不再等 */
-export function useOutboxOp(): OutboxOp {
+interface Shared {
+  phase: OpPhase;
+  message: string;
+}
+const shared = new Map<string, Shared>();
+const sharedListeners = new Set<() => void>();
+const SHARED_KEEP_MS = 60000;
+function putShared(key: string, v: Shared | null): void {
+  if (v) shared.set(key, v);
+  else shared.delete(key);
+  sharedListeners.forEach((l: () => void) => l());
+  if (v && v.phase !== 'sending' && v.phase !== 'waiting') {
+    window.setTimeout(() => {
+      if (shared.get(key) === v) putShared(key, null);
+    }, SHARED_KEEP_MS);
+  }
+}
+const useSharedOp = (key: string | undefined): Shared | undefined =>
+  useSyncExternalStore(
+    (cb: () => void) => {
+      sharedListeners.add(cb);
+      return () => sharedListeners.delete(cb);
+    },
+    () => (key ? shared.get(key) : undefined),
+  );
+
+export function useOutboxOp(shareKey?: string): OutboxOp {
   const qc: QueryClient = useQueryClient();
-  const [phase, setPhase] = useState<OpPhase | null>(null);
-  const [message, setMessage] = useState<string>('');
+  const [own, setOwn] = useState<Shared | null>(null);
+  const common: Shared | undefined = useSharedOp(shareKey);
   const alive = useRef<boolean>(true);
   useEffect(() => {
     alive.current = true;
@@ -79,17 +287,22 @@ export function useOutboxOp(): OutboxOp {
     };
   }, []);
   const put = (p: OpPhase | null, m = ''): void => {
+    if (shareKey) {
+      putShared(shareKey, p ? { phase: p, message: m } : null);
+      return;
+    }
     if (!alive.current) return;
-    setPhase(p);
-    setMessage(m);
+    setOwn(p ? { phase: p, message: m } : null);
   };
   const run = async (body: OutboxRequest, keep = false): Promise<OpResult> => {
     put('sending');
-    const r: OpResult = await sendOp(body, () => put('waiting'), () => !keep && !alive.current);
-    if (r.phase === 'done') refreshAfter(qc, body);
+    const r: OpResult = await sendOp(body, qc, () => put('waiting'), () => !keep && !shareKey && !alive.current);
     put(r.phase, r.message);
     return r;
   };
+  const cur: Shared | null = shareKey ? (common ?? null) : own;
+  const phase: OpPhase | null = cur?.phase ?? null;
+  const message: string = cur?.message ?? '';
   return {
     phase,
     message,
@@ -100,10 +313,26 @@ export function useOutboxOp(): OutboxOp {
   };
 }
 
-/**
- * 发一条不属于对话的操作（纠正记忆、停一次协作），等 Covey 的回执，结果用 toast 说：
- * done 写它回的那句，failed 写原因（旧版 Covey 不认这个操作也是这里说），等满了说操作还在发件箱里。
- */
+export function useSendAndWait(): (body: OutboxRequest, sent: string) => Promise<'done' | 'failed' | 'new'> {
+  const qc: QueryClient = useQueryClient();
+  return (body: OutboxRequest, sent: string) => sendAndWaitWithQc(qc, body, sent);
+}
+
+async function sendAndWaitWithQc(qc: QueryClient, body: OutboxRequest, sent: string): Promise<'done' | 'failed' | 'new'> {
+  const r: OpResult = await sendOp(body, qc, () => toast.message(sent));
+  const line: string = opWords(r.phase, r.message);
+  if (r.phase === 'done') {
+    toast.success(line);
+    return 'done';
+  }
+  if (r.phase === 'timeout') {
+    toast.message(line);
+    return 'new';
+  }
+  toast.error(line);
+  return 'failed';
+}
+
 export async function sendAndWait(body: OutboxRequest, sent: string): Promise<'done' | 'failed' | 'new'> {
   const r: OpResult = await sendOp(body, () => toast.message(sent));
   const line: string = opWords(r.phase, r.message);

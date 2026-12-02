@@ -22,7 +22,7 @@ from covey.core.deliveries import (REQUEUE, delivery_path, delivery_token, end_u
                                    on_arrival, read_delivery, reconcile, save_delivery, shown_preview, update_delivery)
 from covey.cards.steer_form import closed_card, latest_request
 from covey.core.jobs import upsert_job_record, find_job_record
-from covey.core import background, timing
+from covey.core import background, placement, timing
 from covey.core.butler import traits_of
 from covey.core.harness import backend_capabilities
 from covey.core.locks import resource_lock
@@ -116,6 +116,8 @@ class Steering(SteerForms, SteerReceiptFlow, SteerInterrupt):
                     self.cards.update_card_activity(ctx, queued, line)
                 return
         # No card to say it on: the line says where the message goes as well.
+        if placement.feishu_quiet() and not str(mid or "").startswith("om_"):
+            return
         self.messenger.reply(ctx, chat, notice + (f"；{line}" if line else "") + "。", self.voice.key("queued-notice", mid),
                              voice=self.voice)
 
@@ -147,7 +149,7 @@ class Steering(SteerForms, SteerReceiptFlow, SteerInterrupt):
         """DONE on the owner's message once its supplement is in the running task (delivery sent or read), as a receipt
         beside the card: nothing for a held, refused or uncertain one. Called with no lock held; a failure is a log
         line, the supplement is in either way."""
-        if getattr(queued, "top_message", ""):
+        if getattr(queued, "top_message", "") or not str(mid or "").startswith("om_"):
             return False  # A message quoted from outside the topic's thread: steer_queued_job said it (top_steered).
         saved = read_delivery(delivery_path(ctx.state_dir, queued.topic_id, QUEUED_STEER + mid)) or {}
         if saved.get("status") not in ("sent", "read"):
@@ -241,7 +243,8 @@ class Steering(SteerForms, SteerReceiptFlow, SteerInterrupt):
                 self.messenger.reply(ctx, chat, note + "。", self.voice.key("queued-steer-ack", mid), voice=self.voice)
             return True
         if not (queued.progress and self.show_steer_receipt(ctx, saved)):
-            self.messenger.reply(ctx, chat, note + "。", self.voice.key("queued-steer-ack", mid), voice=self.voice)
+            if not (placement.feishu_quiet() and not str(mid or "").startswith("om_")):
+                self.messenger.reply(ctx, chat, note + "。", self.voice.key("queued-steer-ack", mid), voice=self.voice)
         return True
 
     def watch_steer(self, ctx, path, seconds=STEER_WATCH_SECONDS):

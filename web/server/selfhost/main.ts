@@ -4,6 +4,7 @@ import 'reflect-metadata';
 import { createServer as createHttp } from 'node:http';
 import type { Server, IncomingMessage, ServerResponse } from 'node:http';
 import { createServer as createHttps } from 'node:https';
+import { join } from 'node:path';
 import type { Server as SecureServer } from 'node:tls';
 import { NestFactory } from '@nestjs/core';
 import { Logger } from '@nestjs/common';
@@ -16,6 +17,7 @@ import { apiGuard, openapiGuard, publicGuard, securityHeaders, stripPlatformHead
 import { backupHandler, healthHandler, type HealthState, type PublicHealth } from './routes';
 import { ensureSelfSigned, loadProvided, type TlsMaterial } from './tls';
 import { selfhostAppModule } from './selfhost.module';
+import { loadServedBuild } from '../modules/workbench/workbench.webbuild';
 
 async function bootstrap(): Promise<void> {
   const log = new Logger('Selfhost');
@@ -25,6 +27,8 @@ async function bootstrap(): Promise<void> {
   process.env.COVEY_OWNER_USER_ID = OWNER_ID;
   const db = await openDb(cfg);
   const app = await NestFactory.create<NestExpressApplication>(selfhostAppModule(db, cfg.staticDir), { bodyParser: false });
+  // 这一版网页的构建时刻（shared/webBuild.ts）：快照和发件的响应带上它，页面认出没刷新的旧页面
+  loadServedBuild(join(cfg.staticDir, 'index.html'));
   // 本机反代（tailscale serve、nginx）带来的 X-Forwarded-*：只信回环来的，req.ip 和 req.secure 才对
   app.set('trust proxy', 'loopback');
   app.disable('x-powered-by');

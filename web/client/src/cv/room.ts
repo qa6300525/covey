@@ -196,6 +196,61 @@ export function buildRoom({ turns, outbox, snap, butler }: Build): RoomTurn[] {
   return out.map((t: RoomTurn, i: number) => ({ ...t, seq: i + 1 }));
 }
 
+/** 两个值内容一样：同一个对象，或数组、普通对象逐项一样（行是原轮次的浅拷贝，里面的步骤、产物还是原来的对象，一比就中） */
+function sameValue(a: unknown, b: unknown, depth: number): boolean {
+  if (a === b) return true;
+  if (depth <= 0 || typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((x: unknown, i: number) => sameValue(x, b[i], depth - 1));
+  }
+  const ka: string[] = Object.keys(a);
+  if (ka.length !== Object.keys(b).length) return false;
+  return ka.every((k: string) => k in b && sameValue((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k], depth - 1));
+}
+
+/**
+ * 时间线每次都是重排出来的新对象：内容没变的行换回上一次的那个对象，整条都没变就还是上一次的数组。
+ * 这样快照、轮次刷新时，没变的消息不会被当成新的重画（React.memo 按对象认）。
+ */
+export function keepRows<T extends { key: string }>(prev: readonly T[], next: T[]): T[] {
+  if (!prev.length) return next;
+  const old = new Map<string, T>(prev.map((r: T) => [r.key, r]));
+  let same: boolean = prev.length === next.length;
+  const out: T[] = next.map((r: T, i: number) => {
+    const o: T | undefined = old.get(r.key);
+    const kept: T = o && sameValue(o, r, 4) ? o : r;
+    if (kept !== prev[i]) same = false;
+    return kept;
+  });
+  return same ? (prev as T[]) : out;
+}
+
+/**
+ * 专项页的负责人对话（T952）：负责人自己在等你答的题，和话题页上同一道题一样画——顶上“等你 · 要你定”、底下问题面板、输入框就是回答。
+ * 题和它的发件行（交过回答的锁住）都从负责人自己的对话（`own`，/api/topics/<负责人>）读，发件行再并上大厅的；
+ * 大厅不是哪一个话题的，没有这道题（大厅里的题是一行“等你”，点了去那个话题答）。以前专项页也一律没有，题只在从看板点进负责人时才看得到。
+ */
+export function roomQuestion<Q>(lead: boolean, own: { question?: Q | null; outbox?: OutboxView[] } | undefined, roomOutbox: OutboxView[]): { question: Q | null; ops: OutboxView[] } {
+  if (!lead) return { question: null, ops: roomOutbox };
+  const mine: OutboxView[] = own?.outbox ?? [];
+  const seen = new Set<string>(mine.map((o: OutboxView) => o.op_id));
+  return { question: own?.question ?? null, ops: [...mine, ...roomOutbox.filter((o: OutboxView) => !seen.has(o.op_id))] };
+}
+
+/**
+ * 画名字、头像、去向要用到的那部分快照的指纹：管家是谁，专项的负责人、名字、头像，话题的 T 号、标题、种类、所属专项。
+ * 它没变，这些就不用重画（状态、进度、更新时间每秒在变，不算在内）。
+ */
+export function namesSig(snap: SnapshotResponse | undefined): string {
+  if (!snap) return '';
+  const parts: string[] = [snap.butler_key ?? ''];
+  for (const p of snap.projects) parts.push(`${p.key}\u0001${p.lead_topic_key ?? ''}\u0001${p.title}\u0001${p.avatar ?? ''}`);
+  parts.push('\u0002');
+  for (const t of snap.topics) parts.push(`${t.key}\u0001${t.number ?? ''}\u0001${t.title}\u0001${t.kind}\u0001${t.project_key ?? ''}`);
+  return parts.join('\u0000');
+}
+
 /** 专项页（T624）：大厅里和这位负责人有关的那部分——它说的、你对它说的（直接说或经管家转来）、专项里话题发到私聊的结论和问题、专项的进出 */
 export function onlyLead(rows: RoomTurn[], lead: string, project: string, snap: SnapshotResponse | undefined, butler: string | null): RoomTurn[] {
   const mine = new Set<string>((snap?.topics ?? []).filter((t: SnapshotTopic) => t.project_key === project && t.kind === 'topic').map((t: SnapshotTopic) => t.key));
@@ -252,12 +307,6 @@ export function mentionAt(text: string, caret: number): { query: string; start: 
   return { query: m[1], start: caret - m[1].length - 1 };
 }
 
-/** @ 候选：名字里有打的字（不分大小写）的成员 */
-export function mentionMatches(list: Member[], query: string): Member[] {
-  const q: string = query.trim().toLowerCase();
-  return q ? list.filter((m: Member) => m.name.toLowerCase().includes(q)) : list;
-}
-
 const QUOTE_CHARS = 300;
 
 /** 引用的那段：去掉多余空行，太长截断 */
@@ -266,23 +315,3 @@ export function quoteText(text: string): string {
   return t.length > QUOTE_CHARS ? `${t.slice(0, QUOTE_CHARS)}…` : t;
 }
 
-/** 发出去的正文：有引用时在前面放一段 Markdown 引用（“> 引用 T12 标题：”），和飞书里引用一条回复一样交给模型 */
-export function withQuote(text: string, quote: Quote | null): string {
-  const body: string = text.trim();
-  if (!quote) return body;
-  const lines: string[] = quoteText(quote.text).split('\n').map((l: string) => `> ${l}`);
-  return `> 引用 ${quote.who}：\n${lines.join('\n')}\n\n${body}`;
-}
-
-/** 这句话交给谁：@ 的那位优先，其次是引用的那条的话题，都没有就是管家 */
-export function targetOf(to: Member | null, quote: Quote | null, butler: string | null, snap: SnapshotResponse | undefined): Target | null {
-  if (to) return { key: to.key, label: to.name };
-  if (quote) {
-    const p: SnapshotProject | undefined = snap?.projects.find((x: SnapshotProject) => x.lead_topic_key === quote.topic);
-    if (quote.topic === butler) return { key: quote.topic, label: '管家' };
-    if (p) return { key: quote.topic, label: leadName(p.title) };
-    const t: SnapshotTopic | undefined = snap?.topics.find((x: SnapshotTopic) => x.key === quote.topic);
-    return { key: quote.topic, label: t?.number ? `T${t.number}` : t?.title ?? '话题' };
-  }
-  return butler ? { key: butler, label: '管家' } : null;
-}

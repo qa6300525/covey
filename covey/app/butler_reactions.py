@@ -90,12 +90,12 @@ def finish(messenger, profile, job, emoji, log) -> bool:
 
 def owner_quiet(state_dir, chat, message) -> bool:
     """Whether ``message`` is one of the owner's own that a butler turn of the 话题区 layout answers (as
-    ``placement.marked`` says of a job), from the topic its alias names. Never raises."""
+    ``placement.marked`` says of a job), from the topic its alias names. Unreadable placement means no reaction."""
     try:
         topic = message_topic(state_dir, chat, message)
         return message.startswith("om_") and bool(topic) and placement.plan(
             state_dir, {"topic_id": topic, "chat_id": chat}).row.quiet
-    except Exception:  # noqa: BLE001 - no reaction
+    except (OSError, ValueError):  # no reaction
         return False
 
 
@@ -187,27 +187,23 @@ def top_message(ctx, event) -> str:
     another thread (the butler's card in the owner's message's thread). '' for every other: a topic's first message
     (its card goes under it), one in the topic's thread (its ``thread_id`` with the root's ``root_id``, or none), the
     butler's and a lead's (they answer quoting it: core/placement.py ``marked``), one whose turn replies to nothing (a
-    lead's wake-up, the web page's), a 代答 topic's. Never raises."""
-    try:
-        message = str(event.get("message_id") or event.get("id") or "")
-        root = str(getattr(ctx, "reply_to_message_id", "") or "")
-        if not message.startswith("om_") or not root or root == message:
-            return ""
-        if str(event.get("thread_id") or "") and str(event.get("root_id") or "") in ("", root):
-            return ""  # In the topic's own thread: its cards are there.
-        if traits(ctx.topic_id, str(event.get("chat_id") or "")).top_level or proxy_topic(ctx):
-            return ""
-        return message
-    except Exception:  # noqa: BLE001 - no reactions, as before
+    lead's wake-up, the web page's), a 代答 topic's."""
+    if not isinstance(event, dict):
         return ""
+    message = str(event.get("message_id") or event.get("id") or "")
+    root = str(getattr(ctx, "reply_to_message_id", "") or "")
+    if not message.startswith("om_") or not root or root == message:
+        return ""
+    if str(event.get("thread_id") or "") and str(event.get("root_id") or "") in ("", root):
+        return ""  # In the topic's own thread: its cards are there.
+    if traits(getattr(ctx, "topic_id", ""), str(event.get("chat_id") or "")).top_level or proxy_topic(ctx):
+        return ""
+    return message
 
 
 def top_of(job) -> str:
     """``job``'s ``top_message`` (a job or its record; an older release's has none): '' unless a person's message."""
-    try:
-        top = str(job_field(job, "top_message") or "")
-    except Exception:  # noqa: BLE001 - none
-        return ""
+    top = str(job_field(job, "top_message") or "")
     return top if top.startswith("om_") else ""
 
 

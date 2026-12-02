@@ -11,14 +11,29 @@ from covey.core.topics import read_topic, workspace_locked
 from covey.core.state import read_json
 
 
-def model_catalog(root=None):
-    """Codex's visible models by slug, from ``models_cache.json`` under ``root`` (default ``$CODEX_HOME``, else
-    ``~/.codex``; a device's turn passes the copy of the device's own, core/devices.py ``codex_root``)."""
-    if root is None:
-        home = os.environ.get("CODEX_HOME", "").strip()
-        root = Path(home).expanduser() if home else Path.home() / ".codex"
+try:
+    import tomllib
+except ModuleNotFoundError:
+    from covey.core import toml_compat as tomllib
+
+
+def _catalog_file(root: Path) -> Path | None:
+    """Resolve ``model_catalog_json`` from ``<root>/config.toml`` when configured (e.g. Magpie)."""
+    cfg = root / "config.toml"
     try:
-        cache = read_json(root / "models_cache.json")
+        data = tomllib.loads(cfg.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    raw = data.get("model_catalog_json")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    path = Path(raw.strip()).expanduser()
+    return path if path.is_absolute() else (root / path)
+
+
+def _read_catalog_rows(path: Path) -> dict:
+    try:
+        cache = read_json(path)
     except (ValueError, OSError):
         return {}
     rows = cache.get("models", []) if isinstance(cache, dict) else []
@@ -26,6 +41,22 @@ def model_catalog(root=None):
         return {}
     return {row["slug"]: row for row in rows if isinstance(row, dict) and row.get("visibility") == "list"
             and isinstance(row.get("slug"), str) and row["slug"]}
+
+
+def model_catalog(root=None):
+    """Codex's visible models by slug, from ``model_catalog_json`` in ``config.toml`` (when set, e.g. Magpie)
+    and ``models_cache.json`` under ``root`` (default ``$CODEX_HOME``, else ``~/.codex``; a device's turn passes
+    the copy of the device's own, core/devices.py ``codex_root``)."""
+    if root is None:
+        home = os.environ.get("CODEX_HOME", "").strip()
+        root = Path(home).expanduser() if home else Path.home() / ".codex"
+    found = _read_catalog_rows(root / "models_cache.json")
+    extra_path = _catalog_file(root)
+    if extra_path is not None:
+        extra = _read_catalog_rows(extra_path)
+        if extra:
+            found = {**extra, **{k: v for k, v in found.items() if k not in extra}}
+    return found
 
 
 def settings_path(ctx):

@@ -31,6 +31,7 @@ from covey.core.jobs import job_key
 from covey.core.harness import CONSULT, LEAD as HELD, READ, TOOL_LIMIT  # LEAD here is the lead topic's id.
 from covey.core.butler_requests import Request
 from covey.core.state import write_json
+from covey.core.topics import topic_file
 
 from test_butler_topics import ButlerTopicsCase
 
@@ -39,8 +40,9 @@ PID = "a1b2c3d4e5f6"
 LEAD = projects.lead_topic_id(CHAT, PID)
 ON = {projects.ENV: "1"}
 NOW = 1_800_000_000.0
-LEAD_NAMES = ["topics_list", "topics_search", "topic_read", "workspaces_list",
-              "project_topic_start", "project_topic_send", "project_topic_stop", "project_note", "project_goal", "project_remember",
+LEAD_NAMES = ["topics_list", "topics_search", "topic_read", "workspaces_list", "models_health",
+              "project_topic_start", "project_topic_send", "project_topic_stop", "project_note", "project_ask",
+              "project_ask_close", "project_goal", "project_remember", "project_memory_revise",
               "project_style", "project_finish"]
 
 
@@ -82,7 +84,8 @@ class RulesTest(Case):
         self.assertNotIn("Claude Code", base)
         self.assertIn("project_topic_start", base)
         self.assertNotIn("管家规则", base)
-        self.assertEqual(project_lead.PRACTICE, "")
+        self.assertTrue(project_lead.PRACTICE.startswith("[派活、汇报与提问]"))
+        self.assertIn(project_lead.PRACTICE, base)
         self.assertIn("专员做法层", project_lead.lead_rules(practice="专员做法层"))
         self.assertNotIn("专员做法层", base)
 
@@ -109,9 +112,9 @@ class RulesTest(Case):
         self.assertEqual(config["mcpServers"][butler.MCP_SERVER]["env"].get(projects.AUTOWAKE_ENV), "1")
 
     def test_a_comparison_the_owner_asks_for_is_two_read_only_topics_and_a_summary(self):
-        # #37: the same task twice, read-only, one vendor each; the summary says what came from whom and what neither answered.
+        # #37: the same task twice, plan-only, one vendor each; the summary says what came from whom and what neither answered.
         rules = project_lead.lead_rules()
-        for words in ("主人点名要比较几种做法时", "开两个只读话题（readonly 为 true）", "一模一样的任务说明", "一家一个模型",
+        for words in ("主人点名要比较几种做法时", "开两个话题，给一模一样的任务说明（写明只出方案、不改代码）", "一家一个模型",
                       "采纳了哪边的哪部分", "两边都没回答的问题"):
             self.assertIn(words, rules)
 
@@ -158,8 +161,8 @@ class PackTest(Case):
         self.assertEqual(order, sorted(order))
         self.assertIn("把账单迁到新库，对账一致", pack)
         self.assertIn("T41 · 导出旧账单 · 在做 · 导出第 3 批", pack)
-        self.assertIn("T42 · 写对账脚本 · 做完 · 放在 reconcile.py", pack)
-        self.assertIn("[constraint] 旧库时区是 UTC+0", pack)  # An older release's entry in the record, under the kind's new name.
+        self.assertIn("T42 · 写对账脚本 · 做完 · 脚本写好了 放在 reconcile.py", pack)
+        self.assertIn("[constraint] 〔m1〕旧库时区是 UTC+0", pack)  # An older release's entry in the record, under the kind's new name.
         self.assertIn("风格：report=milestones；detail=简\n", pack)
         self.assertIn("没有新的。", pack)
 
@@ -168,7 +171,7 @@ class PackTest(Case):
         projects.update(self.state, PID, lambda r: r.update(memory=[{"id": "m1", "kind": "fact", "text": "记忆里的话", "at": NOW}]))
         pack = project_lead.state_pack(self.state, self.reload(), "lead-1", full=False)
         self.assertNotIn("目标和完成标准", pack)
-        self.assertIn("- [fact] 记忆里的话", pack)  # As a member topic reads it (core/memory.py project_view), every turn.
+        self.assertIn("- [fact] 〔m1〕记忆里的话", pack)  # With its id in 〔〕 for project_memory_revise, every turn.
         self.assertIn("T41", pack)
         self.assertIn("风格：", pack)
 
@@ -232,13 +235,13 @@ class RebuildTest(Case):
 
     def test_a_first_turn_and_a_recent_small_one_on_the_same_model_go_on(self):
         self.assertEqual(self.reason(), "")
-        self.last(input_tokens=149_999)
+        self.last(input_tokens=299_999)
         self.assertEqual(self.reason(), "")
 
     def test_over_150_thousand_tokens_idle_over_a_day_or_another_model_each_rebuild(self):
-        self.last(input_tokens=150_001)
-        self.assertIn("150001", self.reason())
-        self.assertEqual(self.reason(now=NOW + 24 * 3600 - 60), "上一轮读了 150001 token")
+        self.last(input_tokens=300_001)
+        self.assertIn("300001", self.reason())
+        self.assertEqual(self.reason(now=NOW + 24 * 3600 - 60), "上一轮结束时对话有 300001 token")
 
     def test_idle_and_model(self):
         self.last(input_tokens=1000)
@@ -248,11 +251,11 @@ class RebuildTest(Case):
         self.assertEqual(self.reason(model=""), "")
 
     def test_the_context_size_stands_in_when_a_record_has_no_input_tokens(self):
-        self.last(context_tokens=200_000)
-        self.assertIn("200000", self.reason())
+        self.last(context_tokens=320_000)
+        self.assertIn("320000", self.reason())
 
     def test_settle_session_clears_the_pointer_and_logs_why(self):
-        self.last(input_tokens=200_000)
+        self.last(input_tokens=320_000)
         job = SimpleNamespace(topic_id=LEAD, chat_id=CHAT, message_id="lead-2", job_id=2, model="claude-opus-5")
         calls = []
         sessions = SimpleNamespace(clear_session=lambda ctx, revision, sid: calls.append((revision, sid)) or True,
@@ -261,7 +264,7 @@ class RebuildTest(Case):
         ctx = SimpleNamespace(state_dir=self.state, model="claude-opus-5")
         self.assertEqual(project_lead.settle_session(ctx, job, sessions, runtime, 7, "sid-1"), (8, None))
         self.assertEqual(calls, [(7, "sid-1")])
-        self.assertTrue(any("lead session rebuilt" in line and "上一轮读了 200000 token" in line for line in self.logs))
+        self.assertTrue(any("lead session rebuilt" in line and "上一轮结束时对话有 320000 token" in line for line in self.logs))
 
     def test_a_session_that_may_go_on_and_other_topics_are_not_touched(self):
         self.last(input_tokens=10)
@@ -330,7 +333,7 @@ class StartTurnTest(Case):
 
     def test_a_big_previous_turn_starts_the_lead_on_a_new_session_and_a_topic_keeps_its_own(self):
         sid = "11111111-1111-4111-8111-111111111111"
-        self.lead_job("lead-1", status="done", model="claude-opus-5", input_tokens=200_000)
+        self.lead_job("lead-1", status="done", model="claude-opus-5", input_tokens=320_000)
         write_job(self.state, "top-1", topic_id="ee" * 16, chat_id=CHAT, job_id=8, status="done", input_tokens=900_000)
         (_, session_id), job = self.start(LEAD, sid)
         self.assertIsNone(session_id)
@@ -997,6 +1000,60 @@ class OffTest(Case):
             self.assertEqual([tool["name"] for tool in butler_mcp.tool_list({})], list(butler_tool_specs.NAMES))
             self.assertEqual(project_lead.settle_session(ctx, job, SimpleNamespace(), SimpleNamespace(), 1, "s"), (1, "s"))
             self.assertFalse(butler.is_lead(LEAD, CHAT))
+
+
+class RunnerContinuationTest(ToolsCase):
+    """T1170: the owner answered a lead's question while its task runner still ran, so the runner asked the Bridge to queue
+    the answer's continuation (app/runner_ipc.py serve_requests), which finds the topic by its topic.json (app/topics.py
+    topic_target). A lead's has no root message: the continuation got the context of no topic and was refused with
+    "任务未提交：模型配置无法确认。[Errno 2] No such file or directory: '<state>/topic.json'"."""
+
+    def setUp(self):
+        super().setUp()
+        self.claude = self.app.apps["claude"]
+        # The submission check as it runs live (UnifiedCase stubs it): it reads the topic's topic.json.
+        del self.claude.models.prepare_submission_context
+        base = self.claude.harness.context
+        self.model, self.effort = base.model, base.effort
+        # The lead's topic.json as app/projects.py step_lead writes it: no root message.
+        write_topic(self.state, {"topic_id": LEAD}, topic_id=LEAD, chat_id=CHAT, root_id="", thread_id="",
+                    harness_id="claude", binding_revision=1, project=projects.project_field(PID, projects.LEAD),
+                    workspace_locked=True, harness_locked=True, model_settings_snapshot=True, model=self.model,
+                    effort=self.effort, workspace_name="project", workdir=str(self.work))
+
+    def test_a_rootless_topic_is_entered_by_its_topic_json(self):
+        from covey.app.topics import topic_target
+
+        target = topic_target(self.claude, CHAT, json.loads(topic_file(self.state, LEAD).read_text()))
+        self.assertEqual(target.topic_id, LEAD)
+        self.assertEqual(target.history_path, topic_file(self.state, LEAD).parent / "history.jsonl")
+        self.assertEqual(target.reply_to_message_id, "")  # A new message at the chat's top level, as a lead's wake-up.
+        self.assertEqual((Path(target.workdir), target.workspace_name), (self.work.resolve(), "project"))
+        self.assertEqual(target.options.get("harness_id"), "claude")
+        with self.assertRaises(ValueError):
+            topic_target(self.claude, CHAT, {"root_id": "", "workdir": str(self.work), "workspace_name": "project"})
+
+    def test_an_answers_continuation_from_a_task_runner_is_queued_in_the_lead(self):
+        from covey.app import runner_ipc
+        from covey.core import run_dir
+        from covey.core.state import read_json
+
+        directory = self.state / "runner-requests"
+        (directory / run_dir.REQUESTS).mkdir(parents=True)
+        op = run_dir.post(directory / run_dir.REQUESTS, {
+            "kind": "enqueue_answer", "harness": "claude", "chat_id": CHAT, "topic_id": LEAD,
+            "message_id": "answer-" + "c" * 16, "text": "先适配，再开归档", "model": self.model, "effort": self.effort,
+            "recovery_context": None, "deadline": time.time() + 30, "title": "", "display": ""})
+        gateway = SimpleNamespace(apps=self.app.apps, runtime=self.app.runtime)
+        with mock.patch.object(self.claude.messenger, "reply") as said:
+            runner_ipc.serve_requests(gateway, None, SimpleNamespace(message_id="lead-job"), self.ctx, directory)
+        reply = read_json(directory / run_dir.REPLIES / (op + ".json"))
+        self.assertTrue(reply["ok"], reply)
+        self.assertNotIn("模型配置无法确认", repr(said.call_args_list))
+        job = self.app.runtime.jobs.find(reply["job_id"], "answer-" + "c" * 16)
+        self.assertIsNotNone(job)
+        self.assertEqual((job.topic_id, Path(job.history_path)), (LEAD, topic_file(self.state, LEAD).parent / "history.jsonl"))
+        self.assertEqual((job.model, job.effort), (self.model, self.effort))
 
 
 if __name__ == "__main__":

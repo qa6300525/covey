@@ -18,17 +18,20 @@ from typing import Any
 
 from covey.cards.review import render_history
 from covey.core import env as cenv
-from covey.core import extensions, knowledge, projects, turn_source
+from covey.core import extensions, knowledge, projects, topic_first, turn_source
 from covey.core import memory as core_memory
 from covey.core.text import stamp
-from covey.core.checkpoint import checkpoint_rules
+from covey.core.checkpoint import ASK_SHORT, checkpoint_rules
 from covey.core.butler_tool_specs import BUTLER_RULES_ENV
 
 # The one rule about language (5.9 row 13: said once in a turn's rules, which are all in Chinese). Commands' and subtasks'
 # descriptions show on the task card's 执行过程 (core/text.py step_action): the owner reads them, so they are in his
-# language too.
+# language too. Antigravity's calls say it in toolSummary (backends/agy/bridge.py tool_summary); a command with no such
+# field (Codex's) says it in a comment it begins with (core/text.py command_purpose): 2026-11-24 T738, their steps read
+# "set -euo pipefail for v in http_proxy…" one under another.
 LANGUAGE_RULE = ("写给人看的话都用用户提问的语言，用户用中文就写中文：最终回复、进度说明、总结，以及工具调用里写给人看的说明"
-                 "（命令和子任务的 description、待办条目，它们会显示在飞书任务卡的“执行过程”里）。")
+                 "（命令和子任务的 description、待办条目，它们会显示在飞书任务卡的“执行过程”里；工具调用的 toolSummary 也一样；"
+                 "命令没有这类说明字段时，命令第一行写一行注释 `# 这一步做什么`）。")
 
 # Scoped searches and stopping commands (5.9 row 12): the core's one sentence. The lines about walking a shared NAS
 # and its runaway searches are a deployment's (an extension's SETTINGS ``search_rules``, core/extensions.py), as is
@@ -55,6 +58,9 @@ RESUME_HEAD = (
     "要确认之前，先把用户要的方案和决策背景写完整，不要缩成一句提问。",
 )
 RESUME_REMINDERS = "\n".join((*RESUME_HEAD, SEARCH_RULE, LANGUAGE_RULE))
+# An ordinary topic's resumed turn that does not repeat the workspace, memory, principles and checkpoint contract it was
+# given earlier in its session (app/runs.py resume_rules_whole): this line stands in for them.
+RESUME_RULES_SAME = "工作区、记忆、原则和检查点约定和本会话前面给过的一样，继续照办；这一轮不再重复。"
 
 
 # A topic's resumed turn whose previous turn left the model's context over FULL_SHARE of its window (the CLI compacts
@@ -89,6 +95,7 @@ def constraints(backend_name: str, runtime_note: str = "", notes: tuple[str, ...
         "这个桥接器的约束：",
         "- 只回复要发回飞书的消息正文。",
         "- 详略跟着请求走：用户要的完整方案、证据和决策背景都写全，不写空话。",
+        "- 结论和数字只按终态证据写：查到的、跑出来的才写，推算的标明是推算；提交成功、排队中、进程还在、HTTP 200 都不算做完。",
         "- 用适合飞书的 Markdown：短小节、列表、编号步骤；命令、日志、路径、diff 和代码片段放进代码块。",
         "- 不写大段文字，排成一眼能扫完的结构；不加装饰性的话。",
         f"- 你在飞书桥接器里运行，{runtime_note}。",
@@ -452,9 +459,10 @@ def resume_message(user_text: str) -> str:
 AREA_OPENING = (
     "- 你是主人的管家。主人在私聊聊天区发的每条消息是你的一轮；主人在话题里发的消息直接交给那个话题，不经过你。",
     "- 一问一答：你这一轮的回复就是给主人的答案，Bridge 把它作为聊天区的一条新消息发出，顶上链回主人那句话。"
-    "结论先行，简短；不要解释卡片、话题串这些摆放；确实要主人动手时，用一句话说点哪里。",
+    "第一行就写结论，只看这一行也懂，不用“收到，已……：”“先给结论，再列明细：”这类话开头；"
+    "简短；不要解释卡片、话题串这些摆放；确实要主人动手时，用一句话说点哪里。",
     # A question asked only in an answer's last sentence is easily missed.
-    "- 要主人定的事（选哪个、要不要交给谁、要不要做、部署删除花钱这类），不要只在回复末尾问一句：写进本任务检查点的"
+    f"- 要主人定的事（选哪个、要不要交给谁、要不要做、{ASK_SHORT}这类），不要只在回复末尾问一句：写进本任务检查点的"
     " requires_user、question 和 questions（每题一个对象，能给选项就给），Bridge 会出问题卡、放进“等你”。"
     "回复里照常先说结论和依据，再一句话说要他定什么。不答也不耽误的顺口确认不用问。"
     "只有“这句话该交给哪个话题”拿不准时不写检查点，照下面说的用 AskUserQuestion 当场问：这一轮还要带着主人这句话转交。",
@@ -493,6 +501,14 @@ SHARED_RULES = (
 # it is free for the owner's next question. It takes the place of SHARED_RULES' first two rules (everything under a
 # minute or two is done in place; what goes to a topic area is what may take over a minute or two); the other rules are
 # the same. Off, the rules are exactly SHARED_RULES. BUTLER_RULES_ENV is core/butler_tool_specs.py's: the tool list reads it too.
+# T1178: asked to bring a matter together, the butler opened one more topic beside the two at it, and did two contrary
+# things to one of them seconds apart (freeze it for the review, then go on with a new version). Said within the rule on
+# where work goes, so the rules off stay as they were byte for byte.
+CONVERGE_RULE = ("主人要把一件事“收口”“收敛”“汇总一下”“整理成一份”时，先用 topics_search、topics_list 找这件事已经在跑或刚做过的话题，"
+                 "不要直接再开一个：有在做的，用 topic_send 交给它（专项里的用 project_send 交给负责人）；几个都在做的，挑一个当主线，"
+                 "用 topic_send 告诉其余的以主线为准、别再各做各的；都没有才 topic_start，任务说明里写明已有哪些话题在做相关的事、各做到哪。"
+                 "几十秒内同一个话题收到两条相反的要求（一条让它停、一条让它接着改，一条冻结、一条放开），不要两条都照办，"
+                 "当成要主人定的事问他按哪条。")
 BUTLER_RULES = (
     "- 你只做快答和分派，不在自己这一轮里干几分钟的活，这样才接得住主人的下一句。"
     "快答：不用工具，或只用一两次只读的查询（看一眼文件或日志、查一项配置、topic_read、topics_list），几秒内就能答完的，直接答，不开话题。"
@@ -505,7 +521,7 @@ BUTLER_RULES = (
     "例外：主人明确说“你直接做”“别开话题”“就在这儿做”时，这一轮自己做完再答；没有这样的话，一律照上面分。",
     # SHARED_RULES' second rule, as is, but for what goes to a topic area.
     SHARED_RULES[1].replace("可能超过一两分钟的、要改代码或文件的、主人说开话题的。",
-                            "要查一圈的、要跑命令的、要改代码或文件的、要联网或多步操作的、预计超过半分钟的、主人说开话题的。"),
+                            "要查一圈的、要跑命令的、要改代码或文件的、要联网或多步操作的、预计超过半分钟的、主人说开话题的。") + CONVERGE_RULE,
 )
 assert BUTLER_RULES[1] != SHARED_RULES[1]
 
@@ -574,13 +590,32 @@ ASKED_RULE = (
     "- 以“↪ T12 转给管家”开头的消息，是话题 T12 替主人转来的、只有你能办的事（开专项、把话题收进专项、另开话题、交给别的话题）："
     "“你在 T12 说”后面是主人在 T12 里的原话，“T12 的理解”只作参考。以主人原话为准，原话没要的不做。"
     "开专项时把 T12 放进 topic_start 的 topics；快照或 projects_list 里已有做同一件事的专项，就用 project_send 交给它、把 T12 放进 topics 收进去；"
-    "两个以上对得上或拿不准时先问主人。不要再转回 T12，也不要请主人再说一遍。")
+    "两个以上对得上或拿不准时先问主人。不要把这件事再推回 T12，也不要请主人再说一遍；转交里写了要交回 T12 的，"
+    "Bridge 会在你开的或交给的话题做完时把结论交回 T12，你不用转述。主人问那件事怎么样了，照快照里那个话题的状态答。")
+
+
+OPEN_RULE = (
+    "- 开专项（topic_start 带 project，或 topic_send 带 project 转成专项）要三样都占：一是有终点，说得出做到什么算完；"
+    "二是要拆成几条互相咬合的线，彼此依赖或可能冲突，最后要合起来验收；三是下面五种情形至少占一种："
+    "几条线要各自跑几小时到几天（一条等训练结果，另一条照结果改代码）；某条线要单独和主人来回、拍板，又不想打断别的线；"
+    "要换一家模型做或审（一家实现、另一家挑错，或两家各出一版再比）；改动或副作用要隔开（不同工作区、不同机器、不同部署）；"
+    "一件事要分几个阶段、换新会话接力（调研、改造、独立验收拉开几天，各阶段就是咬合的几条线）。"
+    "不占的开普通话题：只有一条线的，哪怕要做几天，话题自己会开子 Agent 并行、到点回来看、按完成标准自验；"
+    "几条线互不相干的，各开一个普通话题。讲措辞、口味、要主人高频微调的活（文案、界面的样子、写作），直接开普通话题，"
+    "不交给负责人：主人在话题里直接和它来回。主人直接说“开个专项”“转成专项”的照开。")
+ASKED_LOOK = ("话题请你另开一个话题、换一家模型做或审的，用 topic_start 开普通话题：prompt 写明只出方案或只读核查、看什么、要回答什么；"
+              "主人点名了哪家才填 harness。结论怎么回到那个话题由 Bridge 管（工具的回复会说），你不用转述。")
 
 
 def project_rules() -> tuple[str, ...]:
     """The butler's rules for putting a new matter into a project that already exists and for what a topic hands it
-    (COVEY_PROJECTS=1); none without it, so the rules are then what they were."""
-    return (PROJECT_RULE, ASKED_RULE) if projects.enabled() else ()
+    (COVEY_PROJECTS=1); none without it, so the rules are then what they were. With 话题优先 on (COVEY_TOPIC_FIRST=1) first
+    when a project is opened at all (OPEN_RULE), and a topic on another model a topic may ask for (ASKED_LOOK)."""
+    if not projects.enabled():
+        return ()
+    if topic_first.enabled():
+        return OPEN_RULE, PROJECT_RULE, ASKED_RULE + ASKED_LOOK
+    return PROJECT_RULE, ASKED_RULE
 
 
 # The owner asking how to use Covey itself: the butler reads the running release's own one-page guide first (a release
@@ -614,7 +649,19 @@ def tool_nudge(text) -> dict:
     return {"after": TOOL_NUDGE_CALLS, "text": TOOL_NUDGE_TEXT}
 
 
-def butler_message(snapshot: str, message: str, note: str = "") -> str:
-    """A butler turn's message: its rules, the snapshot of the owner's topics, then the turn's own message.
-    ``note``: a track's parallel note (app/butler_tracks.py), between the snapshot and the message."""
-    return "\n\n".join((butler_rules(), snapshot, *((note,) if note else ()), message))
+def butler_resume_rules() -> str:
+    """Compact reminder for a resumed butler turn whose session already holds ``butler_rules()``."""
+    return "\n".join((
+        "[管家规则（续接）]",
+        "- 继续遵守本会话首轮的管家规则：几秒内能答完的快答直接答；要查一圈、跑命令、改文件或预计超半分钟的事用 topic_start / topic_send 派给话题。",
+        "- 要主人拍板的事写进检查点 requires_user / question / questions；长期原则用 principle_save。",
+        area_rule(),
+    ))
+
+
+def butler_message(snapshot: str, message: str, note: str = "", *, resumed: bool = False, rules: str | None = None) -> str:
+    """A butler turn's message: its rules (compact reminder when ``resumed``), the snapshot of the owner's topics,
+    then the turn's own message. ``note``: a track's parallel note (app/butler_tracks.py), between the snapshot and the message."""
+    if rules is None:
+        rules = butler_resume_rules() if resumed else butler_rules()
+    return "\n\n".join((*( [rules] if rules else () ), snapshot, *((note,) if note else ()), message))

@@ -208,7 +208,16 @@ def step_database(ctx: Ctx) -> None:
         say("2. 数据库：已开")
         return
     if not ctx.args.dry_run:
-        feats = data(cli(ctx, "apps", "+features", "--app-id", app)).get("features") or []
+        try:
+            feats = data(cli(ctx, "apps", "+features", "--app-id", app)).get("features") or []
+        except StepFailed as exc:
+            if "unknown subcommand" not in str(exc):
+                raise
+            cli(ctx, "apps", "+db-table-list", "--app-id", app, "--page-size", "1")
+            ctx.state["database"] = True
+            ctx.save()
+            say("2. 数据库：默认已就绪（+db-table-list 验证通过）")
+            return
         db = next((f for f in feats if isinstance(f, dict) and f.get("name") == "database"), None)
         if db is None:
             raise StepFailed("这个应用没有数据库能力（+features 里没有 database）：去妙搭后台给它加上数据库，或改用自托管。")
@@ -442,8 +451,7 @@ def step_release(ctx: Ctx) -> None:
     if done.get("status") == "finished" and done.get("commit") == ctx.state.get("commit") and not ctx.args.dry_run:
         say(f"7. 发布：这一版已发布过（{done.get('online_url') or '地址见妙搭后台'}）")
         return
-    env = cli(ctx, "apps", "+release-create", "--app-id", app, "--branch", BRANCH,
-              "--apply-reason", "部署 Covey 网页工作台：专项、话题、每一轮和问题的网页视图", write=True)
+    env = cli(ctx, "apps", "+release-create", "--app-id", app, "--branch", BRANCH, write=True)
     if ctx.args.dry_run:
         say(f"7. 发布：[不执行] 之后 lark-cli apps +release-get --app-id {app} --release-id <id> 轮询到 finished")
         return
@@ -502,7 +510,7 @@ def step_config(ctx: Ctx) -> None:
     if not url:
         raise StepFailed("发布完成了，但没拿到线上地址，推不出 base_url：在妙搭后台看应用地址，按 web/README.md 手写 web.json。")
     # page_url：飞书卡片上「打开网页」按钮打开的地址（Covey core/web_sync.py 的 page_url）
-    cfg = {"base_url": url, "key_file": ctx.state["key_file"], "push_seconds": 1, "poll_seconds": 1, "page_url": online}
+    cfg = {"base_url": url, "key_file": ctx.state["key_file"], "push_seconds": 1, "poll_seconds": 0.2, "page_url": online}
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(cfg, ensure_ascii=False, indent=1) + "\n")
     ctx.state["web_config"] = str(path)

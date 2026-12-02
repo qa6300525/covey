@@ -4,8 +4,9 @@
 All bridge behavior lives in the components of ``covey.app.app``; this file
 only describes the Claude Code Harness: every turn runs ``claude -p`` with stream-json
 input and output in ``--workdir`` (``backends/claude/runtime.py``), multi-turn
-continuity via ``--resume <session_id>``; the bridge rules travel in the user message (no
-``system_instructions``: Claude Code's system prompt is kept as it is); a resumed
+continuity via ``--resume <session_id>``; an ordinary topic's rules are appended to Claude Code's own system prompt
+(``system_instructions``, ``--append-system-prompt``; the CLI keeps a session's first one until it compacts), the turn's
+context in a file of the topic and the owner's words alone as the message (app/runs.py); a resumed
 session compacted before the turn when asked (``backends/claude/compaction.py``); a topic that chose
 redaction through its term relay (``backends/claude/redaction.py``). A topic on a removed provider's model
 (core/providers.py RETIRED_PREFIXES) is refused before Claude Code starts.
@@ -63,16 +64,8 @@ CLAUDE_SPEC = HarnessSpec(
 
 class ClaudeBackend(BackendRuntime):
     def add_cli_args(self, parser: Any) -> None:
-        # compat(ab0ce25): options that no longer do anything, kept so a harnesses.json written before still
-        # parses: --claude-transport, whose one-shot cli transport went in ab0ce25 (only stream-json is accepted),
-        # and the TRAE provider's --traex-ppe-env (0fec8a0) and --traex-site (4ed3b95), unlisted, which went with
-        # it; retire when no harnesses.json passes one (compat_report: removed-options)
+        # Public config contract: a deployment can explicitly name the only supported transport.
         parser.add_argument("--claude-transport", choices=["stream-json"], default="stream-json")
-        parser.add_argument("--traex-ppe-env", help=argparse.SUPPRESS)
-        parser.add_argument("--traex-site", help=argparse.SUPPRESS)
-        # --claude-profiles went with the Claude gateway profiles: this machine's own Claude Code
-        # login is what runs; its value is ignored and startup logs one line (same check as the options above)
-        parser.add_argument("--claude-profiles", help=argparse.SUPPRESS)
         parser.add_argument("--model", default=DEFAULT_MODEL, help="claude --model (default: claude-fable-5)")
         parser.add_argument(
             "--effort",
@@ -121,8 +114,6 @@ class ClaudeBackend(BackendRuntime):
             options["compact_between_turns"] = args.claude_compact_between_turns
         if args.claude_login_shell:
             options["login_shell"] = True
-        if args.claude_profiles:
-            options["ignored_claude_profiles"] = True
         return BackendConfig(
             model=args.model,
             effort=args.effort,
@@ -158,7 +149,11 @@ class ClaudeBackend(BackendRuntime):
             native_fork=True, rate_limit_retry=True, incomplete_retry=True, fault_retry=True, steer_reads=True, compaction=True,
             command_stop=True, turn_export=True, redaction=True, rewind=True, bridge_tools=True, read_only=True,
             # 协作 asks held to CONSULT in a fork (C8 on the installed CLI: tests/test_collab_c8.py).
-            collab=True), ctx)
+            collab=True,
+            # The rules at system level and the owner's words alone as the message, for an ordinary topic (app/runs.py).
+            system_instructions=True,
+            # A stopped or rate-limited turn resumes in its own session (--resume after stdin closed and a SIGTERM, 2.1.332).
+            resume_interrupted=True), ctx)
 
     def model_catalog(self, ctx):
         return model_catalog(self, ctx, self.child_env(ctx))
@@ -185,7 +180,9 @@ class ClaudeBackend(BackendRuntime):
         if "/" not in model:
             return False
         try:
-            return model not in self.model_catalog(ctx)
+            catalog = self.model_catalog(ctx)
+            bare = model.split("[", 1)[0]
+            return model not in catalog and bare not in catalog and f"{bare}[1m]" not in catalog
         except (RuntimeError, OSError, ValueError):
             return False
 
@@ -283,8 +280,7 @@ class ClaudeBackend(BackendRuntime):
             f"login_shell={bool(ctx.options.get('login_shell'))} transport=stream-json"
             + (f" auto_compact_window={window}" if window else "")
             + (f" compact_between_turns={between}" if between else "")
-        ] + (["--claude-profiles is no longer used (Claude gateway profiles were removed; this machine's own Claude "
-              "Code login runs); its value is ignored"] if ctx.options.get("ignored_claude_profiles") else [])
+        ]
 
     def on_startup(self, ctx: BridgeContext) -> None:
         return None

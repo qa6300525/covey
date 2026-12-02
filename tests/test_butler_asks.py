@@ -284,6 +284,97 @@ class HandOnTest(Case):
         self.assertEqual(self.send_text.call_count, 2)
 
 
+class BackTest(Case):
+    """交回 (T1142): an ask with ``back`` keeps it, the butler's model is told the result goes back by itself, and the
+    butler's handover turn finds the asking topic (``back_of``) for the topics it opens or hands work to; its answer is one
+    line in the asking topic's thread (``answered``)."""
+
+    ASK = {"ask": "另开一个 Claude Code 只读话题，让 Fable 审这道题还该问哪些问题", "why": "另开话题只有管家能办", "back": True}
+    OTHER = "b2" * 16
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.dict(os.environ, {turn_source.SWITCH: "1"}))
+
+    def handed(self, ask=None):
+        """The topic's turn handed on, and the butler's turn on it as the Bridge recorded it: its job key."""
+        asks.collect(self.gateway, self.turn(ask=ask or self.ASK), self.ctx)
+        _, kwargs = self.enqueue.call_args
+        upsert_job_record(self.state, "om_handed", status="running", job_id=8, topic_id=butler.butler_topic_id(CHAT),
+                          chat_id=CHAT, message_id="om_handed", turn_source=kwargs["source"])
+        return kwargs
+
+    def test_the_ask_keeps_back_and_the_butlers_model_is_told_it_goes_back(self):
+        kwargs = self.handed()
+        self.assertTrue(read_object(asks.record_path(self.state, "om_turn1"))["back"])
+        self.assertIn(asks.BACK_NOTE.format(label="T12"), kwargs["prompt_content"])
+        self.assertNotIn("交回 T12", kwargs.get("content", ""))
+        self.assertIsNone(asks.wanted({asks.FIELD: {"ask": "x", "back": "yes"}}).get("back"))
+        self.assertIn(asks.BACK_RULE, asks.rule())
+        with mock.patch.dict(os.environ, {turn_source.SWITCH: ""}):
+            self.assertNotIn(asks.BACK_RULE, asks.rule())
+            self.assertNotIn("Bridge 会把结论交回", asks.butler_prompt("t", "T12", "", back=True))
+
+    def test_the_butlers_handover_turn_finds_the_asking_topic_only_for_an_ask_with_back(self):
+        self.handed()
+        back = asks.back_of(self.state, "om_handed")
+        self.assertEqual((back["topic"], back["chat"], back["message_id"], back["job_key"], back["job_id"]),
+                         (TOPIC, CHAT, "om_turn1", "om_turn1", 7))
+        self.assertEqual(back["words"], "开个专项推进这件事")
+        self.assertEqual(asks.back_of(self.state, "om_turn1"), {})  # Not a handover turn.
+        self.assertEqual(asks.back_of(self.state, "om_nothing"), {})
+
+    def test_an_ask_without_back_hands_nothing_back(self):
+        self.handed({k: v for k, v in self.ASK.items() if k != "back"})
+        self.assertEqual(asks.back_of(self.state, "om_handed"), {})
+
+    def test_the_butlers_topic_start_or_send_links_the_topic_it_opened_or_handed_to(self):
+        from covey.app import butler_topics
+
+        self.handed()
+        write_topic(self.state, topic_id=self.OTHER, chat_id=CHAT, topic_number=40, title="Fable 审题")
+        upsert_job_record(self.state, "om_other", status="done", job_id=3, topic_id=self.OTHER, chat_id=CHAT,
+                          message_id="om_other")
+        flow = SimpleNamespace(hand_back=mock.Mock(return_value={"collab": {"id": "c"}}))
+        env = SimpleNamespace(collab=flow, state_dir=self.state, chat=lambda: CHAT)
+        request = SimpleNamespace(job_key="om_handed", args={})
+        said = butler_topics.link_back(env, request, self.ctx, self.OTHER, text="只读审一遍")
+        self.assertIn("交回 T12", said)
+        _, kwargs = flow.hand_back.call_args
+        self.assertEqual((kwargs["integrator"], kwargs["helper"], kwargs["text"], kwargs["after"]),
+                         (TOPIC, self.OTHER, "只读审一遍", 3))  # Its task that ended before is not the answer.
+        self.assertEqual((kwargs["root"]["message_id"], kwargs["root"]["job_id"]), ("om_turn1", 7))
+        # The asking topic itself, a call of no handover turn, and 协作 off (no feature): nothing linked.
+        flow.hand_back.reset_mock()
+        self.assertEqual(butler_topics.link_back(env, request, self.ctx, TOPIC, text="x"), "")
+        self.assertEqual(butler_topics.link_back(env, SimpleNamespace(job_key="om_turn1", args={}), self.ctx,
+                                                 self.OTHER, text="x"), "")
+        self.assertEqual(butler_topics.link_back(SimpleNamespace(collab=None, state_dir=self.state), request, self.ctx,
+                                                 self.OTHER, text="x"), "")
+        flow.hand_back.assert_not_called()
+        self.assertEqual(butler_topics.joined("已开 T40：直接开工", "它做完会交回"), "已开 T40：直接开工。它做完会交回。")
+        self.assertEqual(butler_topics.joined("已转给 T40。", ""), "已转给 T40。")
+
+    def test_the_butlers_answer_is_one_line_in_the_asking_topics_thread(self):
+        self.handed()
+        write_topic(self.state, topic_id=TOPIC, chat_id=CHAT, topic_number=12, title="迁移订单库", root_id="om_root12")
+        upsert_job_record(self.state, "om_handed", status="done", verified_reply_authorized=True)
+        job = SimpleNamespace(message_id="om_handed", job_id=8)
+        with mock.patch.object(asks, "saved_reply", return_value="放到 T40「Fable 审题」里用 Claude Code 只读审。"):
+            asks.answered(self.gateway, job, self.ctx)
+            (profile, chat, text, key), kwargs = self.send_message.call_args
+            self.assertEqual((chat, kwargs["reply_to_message_id"]), (CHAT, "om_root12"))
+            self.assertEqual(text, "↩ 管家回复（T12 转的事）：放到 T40「Fable 审题」里用 Claude Code 只读审。")
+            # Not the butler's handover turn, or not done: nothing.
+            self.send_message.reset_mock()
+            asks.answered(self.gateway, SimpleNamespace(message_id="om_turn1", job_id=7), self.ctx)
+            source = find_job_record(self.state, "om_handed")["turn_source"]
+            upsert_job_record(self.state, "om_handed2", status="failed", job_id=9, topic_id=butler.butler_topic_id(CHAT),
+                              chat_id=CHAT, message_id="om_handed2", turn_source=source)
+            asks.answered(self.gateway, SimpleNamespace(message_id="om_handed2", job_id=9), self.ctx)
+            self.send_message.assert_not_called()
+
+
 class TaskRunnerTest(ButlerUnifiedCase):
     """T688 through the Bridge's own parts: a topic's turn that wrote ask_butler ran in a task runner (its
     process_reply_job reaches the turn's end as a turn run in the Bridge does, runtime.detached() being False there);

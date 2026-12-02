@@ -3,15 +3,13 @@ import { AlertTriangle, Asterisk, Check, CheckCircle2, Clock, Code2, Loader2, Sp
 import { useMe } from '@client/src/hooks/use-workbench';
 import { harnessKind } from './lib';
 import { STATES, type ToneKey } from './look.gen';
+import { ticker } from './tick';
 import './look.gen.css';
 
-/** 每秒重算一次“现在”（秒）；reduced-motion 也照走，只是数字 */
+/** 每 ms 重算一次“现在”（秒）；reduced-motion 也照走，只是数字。全站共用一个计时器，页面隐藏时停（cv/tick.ts） */
 export function useTick(ms = 1000): number {
   const [n, setN] = useState<number>(() => Date.now() / 1000);
-  useEffect(() => {
-    const id: number = window.setInterval(() => setN(Date.now() / 1000), ms);
-    return () => window.clearInterval(id);
-  }, [ms]);
+  useEffect(() => ticker.subscribe(ms, (now: number) => setN(now / 1000)), [ms]);
   return n;
 }
 
@@ -133,17 +131,6 @@ export const StateBar: React.FC<{ parts: [ToneKey, number][]; legend?: boolean }
   );
 };
 
-/** 进度条 progress：5px，按步数；在做时一道光从左扫到右，可能卡住时不扫、变橙 */
-export const Progress: React.FC<{ done: number; total: number; stuck?: boolean; live?: boolean }> = ({ done, total, stuck, live = true }) => {
-  if (total <= 0) return null;
-  const pct: number = Math.max(4, Math.min(100, (done / total) * 100));
-  return (
-    <div className={`nb-prog${stuck ? ' stuck' : ''}${live && !stuck ? ' live' : ''}`} role="progressbar" aria-valuemin={0} aria-valuemax={total} aria-valuenow={done}>
-      <i style={{ width: `${pct}%` }} />
-    </div>
-  );
-};
-
 export const Hx: React.FC<{ harness: string; lead?: boolean }> = ({ harness, lead }) => {
   if (lead) {
     return (
@@ -213,5 +200,52 @@ export const Avatar: React.FC<{ size?: number }> = ({ size }) => {
     <span className="av" style={style} title={name || undefined} aria-label={name ? `当前用户 ${name}` : '当前用户'}>
       {name ? Array.from(name)[0] : <User style={{ width: '60%', height: '60%' }} />}
     </span>
+  );
+};
+
+/**
+ * 会丢东西、收不回来的操作（停止、删除、移除、作废）：点第一下只把字换成 confirm，再点一下才执行；
+ * 4 秒没点、焦点离开就恢复原样。能撤销的操作不用它，给“撤销”。
+ */
+export const ConfirmButton: React.FC<{
+  className?: string;
+  children: React.ReactNode;
+  /** 点了第一下后换成的字，如“确认停止” */
+  confirm: string;
+  onConfirm: () => void;
+  disabled?: boolean;
+  title?: string;
+  label?: string;
+}> = ({ className = 'btn sm', children, confirm, onConfirm, disabled, title, label }) => {
+  const [armed, setArmed] = useState<boolean>(false);
+  const armedAt = useRef<number>(0);
+  useEffect(() => {
+    if (!armed) return undefined;
+    const id: number = window.setTimeout(() => setArmed(false), 4000);
+    return () => window.clearTimeout(id);
+  }, [armed]);
+  return (
+    <button
+      type="button"
+      className={`${className}${armed ? ' cf-armed' : ''}`}
+      disabled={disabled}
+      title={armed ? '再点一下才执行' : title}
+      aria-label={armed ? confirm : label}
+      onBlur={() => setArmed(false)}
+      onClick={(e: React.MouseEvent) => {
+        e.stopPropagation();
+        if (!armed) {
+          armedAt.current = Date.now();
+          setArmed(true);
+          return;
+        }
+        // 连着点的两下（手抖、双击）不算确认
+        if (Date.now() - armedAt.current < 350) return;
+        setArmed(false);
+        onConfirm();
+      }}
+    >
+      {armed ? confirm : children}
+    </button>
   );
 };

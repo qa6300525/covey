@@ -41,6 +41,7 @@ from covey.cards.workspace_manager import list_entries, tag_words, tail
 from covey.app import web_launch, web_panels
 from covey.app.access import free_talk_on
 from covey.core import butler, butler_settings, projects, web_sync
+from covey.core.state import Unreadable
 from covey.core.workspaces import add_workspace, load_config, missing_workspaces, remove_workspaces
 
 LIMIT = 60  # The most options a row lists (the card cuts to fit its size; the page need not).
@@ -55,7 +56,7 @@ EDITABLE = frozenset({cards.TOPIC_HARNESS, cards.TOPIC_PROVIDER, cards.TOPIC_MOD
 BUTLER_KINDS = frozenset({cards.HARNESS, cards.PROVIDER, cards.MODEL, cards.EFFORT, cards.COMPACT, cards.REDACTION,
                           cards.SPACE})
 CHANGES = ("row", "untrust", "note", "redaction", "terms", "group", "free", "workspace_add", "workspace_remove", "workspace_prune",
-           "node_add", "node_remove", "refresh", "proxy")  # payload["what"].
+           "node_add", "node_remove", "refresh", "proxy", "probe_model")  # payload["what"].
 PROXY_TAB, PROXY_LABEL = "proxy", "代答"  # The bot menu's own 代答 card, a tab of the page's 设置 (not of the card's).
 FREE_ON_PAGE = ("", "owner")  # 免@ the page may set: only ever tighter; 你和选中的人 and 群里所有人 stay on the card.
 MODE_TOPICS = "topics"  # cards/butler_panel.py MODE_CHOICES: 每条直接开一个话题, saved only with ``confirm`` (the card's 确定改).
@@ -90,6 +91,15 @@ def rows_of(settings_) -> list:
     return [{**row(each, True), "line": number} for number, line in enumerate(cards.lines(settings_), 1) for each in line]
 
 
+def _update_settings(state_dir, changes) -> None:
+    """core/butler_settings.py ``update`` of ``changes``; ValueError (the page's receipt) when the settings file is there
+    and cannot be read now: nothing written, never the defaults over it (W1-F)."""
+    try:
+        butler_settings.update(state_dir, **changes)
+    except Unreadable:
+        raise ValueError(butler_settings.UNREADABLE) from None
+
+
 class WebSettings:
     """The 设置 card's tabs for the page (``snapshot``) and the page's changes (``change``). ``env``: app/butler_env.py ButlerEnv, whose
     ``settings`` is the 设置 card (app/settings_hub.py SettingsHub: its panels draw and write)."""
@@ -116,18 +126,24 @@ class WebSettings:
                                default_workdir=getattr(base, "default_workdir", None))
 
     def stamps(self) -> tuple:
-        """What a change of the settings on the card shows in, read each second: main-thread.json's, workspaces.json's and the term
-        list's (redaction/config.json) mtimes."""
+        """The settings files' mtimes, including model catalogs refreshed by the Harnesses."""
         from covey.core.workspaces import config_path
         state = Path(self.env.state_dir)
         out = []
         from covey.core.redaction import config_path as terms_path
         from covey.app.web_panels import joins_path
-        for path in (butler_settings.path(state), config_path(state), terms_path(state), joins_path(state)):
+        catalogs = (state / "launch-models" / f"{name}.json" for name in self.apps())
+        for path in (butler_settings.path(state), config_path(state), terms_path(state), joins_path(state), *catalogs):
             try:
                 out.append(path.stat().st_mtime_ns)
             except OSError:
                 out.append(0)
+        health_dir = state / "backend-health"
+        try:
+            health_stamp = max((p.stat().st_mtime_ns for p in health_dir.glob("*.json")), default=0) if health_dir.is_dir() else 0
+        except OSError:
+            health_stamp = 0
+        out.append(health_stamp)
         return tuple(out)
 
     # -- the snapshot ------------------------------------------------------------------------------------------------------------
@@ -185,7 +201,7 @@ class WebSettings:
         """本周用量 as the bot menu's card counts it (app/weekly_usage.py ``summarize`` over the job records of the window), for the
         page's own 本周用量 (the page summed its pushed turns, 8.41B against the card's 9.43B); ``history`` (v26): the same count by
         local day and the page's ranges, for its 用量 page (weekly_usage.py ``history``)."""
-        from covey.app import weekly_usage
+        from covey.app import web_quota, weekly_usage
         from covey.core.jobs import select_job_records
         now = time.time() if now is None else now
         since = now - weekly_usage.WINDOW_DAYS * 86400
@@ -193,7 +209,8 @@ class WebSettings:
         records = select_job_records(Path(self.env.state_dir), lambda r: (weekly_usage.created_at(r) or 0) >= since)
         found = weekly_usage.summarize(records, now, titles)
         return {**found, "outcomes": dict(found["outcomes"]), "ended": dict(found["ended"]), "at": now,
-                "history": weekly_usage.history(Path(self.env.state_dir), now, titles)}
+                "history": weekly_usage.history(Path(self.env.state_dir), now, titles),
+                **({"resource_quota_enabled": True} if web_quota.config_path().is_file() else {})}
 
     def config(self, ctx, settings, choices, chat) -> dict:
         """配置 (v22), as the card's page (cards/butler_panel.py config_page) with every section open: ``topic`` (新话题), ``main``
@@ -334,7 +351,7 @@ class WebSettings:
             raise ValueError(GONE)
         if not changes:
             return "没有变化"
-        butler_settings.update(ctx.state_dir, **changes)
+        _update_settings(ctx.state_dir, changes)
         return panel_rules.MODE_NOTICES.get(changes.get("enabled")) or panel_rules.saved_notice(kind)
 
     def change_row(self, ctx, payload) -> str:
@@ -365,7 +382,7 @@ class WebSettings:
         if name not in panel_rules.workspace_names(ctx.state_dir) or not isinstance(text, str):
             raise ValueError("没有这个工作区")
         changes = panel_rules.ButlerPanel.notes(butler_settings.load(ctx.state_dir), {"workspaces": [name]}, {"note_0": text})
-        butler_settings.update(ctx.state_dir, **changes)
+        _update_settings(ctx.state_dir, changes)
         return panel_rules.SAVED[WORKSPACE]
 
     def change_redaction(self, ctx, payload) -> str:
@@ -491,3 +508,38 @@ class WebSettings:
         if panel is None:
             raise ValueError("这个部署没有代答")
         return web_panels.proxy_change(ctx, panel, payload)
+
+    def change_probe_model(self, ctx, payload) -> str:
+        """Probe one or a few models on demand from the web picker and refresh backend-health immediately."""
+        from covey.app import model_probe
+        from covey.core import model_health
+        raw_models = payload.get("models")
+        targets = []
+        if isinstance(raw_models, list):
+            for item in raw_models[:model_probe.MAX_BATCH]:
+                text = str(item or "").strip()
+                if ":" in text:
+                    h, _, m = text.partition(":")
+                    if h.strip() and m.strip():
+                        targets.append((h.strip().lower(), m.strip()))
+        else:
+            key = str(payload.get("model") or "").strip()
+            if ":" in key:
+                h, _, m = key.partition(":")
+                if h.strip() and m.strip():
+                    targets.append((h.strip().lower(), m.strip()))
+            elif payload.get("harness") and key:
+                targets.append((str(payload["harness"]).strip().lower(), key))
+        if not targets:
+            raise ValueError("请先选择要检测的模型")
+        results = model_probe.probe_many(self.env.topics, ctx.state_dir, targets)
+        if len(results) == 1:
+            r = results[0]
+            name = r["model"].rsplit("/", 1)[-1]
+            secs = max(0.1, round(r["elapsed_ms"] / 1000, 1))
+            if r["ok"]:
+                return f"{name} 可用（{secs}s）"
+            why = model_health.error_label(r.get("error", ""))
+            return f"{name} 暂不可用：{why}（{secs}s）"
+        ok_cnt = sum(1 for r in results if r["ok"])
+        return f"已测 {len(results)} 个模型：可用 {ok_cnt}，异常 {len(results) - ok_cnt}"

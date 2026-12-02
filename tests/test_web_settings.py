@@ -62,7 +62,11 @@ class WebSettingsTest(UnifiedCase):
         # T619: the card's 配置 is one page here too, every section open (no card's size to keep to).
         self.assertEqual([t["label"] for t in data["tabs"]], ["配置", "工作区", "脱敏", "群聊"] + (["代答"] if available() else []))
         # Data contract v34: the operations this Covey does, so the page shows 收尾、停止 and 不对 only where they are done.
-        self.assertTrue({"project_finish", "project_stop", "memory_undo", "recover"} <= set(data["ops"]))
+        self.assertTrue({"project_finish", "project_stop", "memory_undo", "recover", "topic_pin"} <= set(data["ops"]))
+        from covey.core import web_sync as core_web_sync
+        self.assertEqual(core_web_sync.CONTRACT_VERSION, 59)
+        if "contract" in data:
+            self.assertEqual(data["contract"], 59)
         self.assertNotIn("nodes", data)
         config = data["config"]
         self.assertEqual([config[part]["title"] for part in ("topic", "main")], ["新话题", "管家"])
@@ -229,6 +233,15 @@ class WebSettingsTest(UnifiedCase):
                 {"term": "Fresh term", "stand_in": "", "anywhere": False}))
             third, = sync.settings_items("dm", 4.0, False)
             self.assertEqual(third["data"]["redaction"]["terms"], ["Fresh term"])
+            from covey.app.launch_models import refresh_catalog
+            app = self.app.apps[self.app.topics.default]
+            with mock.patch.object(app.backend, "refresh_model_catalog", return_value={"replacement": {
+                    "display_name": "Replacement", "supported_reasoning_levels": [
+                        {"effort": "high", "provider": "replacement"}], "default_reasoning_level": "high"}}):
+                refresh_catalog(app, app.harness.context)
+            catalog_update, = sync.settings_items("dm", 5.0, False)
+            self.assertIn(f"{self.app.topics.default}:replacement",
+                          [model["key"] for model in catalog_update["data"]["launch"]["models"]])
 
     def test_a_change_from_the_page_is_pushed_before_its_ack_and_one_on_the_card_within_a_second(self):
         """2026-11-19 T554 on the live page: the push thread's full look took minutes, so the page's own change came back 3 min 40 s later

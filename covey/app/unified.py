@@ -11,6 +11,7 @@ the Bridge uses (``PARTS``) are built, and their modules imported, on first use,
 """
 from __future__ import annotations
 
+import logging
 import contextlib
 import os
 from pathlib import Path
@@ -29,7 +30,7 @@ from covey.app.card_lanes import CardLanes
 from covey.app.card_routing import INBOUND_DIR, CardRouting
 from covey.app.job_dispatch import JobDispatch
 from covey.app.butler import Butler
-from covey.app.harnesses import Harness, components, enabled_names, models_first
+from covey.app.harnesses import Harness, components, enabled_names, fallback_models, models_first
 from covey.app.outbox import run as run_outbox
 from covey.app.pins import configure_boards
 from covey.app.policy_guard import run as run_policy_guard
@@ -91,8 +92,8 @@ def warm_records(state_dir):
         try:
             for folder in (state_dir / "jobs", state_dir / "questions"):
                 directory_store(folder).warm()
-        except Exception:  # noqa: BLE001 - only a head start
-            pass
+        except Exception as exc:  # A later foreground query can warm the store again.
+            logging.getLogger(__name__).warning("bridge record warmup failed: %s", type(exc).__name__)
     threading.Thread(target=warm, daemon=True, name=background.RECORDS).start()
 
 
@@ -101,8 +102,13 @@ def fold_questions(gateway, ctx):
     fold_older_questions(ctx, [app.questions for app in gateway.apps.values()])
 
 
+def settle_syntheses(gateway, ctx):
+    from covey.app.model_council import settle_pending
+    settle_pending(gateway, ctx)
+
+
 # What the outbox loop does each round after resuming saved deliveries (app/outbox.py run).
-OUTBOX_STEPS = (auto_retry.tick, policy_retry.tick, limit_notice.tick, fold_questions, save_record_indexes)
+OUTBOX_STEPS = (auto_retry.tick, policy_retry.tick, limit_notice.tick, fold_questions, save_record_indexes, settle_syntheses)
 
 
 class UnifiedBridgeApp(CardRouting, JobDispatch):
@@ -422,6 +428,7 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             self.start_intake(ctx)  # Events come in from here; handled once the workers start (below).
             self.harnesses[self.topics.default].ensure_started(ctx)  # The first job does not check again.
             self.log_startup(ctx)
+            self.runtime.jobs.state_dir = ctx.state_dir
             self.runtime.jobs.counter = max_job_id(ctx.state_dir)
             recover_question_delivery(ctx, [app.questions for app in self.apps.values()], self.runtime.log)
             try:  # Questions an earlier run held for a project's lead, with the question triage off now: the owner's (app/triage.py).
@@ -479,21 +486,40 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             first = models_first(config, name)
             if first:
                 self.harnesses[name].context.options['models_first'] = first
+            fallbacks = fallback_models(config, name)
+            if fallbacks:
+                self.harnesses[name].context.options['fallback_models'] = fallbacks
         # Controllers share these dictionaries: pruning them also restricts launch/switch choices,
         # native catalog probes, old card routes and task-runner reconstruction.
         for name in set(self.harnesses) - set(names):
             del self.harnesses[name]
             del self.apps[name]
+        if isinstance(config, dict) and 'enabled_harnesses' in config:
+            reordered_harnesses = {name: self.harnesses[name] for name in names if name in self.harnesses}
+            reordered_apps = {name: self.apps[name] for name in names if name in self.apps}
+            self.harnesses.clear()
+            self.harnesses.update(reordered_harnesses)
+            self.apps.clear()
+            self.apps.update(reordered_apps)
+            self.topics.explicit_order = True
         self.topics.default = names[0]
         return self.harnesses[self.topics.default].context
 
     def init_target(self, ctx):
-        status = run_json(lark_argv(ctx.profile, 'auth', 'status', '--verify', '--json'))
+        path = ctx.state_dir / 'bot-identity.json'
+        persisted = read_json(path) if path.exists() else {}
+        try:
+            status = run_json(lark_argv(ctx.profile, 'auth', 'status', '--verify', '--json'))
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            transient = isinstance(exc, subprocess.TimeoutExpired) or 'keychain get failed: keychain access blocked' in str(exc).lower()
+            if (not transient or persisted.get('profile') != ctx.profile or not persisted.get('owner')
+                    or not persisted.get('app_id') or self.expected_app_id and persisted['app_id'] != self.expected_app_id):
+                raise
+            self.runtime.log(f'auth status unavailable at start ({type(exc).__name__}): using the saved profile binding')
+            status = {'appId': persisted['app_id'], 'verified': False, 'identities': {}}
         actual = status.get('appId', '')
         if not actual or (self.expected_app_id and actual != self.expected_app_id):
             raise ValueError('profile application identity does not match --app-id')
-        path = ctx.state_dir / 'bot-identity.json'
-        persisted = read_json(path) if path.exists() else {}
         if persisted and persisted.get('app_id') != actual:
             raise ValueError('state belongs to another Feishu application; use a separate state directory')
         user = status.get('identities', {}).get('user', {})

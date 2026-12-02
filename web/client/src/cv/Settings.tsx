@@ -9,24 +9,27 @@ import type {
   SettingsError,
   SettingsGroupItem,
   SettingsGroupsPage,
-  SettingsMainPage,
   SettingsNodesPage,
   SettingsProxyContact,
   SettingsProxyPage,
   SettingsRedactionPage,
   SettingsRow,
   SettingsTone,
-  SettingsTopicPage,
   SettingsWorkspaceItem,
   SettingsWorkspacePage,
 } from '@shared/api.interface';
-import { fetchOutboxStatus, postOutbox } from '@client/src/api/workbench';
+import { postOutbox } from '@client/src/api/workbench';
+import { waitOutbox } from './sendOp';
 import { newOpId, SETTINGS_KEY, useSettings } from '@client/src/hooks/use-workbench';
 import { errorText } from '@client/src/lib/workbench-format';
-import { Head } from './Shell';
-import { setLight, useUi } from './store';
+import { Head } from './Head';
+import { BADGE_STYLES, PALETTES } from './palettes';
+import { TopicBadge } from './RoleAvatar';
+import { setBadgeStyle, setPalette, useUi } from './store';
 import { ago } from './topicText';
-import { useTick } from './ui';
+import { ConfirmButton, useTick } from './ui';
+import { CustomSelect, parseOptionHealth } from './CustomSelect';
+import { sortModels } from './modelSort';
 import { pickKind } from './launch';
 import { appendLines, dropLine, planTerms, type TermLine, type TermPlan } from './redactionTerms';
 import { opWords, plainReceipt } from './opWords';
@@ -38,11 +41,13 @@ interface Phase {
   phase: 'saving' | 'done' | 'failed' | 'late';
   message: string;
 }
+/** 一次保存的结果：late 是等满了还没回音（操作还在发件箱里） */
+type OpEnd = 'done' | 'failed' | 'late';
 interface Ops {
   st: Record<string, Phase>;
-  run: (id: string, payload: Record<string, unknown>) => Promise<void>;
+  /** keep：没办成的提示一直留着（表单用：输入还在，人可能没在看）；不给就是 8 秒后收起 */
+  run: (id: string, payload: Record<string, unknown>, keep?: boolean) => Promise<OpEnd>;
 }
-const sleep = (ms: number): Promise<void> => new Promise<void>((r) => window.setTimeout(r, ms));
 
 function useOps(): Ops {
   const qc = useQueryClient();
@@ -55,13 +60,14 @@ function useOps(): Ops {
     };
   }, []);
   const run = useCallback(
-    async (id: string, payload: Record<string, unknown>): Promise<void> => {
+    async (id: string, payload: Record<string, unknown>, keep = false): Promise<OpEnd> => {
       const put = (p: Phase): void => {
         if (alive.current) setSt((s: Record<string, Phase>) => ({ ...s, [id]: p }));
       };
       const refetch = (): Promise<unknown> => qc.refetchQueries({ queryKey: SETTINGS_KEY });
       // 失败的提示 8 秒后收起（还是这一条才收）
       const fade = (message: string): void => {
+        if (keep) return;
         window.setTimeout(() => {
           if (alive.current) setSt((s: Record<string, Phase>) => (s[id]?.phase === 'failed' && s[id].message === message ? { ...s, [id]: { phase: 'done', message: '' } } : s));
         }, 8000);
@@ -74,31 +80,25 @@ function useOps(): Ops {
         const message = opWords('unsent', errorText(e));
         put({ phase: 'failed', message });
         fade(message);
-        return;
+        return 'failed';
       }
-      // Covey 每半秒取一次发件，回执前已经推了新快照：先密后疏地问，done 就立刻重拉快照，拉到了才算保存完（格子在这之前显示“保存中”）
-      for (let i = 0; i < 70; i += 1) {
-        await sleep(i < 4 ? 250 : i < 10 ? 500 : 1500);
+      // Covey 回执前已经推了新快照：长轮询挂着等回执（sendOp 的 waitOutbox），done 就立刻重拉快照，拉到了才算保存完（格子在这之前显示“保存中”）
+      const r = await waitOutbox(opId, { ms: 90000 });
+      if (r && (r.state === 'done' || r.state === 'failed')) {
         try {
-          const r = await fetchOutboxStatus(opId);
-          if (r.state === 'done' || r.state === 'failed') {
-            try {
-              await refetch();
-            } catch {
-              /* 快照这次没拉到，后面还有一次 */
-            }
-            const message = r.state === 'done' ? plainReceipt(r.message) : opWords('failed', r.message);
-            put({ phase: r.state, message });
-            window.setTimeout(() => void refetch(), 2000);
-            if (r.state === 'failed') fade(message);
-            return;
-          }
+          await refetch();
         } catch {
-          /* 取不到就接着等 */
+          /* 快照这次没拉到，后面还有一次 */
         }
+        const message = r.state === 'done' ? plainReceipt(r.message) : opWords('failed', r.message);
+        put({ phase: r.state, message });
+        window.setTimeout(() => void refetch(), 2000);
+        if (r.state === 'failed') fade(message);
+        return r.state;
       }
       put({ phase: 'late', message: opWords('timeout') });
       window.setTimeout(() => void refetch(), 2000);
+      return 'late';
     },
     [qc],
   );
@@ -163,11 +163,34 @@ const Choice: React.FC<{ row: SettingsRow; busy: boolean; onPick: (v: string) =>
     return <span className="st-one" title={row.text}>{row.options[0]?.text ?? row.text}</span>;
   }
   if (kind === 'sel') {
+    const isModelRow = row.label === '模型';
+    let opts = row.options.map((o) => {
+      const parsed = isModelRow ? parseOptionHealth(o.text) : { clean: o.text };
+      return { value: o.value, text: parsed.clean, health: parsed.health, group: undefined as string | undefined };
+    });
+    if (!opts.some((o) => o.value === row.current)) {
+      const parsed = isModelRow ? parseOptionHealth(row.text) : { clean: row.text };
+      opts.unshift({ value: row.current, text: parsed.clean, health: parsed.health, group: undefined });
+    }
+    if (isModelRow) {
+      opts = sortModels(
+        opts,
+        (o) => o.value,
+        (o) => o.text,
+        (o) => o.health,
+      ).map(({ item, family }) => ({ ...item, group: family.label }));
+    }
     return (
-      <select className="st-sel" title={row.text} value={row.current} disabled={busy} aria-label={row.label} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => onPick(e.target.value)}>
-        {row.options.some((o) => o.value === row.current) ? null : <option value={row.current}>{row.text}</option>}
-        {row.options.map((o) => <option key={o.value} value={o.value} title={o.text}>{o.text}</option>)}
-      </select>
+      <CustomSelect
+        label={row.label}
+        compact
+        searchable={isModelRow}
+        showHealthDot={isModelRow}
+        options={opts}
+        value={row.current}
+        disabled={busy}
+        onPick={onPick}
+      />
     );
   }
   return (
@@ -294,40 +317,6 @@ const ErrorPage: React.FC<{ error: string; feishu: string }> = ({ error, feishu 
 const isErr = (p: unknown): p is SettingsError => !!p && typeof p === 'object' && typeof (p as SettingsError).error === 'string';
 
 /* ---------- 各页 ---------- */
-const TopicTab: React.FC<{ p: SettingsTopicPage; ops: Ops; feishu: string }> = ({ p, ops, feishu }) => (
-  <>
-    <Top summary={p.summary} feishu={feishu} />
-    <Rows rows={p.rows} ops={ops} feishu={feishu} />
-    <Note text={p.note} />
-    <Note text={p.start_note} />
-    {p.trusted ? (
-      <>
-        <h3 className="st-h">记住的工作区</h3>
-        <div className="st-list">
-          {p.trusted.length ? p.trusted.map((t) => (
-            <div key={t.key} className="st-r st-tr">
-              <div className="st-c">
-                <div className="st-ro"><span className="st-val">{t.text}</span>
-                  <button type="button" className="st-link" disabled={ops.st[`untrust:${t.key}`]?.phase === 'saving'} onClick={() => void ops.run(`untrust:${t.key}`, { what: 'untrust', key: t.key })}>移除</button>
-                </div>
-                <Receipt s={ops.st[`untrust:${t.key}`]} />
-              </div>
-            </div>
-          )) : <div className="st-r st-tr"><span className="st-faint">还没有记住的工作区</span></div>}
-        </div>
-      </>
-    ) : null}
-    {p.more.length ? (
-      <>
-        <h3 className="st-h">更多</h3>
-        <Rows rows={p.more} ops={ops} feishu={feishu} />
-        <Note text={p.more_note} />
-      </>
-    ) : null}
-    <Note text={p.locked} />
-  </>
-);
-
 /** 记住的工作区：管家问过“以后这类直接开工吗”、主人同意过的，每项可移除 */
 const Trusted: React.FC<{ items: { key: string; text: string }[]; ops: Ops }> = ({ items, ops }) => (
   <>
@@ -337,7 +326,7 @@ const Trusted: React.FC<{ items: { key: string; text: string }[]; ops: Ops }> = 
         <div key={t.key} className="st-r st-tr">
           <div className="st-c">
             <div className="st-ro"><span className="st-val">{t.text}</span>
-              <button type="button" className="st-link" disabled={ops.st[`untrust:${t.key}`]?.phase === 'saving'} onClick={() => void ops.run(`untrust:${t.key}`, { what: 'untrust', key: t.key })}>移除</button>
+              <ConfirmButton className="st-link" confirm="确认移除" disabled={ops.st[`untrust:${t.key}`]?.phase === 'saving'} onConfirm={() => void ops.run(`untrust:${t.key}`, { what: 'untrust', key: t.key })}>移除</ConfirmButton>
             </div>
             <Receipt s={ops.st[`untrust:${t.key}`]} />
           </div>
@@ -387,26 +376,6 @@ const ConfigTab: React.FC<{ p: SettingsConfigPage; ops: Ops; feishu: string }> =
         <Note text={p.more_note} />
       </section>
     ) : null}
-  </>
-);
-
-const MainTab: React.FC<{ p: SettingsMainPage; ops: Ops; feishu: string }> = ({ p, ops, feishu }) => (
-  <>
-    <Top summary={p.summary} feishu={feishu} />
-    <Rows
-      rows={p.rows}
-      ops={ops}
-      feishu={feishu}
-      head={p.harness ? <div className="st-r"><div className="st-l">Harness</div><div className="st-c"><div className="st-ro"><span className="st-val">{p.harness}</span></div></div></div> : undefined}
-    />
-    {p.more?.length ? (
-      <>
-        <h3 className="st-h">更多</h3>
-        <Rows rows={p.more} ops={ops} feishu={feishu} />
-      </>
-    ) : null}
-    <Note text={p.note} />
-    <Note text={p.locked} />
   </>
 );
 
@@ -477,8 +446,10 @@ const WorkspaceAdd: React.FC<{ p: SettingsWorkspacePage; ops: Ops }> = ({ p, ops
   const missing: number = p.missing ?? 0;
   const add = (): void => {
     if (!path.trim()) return;
-    void ops.run('ws:add', { what: 'workspace_add', path: path.trim() });
-    setPath('');
+    // 办成了才清空：没办成时路径还在框里，改一改再交（以前一提交就清空，失败要重打）
+    void ops.run('ws:add', { what: 'workspace_add', path: path.trim() }, true).then((r: OpEnd) => {
+      if (r === 'done') setPath('');
+    });
   };
   return (
     <>
@@ -493,7 +464,7 @@ const WorkspaceAdd: React.FC<{ p: SettingsWorkspacePage; ops: Ops }> = ({ p, ops
         {missing > 0 ? (
           <div className="st-addr st-prune">
             <span className="st-why">有 {missing} 个目录确认不存在</span>
-            <button type="button" className="btn" disabled={ps?.phase === 'saving'} onClick={() => void ops.run('ws:prune', { what: 'workspace_prune' })}>移除不存在的（{missing}）</button>
+            <ConfirmButton className="btn" confirm={`确认移除 ${missing} 个`} disabled={ps?.phase === 'saving'} onConfirm={() => void ops.run('ws:prune', { what: 'workspace_prune' })}>移除不存在的（{missing}）</ConfirmButton>
           </div>
         ) : null}
       </div>
@@ -784,10 +755,12 @@ const NodeAdd: React.FC<{ can: boolean; ops: Ops }> = ({ can, ops }) => {
   const ok: boolean = can && nameOk && !!ssh.trim() && !busy;
   const send = (): void => {
     if (!ok) return;
-    void ops.run('node:add', { what: 'node_add', name, title: title.trim(), ssh: ssh.trim() });
-    setName('');
-    setTitle('');
-    setSsh('');
+    void ops.run('node:add', { what: 'node_add', name, title: title.trim(), ssh: ssh.trim() }, true).then((r: OpEnd) => {
+      if (r !== 'done') return;
+      setName('');
+      setTitle('');
+      setSsh('');
+    });
   };
   return (
     <>
@@ -873,9 +846,15 @@ const ProxyTab: React.FC<{ p: SettingsProxyPage; ops: Ops; feishu: string }> = (
         summary={p.summary}
         feishu={feishu}
         extra={
-          <button type="button" className={`btn${p.enabled ? '' : ' pri'}`} disabled={s?.phase === 'saving'} onClick={() => void ops.run('proxy:toggle', { what: 'proxy', op: p.enabled ? 'disable' : 'enable' })}>
-            {p.enabled ? '关闭代答' : '开启代答'}
-          </button>
+          p.enabled ? (
+            <ConfirmButton className="btn" confirm="确认关闭" disabled={s?.phase === 'saving'} onConfirm={() => void ops.run('proxy:toggle', { what: 'proxy', op: 'disable' })} title="关掉以后不再替你回复，要再点一下">
+              关闭代答
+            </ConfirmButton>
+          ) : (
+            <button type="button" className="btn pri" disabled={s?.phase === 'saving'} onClick={() => void ops.run('proxy:toggle', { what: 'proxy', op: 'enable' })}>
+              开启代答
+            </button>
+          )
         }
       />
       <Receipt s={s} />
@@ -898,18 +877,65 @@ const ProxyTab: React.FC<{ p: SettingsProxyPage; ops: Ops; feishu: string }> = (
 /** 自托管构建才有的“已登录的浏览器”（妙搭上不渲染，也不会加载这一块） */
 const SessionsPanel = lazy(() => import('@client/src/selfhost/SessionsPanel'));
 
-/** 页底的外观：所有标签页下面都有 */
+/** 页底的外观：所有标签页下面都有（精选多套配色方案 + T 号徽标风格） */
 const Appearance: React.FC = () => {
   const ui = useUi();
   return (
     <>
-      <h3 className="st-h">外观</h3>
+      <h3 className="st-h">外观与配色</h3>
       <div className="st-list">
-        <div className="st-r st-sw-r st-cell">
-          <div className="st-l">主题</div>
-          <div className="st-opts" role="radiogroup" aria-label="主题">
-            <button type="button" role="radio" aria-checked={!ui.light} className={`st-opt${ui.light ? '' : ' on'}`} onClick={() => setLight(false)}>深色</button>
-            <button type="button" role="radio" aria-checked={ui.light} className={`st-opt${ui.light ? ' on' : ''}`} onClick={() => setLight(true)}>浅色</button>
+        <div className="st-pal-grid" role="radiogroup" aria-label="主题配色">
+          {PALETTES.map((p) => {
+            const on: boolean = ui.palette === p.key;
+            return (
+              <button
+                key={p.key}
+                type="button"
+                role="radio"
+                aria-checked={on}
+                className={`st-pal-card${on ? ' on' : ''}`}
+                onClick={() => setPalette(p.key)}
+              >
+                <div className="st-pal-preview" style={{ background: p.swatches.bg }}>
+                  <span className="st-pal-side" style={{ background: p.swatches.side }}>
+                    <i style={{ background: p.swatches.accent, width: '68%' }} />
+                    <i style={{ background: p.light ? '#94a3b8' : '#64748b', width: '85%' }} />
+                    <i style={{ background: p.light ? '#cbd5e1' : '#475569', width: '55%' }} />
+                  </span>
+                  <span className="st-pal-canvas" style={{ background: p.swatches.bg }}>
+                    <span className="st-pal-mini-card" style={{ background: p.swatches.card }} />
+                    <span className="st-pal-dot" style={{ background: p.swatches.accent }} />
+                  </span>
+                </div>
+                <div className="st-pal-meta">
+                  <span className="st-pal-name">{p.name}</span>
+                  <span className="st-faint" style={{ fontSize: 11 }}>{p.light ? '浅色' : '深色'}</span>
+                </div>
+                <div className="st-pal-desc">{p.desc}</div>
+              </button>
+            );
+          })}
+        </div>
+        <div className="st-r st-sw-r st-cell" style={{ borderTop: '1px solid var(--line)' }}>
+          <div className="st-l" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <span>T 号风格</span>
+            <TopicBadge number={59} />
+            <TopicBadge number={35} />
+          </div>
+          <div className="st-opts" role="radiogroup" aria-label="T 号风格">
+            {BADGE_STYLES.map((b) => (
+              <button
+                key={b.key}
+                type="button"
+                role="radio"
+                title={b.desc}
+                aria-checked={ui.badgeStyle === b.key}
+                className={`st-opt${ui.badgeStyle === b.key ? ' on' : ''}`}
+                onClick={() => setBadgeStyle(b.key)}
+              >
+                {b.name}
+              </button>
+            ))}
           </div>
         </div>
       </div>
@@ -924,8 +950,6 @@ const Body: React.FC<{ data: SettingsData; tab: string; ops: Ops }> = ({ data, t
   if (!page) return <ErrorPage error="这一页 Covey 还没推过来" feishu={f} />;
   switch (tab) {
     case 'config': return <ConfigTab p={page as SettingsConfigPage} ops={ops} feishu={f} />;
-    case 'topic': return <TopicTab p={page as SettingsTopicPage} ops={ops} feishu={f} />;
-    case 'main': return <MainTab p={page as SettingsMainPage} ops={ops} feishu={f} />;
     case 'workspace': return <WorkspaceTab p={page as SettingsWorkspacePage} ops={ops} feishu={f} />;
     case 'redaction': return <RedactionTab p={page as SettingsRedactionPage} ops={ops} feishu={f} />;
     case 'groups': return <GroupsTab p={page as SettingsGroupsPage} ops={ops} feishu={f} />;
@@ -937,7 +961,7 @@ const Body: React.FC<{ data: SettingsData; tab: string; ops: Ops }> = ({ data, t
 
 const SettingsPage: React.FC = () => {
   const { tab } = useParams<{ tab: string }>();
-  const q = useSettings();
+  const q = useSettings(true);
   const ops: Ops = useOps();
   const snap = q.data ?? null;
   const first: string | undefined = snap?.data.tabs?.[0]?.key;
@@ -947,13 +971,21 @@ const SettingsPage: React.FC = () => {
       <Head title="设置" />
       <div className="st-wrap">
         <div className={`st-in${tab === 'config' ? ' wide' : ''}`}>
-          {q.isLoading ? <p className="st-faint">读取中…</p> : snap ? (
+          {snap ? (
             <>
               <nav className="st-tabs" aria-label="设置分页">
                 {snap.data.tabs.map((t) => <NavLink key={t.key} to={`/settings/${t.key}`} className={({ isActive }) => (isActive ? 'on' : '')}>{t.label}</NavLink>)}
               </nav>
               <Body data={snap.data} tab={tab ?? ''} ops={ops} />
             </>
+          ) : q.isError ? (
+            // 没读到（网络、服务器）：照实说原因，给重试。不是“需要部署新版 Covey”
+            <div className="st-empty">
+              <p role="alert">设置没读到：{errorText(q.error)}</p>
+              <button type="button" className="btn" onClick={() => void q.refetch()}>重试</button>
+            </div>
+          ) : q.data === undefined ? (
+            <p className="st-faint">读取中…</p>
           ) : (
             <div className="st-empty">
               <p>Covey 还没推送设置（需要部署新版 Covey）</p>

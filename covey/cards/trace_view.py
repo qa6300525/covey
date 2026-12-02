@@ -14,7 +14,7 @@ from covey.core.metrics import clock_text, took_text
 from covey.core.gateways import is_busy_note
 from covey.core.protocol import COMPACT_STEP
 from covey.core.text import COMMAND_TITLES, safe_text, shown_command
-from covey.core.trace import CHECKPOINT_STEP, has_subtasks, turn_usage
+from covey.core.trace import BRIDGE_NOTE, CHECKPOINT_STEP, has_subtasks, turn_usage
 from covey.core.ttft import SOURCES
 from covey.core.turn_words import RUNNING
 from covey.core.usage import number
@@ -24,7 +24,7 @@ NOTE_TITLES = {"进展说明", "子任务说明"}
 # A step's mark in 执行过程: done green, running blue, failed red; the others as they are.
 STEP_MARKS = {"running": "●", "done": "✓", "failed": "✕", "unconfirmed": "?", "stopped": "⏹", "note": "•"}
 STEP_COLORS = {"done": "green", "running": "blue", "failed": "red"}
-BRIDGE_NOTE = "机器人"  # app/detached.py: "机器人 HH:MM 重启过，任务未中断。", a line of its own, not an operation.
+# BRIDGE_NOTE (core/trace.py), app/detached.py: "机器人 HH:MM 重启过，任务未中断。", a line of its own, not an operation.
 # A sub-task's last note longer than this shows its start; the rest folds (a final report
 # of several thousand characters, written for the main task, took about 2,000 px).
 FOLD_CHARS = 600
@@ -69,7 +69,8 @@ def step_detail(step):
     shown_command shows it, a long path by its last two parts. ToolTrace already escaped this
     producer-approved, bounded detail."""
     title = step_title(step)
-    detail = " ".join(str(step.get("detail") or "").split())
+    raw = str(step.get("detail") or "")
+    detail = " ".join(raw.split())
     for prefix in dict.fromkeys((safe_text(step["title"], None), safe_text(title, None))):
         if detail == prefix:
             return ""
@@ -80,8 +81,9 @@ def step_detail(step):
             detail = detail[len(prefix):]
             break
     if (title in COMMAND_TITLES or title == CHECKPOINT_STEP) and detail:
-        # A checkpoint write is a command too: Codex's showed its /bin/bash -lc "…" wrapper.
-        detail = shown_command(detail)
+        # A checkpoint write is a command too: Codex's showed its /bin/bash -lc "…" wrapper. Read with its lines (its
+        # setup lines and a comment it begins with are lines of their own), then on one line.
+        detail = " ".join(shown_command(raw if " ".join(raw.split()) == detail else detail).split())
     if title in {"读取文件", "写入文件", "修改文件", "浏览目录"} and detail.startswith("/") and len(detail) > 96:
         detail = "…/" + "/".join(detail.rstrip("/").split("/")[-2:])  # Recognisable without the mount prefix.
     if len(detail) > 160:

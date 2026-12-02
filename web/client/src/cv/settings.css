@@ -4,7 +4,7 @@
 .cv .st-tabs{display:flex;gap:2px;overflow-x:auto;border-bottom:1px solid var(--line);margin:0 0 16px;scrollbar-width:none}
 .cv .st-tabs::-webkit-scrollbar{display:none}
 .cv .st-tabs a{padding:9px 14px;font-size:13.5px;color:var(--t3);border-bottom:2px solid transparent;margin-bottom:-1px;white-space:nowrap}
-.cv .st-tabs a:hover{color:var(--t1)}
+@media (hover:hover){.cv .st-tabs a:hover{color:var(--t1)}}
 .cv .st-tabs a.on{color:var(--t1);font-weight:700;border-bottom-color:var(--a1)}
 .cv .st-top{display:flex;align-items:flex-start;gap:12px;margin-bottom:12px}
 .cv .st-sum{flex:1;min-width:0;color:var(--t3);font-size:12.5px;line-height:1.5;padding-top:6px}
@@ -16,7 +16,6 @@
 .cv .st-sec .st-h{margin:18px 0 6px}
 .cv .st-sec .st-note{margin:8px 0 0;line-height:1.5}
 .cv .st-note{font-size:12px;line-height:1.55;color:var(--t3);margin:8px 2px 0}
-
 .cv .st-list{border:1px solid var(--line);border-radius:12px;background:var(--s1);overflow:hidden}
 .cv .st-r{display:grid;grid-template-columns:128px minmax(0,1fr);gap:6px 16px;align-items:start;padding:12px 16px;border-top:1px solid var(--line)}
 .cv .st-r:first-child{border-top:0}
@@ -30,9 +29,6 @@
 .cv .st-faint{font-size:12.5px;color:var(--t3)}
 .cv .st-rc{margin-top:6px;font-size:12px;line-height:1.5;color:var(--t3)}
 .cv .st-rc.bad{color:var(--fail)}
-
-/* 配置页（T619）：一项一行，标签左、控件右贴齐；设置页的「配置」、新话题的配置面板（lx-r）和话题页的换配置共用这一套。
-   行高 48，控件高 32、圆角 8、字号 13；下拉宽 260；两个短选项是凹槽加浮起滑块的分段按钮；只有一个选项是只读文字 */
 .cv .st-gr,.cv .st-gr.n1,.cv .st-gr.n2,.cv .st-gr.n3,.cv .st-gr.n4{display:contents}
 .cv .st-cell{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;column-gap:16px;row-gap:4px;min-height:48px;padding:8px 16px;border-top:1px solid var(--line)}
 .cv .st-list>.st-cell:first-child,.cv .st-list>.st-gr:not(.cfg):first-child>.st-cell:first-child{border-top:0}
@@ -45,34 +41,28 @@
 .cv .st-cell .st-rc,.cv .st-cell .lx-n{margin:0;font-size:12px;line-height:1.5;overflow-wrap:anywhere}
 .cv .st-one{font-size:13px;line-height:32px;color:var(--t2);text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
 .cv .st-cell .st-sel{width:260px;max-width:100%;height:32px;padding:0 30px 0 10px;border-radius:8px;border:1px solid var(--line2);background-color:var(--s2);color:var(--t1);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;appearance:none;-webkit-appearance:none;background-repeat:no-repeat;background-position:right 10px center;background-size:12px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5' fill='none' stroke='%238b92a2' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")}
-.cv .st-cell .st-sel:hover:not(:disabled){border-color:var(--a1)}
+@media (hover:hover){.cv .st-cell .st-sel:hover:not(:disabled){border-color:var(--a1)}}
 .cv .st-cell .st-sel:focus-visible,.cv .st-cell .st-opt:focus-visible{outline:2px solid var(--a1);outline-offset:1px}
 .cv .st-cell .st-opts{display:inline-flex;flex-wrap:nowrap;gap:0;box-sizing:border-box;height:32px;max-width:100%;padding:2px;border:1px solid var(--line2);border-radius:8px;background:var(--s2)}
 .cv .st-cell .st-opt{flex:1 1 auto;min-width:48px;height:26px;min-height:0;padding:0 12px;border:0;border-radius:6px;background:transparent;color:var(--t2);font-size:13px;line-height:26px;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.cv .st-cell .st-opt:hover:not(:disabled){color:var(--t1)}
+@media (hover:hover){.cv .st-cell .st-opt:hover:not(:disabled){color:var(--t1)}}
 .cv .st-cell .st-opt.on{background:color-mix(in srgb,var(--a1) 24%,var(--s1));color:var(--t1)}
 .cv .lx-r.st-cell{padding:8px 0}
-
-/* 分段按钮：选项不多于 5 个 */
 .cv .st-opts{display:flex;flex-wrap:wrap;gap:6px}
 .cv .st-opt{min-height:30px;padding:4px 12px;border-radius:8px;border:1px solid var(--line2);background:transparent;color:var(--t2);font-size:13px;line-height:1.35;text-align:left;cursor:pointer;transition:all .15s var(--ease)}
-.cv .st-opt:hover:not(:disabled){border-color:var(--a1);color:var(--t1)}
+@media (hover:hover){.cv .st-opt:hover:not(:disabled){border-color:var(--a1);color:var(--t1)}}
 .cv .st-opt.on{border-color:var(--a1);background:color-mix(in srgb,var(--a1) 14%,transparent);color:var(--t1)}
 .cv .st-opt:disabled{opacity:.55;cursor:default}
 .cv .st-sel{height:32px;max-width:100%;padding:0 10px;border-radius:8px;border:1px solid var(--line2);background:var(--s3);color:var(--t1);font-size:13px;color-scheme:dark}
 .cv.light .st-sel{color-scheme:light}
 .cv .st-sel:disabled{opacity:.55}
-
-/* 文字按钮 */
 .cv .st-link{display:inline-flex;align-items:center;gap:4px;background:none;border:0;padding:0;font-size:12.5px;color:var(--t3);cursor:pointer}
-.cv .st-link:hover:not(:disabled){color:var(--a1)}
+@media (hover:hover){.cv .st-link:hover:not(:disabled){color:var(--a1)}}
 .cv .st-link:disabled{opacity:.5;cursor:default}
 .cv .st-link.danger{color:var(--fail)}
-.cv .st-link.danger:hover:not(:disabled){color:var(--fail);text-decoration:underline}
+@media (hover:hover){.cv .st-link.danger:hover:not(:disabled){color:var(--fail);text-decoration:underline}}
 .cv .btn.danger{background:transparent}
 .cv .st-quiet{background:none;border-color:transparent;color:var(--t3)}
-
-/* 工作区、群、设备的列表行 */
 .cv .st-ws{padding:12px 16px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:5px}
 .cv .st-ws:first-child{border-top:0}
 .cv .st-wh{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
@@ -87,8 +77,6 @@
 .cv .st-in-t:focus{border-color:var(--a1)}
 .cv .st-cnt{font:11.5px var(--mono);color:var(--t3)}
 .cv .st-tag{font-size:11.5px;color:var(--t3);border:1px solid var(--line2);border-radius:10px;padding:0 7px;line-height:18px}
-
-/* v15：设备、白名单、确认、添加表单 */
 .cv .st-top .st-fx{flex:none}
 .cv .st-ask{padding:4px 0 0}
 .cv .st-end{margin-left:auto}
@@ -100,7 +88,9 @@
 .cv .st-dot.never{background:var(--stop);opacity:.6}
 .cv .st-dot.busy{background:var(--run);animation:st-pulse 1.2s ease-in-out infinite}
 @keyframes st-pulse{0%,100%{opacity:1}50%{opacity:.25}}
-@media (prefers-reduced-motion:reduce){.cv .st-dot.busy{animation:none}}
+@media (prefers-reduced-motion:reduce){
+  .cv .st-dot.busy{animation:none}
+}
 .cv .st-nl{font-size:12.5px;min-width:0}
 .cv .st-fail{font-size:12.5px;color:var(--fail)}
 .cv .st-warn{font-size:12.5px;color:var(--wait)}
@@ -115,8 +105,6 @@
 .cv .st-opt.sm{min-height:26px;padding:2px 10px;font-size:12.5px}
 .cv .st-rt{min-width:64px;margin-left:0}
 .cv .st-tp .st-rt{flex:none}
-
-/* 脱敏 */
 .cv .st-tp{padding:10px 16px}
 .cv .st-no{font:12px var(--mono);color:var(--t3);flex:none;min-width:34px}
 .cv .st-tt{flex:1;min-width:0;font-size:13.5px;color:var(--t1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -127,8 +115,6 @@
 .cv .st-sw.on{background:var(--a1);border-color:var(--a1)}
 .cv .st-sw.on i{transform:translateX(16px);background:#fff}
 .cv .st-sw:disabled{opacity:.55;cursor:default}
-
-/* 脱敏词表（v14）：列表和批量编辑共用一份草稿；新加用“有结果”绿，要删和不合规用“停住了”红 */
 .cv .st-hrow{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:22px 0 4px}
 .cv .st-hrow .st-h{margin:0}
 .cv .st-mode .st-opt{min-height:28px;padding:3px 12px}
@@ -152,7 +138,7 @@
 .cv .st-term.gone .st-tw{color:var(--fail);text-decoration:line-through}
 .cv .st-term.gone{background:color-mix(in srgb,var(--fail) 6%,transparent);padding-right:16px}
 .cv .st-x{flex:none;width:32px;height:32px;border:0;border-radius:8px;background:none;color:var(--t3);font-size:12px;cursor:pointer}
-.cv .st-x:hover:not(:disabled){color:var(--fail);background:var(--s3)}
+@media (hover:hover){.cv .st-x:hover:not(:disabled){color:var(--fail);background:var(--s3)}}
 .cv .st-x:disabled{opacity:.4;cursor:default}
 .cv .st-tbox{padding:12px 16px}
 .cv .st-probs{margin-top:8px;font-size:12px;line-height:1.6;color:var(--fail)}
@@ -169,11 +155,9 @@
 .cv .st-why.bad{color:var(--fail)}
 .cv .st-bar .st-quiet{margin-left:auto}
 .cv .st-diff .st-faint,.cv .st-plus,.cv .st-minus{white-space:nowrap}
-
 .cv .st-empty{display:flex;flex-direction:column;align-items:center;gap:12px;padding:36px 16px;border:1px solid var(--line);border-radius:12px;background:var(--s1);text-align:center;color:var(--t2);font-size:13.5px}
-
 @media (max-width:767px){
-  .cv .st-in{padding:10px 12px 96px}
+  .cv .st-in{padding:10px 12px 36px}
   .cv .st-r{grid-template-columns:1fr;gap:4px}
   .cv .st-l{padding-top:0;font-size:12.5px;color:var(--t3)}
   .cv .st-r.st-tr,.cv .st-r.st-sw-r{grid-template-columns:none}
@@ -200,10 +184,6 @@
   .cv .st-sw i{width:20px;height:20px}
   .cv .st-sw.on i{transform:translateX(18px)}
 }
-
-/* 配置页（T619 紧凑版）：一组一块，每项一个 34px 高的小格，标签在格内左侧、控件贴右，不再标签在上控件在下。
-   格子默认 2 列（手机），容器 ≥640px 4 列（电脑）；模型、工作区这类字长的项（wd）和两个长选项的分段按钮手机上占整行，
-   grid-auto-flow:dense 让短的格子补进空位。设置页的「配置」、新话题面板（lx-r）、话题页换配置共用 */
 .cv .st-list,.cv .lx-panel{container-type:inline-size}
 .cv .st-in.wide{max-width:1000px}
 .cv .st-gr.cfg{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-flow:dense;gap:6px;padding:8px;border-top:1px solid var(--line)}
@@ -233,18 +213,17 @@
   .cv .st-gr.cfg>.st-cell .st-opt{height:30px;line-height:30px;font-size:13px}
   .cv .st-gr.cfg>.st-cell .st-l,.cv .st-gr.cfg>.st-cell .lx-l{font-size:12.5px}
 }
-
-/* 侧栏左下的“设置”入口 */
 .cv .sidelink{display:flex;align-items:center;gap:10px;color:inherit;height:100%;padding:0 4px}
-.cv .sidelink:hover,.cv .sidelink.on{color:var(--t1)}
+.cv .sidelink.on{color:var(--t1)}
+@media (hover:hover){.cv .sidelink:hover{color:var(--t1)}}
 .cv .sidelink.on svg{color:var(--a1)}
-
-/* 保存中：不加行、不改高度——格子半透明、右上角一个小转圈；失败：格子下方浮一条，不占位；联动项更新中：占位文字 */
 .cv .st-cell{position:relative}
 .cv .st-cell.saving .st-l,.cv .st-cell.saving .st-c>:first-child{opacity:.55;transition:opacity .12s}
 .cv .st-cell.saving::after{content:"";position:absolute;top:50%;margin-top:-5px;right:26px;width:10px;height:10px;box-sizing:border-box;border:2px solid var(--line2);border-top-color:var(--a1);border-radius:50%;animation:st-spin .7s linear infinite;pointer-events:none}
 .cv .st-cell .st-wait{color:var(--t3)}
 .cv .st-cell.upd{opacity:.7}
-.cv .st-cell>.st-c>.st-pop,.cv .st-cell .st-pop{position:absolute;left:0;right:0;top:calc(100% + 4px);z-index:5;padding:6px 10px;border:1px solid var(--fail);border-radius:8px;background:var(--s1);color:var(--fail);font-size:12px;line-height:1.5;box-shadow:0 4px 14px rgba(0,0,0,.25);overflow-wrap:anywhere;grid-column:auto!important;padding:6px 10px!important}
+.cv .st-cell>.st-c>.st-pop,.cv .st-cell .st-pop{position:absolute;left:0;right:0;top:calc(100% + 4px);z-index:5;padding:6px 10px!important;border:1px solid var(--fail);border-radius:8px;background:var(--s1);color:var(--fail);font-size:12px;line-height:1.5;box-shadow:0 4px 14px rgba(0,0,0,.25);overflow-wrap:anywhere;grid-column:auto!important}
 @keyframes st-spin{to{transform:rotate(360deg)}}
-@media (prefers-reduced-motion:reduce){.cv .st-cell.saving::after{animation:none}}
+@media (prefers-reduced-motion:reduce){
+  .cv .st-cell.saving::after{animation:none}
+}

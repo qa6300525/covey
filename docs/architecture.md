@@ -52,7 +52,7 @@ bin/  →  app/  →  feishu/ · cards/ · backends/<名字>/  →  core/
 - 子进程用 `core/process.py`：`stream_subprocess_lines` 超时和停止（`JobCancelled`）都停整个进程组；`stop_group` 先 SIGTERM 再 SIGKILL，活下来的只报告不抛。
 - JSON 用 `core/state.py`：`read_json` 错误上抛；`write_json` 各写方用自己的临时文件再替换；`write_durable_json` 返回前落盘。
 - 按后端区分的路由和问答证明从 `core/roster.py` 派生；谁被服务只由 `app/access.py` 判断。
-- 兼容：现网 `harnesses.json` 能解析；`runs/<任务键>/` 和旧 release 的任务进程双向兼容；旧记录照常读（旧的内嵌执行过程由 `core/migrate.py` 一次性写成 `traces/<任务键>.jsonl`）；旧卡上的 kind 照常工作或带提示拒绝。
+- 兼容：现网 `harnesses.json` 能解析；`runs/<任务键>/` 和旧 release 的任务进程双向兼容；旧记录从已迁移的 `traces/<任务键>.jsonl` 读取执行过程；旧卡上的 kind 照常工作或带提示拒绝。
 
 ### 代码位置
 
@@ -185,9 +185,9 @@ continued、done、failed、cancelled、interrupted：终态
 - 卡由 `app/recovery_cards.py` 画（kind 都是 `bridge_job_retry`），状态、按钮和点击后做什么由 `core/recovery.py` 的纯函数 `classify` 判定；按钮和点击之间有意保留的分歧写在该模块开头。
 - 已授权或已保存的正文没送达 → 重新投递结果；暂停问题没送达 → 重新投递问题；其余失败或中断 → 检查并继续（按原模型快照新建任务）；未授权、已送达、需核对或已 `native_answer_once` → 无按钮。
 - 话题还有运行或排队的任务时拒绝；每条记录只重试一次（`retried_by`）。任务没跑完时告诉用户：`app/task_controls.py` 的 `report_unfinished`。
-- **死掉那一轮的子 Agent**：失败或被打断的 Claude 一轮（不在设备上）封了原生会话，下一轮（检查并继续、自动重试、主人的下一条消息）是新会话。`app/subagent_recovery.py` 读那一轮的 `<会话>/subagents/agent-*.jsonl`（`backends/claude/subagent_report.py`），每个子 Agent 取描述、结局（完成、出错、没做完）和最后一段文字（至多 1500 字），最多 8 个写进恢复提示的一块“已交付，别重做”，没做完的优先，其余全文写在那一轮运行目录的 `subagents.md` 并写明路径；再死一轮时往后带。读不到、格式不认识就没有这一块，不拒绝重试。敏感词脱敏的话题照常带：这一块在提示里，和历史、上一轮回复一样经本轮的脱敏中继出去。
+- **死掉那一轮的子 Agent**：失败或被打断的 Claude 一轮（不在设备上）封了原生会话，下一轮（检查并继续、自动重试、主人的下一条消息）是新会话；主人停止或限流结束的一轮保留会话（[结果授权与投递](#结果授权与投递)），下一轮接着原会话，这一块照样带上。`app/subagent_recovery.py` 读那一轮的 `<会话>/subagents/agent-*.jsonl`（`backends/claude/subagent_report.py`），每个子 Agent 取描述、结局（完成、出错、没做完）和最后一段文字（至多 1500 字），最多 8 个写进恢复提示的一块“已交付，别重做”，没做完的优先，其余全文写在那一轮运行目录的 `subagents.md` 并写明路径；再死一轮时往后带。读不到、格式不认识就没有这一块，不拒绝重试。敏感词脱敏的话题照常带：这一块在提示里，和历史、上一轮回复一样经本轮的脱敏中继出去。
 - **原因和下一步**：没成功的一轮（失败、超时、重启打断、官方拒绝、任务进程没能启动；主人自己停的不算）由 `core/failure.py` 的纯函数 `failure_view(record)` 给出 `{title, detail, actions}`：`title` 一句人话，说原因和接下来会怎样或能做什么；`detail` 收内部用语（记录的状态行、错误码、子代理标识、任务进程启动时的异常）；`actions` 是 continue（检查并继续）、retry（现在重试，同一个点击）、diagnose（看原因）、split（拆小再试）、switch_model（换配置）里这条记录能做的。记录靠 `failure_code`（这一轮 `ExecutionOutcome` 的错误码）和 `failure_detail`（谁在做什么时被拦）说原因，二者由 `app/worker.py` 写（守护停的由 `app/policy_guard.py` 写 `failure_detail`）；更早的记录按状态和状态行推断。
-  - 任务卡：失败的一轮正文换成这句（`TurnDelivery.card_text`，加粗一行），原来的那段话收进正文下的“技术详情”（`failure_details`，元素 `failure_details`），再是按钮行（`auto_retry.failed_controls`）：限流的检查并继续叫“现在重试”，另加“看原因”“拆小再试”；换配置用已有的“换配置”。限流（`rate_limited`）和额度用完（`quota_exhausted`）在“换个模型”后面再加“换个 Harness”（`auto_retry.other_harness`：另启用了别的 Harness、话题没开脱敏、记录有绑定；`cards/recovery.py` 的 `OTHER_HARNESS`），点击是同一个 `bridge_switch_open` 加 `other`，`app/harness_switch.py` 的 `other_harness_key` 在换配置卡上预选另一个 Harness 里排在最前、`app/availability.py` 的 `usable` 认为现在能用的模型；没有就回一句 `NO_OTHER_HARNESS`，不出卡。从不自动换，主人点“确认更换”才换。官方拒绝的正文本来就写谁在做什么时被拦（[policy-stop.md](policy-stop.md)），正文不换，只加“拆小再试”（换旧模型重试排上时什么都不加）。恢复卡（中断的）正文第一行也是这句，按钮后加同样的“看原因”“拆小再试”。
+  - 任务卡：失败的一轮正文换成这句（`TurnDelivery.card_text`，加粗一行），原来的那段话收进正文下的“技术详情”（`failure_details`，元素 `failure_details`），再是按钮行（`auto_retry.failed_controls`）：限流的检查并继续叫“现在重试”，另加“看原因”“拆小再试”；换配置用已有的“换配置”。限流（`rate_limited`）和额度用完（`quota_exhausted`）在“换个模型”后面再加“换个 Harness”（`auto_retry.other_harness`：另启用了别的 Harness、话题没开脱敏、记录有绑定；`cards/recovery.py` 的 `OTHER_HARNESS`），点击是同一个 `bridge_switch_open` 加 `other`，`app/harness_switch.py` 的 `other_harness_key` 在换配置卡上预选另一个 Harness 里排在最前、`app/availability.py` 的 `usable` 认为现在能用的模型；没有就回一句 `NO_OTHER_HARNESS`，不出卡。从不自动换，主人点“确认更换”才换。官方拒绝的正文本来就写谁在做什么时被拦（[policy-stop.md](policy-stop.md)），正文不换，只加“拆小再试”。恢复卡（中断的）正文第一行也是这句，按钮后加同样的“看原因”“拆小再试”。
   - 恢复卡（`cards/recovery.py` 的 `recovery_view`）：开头是任务卡的标题行（`cards/streaming.py` 的 `task_head`：T 号头像、这一轮的标题、“停住了”标签，docs/ui.md 5.2），下面粗体一行原因、灰字一行下一步（`failure.split_title` 按第一个“；”拆，原因超过 40 字再在“，”处拆），没有结论带；被自动重试接走的（`moved_to`）标题行写“↪ ”加怎么接走的，下面一行 `MOVED_LINE`，只留有记录的执行过程；凡是 `failure_view` 给得出原因的（中断、官方拒绝、结果没发出去、任务进程没能启动）都用它的话，`detail` 收进卡底的“技术详情”（折叠），正文不出现异常名和内部状态串；正文只写检查点里模型写过的停在哪一步、已做完的和下一步（`app/recovery_cards.py` 的 `checkpoint_lines`，Bridge 垫的初始检查点 `SEED_PHASE`、`SEED_NEXT` 不写），“检查并继续”做什么收在按钮下面一行“怎么继续”里（`app/auto_retry.py` 的 `button_note`，失败的任务卡同一行）。
   - 回带的“停住了”（私聊顶层，`app/relay_stops.py`）：原因和下一步也是这句（不是记录的状态行），下面是任务卡的“检查并继续”（按记录叫“现在重试”“重新投递结果”）、“看原因”“拆小再试”和“换个模型”（记录有绑定才有，`cards/recovery.py` 的 `switch_route`）。按钮就是任务卡的 kind，值里多一个 `relay`，走同一个处理和同样的过期检查；点完回带卡原地重画（`Messenger.patch_card`），按钮换成一行灰字“↪ 已接着做 · 任务 #12”或没做的原因，不在话题串里回话。“换个模型”是换配置卡的 `bridge_switch_open`，另带 `prefer_other`：换配置卡开在私聊顶层（见[话题中途换配置](#话题中途换配置)），预选另一个 Harness 里现在能用的模型（`other_harness_key`），没有就预选话题自己的，照样出卡；在那张卡上确认换了绑定后，回带卡原地重画成一行“↪ 已换配置：<新模型>；回复这张卡说一句，就按新配置接着做”（`relay_stops.switched`，回带记录 `clicked` 记 `switch_model`）。
   - “看原因”（`bridge_job_diagnose`）和“拆小再试”（`bridge_job_split`）都是 `bot_only`，由 `Submission.follow_up` 在本话题排一轮：话题里显示“看原因：任务 #N 为什么没成功”“拆小再试：任务 #N”，模型读到的是 `core/failure.py` 的 `follow_up`：看原因是只读排查（不改文件、不重跑、不动任务和服务，最后说清哪一步、为什么、建议怎么做），拆小再试先核对已做的，再一小块一小块做，被拦的那块先跳过。话题还有任务在跑或排队时不排，告诉主人；这条记录不提供这一步时也不排。
@@ -212,6 +212,7 @@ continued、done、failed、cancelled、interrupted：终态
 | `questions/`、`held-notes/`、`interaction-deliveries/` | 问题、暂存消息、补充投递 | 两者 | `question`，跨进程 |
 | `topics/<topic_id>/topic.json` | 绑定：工作区、`harness_id`、`binding_revision`、模型快照 | Bridge | 改写持 `LOCK`，进程内（建话题、给旧话题编号、钉 Harness 另持 `_LOCK`）；读不持锁 |
 | `topics/aliases/` | 消息、卡片和话题串到话题的对应 | Bridge | 每个别名文件一把进程内锁；读不持锁 |
+| `topics/<topic_id>/history.jsonl` | 对话历史 | Bridge、任务进程 | 追加、编辑截断、归档和回退共享每份历史的文件锁。部署前已启动的旧任务进程沿用进程内锁 |
 | `topics/<topic_id>/*_session_id` | 原生会话指针，比较 revision 更新 | 两者 | 同名 `.lock` 的 flock |
 | `verified-results/`、`native-session-guards/` | 已验证回复的候选与授权；会话保护 | 两者 | 目录下 `.lock` 的 flock |
 | `inbound-messages/` | 每个收到的消息 ID 一个空标记，飞书重投时跳过 | Bridge | 无：`O_EXCL` 新建 |
@@ -263,9 +264,9 @@ CardKit 只接受比同一张卡已有写入（含结果不确定的）都大的
 - 契约在 `core/harness.py`：`backend.run(RunRequest) -> RunResult`；`session_id` 为空即新会话；`BridgeContext` 由 `core/jobs.py` 的 `context_for_job` 按任务快照生成。回调只从请求读：`request.observers`、`request.publish`、`request.emit`、`request.check_cancelled()`。
 - `RunCallbacks.session(sid)` 一拿到原生会话 ID 就报告，共享层立即建会话保护；`verified_reply(None)` 作废候选并推进代际。
 - `RunHandle` 的写绝不自动重放：`steer` 抛 `SteerRefused`/`SteerNotReady` 是没发出，其他异常是可能已送达。暂停型后端用 `wait_for_answer` 中断回合。共享层还读 `supports_steer`、`awaiting_answer`、`control_lock`、`verify_question_request(proof)`。
-- `capabilities(ctx)` 的 `HarnessCapabilities` 决定任务卡控件、话题消息能否当回答、能否复制原生会话、自动重试（`rate_limit_retry`、`fault_retry`、`incomplete_retry`）、回退（`rewind`）、脱敏（`redaction`）、本轮请求导出（`turn_export`，后端的 `export_turn`，`app/turn_export.py`）、能否把一轮限在只读（`read_only`）。
+- `capabilities(ctx)` 的 `HarnessCapabilities` 决定任务卡控件、话题消息能否当回答、能否复制原生会话、自动重试（`rate_limit_retry`、`fault_retry`、`incomplete_retry`）、回退（`rewind`）、脱敏（`redaction`）、本轮请求导出（`turn_export`，后端的 `export_turn`，`app/turn_export.py`）、能否把一轮限在只读（`read_only`）、主人停止或限流的一轮能否保留原会话续接（`resume_interrupted`，[结果授权与投递](#结果授权与投递)）。
 - **一轮能做什么**（`core/harness.py` 的 `TOOL_LIMIT`，`app/tool_limits.py` 的 `limit` 决定，`Runs._prompt` 在这一轮任何东西跑之前写进上下文的 `options`）：`read` 是只读群里群成员的一轮（Claude Code `--tools Read,Grep,Glob` 加空的 `--strict-mcp-config`；Codex 只读沙箱，`turn/start` 另带 `sandboxPolicy`，app-server 关 apps、plugins、memories、hooks，续接原线程时在不含执行规则、钩子、插件和记忆的私有 `CODEX_HOME` 里跑（[harnesses.md 执行权限](harnesses.md#执行权限)）；`read_only` 为 False 的 Harness 这一轮不启动，错误码 `read_only_refused`）；`look` 是管家判为只读、没等主人点开始就开工的那一轮（Claude Code `--disallowedTools Edit,Write,NotebookEdit`，命令行还在；Codex 只读沙箱，关 apps、plugins、memories、hooks，执行规则里 allow 的命令仍在沙箱外执行；别的 Harness 只有任务说明里那句话）；`proxy` 是代答话题的一轮（Claude Code `--tools Read,Grep,Glob,Bash,Edit,Write`、不挂 MCP，PreToolUse 钩子 `bin/covey_tool_guard.py` 只放行只读的 lark-cli 命令和写联系人笔记目录；Codex 照旧，沙箱里 lark-cli 读不了聊天）；`lead` 是专项负责人的一轮，不由 `limit` 定，`app/project_lead.py` 的 `held` 在负责人的轮里设（已经是 `consult`、`proxy`、`read` 的照旧，`look` 让位）：读、搜和 Bridge 工具，不改东西（Claude Code `--tools Read,Grep,Glob`，Bridge 工具照常；Codex 只读沙箱，Bridge 的 MCP 服务设 `default_tools_approval_mode = "approve"`，app-server 和 `read` 一样关 apps、plugins、memories、hooks，续接时同样用私有 `CODEX_HOME`；Antigravity 这一次运行的 `--settings` 拒绝规则，写文件、执行命令、读网址都拒；Pi 的工具白名单 `--tools read,grep,find,ls,mcp__*`，Bridge 工具经它自带的 MCP（这一轮私有的 `mcp.json`）；DeepSeek Harness 的 `read-only` 权限预设加 `--approval-policy never`，Bridge 工具经补丁里 `insert` 的 `dsh-mcp-client`；`bridge_tools` 为 False 的 Harness 这一轮不启动，见[专项 · 负责人只读](projects.md#负责人只读)）。都没有时一轮和以前一样。
-- 提示词（`app/prompts.py`，`app/runs.py` 组装）：桥接规则同一话题每轮相同，放在用户消息里，`request.instructions` 为空；续接只给最新消息和 `RESUME_REMINDERS`；主人的原则由 `principles_block` 加入。检查点约定按轮拼（`Runs.checkpoint_rules`）：每轮都带的几行之外，`steps`、`delivery`（连同验收三行 `acceptance`）、`show_images` 用到才带（[检查点步骤与改动](cards.md#检查点步骤与改动)）。`system_instructions` 通道保留，现在没有后端声明它。
+- 提示词（`app/prompts.py`，`app/runs.py` 组装）：Harness 声明 `system_instructions`（Claude Code 用 `--append-system-prompt`，Codex 用线程的 developer instructions，Pi 用 `--append-system-prompt`，dsh 用 patch 里 `system-prompt` 行的 `personaSuffix`，Antigravity 用这一轮私有主目录里的 `~/.gemini/GEMINI.md`（主人自己的 GEMINI.md 在前，每个进程重读），MASO 用会话的系统提示）时，本机普通话题的固定规定（约束、工作区、检查点约定，`Runs.fixed_rules`）放在 `request.instructions`，只在会话开头设一次；其余内容（当前时间、最近的对话、检查点路径、附件和引用，以及记忆、原则、专项记忆、知识条目里新给或变了的，`Runs._changing_rules`）写进话题目录下的本轮上下文文件，系统层里有一行说明让模型每轮先读（`core/harness.py` 的 `turn_context_note`）；`request.user_message` 只有这一轮的原话。改版前开始的会话、分叉、设备和只读咨询照旧：桥接规则同一话题每轮相同，放在用户消息里，`request.instructions` 为空；续接只给最新消息和 `RESUME_REMINDERS`（会话没有系统级规则时 `Runs._with_rules` 还补工作区、记忆、原则、专项记忆和检查点约定；普通话题这几块没变、最近整块给过时只补一行 `RESUME_RULES_SAME`，见 `COVEY_RESUME_RULES_EVERY`）；主人的原则由 `principles_block` 加入。检查点约定按轮拼（`Runs.checkpoint_rules`）：每轮都带的几行之外，`steps`、`delivery`（连同验收三行 `acceptance`）、`show_images` 用到才带（[检查点步骤与改动](cards.md#检查点步骤与改动)）。
 - 后端继承 `BackendRuntime`。启动检查（`on_startup`）只由 worker 经 `Harness.ensure_started` 跑，失败后 `STARTUP_RETRY_SECONDS` 内的消息直接拒绝。模型目录由 Bridge 后台刷新到 `launch-models/<名字>.json`，点卡片时不探测后端。
 
 ### 后端名单
@@ -405,7 +406,7 @@ read、refused、withdrawn：终态
 - **开跑和结束**：`worker` 调的 `begin` 见到 `top_message` 就查一次机器人挂的 OneSecond，查到就摘掉、挂 OnIt（和多路并行的开关无关）；`butler_reply.react_end` 对它和管家一样调 `finish`，`routed` 恒为假，所以只会是 DONE、CrossMark 或不留。
 - **补充**（`Steering.steer_queued_job`，自动的和点“现在补给”都走这里）：送进去后 `top_steered`：`sent`、`read` 挂 DONE（点击的先摘 OneSecond），`held` 挂 OneSecond，`uncertain` 不挂。自动的没送进去（`steer_on_arrival` 返回假）由 `enqueue_chat_job` 补一次 `top_queued(waits=True)`；`acknowledge_arrival` 对这类消息不再挂 DONE。送达记录的 `requeue` 记下 `top`：`settle_steer`（`held` 之后的去向）先 `top_settled`（摘 OneSecond，送进去了挂 DONE）再 `requeue_lost`；`watch_steer` 等到晚来的确认也挂 DONE；`_requeue` 排成的新一轮带上 `top`，并摘掉先前的 DONE。
 - **回答**（引用问题卡的副本打字作答）：`interactive_command(top=)` → `submit_answer(top=)`。交给在跑任务的（包括转给任务进程的）`top_took` 挂 DONE；排成续接的，续接任务带 `top`；几道题时 `hold_note(top=)` 在暂存记录里记 `"top": true` 并挂 OneSecond，`settle_notes` 带走时换成 DONE，撤回时摘掉，留作下一轮的 `note-` 任务带 `top`；被拒的（结果或问题卡没送达、`ValueError`）`top_refused` 挂 CrossMark，原因照旧回在话题串里。
-- **停止和恢复**：排队时停止或撤回，`unqueue` 摘 OneSecond 和 OnIt；`show_recovery_card` 和 `report_unfinished`（带原生问题直接返回的那条路也算）调 `TaskControls.top_stopped`：摘 OneSecond 和 OnIt，记录是 `failed`（开跑前就失败）时再挂 CrossMark；`requeue`（检查并继续、自动重试、换旧模型重试）先摘 DONE 和 CrossMark，再挂 OnIt。
+- **停止和恢复**：排队时停止或撤回，`unqueue` 摘 OneSecond 和 OnIt；`show_recovery_card` 和 `report_unfinished`（带原生问题直接返回的那条路也算）调 `TaskControls.top_stopped`：摘 OneSecond 和 OnIt，记录是 `failed`（开跑前就失败）时再挂 CrossMark；`requeue`（检查并继续、自动重试）先摘 DONE 和 CrossMark，再挂 OnIt。
 - 摘表情都先用 `Messenger.reaction_ids` 列出再删（`clear`、`take_off`），不为拿 id 先加一个；只有结束时的 `finish` 沿用管家的做法。失败只记日志；都不持记录锁（规则 1、2），挂 OneSecond 那一次持的是任务自己的 `execution_lock`。
 
 ## 问题与回答
@@ -459,6 +460,7 @@ cancelled、superseded：终态
 - **公开回复**：`core/result.py` 的 `VerifiedRootReply`，只能由后端的完成检查构造；`fingerprint` 是全部字段的 SHA-256。只存本地，不代表允许发送。
 - **执行结果**：`ExecutionOutcome`。`delivery_authorized` 要求身份、清理、保护都已确认；`resume_allowed` 只在 completed 且可投递时为真。
 - **续接权限**：原生会话保护（`core/session_guard.py`）。后端一报告 SID 就建 active 记录；允许续接时删记录，否则标 `blocked`。
+- **停止和限流保留会话**：能力 `resume_interrupted`（Claude Code，不在设备上）的 Harness，主人自己停的一轮（`cancel_requested_by` 属于 `OWNER_STOPS`，撤回消息的不算）和限流结束的一轮（`rate_limited`，`app/sessions.py` 的 `KEPT_FAILURES`）不封会话：`Sessions.keeps` 判断（任务进程没被 SIGTERM、不是暂停的原生问题、不是安全拒绝、本轮只有一个根会话），`keep_session_from_worker` 删保护记录，本轮新建的会话写上指针，`TurnResult.session_kept`、任务记录 `session_kept: true`；`allow_resume`、`native_resume_allowed` 仍为假（它们要已校验的完整回复）。保留没成功就照旧封会话、清指针。出错、超时、被安全拒绝的照旧封。下一轮接着原会话，被打断的工具调用由 Harness 自己收拾，不自动重跑。
 
 一轮的顺序（`app/worker.py`，结算在 `app/turn_settle.py` 的 `settle_turn`）：
 
@@ -466,7 +468,7 @@ cancelled、superseded：终态
 2. 后端经 `verified_reply` 把候选存到 `verified-results/`，scope 是 backend、run_id、任务键、任务号、chat、topic、workdir；作废时代际加一。
 3. 后端返回后：有 public_reply 没有 outcome 算错误；用户已停止时记 cancelled；多个根 SID 时禁止续接。
 4. 先以不释放的方式结束会话保护，再 `authorize_verified_reply`（`core/saved_results.py`）：锁内核对 scope、代际和指纹，写 `authorized`；任务记录写 `outbox_state=pending`。
-5. 授权且允许续接才释放保护并写会话指针。
+5. 授权且允许续接才释放保护并写会话指针；停止前最后一条完整回复授权后，`keeps` 为真时按上面保留会话（指针不清）。
 6. 已授权的回复单独发送，幂等键 `<前缀>-verified-result-<任务键>-<指纹>`，首发和重投同一个键、同一种方式。
 
 ### 各后端的结果边界
@@ -484,7 +486,7 @@ cancelled、superseded：终态
 - **传输**：开了 SDK（[飞书 SDK 与直连](configuration.md#飞书-sdk-与直连)）时由 `feishu/sdk.py` 发，请求由 `feishu/message_request.py` 从 lark-cli 的 argv 重建、逐字节相同，新旧进程共用回执；请求发出后不换传输。
 - **重投**：在 `verified-results` 锁内核对任务号、运行 ID、代际和指纹，只读已授权的正文，不启动模型；放开锁再发。只有 Bridge 重投。
 - **outbox**：`app/outbox.py` 定时扫描已授权、未送达、未暂停、到时的记录，从不运行 Harness；可重试的失败指数退避，用完转 `paused` 等用户处理。
-- **自动重试**（`app/auto_retry.py`，见[自动重试](reference.md#自动重试)）按 `KINDS` 分限流、临时故障（`server_fault`）、本轮未全部完成、重启打断四种，各有次数上限，相加不相乘；做了实事的限流或故障重试把次数清零，在恢复时间重试后连续没有进展就停（`MAX_IDLE`）。恢复时间由 `core/limit_reset.py` 从 Claude 的输出读出，经 `RunResult.limit` 到 `plan`。到点时锁内 `pending` → `submitting`，锁外重试，状态只按 `AUTO_RETRY_TRANSITIONS` 前进；唯一例外是官方拒绝的停止直接转 `cancelled`。官方安全拒绝后换旧模型重试一次（`app/policy_retry.py`，[policy-stop.md](policy-stop.md#换旧模型重试一次)）不走 `auto_retry_state`，另用 `policy_retry_state` 和 `POLICY_RETRY_TRANSITIONS`（同样两步），由 `policy_retry.tick` 经 `TaskControls.requeue(fallback=…)` 排上。
+- **自动重试**（`app/auto_retry.py`，见[自动重试](reference.md#自动重试)）按 `KINDS` 分限流、临时故障（`server_fault`）、本轮未全部完成、重启打断四种，各有次数上限，相加不相乘；做了实事的限流或故障重试把次数清零，在恢复时间重试后连续没有进展就停（`MAX_IDLE`）。恢复时间由 `core/limit_reset.py` 从 Claude 的输出读出，经 `RunResult.limit` 到 `plan`。到点时锁内 `pending` → `submitting`，锁外重试，状态只按 `AUTO_RETRY_TRANSITIONS` 前进；唯一例外是官方拒绝的停止直接转 `cancelled`。旧版遗留的换模型重试由 `policy_retry.tick` 核对，待发项在接管时取消。
 - **重跑还是拒绝**：什么都没保存的一轮按原快照重新排队；有保留候选的拒绝重跑；候选全部作废、从没授权过的（`withdrawn_unauthorized`）算没保存。各后端的投递不变量由 `test_backend_contract` 验证。
 
 ## 代答

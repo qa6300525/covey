@@ -12,6 +12,8 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
+from covey.core import fast_json
+
 PRIVATE_DIR_MODE = 0o700
 PRIVATE_FILE_MODE = 0o600
 
@@ -78,7 +80,14 @@ def atomic_write_bytes(path: Path, data: bytes, *, prefix: str | None = None, su
             pass
         raise
     if notify:
-        from covey.core.store import invalidate_directory, note_change
+        from covey.core.store import JOURNALED, invalidate_directory, is_record_name, note_change
+        if folder.name in JOURNALED and is_record_name(path.name):
+            try:
+                st = path.stat()
+                from covey.core import sqlite_cache
+                sqlite_cache.put_record(folder, path.name, st.st_ino, st.st_mtime_ns, st.st_size, data)
+            except OSError:
+                pass
         invalidate_directory(folder, path.name)
         note_change(folder, path.name)  # Other processes catch up from this line (core/store.py).
 
@@ -122,8 +131,27 @@ def claim_once(folder: Path, name: str) -> bool:
     return True
 
 
+_FAST_DUMP_KEYS = frozenset({"ensure_ascii", "indent", "sort_keys", "default"})
+
+
 def write_json(path: Path, value, **dumps) -> None:
-    """``write_private_text`` of ``json.dumps(value, **dumps)``."""
+    """``write_private_text`` of ``json.dumps(value, **dumps)`` (accelerated via Rust orjson when options match)."""
+    if (
+        not dumps
+        or (
+            dumps.keys() <= _FAST_DUMP_KEYS
+            and dumps.get("ensure_ascii") is not True
+            and dumps.get("indent") in (None, False, True, 1, 2)
+        )
+    ):
+        raw = fast_json.dumps_str(
+            value,
+            indent=bool(dumps.get("indent")),
+            sort_keys=bool(dumps.get("sort_keys")),
+            default=dumps.get("default"),
+        )
+        write_private_text(path, raw)
+        return
     write_private_text(path, json.dumps(value, **dumps))
 
 
@@ -131,10 +159,10 @@ _RAISE = object()
 
 
 def read_json(path: Path, default=_RAISE):
-    """``json.loads(path.read_text())``: its OSError and ValueError reach the caller unchanged, but for a missing
+    """``fast_json.loads(path.read_bytes())``: its OSError and ValueError reach the caller unchanged, but for a missing
     file when ``default`` is given, which is returned instead."""
     try:
-        return json.loads(path.read_text())
+        return fast_json.loads(path.read_bytes())
     except FileNotFoundError:
         if default is _RAISE:
             raise
@@ -162,7 +190,8 @@ def keyed_json_path(state_dir, folder, key) -> Path:
 
 
 def read_object(path: Path) -> dict:
-    """The JSON object in ``path``; {} when the file is missing, cannot be read or holds anything else."""
+    """The JSON object in ``path``; {} when the file is missing, cannot be read or holds anything else. Only for reading:
+    a write about to change the file reads it with ``read_for_write`` (tests/test_structure.py StateWriteTest)."""
     try:
         value = read_json(path)
     except (OSError, ValueError):
@@ -170,9 +199,56 @@ def read_object(path: Path) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+class Unreadable(OSError):
+    """A JSON record that is there but cannot be read (a network disk's passing error, a torn file, JSON of another kind):
+    the write about to change it is refused rather than writing the whole file over with only what it adds (T870 Wave 3.5,
+    W1-F). An OSError, so a caller that already stops at one stops at this too; ``str`` is a Chinese line for the log."""
+
+
+_KINDS = {dict: "一个对象", list: "一个列表"}
+
+
+def read_for_write(path, *, expect=dict):
+    """The JSON value in ``path`` a write is about to change: ``expect()`` when there is no file yet; Unreadable when there
+    is one that cannot be read or parsed, or holds anything but an ``expect``. Read under the lock the write holds."""
+    path = Path(path)
+    try:
+        value = read_json(path)
+    except FileNotFoundError:
+        return expect()
+    except (OSError, ValueError) as exc:
+        try:
+            gone = not path.exists()
+        except OSError:
+            gone = False
+        if gone:
+            return expect()
+        raise Unreadable(f"{path.name} 读不出来，这次不写，免得盖掉原来的内容：{type(exc).__name__}") from exc
+    if not isinstance(value, expect):
+        raise Unreadable(f"{path.name} 不是{_KINDS.get(expect, expect.__name__)}，这次不写")
+    return value
+
+
+def update_json(path, change, *, default=dict, **dumps):
+    """``read_for_write`` (``default`` as its ``expect``), ``change(value)``, ``write_json`` (``dumps`` as its own): the value
+    ``change`` returns, or the one it edited in place when it returns None, is written and returned. The caller holds the
+    file's lock; Unreadable leaves the file as it was."""
+    path = Path(path)
+    value = read_for_write(path, expect=default)
+    changed = change(value)
+    value = value if changed is None else changed
+    write_json(path, value, **dumps)
+    return value
+
+
 def write_durable_json(path: Path, value):
     """Written, flushed to disk and recorded in its directory before returning."""
-    write_private_text(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+    folder = path.parent
+    raw = fast_json.dumps_bytes(value, indent=True) + b"\n"
+    if folder not in _PRIVATE_DIRS:
+        ensure_private_dir(folder)
+        _PRIVATE_DIRS.add(folder)
+    atomic_write_bytes(path, raw, remake=lambda: ensure_private_dir(folder))
     with path.open("rb") as handle:
         os.fsync(handle.fileno())
     fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)

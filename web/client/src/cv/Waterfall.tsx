@@ -90,7 +90,7 @@ interface Row {
 export const Waterfall: React.FC<{ steps: StepView[]; live: boolean; rows?: number }> = ({ steps, live, rows = ROWS }) => {
   const now: number = useTick(live ? 1000 : 3600000);
   const [open, setOpen] = React.useState<string>('');
-  const shown: StepView[] = steps.filter((s: StepView) => s.started_at);
+  const shown: StepView[] = steps.filter((s: StepView) => s.started_at && s.kind !== 'content' && s.kind !== 'reasoning');
   if (!shown.length) return null;
   const t0: number = Math.min(...shown.map((s: StepView) => s.started_at ?? now));
   const all: Row[] = shown.map((s: StepView) => {

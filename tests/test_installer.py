@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from support import REPO, exec_tempdir
+from support import REPO, enter_context, exec_tempdir
 
 from covey.core import app_manifest, butler_settings, qr, switches, welcome
 from covey.core import env as cenv
@@ -153,7 +153,7 @@ class InstallerCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.fake = self.root / "fake"
         self.exec = exec_tempdir()  # The fake CLIs are run directly: not under the noexec test temp.
         self.addCleanup(self.exec.cleanup)
@@ -171,6 +171,7 @@ class InstallerCase(unittest.TestCase):
         FakeBrowser.opened = []
         self.lacking = [app_manifest.Need("callback", "card.action.trigger", "卡片按钮")]
         self.app_name = ""  # What the app is really called (the bot's info); "" when unreadable.
+        enter_context(self, mock.patch.object(installer.Installer, "open_qr", lambda _ins, _path: None))
 
     def env(self, **extra):
         return {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.root), "FAKE_DIR": str(self.fake),

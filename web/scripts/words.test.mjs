@@ -47,10 +47,9 @@ test('发件状态一套说法：发送中 → 已发出等 Covey → 回执 / �
   const late = O.opWords('timeout');
   assert.doesNotMatch(late, /失败|没办成|没开看板/u);
   assert.match(late, /发件箱/u);
-  // 一分钟的等法：头三次 0.7 秒，之后 1.5 秒
-  let ms = 0;
-  for (let i = 0; i < O.OP_TRIES; i += 1) ms += O.opDelay(i);
-  assert.ok(ms >= O.OP_WAIT_MS && ms < O.OP_WAIT_MS + 1500, `等了 ${ms} 毫秒`);
+  // 出错后再问前隔多久：头三次 0.7 秒，之后 1.5 秒（等回执用长轮询，见 sendOp.ts 的 waitOutbox）
+  assert.deepEqual([0, 1, 2, 3, 9].map(O.opDelay), [700, 700, 700, 1500, 1500]);
+  assert.equal(O.OP_WAIT_MS, 60000);
 });
 
 test('回执不露开关名（整理专项没开时 Covey 写的 COVEY_PROJECT_TIDY）；「不管了」不再说“只记在这台设备上”', () => {
@@ -78,8 +77,9 @@ test('各处发件都走 opWords 或 sendOp，不再各写一套“没有回应�
 });
 
 /* ---------- P1-C4：在做的进度说明 ---------- */
-test('进度说明：在等命令跑完、这步比平均慢、可能卡住多久没动静（不写死 30 分钟）', () => {
+test('进度说明：在等命令跑完、这步比平均慢、可能卡住多久没动静（不写死 30 分钟）；已请求停止优先写“正在停…”', () => {
   const now = 10_000;
+  assert.deepEqual(T.progressNote({ stopping: true, maybe_stuck: true, command: { since: now - 60, seconds: 60, long: false } }, now), { text: '正在停…', stuck: false });
   assert.deepEqual(T.progressNote({ command: { since: now - 38 * 60, seconds: 37 * 60, long: true } }, now), { text: '在等一条命令跑完 · 已 38 分钟', stuck: false });
   assert.deepEqual(T.progressNote({ slow_step: { number: 3, since: now - 35 * 60, seconds: 34 * 60, usual: 6 * 60 } }, now), { text: '第 3 步已做 35 分钟，此前平均每步约 6 分钟', stuck: false });
   assert.deepEqual(T.progressNote({ slow_step: { number: 2, since: null, seconds: 70 * 60, usual: null } }, now), { text: '第 2 步已做 1 小时 10 分钟', stuck: false });
@@ -147,4 +147,11 @@ test('退役词检查自己认得出来：整句的“失败”、“失败：�
   assert.ok(bad('T12 等你回答', '等你回答'));
   // “完成标准”是 Covey 的名词（话题的完成标准），不是状态词
   assert.ok(!bad('完成标准没满足', '完成'));
+});
+
+test('“等你 · 要你定”带子的两行：一道题不写题数，几道写“共 N 题”，题面空时有兜底（话题页总览和专项页负责人对话共用，T952）', () => {
+  assert.deepEqual(T.askBand({ questions: [{ question: '合进 master 吗？' }] }), { label: '等你 · 要你定', head: '合进 master 吗？' });
+  assert.deepEqual(T.askBand({ questions: [{ question: '合进 master 吗？' }, { question: '补文档吗？' }, { question: '另开话题吗？' }] }),
+    { label: '等你 · 要你定（共 3 题）', head: '合进 master 吗？' });
+  assert.equal(T.askBand({ questions: [{ question: '' }] }).head, '在等你的回答');
 });

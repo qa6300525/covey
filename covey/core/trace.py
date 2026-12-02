@@ -4,7 +4,7 @@ or reasoning bodies. cards/trace_view.py draws it."""
 import copy
 import time
 from covey.core.protocol import AGENT_ENDED, AGENT_LIVE, STEP_ENDED, STEP_TITLES
-from covey.core.text import safe_text
+from covey.core.text import only_names, safe_text
 from covey.core.ttft import SOURCES
 from covey.core.usage import non_negative_int, number, rate
 
@@ -26,6 +26,9 @@ STAGE_HEADING = "**这一轮中途的汇报**"
 # its id is this and the time of the restart in whole epoch seconds ("bridge-restart-1793790000"), its title the
 # Bridge's (cards/trace_view.py BRIDGE_NOTE). Every release writes it so.
 RESTART_NOTE = "bridge-restart-"
+# The title of the Bridge's own lines in a turn's trace (a restart, a reminder it sent, what it left out): what the Bridge
+# did, never what the turn did (core/progress.py ``newest_activity`` passes them by).
+BRIDGE_NOTE = "机器人"
 
 
 def reduce_subtask_usage(data):
@@ -247,12 +250,14 @@ class ToolTrace:
             self.ttft_seconds, self.ttft_source = seconds, source
             return True
         if kind == "token_usage":
-            if isinstance(data.get("model"), str) and data["model"]:
+            model_changed = False
+            if isinstance(data.get("model"), str) and data["model"] and data["model"][:200] != self.model:
                 self.model = data["model"][:200]
+                model_changed = True
             total = data.get("output_tokens")
             if type(total) is int and total >= 0:
                 if total < (getattr(self, "output_tokens", None) or 0):
-                    return False
+                    return model_changed
                 self.output_tokens = total
                 if "input_tokens" in data:
                     incoming = data["input_tokens"]
@@ -275,6 +280,7 @@ class ToolTrace:
                     if type(value) is int and value > 0:
                         setattr(self, key, value)
                 return True
+            return model_changed
         if kind == "subtask_usage":
             report = reduce_subtask_usage(data)
             if report is None or report == self.subtask_usage:
@@ -301,8 +307,10 @@ class ToolTrace:
         name, detail = event["name"], str(event.get("detail") or "")
         title = STEP_TITLES.get(name, name)
         # The exact path only: in a command, or as a file tool's whole path (a change of several files keeps them).
-        # A command keeps its body: it may do more than write the checkpoint, and the owner should see that.
-        if checkpoint and name in CHECKPOINT_TOOLS and (checkpoint in detail if name == "bash" else detail == checkpoint):
+        # A command keeps its body: it may do more than write the checkpoint, and the owner should see that. One that runs
+        # more (the write rides along with the next command, T1129) keeps its own title too: the status line names what runs.
+        if checkpoint and name in CHECKPOINT_TOOLS and (checkpoint in detail and only_names(detail, checkpoint)
+                                                        if name == "bash" else detail == checkpoint):
             title, detail = CHECKPOINT_STEP, (detail if name == "bash" else "")
         step = {"title":title, "detail":safe_text(detail, None),
                 "status":event["status"], "started":previous["started"] if previous else event["started_at"]}

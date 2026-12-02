@@ -18,7 +18,8 @@ from covey.core.topics import topic_file
 
 PAIR_SLACK = 300  # Seconds after a task's record was last written that an answer line with no other task may still be its own (pair).
 QUESTION_STATES = {"pending": "open", "cancelled": "cancelled", "superseded": "cancelled"}
-CANCEL_REASONS = ("stale", "switched", "rewound", "lead_stop", "web_stop")  # A cancelled question's cancel_reason, pushed as its closed_by.
+CANCEL_REASONS = ("stale", "switched", "rewound", "lead_stop", "web_stop", "butler_stop", "project_done", "project_cancelled",
+                  "project_merged", "lead_closed")  # A cancelled question's cancel_reason, pushed as its closed_by.
 
 
 def moment(value) -> float:
@@ -146,26 +147,39 @@ def retried(records, entries) -> dict:
     return out
 
 
-def lead_starts(state, project, records) -> dict:
+def first_came(state, member):
+    """When ``member``'s first task (by job number) that ran came in (its record's ``created_at``, else its start), None while it has
+    none: what ``lead_starts`` pairs a member with its lead's turn by. Never changes once there is one."""
+    jobs = [record for record in topic_job_records(state, member) if not board_read.unrun(record)]
+    if not jobs:
+        return None
+    first = min(jobs, key=board_read.job_number)
+    return moment(first.get("created_at")) or board_read.started_at(first)
+
+
+def lead_starts(state, project, records, *, came=None, label=None, topic=None) -> dict:
     """{job key of a lead's turn: [the member topics that turn started]}: a member belongs to the latest turn of the lead that began
-    before the member's first task came in."""
+    before the member's first task came in. ``came(member)``, ``label(member)`` and ``topic(member)`` (its topic.json) are
+    ``first_came``, board_read.topic_label and read_object unless a caller keeps them (app/web_collect.py: each look builds a running
+    lead every second, and its members' records were read again each time, T1083)."""
+    came = came or (lambda member: first_came(state, member))
+    label = label or (lambda member: board_read.topic_label(state, member))
+    topic = topic or (lambda member: read_object(topic_file(state, member)))
     turns = sorted((board_read.started_at(record), job_key(record.get("message_id"), record.get("job_id")))
                    for record in records if not board_read.unrun(record))
     out = {}
     for member in project.get("threads") or ():
         if not isinstance(member, str):
             continue
-        jobs = [record for record in topic_job_records(state, member) if not board_read.unrun(record)]
-        if not jobs:
+        at = came(member)
+        if at is None:
             continue
-        first = min(jobs, key=board_read.job_number)
-        came = moment(first.get("created_at")) or board_read.started_at(first)
-        owner = [key for began, key in turns if began <= came + 2]
+        owner = [key for began, key in turns if began <= at + 2]
         if not owner:
             continue
-        label, title = board_read.topic_label(state, member)
-        out.setdefault(owner[-1], []).append({"key": member, "number": int(label[1:]) if label[1:].isdigit() else 0, "title": title,
-                                              "harness": str(read_object(topic_file(state, member)).get("harness_id") or "")})
+        number, title = label(member)
+        out.setdefault(owner[-1], []).append({"key": member, "number": int(number[1:]) if number[1:].isdigit() else 0, "title": title,
+                                              "harness": str(topic(member).get("harness_id") or "")})
     return out
 
 

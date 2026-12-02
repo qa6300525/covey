@@ -19,10 +19,13 @@ import threading
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from covey.core import env as cenv
+from covey.core import env as cenv, fast_json
 from covey.core.state import read_object, write_json
 
 ENV = "COVEY_WEB"  # ``1``: on; anything else, unset too: off.
+# The data contract this Covey speaks (docs/web.md 数据约定 v59): pushed as ``contract`` in the ``settings`` item (app/web_settings.py);
+# a page's /sync answer may carry its own (``contract_of``), which app/web_sync.py logs when first heard and when it moves.
+CONTRACT_VERSION = 59
 CONFIG_ENV = "COVEY_WEB_CONFIG"  # The JSON file of the config.
 FOLDER = "web"
 LEDGER = "inbox.json"
@@ -32,10 +35,13 @@ BODY_BYTES = 64 * 1024
 CUT_NOTE = "\n\n（内容太长，已截断）"
 LEDGER_KEPT = 2000
 KINDS = ("say", "answer", "stop", "reopen", "seen", "forget", "tidy", "settings", "dismiss", "tidy_decide", "launch", "switch",
-         "memory_fix", "recover", "login", "project_finish", "project_stop", "memory_undo", "revisit_cancel")
+         "memory_fix", "recover", "login", "project_finish", "project_stop", "memory_undo", "revisit_cancel",
+         "file_preview", "file_open", "edit_resend", "end", "council", "council_stop",
+         "queue_edit", "queue_remove", "queue_steer", "quota_refresh", "project_join", "topic_pin")
 TYPES = ("project", "topic", "turn", "question", "settings", "collab")
 SETTINGS_KEY = "settings"  # The one ``settings`` item's key (app/web_settings.py).
 USAGE_KEY = "usage"  # The ``settings`` item of 本周用量 as the bot menu's card counts it (app/web_settings.py usage).
+QUOTA_KEY = "resource_quota"
 TIDY_KEY = "tidy"  # The ``settings`` item of 整理专项's suggestions (app/project_tidy.py web_view, data contract v16).
 ASKS_KEY = "asks"  # The ``settings`` item of 要你处理 as every card counts it (core/board_read.py Asks.counts, data contract v34).
 PREFIX = "web-"  # The message id of the owner's words from the page: ``web-<op_id>``. Feishu has no such message.
@@ -124,7 +130,7 @@ def load_config(path=None) -> Config:
 
 def rev(data) -> str:
     """The hash of an item's data."""
-    return hashlib.sha1(json.dumps(data, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()[:16]
+    return hashlib.sha1(fast_json.dumps_bytes(data, sort_keys=True, default=str)).hexdigest()[:16]
 
 
 def item(kind, key, data) -> dict:
@@ -145,7 +151,7 @@ def batches(items) -> list:
     is three; one item over the size is a batch of its own)."""
     out, current, size = [], [], 0
     for each in items:
-        weight = len(json.dumps(each, ensure_ascii=False).encode()) + 2
+        weight = len(fast_json.dumps_bytes(each)) + 2
         if current and (len(current) >= BATCH_ITEMS or size + weight > BATCH_BYTES):
             out.append(current)
             current, size = [], 0
@@ -159,8 +165,8 @@ def batches(items) -> list:
 # -- the ledger -----------------------------------------------------------------------------------------------------------------
 
 class Ledger:
-    """<state>/web/inbox.json: {"ops": {op_id: {seq, state, message, acked}}}. One thread uses it (the inbox's); a lock keeps a test's
-    second one honest. ``state``: received (taken, not done), done, failed."""
+    """The inbox and its slow worker share <state>/web/inbox.json: {"ops": {op_id: {seq, state, message, acked}}}.
+    ``state``: received (taken, not done), done, failed."""
 
     def __init__(self, state_dir) -> None:
         self.path = Path(state_dir) / FOLDER / LEDGER
@@ -188,12 +194,19 @@ class Ledger:
                     self.ops[op_id] = {**self.ops[op_id], "acked": True}
             self._save()
 
-    def after(self) -> int:
-        """The seq to ask after: below the lowest one not acknowledged, else the highest seen."""
+    def poll(self, after, in_flight) -> tuple[int, list[dict]]:
+        """Cursor for new work, and finished acks to retry. A worker that died before finish needs its row back.
+        A live worker owns publication through its ack, including any settings push before that ack."""
+        retry = []
         with self.lock:
-            rows = [row for row in self.ops.values() if isinstance(row.get("seq"), int)]
-        pending = [row["seq"] for row in rows if not row.get("acked")]
-        return (min(pending) - 1) if pending else max((row["seq"] for row in rows), default=0)
+            for op_id, row in self.ops.items():
+                if row.get('acked') or op_id in in_flight:
+                    continue
+                if row['state'] == 'received':
+                    after = min(after, row['seq'] - 1)
+                else:
+                    retry.append({'op_id': op_id, 'seq': row['seq'], 'state': row['state'], 'message': row['message']})
+        return after, retry
 
     def _set(self, op_id, row) -> None:
         with self.lock:

@@ -153,7 +153,7 @@ def recovery_text(record, state, label, cp, *, continued, state_dir):
         text += "" if state == recovery.SAVED_PENDING else SAVED_TEXT[state]
         if state == recovery.SAVED_PENDING and not label and not record.get('delivery_ok') and not refused:
             text += "\n" + UNRECONCILED
-        if record.get('native_resume_allowed') is False:
+        if record.get('native_resume_allowed') is False and record.get('session_kept') is not True:
             text += "\n" + NEW_SESSION
     elif state == recovery.START_FAILED:
         text += NOT_STARTED  # Why it did not start (the exception's kind) is in 技术详情 (core/failure.py detail).

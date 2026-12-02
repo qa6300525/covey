@@ -14,11 +14,11 @@ from covey.core.model_settings import recorded_model_settings, recorded_work_mod
 from covey.core.deliveries import topic_steer
 from covey.cards.review import recent_user_questions, render_stream_status
 from covey.cards.streaming import steer_label
-from covey.core.scheduler import MAX_WORKERS
+from covey.core.scheduler import keeps_slot, room_for, topic_limit, worker_limit
 from covey.core.butler import HOLD_STATUS, traits_of
 from covey.core.state import write_json
 from covey.core.history_storage import recent_history
-from covey.core.topics import bind_topic, proxy_topic, read_topic, workspace_locked
+from covey.core.topics import bind_topic, proxy_topic, read_topic, remember_topic_message, rootless_context, workspace_locked
 from covey.core.locks import LOCK, topic_lock
 from covey.core.workspaces import load_config, resolve_selection, topic_context, touch_workspace
 from covey.app import butler_reactions, relay_stops
@@ -69,22 +69,31 @@ def follow_up(job) -> bool:
 
 
 def quick_hold(ctx, job) -> int:
-    """How many seconds ``job``, a message the owner sent in a topic's thread that starts at once, holds its task card
+    """How many seconds ``job``, a message the owner sent in a topic's thread (or on the web page) that starts at once, holds its task card
     back (``quick_seconds``; app/cards.py Cards.reveal sends it once the turn has run them, made its first step or
     asks, app/worker.py only its answer card when it answered before): a follow-up (``follow_up``) in a topic's own
     turn (core/placement.py TOPIC_ROLE, MEMBER_ROLE) whose answer goes on its own in its thread, not a 代答 topic's.
     0 for any other: its card at once."""
     seconds = quick_seconds()
-    if (not seconds or not str(job.message_id or "").startswith("om_") or not follow_up(job)
+    # The owner's words: a Feishu message (om_), or the web page's (web-<op_id>, core/web_sync.py PREFIX): its card from the task
+    # runner too, so the page's say is acknowledged without waiting for the card's create and send (2026-11-25 T765, about 1 s).
+    if (not seconds or not str(job.message_id or "").startswith(("om_", "web-")) or not follow_up(job)
             or proxy_topic(ctx)):
         return 0
     try:
         where = placement.plan(ctx.state_dir, job)
-    except Exception:  # noqa: BLE001 - its card at once, as before
+    except (OSError, ValueError):  # its card at once, as before
         return 0
     if where.role not in (placement.TOPIC_ROLE, placement.MEMBER_ROLE) or where.row.answer != placement.THREAD:
         return 0
     return seconds
+
+
+def capacity_words(job) -> int:
+    """How many tasks the card and the reply say may run at once for ``job``: the limit for the butler's and the leads' turns,
+    the ordinary topics' share of it for any other (core/scheduler.py topic_limit)."""
+    limit = worker_limit()
+    return limit if keeps_slot(job) else topic_limit(limit)
 
 
 def queued_line(job) -> str:
@@ -182,6 +191,12 @@ class Submission:
         # Again inside the topic: its own snapshot overrides the Harness defaults.
         return self.models.configured_context(topic_context(ctx, event, self.harness.store.sessions_dir))
 
+    def rootless_context(self, ctx, topic):
+        """``event_context`` of a topic no message addresses (a project's lead, the butler's; core/topics.py
+        rootless_context), from its topic.json ``topic``."""
+        ctx = self.models.configured_context(ctx)
+        return self.models.configured_context(rootless_context(ctx, topic, self.harness.store.sessions_dir))
+
     def follow_up(self, ctx, event):
         """看原因 and 拆小再试 on a task card that did not succeed (core/failure.py actions): a turn of their own in the
         topic, queued as a message of the owner's would be, after the click is acknowledged."""
@@ -222,12 +237,13 @@ class Submission:
         if view is None or name not in view["actions"]:
             return "这个任务现在没有这一步可做。", None
         content, prompt = failure.follow_up(name, record, view)
+        remember_topic_message(ctx.state_dir, ctx.topic_id, chat_id, message_id)
         # Still the task of whoever sent its message (app/tool_limits.py READ), whoever clicked.
         job = self.enqueue_chat_job(ctx, content, chat_id, message_id, prompt_content=prompt,
                                     sender_id=str(record.get("sender_id") or ""))
         return "", (getattr(job, "job_id", None) if job is not None else None)
 
-    def submit_topic_job(self, ctx, job, *, steer=False):
+    def submit_topic_job(self, ctx, job, *, steer=False, defer_card=False):
         """Decide and register under LOCK; the cards and notices after it, in this topic's order. ``steer``: a
         topic's message, which goes into the task before it when it runs (``steers_on_arrival``). The plan."""
         with topic_lock(ctx):
@@ -236,7 +252,7 @@ class Submission:
             with LOCK:
                 plan = self.reserve_submission(ctx, job, steer=steer)
             timing.mark("reserve")
-            self.publish_submission(ctx, job, plan)
+            self.publish_submission(ctx, job, plan, defer_card=defer_card)
         return plan
 
     def release_waiting(self, ctx, chat_id):
@@ -280,7 +296,10 @@ class Submission:
         ahead = self.runtime.jobs.ahead_of(job)
         if job.steer_target_job_id is None:
             job.steer_target_job_id = ahead[-1].job_id if ahead else 0
-        capacity_full = self.runtime.jobs.topic_count() >= MAX_WORKERS
+        # Full as the scheduler counts it (core/scheduler.py room_for: the butler's and the leads' turns take the reserved slots too).
+        limit = worker_limit()
+        topics = (self.runtime.jobs.topic_count(), self.runtime.jobs.topic_count(lambda each: not keeps_slot(each)))
+        capacity_full = not room_for(job, topics, limit)
         from covey.core.harness import backend_capabilities
         job.harness_capabilities = backend_capabilities(self.harness.backend, ctx)
         self.runtime.jobs.register(job)
@@ -288,7 +307,7 @@ class Submission:
                 "steer": steer and self.steering is not None and steers_on_arrival(job, ahead),
                 "follow_up": steer}
 
-    def publish_submission(self, ctx, job, plan):
+    def publish_submission(self, ctx, job, plan, *, defer_card=False):
         if plan.get("wait") == "launching":
             timing.outcome("launch_waiting")
             # The launch already submitted is creating the worktree; it starts this message too.
@@ -303,7 +322,7 @@ class Submission:
         held = (getattr(job, "start_held_until", 0) or 0) > time.time()
         status = (queue_status(ctx.state_dir, plan.get("jobs_ahead") or []) if plan.get("jobs_ahead")
                   else f"排队中 · 本话题前方 {ahead} 个任务" if ahead
-                  else f"排队中 · 并发已满（最多 {MAX_WORKERS} 个任务）" if capacity_full
+                  else f"排队中 · 并发已满（最多 {capacity_words(job)} 个任务）" if capacity_full
                   else HOLD_STATUS if held else "已入队")
         # The status line, the card's first: where the message goes (the butler's slim card takes its own from the body).
         line = (steering_line(job) if steering else queued_line(job)) if ahead and not traits_of(job).slim_card else ""
@@ -321,6 +340,10 @@ class Submission:
                 # A topic's follow-up that starts at once (追问只发答案卡): its card too, for a few seconds (quick_hold).
                 job.card_after = quick_hold(ctx, job)
                 job.card_deferred = job.card_after > 0
+            if not job.card_deferred and defer_card and not ahead and not capacity_full and not held:
+                # Web-launched first turn: hand task-card creation cleanly to the task runner (single owner, zero race).
+                job.card_after = 0.5
+                job.card_deferred = True
             if job.card_deferred:
                 # What its card would be drawn with, its answer card's 输入 too (the workspace was "—").
                 try:
@@ -377,7 +400,7 @@ class Submission:
             if ahead:
                 notice += f"\n前面有 {ahead} 个同话题任务，本条排在它们之后。"
             elif capacity_full:
-                notice += f"\n当前并发名额已满（最多 {MAX_WORKERS} 个任务），本条已排队。"
+                notice += f"\n当前并发名额已满（最多 {capacity_words(job)} 个任务），本条已排队。"
             self.runtime.log(f"task card missing job=#{job.job_id}")
             self.messenger.reply(ctx, job.chat_id, notice, self.voice.key("ack", job.message_id), voice=self.voice)
         elif ahead:
@@ -386,7 +409,7 @@ class Submission:
                 self.voice.key("queue", job.message_id), voice=self.voice)
         elif capacity_full:
             self.messenger.reply(
-                ctx, job.chat_id, f"已收到，当前并发名额已满（最多 {MAX_WORKERS} 个任务），本条消息已排队。",
+                ctx, job.chat_id, f"已收到，当前并发名额已满（最多 {capacity_words(job)} 个任务），本条消息已排队。",
                 self.voice.key("queue", job.message_id), voice=self.voice)
         else:
             self.messenger.reply(
@@ -469,7 +492,7 @@ class Submission:
         self, ctx: Any, content: str, chat_id: str, message_id: str,
         *, prompt_content: str | None = None, recovery_context: dict | None = None, received_at=None, title: str = "",
         sender_id: str = "", hold: float = 0, policy_retry: dict | None = None, steer: bool = False,
-        read_only: bool = False, source: dict | None = None, top: str = "",
+        read_only: bool = False, source: dict | None = None, top: str = "", defer_card: bool = False,
     ) -> BridgeReplyJob | None:
         """Submit one message of ctx's topic as a new job of this Harness; ``sender_id`` is who sent it.
         ``hold``: seconds it waits before it starts (the butler's, app/butler.py). ``policy_retry``: an
@@ -529,7 +552,7 @@ class Submission:
         acts = turn_source.behavior(job)
         if acts.owner_words:
             project_loop.owner_turn(ctx.state_dir, job.topic_id, chat_id, message_id)  # The owner's turn in a lead's topic.
-        plan = self.submit_topic_job(ctx, job, steer=steer and acts.steers)
+        plan = self.submit_topic_job(ctx, job, steer=steer and acts.steers, defer_card=defer_card)
         if plan.get("steer") and not self.steering.steer_on_arrival(ctx, chat_id, job, message_id) and job.top_message:
             # Not taken: it stays queued behind the task it was bound to (or starts, that task having ended).
             butler_reactions.top_queued(self.messenger, ctx.profile, job, self.runtime.log, waits=True)

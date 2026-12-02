@@ -2,8 +2,9 @@ import React from 'react';
 import { useSnapshot } from '@client/src/hooks/use-workbench';
 import { useLaunchBox } from './launch';
 import { Conversation } from './Conversation';
-import { Head } from './Shell';
+import { Head } from './Head';
 import { MemberMenu } from './MemberMenu';
+import { SessionChip } from './SessionChip';
 import { Pill } from './ui';
 import { engineText, isRunning, isWaiting, toneOf } from './lib';
 
@@ -18,7 +19,7 @@ const ButlerPage: React.FC = () => {
   const busy: boolean = !!t && (isRunning(t) || isWaiting(t));
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
-      <Head title="大厅" sub={`你、管家和各专项的负责人${t && engineText(t) ? ` · 管家 ${engineText(t)}` : ''}`} badge={t && busy ? <Pill tone={toneOf(t)} big /> : undefined} right={key ? <MemberMenu /> : undefined} />
+      <Head title="大厅" sub={`你、管家和各专项的负责人${t && engineText(t) ? ` · 管家 ${engineText(t)}` : ''}`} badge={t && busy ? <Pill tone={toneOf(t)} big /> : undefined} right={key ? <><SessionChip topic={t} /><MemberMenu /></> : undefined} />
       {key ? (
         <Conversation key={key} topicKey={key} mode="chat" who="管家" butler room={ROOM} placeholder="对管家说一句；打 @ 点名负责人或话题" launch={launch} />
       ) : (

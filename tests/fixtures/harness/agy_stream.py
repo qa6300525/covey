@@ -20,6 +20,10 @@ try:  # The MCP servers this run's home gives agy (backends/agy/home.py).
     record["mcp"] = json.load(open(os.path.join(record["home"], ".gemini", "config", "mcp_config.json")))
 except (OSError, ValueError):
     pass
+try:  # The user rules this run's home gives agy's system prompt.
+    record["rules"] = open(os.path.join(record["home"], ".gemini", "GEMINI.md"), encoding="utf-8").read()
+except OSError:
+    pass
 json.dump(record, open(os.environ["FAKE_AGY_RECORD"], "w"))
 with open(os.environ["FAKE_AGY_RECORD"] + ".all", "a") as runs:  # Every process of the turn, in order.
     runs.write(json.dumps(record) + "\n")
@@ -49,6 +53,8 @@ def emit(row):
 
 
 def step(index, state, kind, **fields):
+    if scenario == "result-usage":  # No request says its usage: only the result does.
+        fields.pop("usage", None)
     emit({"event": "step_update", "step_update": {"conversation_id": sid, "step_index": index, "state": state,
                                                   "step_type": kind, **fields}})
 
@@ -72,6 +78,14 @@ if scenario == "logged-out" or spent == "logged-out":
     sys.exit(1)
 if scenario == "garbage":
     print("not json", flush=True); sys.exit(0)
+if scenario == "empty-cid-once":
+    marker = os.environ["FAKE_AGY_RECORD"] + ".empty_once"
+    if not os.path.exists(marker):
+        open(marker, "w").write("1")
+        print("error: failed to start conversation: backend returned an empty conversation id", file=sys.stderr)
+        emit({"event": "result", "result": {"conversation_id": "", "status": "ERROR", "response": "",
+              "error": "failed to start conversation: backend returned an empty conversation id"}})
+        sys.exit(1)
 emit({"event": "init", "conversation_id": "11111111-2222-4333-8444-555555555555" if scenario == "mismatch" else sid,
       "init": {"cwd": os.getcwd(), "tools": ["run_command", "view_file"], "permission_mode": "always-proceed"}})
 step(0, "DONE", "user_input")

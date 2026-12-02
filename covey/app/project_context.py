@@ -58,11 +58,11 @@ def member_record(ctx, job):
 
 def memory_rows(ctx, job) -> tuple[str, list]:
     """(project id, its live memory lines without the style line) for COVEY_MEMORY=1's one block (app/memory_turn.py); ('', [])
-    when ``member_record`` has none. Never raises."""
+    when the membership or its records cannot be read."""
     try:
         found = member_record(ctx, job)
         return (found[0], project_memory.live(ctx.state_dir, found[1], style=False)) if found else ("", [])
-    except Exception:  # noqa: BLE001 - the turn goes on without it
+    except (OSError, ValueError):  # the turn goes on without it
         return "", []
 
 
@@ -102,7 +102,7 @@ def block(ctx, job, *, resumed: bool) -> str:
         memory = [] if core_memory.enabled() else project_memory_lines(memory_view(ctx, job))
         library = [] if resumed else ["- " + line for line in project_library.index_lines(state, pid)]
         return project_block(record.get("name"), memory, library, limit=None)
-    except Exception:  # noqa: BLE001 - the turn goes on without it
+    except (OSError, ValueError):  # the turn goes on without it
         return ""
 
 

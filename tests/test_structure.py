@@ -229,8 +229,9 @@ EXTENSION_ENTRIES = {"covey_maso_runtime.py", "lark_maso_runtime.py"}
 
 
 def present(table):
-    """The entries this checkout has: the public export has no extensions/ and leaves the extension's entries out."""
-    return {k: v for k, v in table.items() if k not in EXTENSION_ENTRIES or (REPO / "extensions").exists()}
+    """The legacy SDK launchers belong to the company extension."""
+    sdk_present = (REPO / "extensions" / "covey_internal" / "maso" / "runtime.py").is_file()
+    return {k: v for k, v in table.items() if k not in EXTENSION_ENTRIES or sdk_present}
 
 
 # Packages a layer of covey/ must not import (repo review R3; service since round 2 B1).

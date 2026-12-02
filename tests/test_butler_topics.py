@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -90,25 +91,17 @@ class TopicStartTest(ButlerTopicsCase):
         self.assertTrue(topic["workspace_locked"] and topic["harness_locked"])
         self.assertEqual(topic["binding_revision"], 1)
         self.assertEqual(topic["origin"], {"kind": "main", "request": "r1", "job_key": "main-job",
-                                           "why": "日志在这个仓库", "readonly": True, "user_requested": False,
+                                           "why": "日志在这个仓库", "user_requested": False,
                                            "title": "查日志", "at": topic["origin"]["at"]})
         self.assertEqual(topic["root_id"], data["root_message_id"])
         job = self.job("r1")
         self.assertEqual((job.user_text, job.topic_id, job.harness_id), ("看看昨晚的失败", data["topic_id"], "codex"))
         self.app.apps["codex"].submission.selection_card.assert_not_called()
 
-    def test_a_topic_started_at_once_as_read_only_says_so_and_is_held_to_it(self):
-        from covey.app.tool_limits import LOOK_NOTE
-
+    def test_a_topic_started_at_once_is_never_marked_read_only(self):
+        # 1e2072e4: topic_start no longer accepts/marks readonly; topics start with normal permissions.
         self.start("ro", harness="codex")
         job = self.job("ro")
-        self.assertTrue(job.read_only)
-        self.assertIn(LOOK_NOTE, job.prompt_text)
-        self.assertIn("这一轮只读", job.prompt_text)
-        self.assertNotIn("这一轮只读", job.user_text)  # The card shows the owner's words, not the Bridge's.
-        # Started at once for another reason, not judged read-only: as before.
-        self.start("rw", harness="codex", readonly=False, user_requested=True)
-        job = self.job("rw")
         self.assertFalse(job.read_only)
         self.assertNotIn("这一轮只读", job.prompt_text)
 
@@ -981,3 +974,48 @@ class AttachmentBlockTest(UnifiedCase):
         self.assertIn("看下这个", words)
         self.assertNotIn("ou_fake_zhang", words)
         self.assertNotIn("提及信息", words)
+
+
+class NumberedTopicTest(unittest.TestCase):
+    """T1037: a T number is found from an index of every topic.json made once, not by reading them all for each name (a lead's
+    project_checklist naming 43 topics read the 1100 topic.json files once a topic: 836 s on the network disk)."""
+
+    def setUp(self):
+        from support.records import state_dir
+        self.state = state_dir(self)
+        for number in range(1, 6):
+            write_json(self.state / "topics" / f"{number:032x}" / "topic.json",
+                       {"topic_id": f"{number:032x}", "chat_id": CHAT, "topic_number": number})
+        write_json(self.state / "topics" / ("f" * 32) / "topic.json", {"topic_id": "f" * 32, "chat_id": "oc_other", "topic_number": 3})
+
+    def test_one_look_at_the_topics_serves_every_number_after_it(self):
+        reads = []
+        real = butler_topics.read_object
+        with mock.patch.object(butler_topics, "read_object", side_effect=lambda path: reads.append(path) or real(path)):
+            self.assertEqual(butler_topics.numbered_topic(self.state, CHAT, 3), f"{3:032x}")
+            first = len(reads)
+            for number in (1, 2, 4, 5, 3):
+                self.assertEqual(butler_topics.numbered_topic(self.state, CHAT, number), f"{number:032x}")
+        self.assertEqual(first, 6)  # Every topic.json once.
+        self.assertEqual(len(reads) - first, 5)  # Then one read a name, to make sure it is still that topic.
+        self.assertEqual(butler_topics.numbered_topic(self.state, "oc_other", 3), "f" * 32)  # Each chat its own numbers.
+
+    def test_the_topics_are_found_from_one_listing_never_one_of_aliases(self):
+        # T1138: Path.glob("*/topic.json") lists aliases/ (26,395 records on the live deployment) and each topic's folder
+        # on Python 3.12; topic_files lists topics/ once.
+        from covey.core import topics
+        for number in range(3):
+            write_json(self.state / "topics" / "aliases" / f"{number}.json", {"topic_id": "x"})
+        write_json(self.state / "topics" / "counter.json", {"next": 7})
+        (self.state / "topics" / ("e" * 32)).mkdir()  # A folder with no topic.json yet.
+        listed, real = [], os.scandir
+        with mock.patch.object(topics.os, "scandir", lambda path: listed.append(Path(path).name) or real(path)):
+            self.assertEqual(butler_topics.numbered_topic(self.state, CHAT, 4), f"{4:032x}")
+        self.assertEqual(listed, ["topics"])
+        self.assertEqual([path.parent.name for path in topics.topic_files(self.state)],
+                         sorted([f"{number:032x}" for number in range(1, 6)] + ["e" * 32, "f" * 32]))
+
+    def test_a_new_topic_is_found_and_a_number_nobody_has_is_none(self):
+        self.assertEqual(butler_topics.numbered_topic(self.state, CHAT, 6), "")
+        write_json(self.state / "topics" / ("6" * 32) / "topic.json", {"topic_id": "6" * 32, "chat_id": CHAT, "topic_number": 6})
+        self.assertEqual(butler_topics.numbered_topic(self.state, CHAT, 6), "6" * 32)

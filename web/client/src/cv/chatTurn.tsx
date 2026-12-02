@@ -1,16 +1,20 @@
-import React, { useState } from 'react';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { ChevronDown, ChevronRight, Pencil, RotateCcw } from 'lucide-react';
 import type { TurnAnswer, TurnView } from '@shared/api.interface';
 import { AnswerFoot } from './AnswerFoot';
 import { ArtifactFold } from './ArtifactFold';
 import { Md } from './Md';
 import { QuoteButton } from './RoomBits';
+import { ProcessTimeline } from './ProcessTimeline';
 import { Waterfall } from './Waterfall';
 import { Pill, useTick } from './ui';
+import { isTouchOnly } from './composerText';
 import { ctxLimitOk, fmtDur, fmtTok, fmtWindow, hhmm, turnStats } from './lib';
 import { isAnswerBody, saidLabel, shownText } from './topicText';
 import { Notes, StartedChips } from './turnBits';
-import { SentImages, ShownImages, withoutImageLine } from './TurnImages';
+import { STOPPING_WORD } from './opWords';
+import { SentImages, ShownImages, withoutImageLine, type DrawnImage } from './TurnImages';
+import { useLocalImages, type LocalImage } from '@client/src/lib/conv-store';
 
 /* 一轮对话在大厅（管家、负责人）和话题页里画法一样（T623）：你说的是靠右的气泡，回答前一行是谁、几点，
    下面一颗“工具 N · 用时”点开是过程（瀑布和 token、速度、上下文），再是正文、产物（折叠，T645）、输入/输出两行、图。
@@ -42,18 +46,120 @@ const isAnswer = (o: TurnView): boolean => !!o.answers?.length || isAnswerBody(o
 /** 跳到某一轮时闪的那一圈：品牌色（橙色只说等你和可能卡住，docs/ui.md 2.2） */
 const JUMP_RING = '0 0 0 2px color-mix(in srgb, var(--a1) 70%, transparent)';
 
-/** 你说的一句（或负责人、管家替你说的）：靠右的气泡。答题的那句画成“问题 → 选择”的表，选项外写的字跟在下面；改过的能看原文 */
-export const OwnerBubble: React.FC<{
+/** 你说的一句（或负责人、管家替你说的）：靠右的气泡。答题的那句画成“问题 → 选择”的表，选项外写的字跟在下面；改过的能看原文；话题空闲时支持编辑并回退重发 */
+const OwnerBubbleInner: React.FC<{
   o: TurnView; answers?: TurnAnswer[] | null; hl?: boolean;
   /** 大厅（T624）：这句交给了谁（“→ 管家 → T12”），写在时间后面 */
   route?: React.ReactNode;
-}> = ({ o, answers, hl, route }) => {
+  /** 话题页空闲时：允许修改该条历史输入并回退重跑 */
+  onEditResend?: (seq: number, newText: string) => void;
+  /** 该条之后还有多少条历史记录（用于提示回退范围） */
+  afterCount?: number;
+}> = ({ o, answers, hl, route, onEditResend, afterCount = 0 }) => {
   const [raw, setRaw] = useState<boolean>(false);
+  const [editing, setEditing] = useState<boolean>(false);
+  const [draft, setDraft] = useState<string>('');
+  /** 后面还有轮次时要点两下：第一下只是亮出“会舍去后面 N 条”，再点才真的重跑 */
+  const [armed, setArmed] = useState<boolean>(false);
+  const taRef = useRef<HTMLTextAreaElement | null>(null);
   const answer: boolean = isAnswer(o);
   const qa: TurnAnswer[] | null = answer ? (o.answers?.length ? o.answers : answers ?? null) : null;
   const label: string | null = answer || (o.by && o.by !== 'owner') || o.via || o.edited ? saidLabel(o, answer) : null;
+  const queued: boolean = o.status === 'queued';
+  // Covey 的图还没到时，先画刚发出时本页留下的图（T933）；到了就用 Covey 的
+  const local: LocalImage[] = useLocalImages(o.key);
+  const imgs: DrawnImage[] | undefined = o.images?.length ? o.images : local.length ? local : undefined;
+  const editableText: string = withoutImageLine(shownText(o), imgs);
+  const canEdit: boolean = !!onEditResend && !answer && !queued && o.seq > 0;
+
+  useEffect(() => {
+    if (!editing) return;
+    const el = taRef.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(Math.max(el.scrollHeight + 2, 54), 320)}px`;
+  }, [editing]);
+
+  const beginEdit = (): void => {
+    setDraft(editableText);
+    setArmed(false);
+    setEditing(true);
+  };
+  const submitEdit = (): void => {
+    const clean: string = draft.trim();
+    if (!clean) return;
+    if (afterCount > 0 && !armed) {
+      setArmed(true);
+      return;
+    }
+    setArmed(false);
+    setEditing(false);
+    onEditResend?.(o.seq, clean);
+  };
+  const syncTa = (el: HTMLTextAreaElement): void => {
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(Math.max(el.scrollHeight + 2, 54), 320)}px`;
+  };
+
+  if (editing) {
+    return (
+      <div className="um um-editing" data-seq={o.seq}>
+        <textarea
+          ref={taRef}
+          className="um-edit-ta"
+          value={draft}
+          aria-label="编辑历史消息并重发"
+          onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => {
+            setDraft(e.target.value);
+            setArmed(false);
+            syncTa(e.currentTarget);
+          }}
+          onKeyDown={(e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+            if (e.nativeEvent.isComposing) return;
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              setEditing(false);
+              return;
+            }
+            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+              e.preventDefault();
+              const el = e.currentTarget;
+              const start = el.selectionStart ?? draft.length;
+              const end = el.selectionEnd ?? draft.length;
+              const next = `${draft.slice(0, start)}\n${draft.slice(end)}`;
+              setDraft(next);
+              window.requestAnimationFrame(() => {
+                el.setSelectionRange(start + 1, start + 1);
+                syncTa(el);
+              });
+              return;
+            }
+            // 手机（纯触屏）上回车只换行，要点按钮才提交：回车直接重跑太容易误触
+            if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !isTouchOnly()) {
+              e.preventDefault();
+              submitEdit();
+            }
+          }}
+        />
+        <div className="um-edit-foot">
+          <span className={`um-edit-note${armed ? ' warn' : ''}`} role={armed ? 'alert' : undefined}>
+            {afterCount > 0 ? `将舍去此条之后的 ${afterCount} 条轨迹并按新内容重跑（不回滚已改文件）` : '将按新内容重新执行本轮'}
+          </span>
+          <div className="um-edit-acts">
+            <button type="button" className="btn sm" onClick={() => setEditing(false)}>取消</button>
+            <button type="button" className={`btn sm pri${armed ? ' um-confirm' : ''}`} disabled={!draft.trim()} onClick={submitEdit}>
+              <RotateCcw /> {armed ? `确认舍去后面 ${afterCount} 条并重跑` : '修改并重跑'}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className={`um${o.images?.length ? ' has-img' : ''}${qa ? ' has-qa' : ''}`} data-seq={o.seq} style={hl ? { boxShadow: JUMP_RING } : undefined}>
+    <div className={`um${imgs?.length ? ' has-img' : ''}${qa ? ' has-qa' : ''}${queued ? ' um-queued' : ''}`} data-seq={o.seq} style={hl ? { boxShadow: JUMP_RING } : undefined}>
       <div className="um-tx">
         {label ? (
           <span className="a-who">
@@ -72,17 +178,26 @@ export const OwnerBubble: React.FC<{
             {o.note ? <Md body={o.note} said /> : null}
           </>
         ) : (
-          <Md body={withoutImageLine(shownText(o), o.images)} said />
+          <Md body={editableText} said />
         )}
       </div>
       <span className="tm">
+        {canEdit ? (
+          <button type="button" className="um-edit-btn" onClick={beginEdit} title="编辑此条并回退重发" aria-label="编辑并重发">
+            <Pencil />
+            <span>编辑</span>
+          </button>
+        ) : null}
+        {queued ? <span className="um-qtag">排队中 · 本轮结束后执行</span> : null}
         {hhmm(o.started_at)}
         {route ? <span className="rm-route"> {route}</span> : null}
       </span>
-      {o.images?.length ? <SentImages images={o.images} /> : null}
+      {imgs?.length ? <SentImages images={imgs} /> : null}
     </div>
   );
 };
+
+export const OwnerBubble = React.memo(OwnerBubbleInner);
 
 /** 过程面板下面的数：token、速度、上下文 */
 const Figures: React.FC<{ turn: TurnView }> = ({ turn }) => {
@@ -109,7 +224,7 @@ const Figures: React.FC<{ turn: TurnView }> = ({ turn }) => {
 };
 
 /** 回答的那一轮：谁、几点 → 工具（点开是过程）→ 正文 → 图、说明、开的话题、产物 → 没做完时的那一块 */
-export const AgentTurn: React.FC<{
+const AgentTurnInner: React.FC<{
   turn: TurnView;
   hl: boolean;
   who: string;
@@ -126,13 +241,25 @@ export const AgentTurn: React.FC<{
   topicKey?: string;
 }> = ({ turn, hl, who, avatar, fail, hideBody, onQuote, roomKey, topicKey }) => {
   const live: boolean = turn.status === 'running';
+  const stopped: boolean = turn.status === 'stopped';
   const now: number = useTick(live ? 1000 : 3600000);
-  const [open, setOpen] = useState<boolean>(false);
   const st = turnStats(turn);
   const elapsed: number | null = live && turn.started_at ? now - turn.started_at : (st?.seconds ?? turn.seconds ?? null);
   const hasFigs: boolean = !!(turn.usage || turn.speed || turn.context);
-  const chip: boolean = !live && !!(st || hasFigs);
-  const showFall: boolean = (live && !!turn.steps?.length) || (open && (!!turn.steps?.length || hasFigs));
+  const hasSteps: boolean = !!turn.steps?.length || !!turn.live_events?.length;
+  const hasRealTools: boolean = !!turn.steps?.some((s) => s.kind !== 'content' && s.kind !== 'reasoning');
+  // 仿 Codex：执行中被取消/停止的轮次默认保留已执行的过程展开展示，不瞬间消失（仍可手动折叠）
+  const [open, setOpen] = useState<boolean>(() => stopped && hasSteps);
+  const prevLiveRef = useRef<boolean>(live);
+  useEffect(() => {
+    if (prevLiveRef.current && !live && stopped && hasSteps) {
+      setOpen(true);
+    }
+    prevLiveRef.current = live;
+  }, [live, stopped, hasSteps]);
+  const [procView, setProcView] = useState<'flow' | 'gantt'>('flow');
+  const chip: boolean = !live && !!(st || hasFigs || hasSteps);
+  const showFall: boolean = (live && (hasSteps || (!!turn.body && !hideBody))) || (open && (hasSteps || hasFigs));
   const ring: React.CSSProperties = hl ? { boxShadow: JUMP_RING, borderRadius: 10 } : {};
   return (
     <div className="msg" data-seq={turn.seq} data-room-key={roomKey} style={ring}>
@@ -140,29 +267,43 @@ export const AgentTurn: React.FC<{
         {avatar ?? <span className="avc">{who.slice(0, 1)}</span>}
         <b>{who}</b>
         <span>{hhmm(turn.ended_at || turn.started_at)}</span>
-        {live ? <Pill tone="running" /> : null}
+        {live && turn.ran_with?.actual_model ? <span className="t3">{turn.ran_with.actual_model}</span> : null}
+        {live ? <Pill tone="running" text={turn.stopping ? STOPPING_WORD : undefined} /> : turn.failure?.auto_retry?.state === 'pending' ? <Pill tone="running" text="自动重试" /> : null}
+        {chip ? (
+          <button type="button" className="fold fold-in" onClick={() => setOpen(!open)} aria-expanded={open} style={{ border: 0, cursor: 'pointer' }}>
+            {open ? <ChevronDown /> : <ChevronRight />}
+            {st ? <>工具 {st.tools}{st.thinks ? ` · 思考 ${st.thinks}` : ''}</> : '过程'}
+            {elapsed ? ` · ${fmtDur(elapsed)}` : ''}
+          </button>
+        ) : null}
         {onQuote && !live ? <QuoteButton onClick={onQuote} /> : null}
       </div>
-      {chip ? (
-        <button type="button" className="fold" onClick={() => setOpen(!open)} aria-expanded={open} style={{ border: 0, cursor: 'pointer' }}>
-          {open ? <ChevronDown /> : <ChevronRight />}
-          {st ? <>工具 {st.tools}{st.thinks ? ` · 思考 ${st.thinks}` : ''}</> : '过程'}
-          {elapsed ? ` · ${fmtDur(elapsed)}` : ''}
-        </button>
-      ) : null}
       {showFall ? (
         <div className="wfc">
           <div className="wh">
             <b>过程</b>
-            <span className="t3">{live ? `本轮 ${fmtDur(elapsed)}` : ''}</span>
+            <span className="t3">{live ? `本轮 ${fmtDur(elapsed)}` : stopped ? `已停止${elapsed ? ` · ${fmtDur(elapsed)}` : ''}` : ''}</span>
             <span className="sp" />
             {st ? <span className="t3">工具 {st.tools}{st.thinks ? ` · 思考 ${st.thinks}` : ''}</span> : null}
+            {hasRealTools ? (
+              <span className="pt-sw" role="group" aria-label="过程视图切换">
+                <button type="button" className={procView === 'flow' ? 'on' : undefined} onClick={() => setProcView('flow')}>
+                  过程流
+                </button>
+                <button type="button" className={procView === 'gantt' ? 'on' : undefined} onClick={() => setProcView('gantt')}>
+                  时间轴
+                </button>
+              </span>
+            ) : null}
           </div>
-          {turn.steps?.length ? <Waterfall steps={turn.steps} live={live} /> : null}
+          {procView === 'flow' ? (
+            <ProcessTimeline steps={turn.steps ?? []} liveEvents={turn.live_events} live={live} fallbackBody={live && !hideBody ? turn.body : undefined} />
+          ) : turn.steps?.length ? (
+            <Waterfall steps={turn.steps} live={live} />
+          ) : null}
           {live ? null : <Figures turn={turn} />}
         </div>
       ) : null}
-      {/* 在做的那一轮不显示模型中途的过程话（常是英文的半句），做完才显示结论 */}
       {turn.body && !live && !hideBody ? <Md body={turn.body} dim={false} /> : null}
       {live ? null : <ArtifactFold items={turn.artifacts} />}
       {/* 停住的那一轮也有底栏（输入、输出两行，T647 P2）：正文是停下时的原话不画时，复制的是原因和技术详情 */}
@@ -174,7 +315,7 @@ export const AgentTurn: React.FC<{
       {live ? (
         <div className="typing">
           <span className="dots"><i /><i /><i /></span>
-          {turn.steps?.length ? '正在做' : '在做…'}
+          {turn.stopping ? STOPPING_WORD : turn.steps?.length ? '正在做' : '在做…'}
         </div>
       ) : null}
       {turn.notes?.length ? <Notes notes={turn.notes} topicKey={turn.topic_key ?? topicKey} jobId={turn.job_id} /> : null}
@@ -185,21 +326,57 @@ export const AgentTurn: React.FC<{
   );
 };
 
-/** 一轮：你说的几句（气泡）和回答 */
-export const ChatRound: React.FC<{
+export const AgentTurn = React.memo(AgentTurnInner);
+
+interface ChatRoundProps {
   owner: TurnView[];
   agent: TurnView | null;
+  between?: React.ReactNode;
+  /** 这一轮回答之后的附加区（这一轮派出的子 Agent） */
+  after?: React.ReactNode;
   hl: number | null;
   who: string;
   avatar?: React.ReactNode;
   fail?: React.ReactNode;
   hideBody?: boolean;
   topicKey?: string;
-}> = ({ owner, agent, hl, who, avatar, fail, hideBody, topicKey }) => (
+  onEditResend?: (seq: number, newText: string) => void;
+  maxSeq?: number;
+}
+
+/** 一轮：你说的几句（气泡）和回答（历史已完成轮次按引用跳过重渲染） */
+const ChatRoundInner: React.FC<ChatRoundProps> = ({ owner, agent, between, after, hl, who, avatar, fail, hideBody, topicKey, onEditResend, maxSeq = 0 }) => (
   <>
     {owner.map((o: TurnView) => (
-      <OwnerBubble key={o.key} o={o} answers={agent?.answers} hl={hl === o.seq} />
+      <OwnerBubble
+        key={o.key}
+        o={o}
+        answers={agent?.answers}
+        hl={hl === o.seq}
+        onEditResend={onEditResend}
+        afterCount={maxSeq > o.seq ? maxSeq - o.seq : 0}
+      />
     ))}
+    {between}
     {agent ? <AgentTurn turn={agent} hl={hl === agent.seq} who={who} avatar={avatar} fail={fail} hideBody={hideBody} topicKey={topicKey} /> : null}
+    {after}
   </>
 );
+
+const hlInRound = (hl: number | null, owner: TurnView[], agent: TurnView | null): number | null => {
+  if (hl === null) return null;
+  if (agent?.seq === hl) return hl;
+  return owner.some((o: TurnView) => o.seq === hl) ? hl : null;
+};
+
+export const ChatRound = React.memo(ChatRoundInner, (prev: ChatRoundProps, next: ChatRoundProps): boolean => {
+  if (prev.agent !== next.agent) return false;
+  if (prev.between !== next.between) return false;
+  if (prev.after !== next.after) return false;
+  if (prev.owner.length !== next.owner.length || prev.owner.some((o: TurnView, i: number) => o !== next.owner[i])) return false;
+  if (hlInRound(prev.hl, prev.owner, prev.agent) !== hlInRound(next.hl, next.owner, next.agent)) return false;
+  if (prev.who !== next.who || prev.avatar !== next.avatar || prev.fail !== next.fail) return false;
+  if (prev.hideBody !== next.hideBody || prev.topicKey !== next.topicKey || prev.onEditResend !== next.onEditResend) return false;
+  if (next.onEditResend && prev.maxSeq !== next.maxSeq) return false;
+  return true;
+});

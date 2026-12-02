@@ -285,18 +285,19 @@ class WorkspaceSchedulerTest(unittest.TestCase):
                     cancel_event=threading.Event(),
                 )
             )
-        scheduler = WorkspaceScheduler(shutdown, incoming, process, lambda _: None)
-        thread = threading.Thread(target=scheduler.run, daemon=True)
-        thread.start()
-        try:
-            self.assertTrue(ten.wait(3))
-            self.assertFalse(eleven.wait(0.3))
-            release.set()
-            self.assertTrue(eleven.wait(2))
-        finally:
-            release.set()
-            shutdown.set()
-            thread.join(3)
+        with mock.patch.dict(os.environ, {"COVEY_MAX_WORKERS": "12"}):
+            scheduler = WorkspaceScheduler(shutdown, incoming, process, lambda _: None)
+            thread = threading.Thread(target=scheduler.run, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(ten.wait(3))
+                self.assertFalse(eleven.wait(0.3))
+                release.set()
+                self.assertTrue(eleven.wait(2))
+            finally:
+                release.set()
+                shutdown.set()
+                thread.join(3)
 
     def test_overlapping_directories_do_not_block_different_topics(self):
         scheduler = WorkspaceScheduler(None, None, None, None)

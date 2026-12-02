@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import math
+import re
 
 from covey.core.model_policy import FALLBACK_MODELS, category_words, policy_where
 from covey.core.recovery import RETRY_LABEL, authorized, classify, saved_delivery
@@ -52,6 +53,9 @@ UNFINISHED = {
 # Not error codes: what failure_code says of a record that names none. start_failed: its task runner never started
 # (app/detached.py not_started, or one that ended before its job began), so nothing of the turn ran.
 START_FAILED = "start_failed"
+# The status line's opening of a turn its Harness never started (app/job_dispatch.py: its login check, its program, its
+# start-up raised); failure_code says "failed" of it.
+STARTUP_FAILED = "后端初始化失败："
 PSEUDO = frozenset({"policy", "restart", "interrupted", "incomplete", "failed", "undelivered", START_FAILED})
 # Out of a limit of the run: continue, or the same in smaller steps.
 LIMITS = {
@@ -68,13 +72,50 @@ OWN = {
     "model_blocked": ("账号因多次安全拒绝被模型服务暂时拦住了（一般次日解除），重试不会成功；可以换个模型接着做",
                       (SWITCH_MODEL,)),
     "authentication_error": ("模型服务不认当前的登录或权限，需要重新登录或检查授权", (DIAGNOSE,)),
+    "region_blocked": ("当前网络出口地区不被该模型服务支持，重试不会成功；可以换个模型或检查代理出口", (SWITCH_MODEL, DIAGNOSE)),
     "workspace_routing_timeout": ("连不上模型服务（工作区路由超时），可能是网络或代理的问题", (RETRY, DIAGNOSE)),
     "workdir_missing": ("本话题的工作目录不在了，这一轮没有开始；恢复目录后可以接着做", (CONTINUE,)),
     "redaction_failed": ("本话题开着敏感词脱敏，这一轮没法脱敏，没有发给模型；问题解决后可以重试", (RETRY,)),
     "read_only_refused": ("这个群的群成员只读，这个模型做不到只读，这一轮没有开始；可以换个模型（Claude 或 Codex）",
                           (SWITCH_MODEL,)),
     START_FAILED: ("任务进程没能启动，这一轮没有开始；可以接着做，或先看原因", (CONTINUE, DIAGNOSE)),
+    # A refusal said only by the backend's error (Codex's invalid_prompt, Antigravity's safety block; a Claude Code
+    # policy event is "policy" instead): the same words would be refused again (T872).
+    "policy_refusal": ("模型服务的安全审查拒了这一轮（不是 Covey 出错，也不是额度）；原样重试多半还会被拒，可以拆小再试或换个模型",
+                       (SPLIT, SWITCH_MODEL)),
+    "model_unavailable": ("所选模型在当前账号里用不了（没有权限、已下线或不支持所选档位），重试不会成功；换个模型接着做",
+                          (SWITCH_MODEL,)),
 }
+SAID_CHARS = 300  # Of a Harness's own words for a failure (``said_of``), on the card.
+CUT = "…"
+SCRUB = (
+    re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"),
+    re.compile(r"\b[a-z][a-z0-9+.-]*://\S+", re.I),
+    re.compile(r"(?:~|\.{0,2})/[\w.@-]+(?:/[\w.@-]*)+"),
+    re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b"),
+    re.compile(r"\b[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){3,}\b", re.I),
+    re.compile(r"\b(?:sk|ak|pk|key|tok|token)[-_][\w-]{6,}", re.I),
+)
+LONG_RUN = re.compile(r"(?=[A-Za-z0-9_+/=-]*\d)[A-Za-z0-9_+/=-]{24,}")  # A key's or an id's run: long, with a digit.
+HARNESS_NAMES = {"codex": "Codex", "agy": "Antigravity", "claude": "Claude Code"}  # Whose words, on the card.
+
+
+def said_of(text) -> str:
+    """A Harness's own words for a failure as the card may show them (RunResult.backend_said): on one line, what looks
+    like a secret (core/text.py redact) and a key, a path, an address, a link or an e-mail
+    hidden, at most SAID_CHARS. Whatever the error, known or not: the owner reads what the Harness said (T872)."""
+    from covey.core.text import redact
+    text = " ".join(redact(str(text or "")).split())
+    # A key or an id has digits in it; a camelCase error variant ("responseStreamConnectionFailed") has none.
+    for pattern in (*SCRUB, LONG_RUN):
+        text = pattern.sub(CUT, text)
+    text = re.sub(re.escape(CUT) + r"(?:\s*" + re.escape(CUT) + ")+", CUT, text)
+    return text[:SAID_CHARS].strip()
+
+
+# Where the backend's own words (the record's failure_detail: its kind of error, what it said in its words of record)
+# go in the detail too: a failure whose title says no more than that the turn did not finish, or one of the two above.
+SAID_TOO = frozenset({"failed", "incomplete", "policy_refusal", "model_unavailable"})
 
 
 def clock(at):
@@ -210,7 +251,15 @@ def failure_view(record, now=None):
         label = classify(record).label
         if not (bool(label) if code == "undelivered" else label == RETRY_LABEL):
             actions = tuple(a for a in actions if a not in (CONTINUE, RETRY))
-    return {"title": title, "detail": _detail(record, code), "actions": list(actions)}
+    detail = _detail(record, code)
+    said = str(record.get("failure_detail") or "").strip()
+    if said and (code in SAID_TOO or code in BROKE or code in UNFINISHED) and said.rstrip("。") not in title + detail:
+        detail = "；".join(part for part in (detail, said.rstrip("。")) if part)
+    own = str(record.get("failure_said") or "").strip()
+    if own:
+        who = HARNESS_NAMES[record["backend"]] + " " if record.get("backend") in HARNESS_NAMES else "后端"
+        detail = "；".join(part for part in (detail, f"{who}原话：{own}") if part)
+    return {"title": title, "detail": detail, "actions": list(actions)}
 
 
 def label(record, action) -> str:

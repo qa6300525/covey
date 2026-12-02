@@ -35,7 +35,7 @@ from covey.app.answer_cards import avatar as avatar_of
 from covey.app.card_publish import digest_of, publish, safely, titles_of
 from covey.app.project_facts import facts, pending_question
 from covey.cards.project_card import ask_card, asked_card, idle_card, moved_card, project_card, settled_card
-from covey.core import projects
+from covey.core import placement, projects
 from covey.core.card_sequence import CardHandle, reserve
 from covey.core.jobs import job_path, read_job_record
 from covey.core.statuses import ENDED
@@ -71,7 +71,7 @@ def created(env, record) -> str:
     """Send the project's card as a message of its own at the chat's top level (not a reply: it would go into a thread) and
     keep it in the record; the message id, '' when it did not go out. Once: a record with a card is left as it is.
     Never raises. ``env`` as app/dispatch_cards.py ``created`` takes it."""
-    if not projects.enabled():
+    if not projects.enabled() or placement.feishu_quiet():
         return ""
     return safely(env, lambda: _created(env, record), f"project card failed project={str(record.get('id'))[:8]}")
 
@@ -164,12 +164,15 @@ class ProjectCards:
         if not projects.enabled():
             return
         now = time.time() if now is None else now
+        quiet = placement.feishu_quiet()
         for record in projects.records(ctx.state_dir):
             if isinstance(record.get("pause_ask"), dict):
                 try:
                     self.ask(ctx, record, now)
                 except Exception as exc:  # noqa: BLE001 - the project's own card still refreshes
                     self.runtime.log(f"project pause card failed project={str(record.get('id'))[:8]}: {type(exc).__name__}")
+            if quiet:
+                continue  # Under FEISHU_QUIET, keep pause_ask decision cards only; skip routine 1s project card refreshes.
             card = record.get("card") if isinstance(record.get("card"), dict) else {}
             if not card.get("card_id") or not card.get("message_id"):
                 continue  # Still being sent (created), or no card yet.
@@ -358,7 +361,7 @@ class ProjectCards:
 
         try:
             where = place_of(ctx.state_dir, str(record.get("lead_topic_id") or ""), message_id, ctx.profile)
-        except Exception:  # noqa: BLE001 - the line without its link
+        except (OSError, ValueError):  # the line without its link
             return ""
         return message_link(record.get("chat_id"), where["position"]) if where.get("position") else ""
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
@@ -36,11 +37,16 @@ def real_home(env=None) -> Path:
 
 def signed_in(env=None) -> bool:
     """Whether agy has a sign-in to run with in ``env`` (default this process's): the token file of its Google login, or
-    one of SIGN_IN_ENV. Without one ``agy -p`` waits a minute for a browser sign-in before it fails."""
+    one of SIGN_IN_ENV. On macOS, agy keeps its OAuth token in the system Keychain rather than the token file."""
     source = env if env is not None else os.environ
     if any(str(source.get(name) or "").strip() for name in SIGN_IN_ENV):
         return True
-    return (real_home(env) / GEMINI / CLI / TOKEN).is_file()
+    cli_dir = real_home(env) / GEMINI / CLI
+    if (cli_dir / TOKEN).is_file():
+        return True
+    if sys.platform == "darwin" and (cli_dir / "installation_id").is_file():
+        return True
+    return False
 
 
 class ScratchHome:
@@ -63,6 +69,10 @@ class ScratchHome:
             for name in KEPT:
                 if os.path.lexists(real / name):
                     os.symlink(real / name, cli / name)
+            if sys.platform == "darwin":
+                lib = real_home(self.env) / "Library"
+                if lib.is_dir():
+                    os.symlink(lib, self.path / "Library")
         except BaseException:
             self.__exit__(None, None, None)
             raise
@@ -70,5 +80,11 @@ class ScratchHome:
 
     def __exit__(self, *exc) -> None:
         if self.path is not None:
+            lib_link = self.path / "Library"
+            if lib_link.is_symlink():
+                try:
+                    lib_link.unlink()
+                except OSError:
+                    pass
             shutil.rmtree(self.path, ignore_errors=True)
             self.path = None

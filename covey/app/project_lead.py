@@ -33,25 +33,28 @@ from pathlib import Path
 from covey.app import project_context
 from covey.app.prompts import project_memory_lines
 from covey.app.triage_view import pack_block
-from covey.core import board_read, butler, collab, devices, project_checklist, project_library, project_memory, projects, triage
+from covey.core import (board_read, butler, collab, devices, model_health, project_checklist, project_library,
+                        project_memory, projects, role_rules, topic_first, triage)
 from covey.core import memory as core_memory
 from covey.core import turn_source
-from covey.core.checkpoint import read_checkpoint
+from covey.core.checkpoint import ASK_SHORT, read_checkpoint, turn_summary
 from covey.core.harness import CONSULT, LEAD, PROXY, READ, TOOL_LIMIT
 from covey.core.jobs import job_key, job_path, read_job_record, topic_job_records
 from covey.core.locks import resource_lock
 from covey.core.state import epoch_seconds, read_object, write_json
 from covey.core.statuses import ENDED, RUNNING
-from covey.core.text import cut, last_line, stamp  # noqa: F401  (last_line: app/project_loop.py)
+from covey.core.text import cut, kept_lines, last_line, stamp  # noqa: F401  (last_line: app/project_loop.py)
 from covey.core.topics import topic_file, topic_label, topic_title
 from covey.core.turn_words import RESULTS, UNSET_PHASES
 from covey.core.web_sync import PREFIX as WEB_PREFIX
 
-RESET_TOKENS = 150_000  # A previous turn that read more than this: the next starts a new session.
+# A previous turn whose conversation ended over this (its context_tokens): the next starts a new session.
+RESET_TOKENS = 300_000
 RESET_IDLE = 24 * 3600  # Idle this long: the cached prompt is long gone, a new session costs no more.
 DECISIONS = 10  # Entries of the decision log in the pack.
 NOTES_KEPT, DECISIONS_KEPT = 100, 50  # What the record keeps of each list (the memory is core/project_memory.py's).
-TEXT = 200  # Characters of one note, decision or memory entry.
+TEXT = 200  # Characters of one goal, decision or memory entry (a note's copy in the decision log too).
+NOTE_TEXT = 600  # 字 of one note or finish summary (project_note, project_finish), counted with zi_count.
 LINE = 120
 INBOX_ROWS = 20
 GOOD_ENDS = frozenset({"done", "waiting_user", "continued"})  # A turn that took its inbox and answered.
@@ -121,19 +124,34 @@ WOKEN = "话题有了结果，会有下一轮叫醒你。"
 NOT_WOKEN = ("话题有了结果不会叫醒你（没开叫醒负责人）：它的回执留在收件箱，主人下次找你时一起读；"
              "别对主人说“我会跟进”“有结果我再告诉你”。")
 assert any(WOKEN in rule for rule in IDENTITY)
+CLOSE_ASK = ("状态包列出你还在等答的问题卡：主人已在别处定了（管家转来的话、网页、文档）或进展让它过时了，用 project_ask_close 收掉，"
+             "别让它一直挂在主人的“等你”里；收卡不算主人同意。")
+RECEIPT_LINE = "一个话题只写一行：交给谁、做什么、结果回到哪里，如“→ T12 开工：1×8 卡隔离实测 SIGTERM 自摘流，出结果直接发到这里”"
+ANSWER_NOTE = ("[Bridge] 主人刚答了你的问题卡，这一轮的回复会发给他：第一行写你据此定了什么、做了什么，不用“收到，已……：”开头；"
+               f"只是派活、给话题加话，就{RECEIPT_LINE}。")
 TOOL_RULES = (
     "- 下面说的工具都是 Bridge 工具（MCP 服务 bridge 的工具，名字是 mcp__bridge__<工具名> 或 mcp_bridge_<工具名>）。开话题用 project_topic_start（写干净的任务说明：做什么、范围、约束、"
-    "交付什么；不抄本机路径），给已有话题加话用 project_topic_send；同时在做的话题不设上限，一件独立的事一个话题。",
-    "- 主人点名要比较几种做法时：用 project_topic_start 开两个只读话题（readonly 为 true），给一模一样的任务说明，最好一家一个"
+    "交付什么；不抄本机路径；什么时候问主人话题自己知道，不用写“严禁发问题卡”“别问主人”），给已有话题加话用 project_topic_send；同时在做的话题不设上限，一件独立的事一个话题。",
+    "- 主人点名要比较几种做法时：用 project_topic_start 开两个话题，给一模一样的任务说明（写明只出方案、不改代码），最好一家一个"
     "模型（harness、model）；两边都结束后再汇总，写清采纳了哪边的哪部分、为什么，以及两边都没回答的问题。",
     "- 派活前先看已有的话题，能追加就追加：先看“专项状态”的话题清单，再用 topics_list、topics_search 看主人私聊里还没进专项的话题。"
     "同一件事、同一块代码、同一个问题已经有话题在做或做过，就用 project_topic_send 追加给它（不在专项里的普通话题会顺带收进来）；"
     "确实独立的事才用 project_topic_start 新开。",
     "- 每次有意义的判断或进展，用 project_note 记一句（专项卡上显示）；要告诉主人的才标 report，别每步都报；"
-    "定下的决定标 decision，之后每一轮都会看到最近 10 条。",
+    "标 report 的照回复的排版写：第一行一句话写结论，细节另起行，几件事写成每项一行的短列表，不挤成一大段。"
+    "定下的决定标 decision，之后每一轮都会看到最近 10 条。"
+    "这句话和 project_ask 的题面、背景、选项说明都是写给主人看的：用自然语言说清是哪条规矩、哪个决定，不写记忆短码、条目和动作的编号。",
+    "- 要主人定的事（范围、取舍、部署这一批、要不要停）用 project_ask 问：选项写清，一次最多 4 题，"
+    "你之前问了还没答的会并进同一张卡；这一轮结束时 Bridge 发问题卡，任何汇报风格都发，主人答了会接着叫你。不要只在回复里问。"
+    + CLOSE_ASK,
     "- 专项的目标和完成标准用 project_goal 写成给主人看的一两句（网页上专项标题下显示）：第一轮写，主人改了要求再更新；只写目标，不写进度。",
     "- 主人说出这个专项里长期适用的做法、偏好或坑，用 project_remember 记下；主人说“少打扰我”“多报一点”这类，"
     "用 project_style 改汇报风格。",
+    "- 专项记忆的口径变了（记错了、主人改了主意、两条说同一件事），用 project_memory_revise 改那一条：update 改正文，supersede 用新条"
+    "（或 by 写已有一条的 id）替代旧条，retire 收进历史；不许再追加一条“XXX 作废”，旧条还会每轮带上。主人的长期约定和他留下的限制你不能改，"
+    "要改就问主人。",
+    "- 不要把发版号、现网第几代、集群瞬时余量、某一刻的进度这类快照写进专项记忆（project_remember 会拒绝），它们过后就过时：写 project_note；"
+    "专项记忆只放长期成立的决定、约束、联系人和事实。",
     "- 目标和完成标准都达到、话题都结束了，才用 project_finish 收尾；还有话题在跑时它会拒绝。"
     # #19: a topic saying it is done is its claim (Persona: "只开了 PR、合了没部署的，不要说「做完了」").
     "话题说做完只是它的说法：收尾前对照完成标准抽查关键产物（读文件、搜索看产物，用 topic_read 看检查点的提交、部署和自检）；"
@@ -143,12 +161,64 @@ TOOL_RULES = (
     "一个还在等主人回答的话题），用 project_topic_stop：它停掉那个话题排队和在跑的任务、收掉它等主人回答的问题，话题仍记在专项里、算结束。",
     "- 部署、发布、对外发送、花钱、删东西、不可逆的操作，你没有工具，也不要替主人决定：这些在话题里做，话题会照旧问主人。"
     "话题里问到主人的选择题，不由你答（分流还没开）。",
-    "- 对主人说话要克制：这一轮的回复只有主人在场触发的轮才会发给他；叫醒你的轮，回复不发，要说的话用 project_note 并标 report。",
+    "- 对主人说话要克制：这一轮的回复只有主人在场触发的轮才会发给他；第一行就写结论或去向，不用“收到，已……：”“先给结论，再列明细：”这类话开头。"
+    f"只是派活、给话题加话的轮，{RECEIPT_LINE}，不复述任务说明。"
+    "叫醒你的轮，回复不发，要主人定的事用 project_ask，要说的话用 project_note 并标 report。",
     "- 主人在场的这一轮里你开的话题、给话题加的话，那一轮结束时 Bridge 会把它的结论（或它停了）直接发给主人；"
-    "对主人说“T12 出结果会直接发到这里”，不要说“出结果后我发给你”。收件箱里写着“结论已由 Bridge 直接发给主人”的回执，"
+    "对主人写“→ T12 开工：……，出结果直接发到这里”，不要说“出结果后我发给你”。收件箱里写着“结论已由 Bridge 直接发给主人”的回执，"
     "主人已经看到了，不要再标 report 转述；只有你据此有了新的判断、下一步要主人定，才报那一句。",
 )
 NOT_YET = "话题里问到主人的选择题，不由你答（分流还没开）。"  # The tail of a TOOL_RULES line while COVEY_PROJECT_TRIAGE is off.
+
+
+def _line(rules, head) -> str:
+    """The one line of ``rules`` that starts with ``head``."""
+    [found] = [rule for rule in rules if rule.startswith(head)]
+    return found
+
+
+# 话题优先 (COVEY_TOPIC_FIRST=1, core/topic_first.py; trimmed without mandatory verification topic spawn):
+TOPIC_FIRST_LINES = {
+    IDENTITY[1]: (
+        "- 你是一个专项的负责人，做跨线收口：主人交给你一件有终点、要拆成几条互相咬合的线的事。每条线由一个专项的话题自己做完"
+        "（它会开子 Agent 并行、到点回来看、按完成标准自验，要问主人的按规矩自己问）；你管拆线、线和线之间的衔接、"
+        "方案冲突时的裁决和整体验收，不自己动手干活，不转述主人的话，也不替 Bridge 记进度、定时汇总。"
+        "你这一轮是只读的：只能读文件、搜索和用 Bridge 工具，改文件、执行命令、联网都会被拒绝；改东西、跑命令、联网都是专项的话题里做的事。",),
+    TOOL_RULES[0]: (
+        "- 下面说的工具都是 Bridge 工具（MCP 服务 bridge 的工具，名字是 mcp__bridge__<工具名> 或 mcp_bridge_<工具名>）。"
+        "一条线一个话题：开话题用 project_topic_start，给已有话题加话用 project_topic_send；同时在做的话题不设上限。"
+        "任务说明只写薄薄一层边界：这条线做什么、范围、约束、交付什么、和哪条线咬合，几百字以内；"
+        "主人这一轮的原话 Bridge 会附给话题，不用转述，也不要换个说法重写他的意思；不抄本机路径；"
+        "什么时候问主人话题自己知道，不用写“严禁发问题卡”“别问主人”。"
+        "主人刚拍板的关键决定写进交给话题的话里：别的话题问出来的决定，话题不会每轮都带。",
+        "- 开工第一轮先拆线：想清这件事拆成哪几条线、每条线交付什么、线和线怎么咬合（谁等谁的结果、哪里可能冲突、最后怎么合起来验收），"
+        "用 project_note 记一句拆法（标 decision；有目标检查表的写进目标检查表）。错了代价高、开工前能想清的事"
+        "（资源用多少、实验参数和设计、要花一天以上才看得出对错的方向选择、找谁、对外的样子），派活前用 project_ask 发一张问题卡一次问清"
+        "（最多 4 题，每题推荐项排第一），主人答完再派；不在几条线跑起来以后再碎问。拆下来只有一条线的，照下面单线那条办。",
+        "- 只在这几种时候介入：一条线的结果影响到别的线（把结论和要改的地方交给受影响的那条线）、两条线的方案冲突"
+        "（你裁决，错了代价高的问主人）、要整体验收。一条线自己能闭环的事（它内部的取舍、细节、措辞、它自己约的到点回来看）"
+        "不插手、不转述；主人要改某条线的措辞、口味，请他直接在那个话题里说。",
+        "- 单线：拆下来只有一条线（一个话题就能闭环，哪怕要做几天），这件事就不该是专项。专项里还没有话题时，先用 "
+        "project_topic_start 开这一个话题把事交出去（任务说明照上面写），再用 project_downgrade 把专项降为普通话题，"
+        "why 写一句为什么只有一条线；已经有一个话题在做这件事的，直接降。降了以后那个话题是普通话题，自己做完；"
+        "主人在场的这一轮里开的，它的结论照常直接发给主人。回复里一句话告诉主人降了、哪个话题接着做，这一轮结束后你就退出。"
+        "叫醒你的轮（主人不在场）不降：用 project_note（kind 写 milestone、标 report）告诉主人这件事只有一条线、建议点「不要专项」。"
+        "专项里已有两个以上话题的不能降，照常收口。",),
+    _line(TOOL_RULES, "- 要主人定的事（范围、取舍、部署这一批、要不要停）用 project_ask 问"): (
+        f"- 什么时候问主人，按猜错了的代价分三档：{ASK_SHORT}这几类照常问；"
+        "错了代价高、开工前能想清的（资源用多少、实验参数和设计、要花一天以上才看得出对错的方向选择、找谁、对外的样子），放进开工那张问题卡一次问清，"
+        "后来才冒出来的也攒成一张问，不碎问；错了代价低、能撤回的（拆线的细节、命名、默认值、几种做法挑一种、文档和界面文案、"
+        "只读调研查多大范围），照你的推荐做，在回复或 project_note 里写明替主人选了什么、怎么改回，不发问题卡。"
+        "要问的用 project_ask：选项写清、推荐项排第一，一次最多 4 题，你之前问了还没答的会并进同一张卡；"
+        "这一轮结束时 Bridge 发问题卡，任何汇报风格都发，主人答了会接着叫你。要不要停整个专项也用它问。不要只在回复里问。" + CLOSE_ASK,),
+}
+
+
+def topic_first_lines(rules) -> tuple:
+    """``rules`` (IDENTITY, TOOL_RULES) as 话题优先 has them: each line TOPIC_FIRST_LINES rewrites in its place."""
+    return tuple(new for rule in rules for new in TOPIC_FIRST_LINES.get(rule, (rule,)))
+
+
 TRIAGE_RULES = (
     "- 分流：专项的话题问了选择题，会先交给你（“专项状态”里“交给你的话题问题”，收件箱里有 question 回执），3 分钟内你不处理就转给主人。"
     "只替主人答你能依据专项记忆、决定日志和主人在这个专项里说过的话答的题（专项记忆里的“待核对参考”是你整理的口径，不能单独作为依据；"
@@ -160,13 +230,15 @@ TRIAGE_RULES = (
 # With 协作 on (COVEY_COLLAB=1): the lead answers for the project's goal (docs/projects.md 负责人对照目标跟进), not for
 # passing on what its topics said, and an answer it gives for the owner names its grounds (app/triage.py grounds).
 COLLAB_RULES = (
-    "- 目标检查表：用 project_checklist 把专项的完成标准拆成几条，每条写清由哪个话题交付、依赖哪几条、证据在哪、还缺什么；"
-    "第一轮写，目标变了再改。“专项状态”里的“目标检查表”是它现在的样子。",
+    f"- 目标检查表：用 project_checklist 把专项的完成标准拆成几条，每条写一个不超过 {project_checklist.SHORT} 字的短标题"
+    "（title，网页上就用它叫这一条），"
+    "写清由哪个话题交付、依赖哪几条、证据在哪、还缺什么；第一轮写，目标变了再改。“专项状态”里的“目标检查表”是它现在的样子，"
+    "标着“缺短标题”的条目下次改检查表时一并补上。",
     "- 收到话题的交付（thread_end）或协作缺口（collab_gap）时，对照目标检查表查：交付有没有覆盖那条标准、证据够不够"
     "（读文件、用 topic_read 抽查）、两个结果有没有冲突、后面的条目要的前置结果有没有；有漏项就安排补齐：project_topic_send 让原话题返工，"
     "或 project_topic_start 开新话题，并用 project_checklist 写明缺口和由谁补。协作缺口处理完用 close_gaps 写怎么处理的。",
     "- 话题说做完只是它的说法：核对过证据才把那一条标 done（evidence 写提交号、产物路径或检查点里的自检）；还有没满足的条目或没处理的协作缺口时 "
-    "project_finish 会拒绝。主人说不要了的才标 dropped，在 gap 里写主人怎么说的；需要主人定范围、顺序或取舍时，合成一个问题用 project_note 标 report 问他。",
+    "project_finish 会拒绝。主人说不要了的才标 dropped，在 gap 里写主人怎么说的；需要主人定范围、顺序或取舍时，合成一个问题用 project_ask 问他。",
     "- 协作咨询的回执（collab_answered）只供你参考，不会叫醒你，汇总方会自己交付结论。向主人汇报只说新的东西，比如“3 条标准只覆盖了 2 条，"
     "缺原版基线对照，还不能收尾”；不要把话题或汇总方的结论换个说法再发一遍。",
 )
@@ -176,33 +248,56 @@ EVIDENCE_RULE = (
     "待核对参考是你整理的，只能一起列，不能单独作依据；作废、做完、被替代或只限当次的 Bridge 会拒绝。被拒了就用 project_escalate 转给主人，"
     "不要换个说法再答。回答会带上依据，记在专项卡的分流记录里。"
 )
-PRACTICE = ""  # Phase 3's layer: how this kind of specialist works (project.leader.profile). Nothing reads it yet.
+PRACTICE = "\n".join((
+    "[派活、汇报与提问]",
+    "- 任务说明里点名的文件、目录、链接和前提，派之前能读到的先核对一遍；读不到的写明让话题先查，别让几个话题为同一个小差错各问主人一次。",
+    "- 写给主人的话（标 report 的、主人在场时的回复）先说结论和要他定的事，再说依据：第一段是一句单独看得懂的结论；"
+    "有交付物就附能点开的链接和一句它是什么；一个话题的产物核对过就可以先报，不等别的长任务。",
+    "- 主人问专项进展时，先一句话说整体顺不顺（单独一段），再照话题清单说哪些在做、停住了、等主人回答，以及你已经做了什么补救；"
+    "这种汇报可以长。",
+    "- project_ask 每题只问一件事；题目不带背景看不懂时写 context（在改什么、为什么现在问、和哪条规矩或决定有关）。"
+    "单选题把推荐的排第一、label 末尾加“（推荐）”，在它的 description 里一句话写不选它的代价。",
+))
 
 
 def style_rule(style) -> str:
     return f"- 汇报风格：{REPORT_WORDS[style[REPORT]]}；说明的详细程度“{style[DETAIL]}”。"
 
 
-def lead_rules(style=None, practice=PRACTICE) -> str:
+def lead_rules(style=None, practice=PRACTICE, *, state_dir=None) -> str:
     """The lead's rules: identity (NOT_WOKEN for WOKEN without COVEY_PROJECT_AUTOWAKE=1), tools, the style as the record has it,
-    the practice layer (``practice``; none by default). The language rule is the bridge rules' (app/prompts.py
-    LANGUAGE_RULE), said there once. With 协作 on
-    (COVEY_COLLAB=1) the lead's duty to the goal (``COLLAB_RULES``) and, with the triage, the grounds an answer names
-    (``EVIDENCE_RULE``) follow the tools."""
-    tools = TOOL_RULES if not triage.enabled() else (*(rule.replace(NOT_YET, "") for rule in TOOL_RULES), *TRIAGE_RULES)
+    the practice layer (``practice``, PRACTICE by default), then what the owner added to them in ``state_dir``
+    (core/role_rules.py, none without a state directory)."""
+    first = topic_first.enabled()
+    base_tools = topic_first_lines(TOOL_RULES) if first else TOOL_RULES
+    tools = base_tools if not triage.enabled() else (*(rule.replace(NOT_YET, "") for rule in base_tools), *TRIAGE_RULES)
     if turn_source.enabled():
         tools = (*tools, *COLLAB_RULES, *((EVIDENCE_RULE,) if triage.enabled() else ()))
-    identity = IDENTITY if projects.autowake_enabled() else tuple(rule.replace(WOKEN, NOT_WOKEN) for rule in IDENTITY)
+    identity = topic_first_lines(IDENTITY) if first else IDENTITY
+    identity = identity if projects.autowake_enabled() else tuple(rule.replace(WOKEN, NOT_WOKEN) for rule in identity)
     layers = [*identity, *tools, style_rule(style_of({"style": style})) if style else style_rule(STYLE_DEFAULT)]
     if practice:
         layers.append(practice)
-    return "\n".join(layers)
+    return role_rules.with_addition("\n".join(layers), state_dir, "lead")
+
+
+def lead_resume_rules(style=None, *, state_dir=None) -> str:
+    """Compact reminder for a resumed lead session whose first turn already holds ``lead_rules``."""
+    wake = WOKEN if projects.autowake_enabled() else NOT_WOKEN
+    base = "\n".join((
+        "[负责人规则（续接）]",
+        "- 继续遵守本会话首轮的负责人规则：只读不改文件、不跑命令，用 Bridge 工具（project_topic_start / project_topic_send / project_note / project_ask / project_checklist / project_finish 等）推进专项。",
+        "- 以本轮最新“专项状态”磁盘数据为准；" + wake,
+        style_rule(style_of({"style": style})) if style else style_rule(STYLE_DEFAULT),
+    ))
+    return role_rules.with_addition(base, state_dir, "lead")
 
 
 # The record's lists.
 
-def entry(text, **fields) -> dict:
-    return {"id": secrets.token_hex(3), "at": time.time(), "text": " ".join(str(text or "").split())[:TEXT], **fields}
+def entry(text, *, limit=TEXT, lines=False, **fields) -> dict:
+    text = kept_lines(text) if lines else " ".join(str(text or "").split())
+    return {"id": secrets.token_hex(3), "at": time.time(), "text": text[:limit] if limit is not None else text, **fields}
 
 
 def append(state_dir, project_id, field, item, kept) -> dict:
@@ -230,14 +325,18 @@ def inbox_dir(state_dir, project_id) -> Path:
     return projects.folder(state_dir) / project_id / "inbox"
 
 
-def add_receipt(state_dir, project_id, kind, text, thread="", at=None, relayed=False) -> dict:
+def add_receipt(state_dir, project_id, kind, text, thread="", at=None, relayed=False, outcome="",
+                owner_stopped=False) -> dict:
     """One receipt in the inbox (what a member's turn did, a question held, what the owner said in a member topic): a file of
     its own, named in the order they came, so writers never share one. ``relayed``: the member turn's result went to the
-    owner already (app/project_loop.py after_runner), kept only when true."""
+    owner already (app/project_loop.py after_runner), kept only when true. ``outcome``: optional terminal status of ``thread_end``.
+    ``owner_stopped``: true when the owner manually stopped a member turn (never auto-wakes the lead)."""
     stamp = now_of(at)
     item = {"id": f"{int(stamp * 1000):013d}-{secrets.token_hex(2)}", "kind": str(kind)[:20], "thread": str(thread or ""),
             "text": " ".join(str(text or "").split())[:500], "at": stamp, "taken_by": "",
-            **({"relayed": True} if relayed else {})}
+            **({"relayed": True} if relayed else {}),
+            **({"outcome": str(outcome)[:20]} if outcome else {}),
+            **({"owner_stopped": True} if owner_stopped else {})}
     write_json(inbox_dir(state_dir, project_id) / (item["id"] + ".json"), item, ensure_ascii=False, indent=1)
     return item
 
@@ -295,10 +394,13 @@ def inbox_items(state_dir, project_id) -> list:
 # The pack.
 
 def member_row(state_dir, topic_id) -> dict:
-    """One member topic as the pack's table has it: label, title, status words, one sentence, deliverables, whether a turn runs."""
+    """One member topic as the pack's table has it: label, title, status words, one sentence (an ended turn's: its checkpoint's
+    phase and delivery, else its reply's opening, core/checkpoint.py turn_summary), deliverables, whether a turn runs."""
     records = sorted(topic_job_records(state_dir, topic_id), key=lambda r: int(r.get("job_id") or 0))
     latest = records[-1] if records else {}
     status = str(latest.get("status") or "")
+    path = str(latest.get("checkpoint_path") or "")
+    checkpoint = read_checkpoint(Path(path)) if path else {}
     if status in RUNNING:
         phase = str(latest.get("phase") or "")
         status_words = "在做"
@@ -306,11 +408,12 @@ def member_row(state_dir, topic_id) -> dict:
     elif status == "waiting_user":
         status_words, said = "等主人回答", last_line(latest.get("status_message"))
     elif status in ENDED or status == "continued":
-        status_words, said = RESULTS.get(status, "已结束"), last_line(latest.get("final_text"))
+        status_words, said = RESULTS.get(status, "已结束"), turn_summary(latest, checkpoint, LINE)
+        if topic_first.enabled() and latest.get("auto_retry_state") in ("pending", "submitting"):
+            status_words += "，已排自动重试（到点接着做；这时给它加话会顶掉重试）"
     else:
         status_words, said = ("还没开工" if latest else "没有任务"), ""
-    path = str(latest.get("checkpoint_path") or "")
-    artifacts = (read_checkpoint(Path(path)) if path else {}).get("artifacts")
+    artifacts = checkpoint.get("artifacts")
     artifacts = [str(item) for item in artifacts if item] if isinstance(artifacts, list) else []
     return {"topic_id": topic_id, "label": topic_label(state_dir, topic_id) or topic_id[:8],
             "title": topic_title(state_dir, topic_id) or "（没有标题）", "status": status_words,
@@ -378,10 +481,8 @@ def entry_id(item) -> str:
 
 
 def memory_lines(view) -> list:
-    """The memory's lines as the pack says them (app/prompts.py project_memory_lines); with 协作 on each carried line starts
-    with its entry id in 〔〕, what project_answer's evidence names (app/triage.py grounds)."""
-    if not turn_source.enabled():
-        return project_memory_lines(view)
+    """The memory's lines as the pack says them (app/prompts.py project_memory_lines): each carried line starts with its entry id in
+    〔〕, what project_memory_revise takes and, with 协作 on, project_answer's evidence names (app/triage.py grounds)."""
     parts = {part: {**room, "kept": [{**item, "text": f"〔{entry_id(item)}〕{item['text']}"} for item in room["kept"]]}
              for part, room in view["parts"].items()}
     return project_memory_lines({**view, "parts": parts})
@@ -403,23 +504,46 @@ def owner_word_lines(state_dir, record) -> list:
             f"{cut(job.get('user_text'), OWNER_WORDS_TEXT)}" for job in jobs[:OWNER_WORDS_SHOWN]]
 
 
-def checklist_block(state_dir, record, rows) -> str:
-    """The 目标检查表 and the 协作 gaps not dealt with, as the pack says them (core/project_checklist.py): an item a line (its id,
-    state, criterion, the topic that delivers it and how that topic is, what it waits on, the evidence, the gap); then what to
-    look into: an item met while one it needs is not, an item not met whose topic has ended (its claim is to be checked
-    against the criterion); then the open gaps. ``rows``: ``member_rows``."""
+NO_TITLE_MARK = "（缺短标题）"
+UNTITLED_HEAD = (f"缺短标题 {{n}} 条（{{ids}}），下次改检查表时一并补上 title（不超过 {project_checklist.SHORT} 字，"
+                 "网页上就用它叫这一条）。")
+FOLDED_SHOWN = 30
+
+
+def _id_list(ids, shown) -> str:
+    left = len(ids) - shown
+    return "、".join(ids[:shown]) + (f" 等 {len(ids)} 条" if left > 0 else "")
+
+
+def delivering(item) -> str:
+    found = project_checklist.topics_of(item)
+    return item.get("topic") or (found[0] if found else "")
+
+
+def checklist_block(state_dir, record, rows, detail=False) -> str:
+    """The 目标检查表 and the 协作 gaps not dealt with, as the pack says them (core/project_checklist.py)."""
     entries = project_checklist.items(record)
     out = []
     if entries:
         by_topic = {row["topic_id"]: row for row in rows}
         states = {item["id"]: item["state"] for item in entries}
         met = sum(1 for item in entries if item["state"] in project_checklist.MET)
+        missing = project_checklist.untitled(entries)
         out.append(f"目标检查表（{len(entries)} 条：{met} 条满足或不做了，{len(entries) - met} 条没满足）：")
+        if missing:
+            out.append(UNTITLED_HEAD.format(n=len(missing), ids=_id_list(missing, FOLDED_SHOWN)))
         for item in entries:
-            row = by_topic.get(item["topic"])
-            parts = [item["id"], project_checklist.STATE_WORDS[item["state"]], item["criterion"],
-                     (f"{row['label'] if row else topic_label(state_dir, item['topic']) or item['topic'][:8]}"
-                      f"（{row['status'] if row else '不在专项里了'}）") if item["topic"] else "还没有话题"]
+            topic = delivering(item)
+            row = by_topic.get(topic)
+            parts = [item["id"], project_checklist.STATE_WORDS[item["state"]],
+                     f"「{item['title']}」" if item.get("title") else NO_TITLE_MARK, item["criterion"],
+                     (f"{row['label'] if row else topic_label(state_dir, topic) or topic[:8]}"
+                      f"（{row['status'] if row else '不在专项里了'}）") if topic else "还没有话题"]
+            others = [each for each in project_checklist.topics_of(item) if each != topic]
+            if detail and others:
+                parts.append("同在：" + "、".join(
+                    by_topic[each]["label"] if each in by_topic else topic_label(state_dir, each) or each[:8]
+                    for each in others))
             if item["needs"]:
                 parts.append("依赖 " + "、".join(f"{need}（{project_checklist.STATE_WORDS.get(states.get(need), '不在了')}）"
                                                for need in item["needs"]))
@@ -429,7 +553,8 @@ def checklist_block(state_dir, record, rows) -> str:
             out.append(f"⚠️ {item['id']} 标了{project_checklist.STATE_WORDS[item['state']]}，但它依赖的 {'、'.join(waiting)} "
                        "还没满足：核对是不是冲突，或漏了前置结果。")
         for item in entries:
-            row = by_topic.get(item["topic"])
+            topic = delivering(item)
+            row = by_topic.get(topic)
             if item["state"] not in project_checklist.MET and row and row["ended"]:
                 out.append(f"⚠️ {row['label']} 已经结束（{row['status']}），它交付的 {item['id']} 还没满足："
                            "对照这条标准核对它的交付和证据，缺什么就让它返工。")
@@ -496,6 +621,25 @@ DEVICE_PLACE = ("工作区：专项的话题在设备上的工作区「{name}」
                 "开专项的话题时 workspace 填「{name}」，Harness 用那台设备声明的。")
 
 
+ASKS_SHOWN = 4  # Cards of the lead's own still waiting for the owner the state pack lists, the newest.
+
+
+def asks_block(state_dir, record) -> str:
+    """The cards the lead asked that still wait for the owner (app/project_end.py lead_asks: in his 等你),
+    one line each with its token, when it was asked and its questions' headers."""
+    from covey.app.project_end import lead_asks
+
+    rows = lead_asks(state_dir, record)[-ASKS_SHOWN:]
+    if not rows:
+        return ""
+    lines = ["你问主人、还在等他答的问题卡（在他的“等你”里；他在别处定了或已过时的，用 project_ask_close 收掉）："]
+    for row in rows:
+        questions = [q for q in row.get("questions") or () if isinstance(q, dict)]
+        heads = "；".join(cut(str(q.get("header") or q.get("question") or ""), 24) for q in questions[:4])
+        lines.append(f"- token={row.get('token')} · {stamp(row.get('created_at'))} 问的 {len(questions)} 题：{heads}")
+    return "\n".join(lines)
+
+
 def state_pack(state_dir, record, key, *, full, receipts=None, since=None, redacted=False) -> str:
     """The pack at the head of the lead's turn ``key``. ``full``: the whole of it (a new session); else the parts that
     change between turns (members, memory, style, inbox, decisions), the goal being in the session already.
@@ -541,6 +685,9 @@ def state_pack(state_dir, record, key, *, full, receipts=None, since=None, redac
     held = pack_block(state_dir, record)  # COVEY_PROJECT_TRIAGE=1: the questions held for the lead, else nothing.
     if held:
         out.append(held)
+    asked = asks_block(state_dir, record)
+    if asked:
+        out.append(asked)
     out.append("风格：" + "；".join(f"{name}={value}" for name, value in style.items()))
     decisions = [row for row in record.get("decisions") or () if isinstance(row, dict) and row.get("text")][-DECISIONS:]
     if decisions:
@@ -550,50 +697,93 @@ def state_pack(state_dir, record, key, *, full, receipts=None, since=None, redac
         last = reopened[-1]
         out.append(f"重开：这个专项收过尾（{cut(str(last.get('summary') or ''), 120) or '没有写结论'}），主人 {stamp(last.get('at'))} "
                    "又在专项里说话，已重新打开：按主人的新要求接着做，做完再 project_finish。")
+    health = model_health.summary_block(state_dir)
+    if health:
+        out.append(health)
     out.append(inbox_block(state_dir, receipts, record))
     return "\n\n".join(out)
 
 
 # The session.
 
-def previous_turn(state_dir, topic_id, key):
-    """The lead topic's last turn before ``key`` that started (its job record), or None."""
-    found = [record for record in topic_job_records(state_dir, topic_id)
+REBUILD_CODES = ("", "tokens", "idle", "model", "binding", "prev_failed")  # A lead turn's ``session_rebuild_reason``.
+REBUILD_TURNS_FALLBACK = 20
+
+
+def previous_turn(state_dir, topic_id, key, records=None):
+    """The lead topic's last turn before ``key`` that started (its job record), or None. ``records``: the topic's job records
+    when the caller has read them (app/web_session.py), else read here."""
+    found = [record for record in (topic_job_records(state_dir, topic_id) if records is None else records)
              if record.get("key") != key and record.get("status") not in {"waiting_workspace"}
              and (record.get("status") in ENDED or record.get("status") in {"waiting_user"} or record.get("session_id"))]
     return max(found, key=lambda record: int(record.get("job_id") or 0), default=None)
 
 
-def rebuild_reason(state_dir, topic_id, key, model, now=None) -> str:
-    """Why the lead's session must be built again ('' when it may go on): the previous turn read over RESET_TOKENS, the
-    topic was idle over RESET_IDLE, or the model is not the previous turn's."""
-    last = previous_turn(state_dir, topic_id, key)
+def session_turns(state_dir, topic_id, key, session_id, records=None) -> int:
+    """How many of the lead topic's turns before ``key`` in a row, newest first, ran on ``session_id`` and ended well."""
+    if not session_id:
+        return 0
+    found = sorted((record for record in (topic_job_records(state_dir, topic_id) if records is None else records)
+                    if record.get("key") != key),
+                   key=lambda record: int(record.get("job_id") or 0), reverse=True)
+    count = 0
+    for record in found:
+        if board_read.unrun(record):
+            continue
+        if record.get("session_id") != session_id or record.get("status") not in ("done", "continued", "waiting_user"):
+            break
+        count += 1
+    return count
+
+
+def rebuild(state_dir, topic_id, key, model, now=None, session_id="", records=None) -> tuple[str, str]:
+    """(code, words) of why the lead's session must be built again (('', '') when it may go on; ``code`` one of
+    ``REBUILD_CODES``): the previous turn ended with its conversation over RESET_TOKENS, the topic was idle over
+    RESET_IDLE, or the model is not the previous turn's."""
+    last = previous_turn(state_dir, topic_id, key, records)
     if last is None:
-        return ""
-    tokens = last.get("input_tokens")
-    tokens = tokens if type(tokens) is int else last.get("context_tokens")
-    if type(tokens) is int and tokens > RESET_TOKENS:
-        return f"上一轮读了 {tokens} token"
+        return "", ""
+    tokens = last.get("context_tokens")
+    if type(tokens) is not int:
+        raw = last.get("input_tokens")
+        steps = last.get("tool_calls")
+        tokens = raw // max(1, steps + 1) if type(raw) is int and type(steps) is int and steps > 0 else raw
+    if type(tokens) is int:
+        if tokens > RESET_TOKENS:
+            return "tokens", f"上一轮结束时对话有 {tokens} token"
+    elif session_id:
+        turns = session_turns(state_dir, topic_id, key, session_id, records)
+        if turns >= REBUILD_TURNS_FALLBACK:
+            return "tokens", f"上一轮没有记下上下文大小，这个会话已连着 {turns} 轮"
     ended = board_read.ended_at(last)
     if ended and now_of(now) - ended > RESET_IDLE:
-        return "空闲超过 24 小时"
+        return "idle", "空闲超过 24 小时"
     before = str(last.get("model") or "")
     if before and model and before != model:
-        return f"换了模型（{before} → {model}）"
-    return ""
+        return "model", f"换了模型（{before} → {model}）"
+    return "", ""
+
+
+def rebuild_reason(state_dir, topic_id, key, model, now=None, session_id="", records=None) -> str:
+    """Why the lead's session must be built again ('' when it may go on)."""
+    return rebuild(state_dir, topic_id, key, model, now=now, session_id=session_id, records=records)[1]
 
 
 def settle_session(ctx, job, sessions, runtime, revision, session_id, now=None):
     """(revision, session_id) a lead's turn starts with (app/worker.py ``_start_turn``): the pointer cleared when
-    ``rebuild_reason`` says so, so the turn starts a new session and the pack goes in whole. Other topics, and a lead
+    ``rebuild`` says so, so the turn starts a new session and the pack goes in whole. Other topics, and a lead
     topic with the switch off, are not touched."""
     if not session_id or not butler.is_lead(job.topic_id, job.chat_id):
         return revision, session_id
-    reason = rebuild_reason(ctx.state_dir, job.topic_id, job_key(job.message_id, job.job_id), job.model or ctx.model, now)
+    key = job_key(job.message_id, job.job_id)
+    code, reason = rebuild(ctx.state_dir, job.topic_id, key, job.model or ctx.model, now, session_id=session_id)
     if not reason:
         return revision, session_id
     with runtime.session_lock:
         cleared = sessions.clear_session(ctx, revision, session_id)
+    if cleared:
+        from covey.core.jobs import upsert_job_record
+        upsert_job_record(ctx.state_dir, key, session_rebuild_reason=code)
     runtime.log(f"lead session rebuilt job=#{job.job_id} topic={job.topic_id[:12]}: {reason}")
     return sessions.capture_session(ctx) if cleared else (revision, session_id)
 
@@ -628,7 +818,10 @@ def lead_turn(ctx, job, prompt, session_id, log, release, now=None):
     except Exception as exc:  # noqa: BLE001 - the turn goes on with the rules alone
         log(f"lead state pack unavailable job=#{job.job_id}: {type(exc).__name__}")
         pack = "[专项状态暂时读不到：先用 topic_read 看话题]"
-    return ctx, "\n\n".join((lead_rules(record.get("style")), pack, prompt))
+    rules = (lead_resume_rules(record.get("style"), state_dir=ctx.state_dir) if session_id
+             else lead_rules(record.get("style"), state_dir=ctx.state_dir))
+    note = ANSWER_NOTE if str(job.message_id or "").startswith("answer-") else ""
+    return ctx, "\n\n".join(part for part in (rules, pack, note, prompt) if part)
 
 
 # What the turn did.

@@ -114,6 +114,9 @@ class DeviceShim:
         self.attaches: list[Frames] = []
         self.env = {"HOME": str(self.home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                     "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C"}
+        for key in ("TEST_MAP_RUN", "TEST_MAP_SCOPE"):
+            if os.environ.get(key):
+                self.env[key] = os.environ[key]
 
     @property
     def tasks_root(self) -> Path:
@@ -169,6 +172,22 @@ class DeviceShim:
 
     def stray_processes(self) -> list[int]:
         """Processes of this device still running: any whose command line or environment names its HOME."""
+        if not Path("/proc").is_dir():
+            mine_str, found = str(self.home), []
+            try:
+                out = subprocess.check_output(["ps", "eww", "-ax", "-o", "pid=,state=,command="], text=True, stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError):
+                return []
+            for line in out.splitlines():
+                parts = line.strip().split(None, 2)
+                if len(parts) < 3 or not parts[0].isdigit():
+                    continue
+                pid, state, cmd = int(parts[0]), parts[1], parts[2]
+                if pid == os.getpid() or state.startswith(("Z", "X")):
+                    continue
+                if mine_str in cmd:
+                    found.append(pid)
+            return found
         mine, found = str(self.home).encode(), []
         for entry in Path("/proc").iterdir():
             if not entry.name.isdigit() or int(entry.name) == os.getpid():

@@ -1,11 +1,12 @@
 """The question form, its standalone card, the feedback card and the answer notices."""
 from __future__ import annotations
 
+import dataclasses
 import re
 
 from covey.cards.board import OPEN_KIND
-from covey.cards.elements import (BUTTON_SPACING, button_look, button_row, callback, card, fold, grey, item, md, note, plain,
-                                  text_button, topic_button)
+from covey.cards.elements import (BUTTON_SPACING, button_look, button_row, callback, card, element_count, fold, grey, item,
+                                  json_size, md, note, plain, text_button, topic_button)
 from covey.cards.review import compact_text, opening
 from covey.cards.ui import BODY_PADDING, BODY_SPACING, banded, peek, receipt, speaker_row, split_ask
 from covey.core import look, triage, turn_words
@@ -122,11 +123,12 @@ def question_lead(i, count, q):
     return f"**{label}**" if label else ""
 
 
-def question_element(record, tags="", *, headed=False):
+def question_element(record, tags="", *, headed=False, compact=0):
     """A question's element: its open form, or once settled the folded panel that says what came of it.
     ``tags``: ``T12 · #196``, which lead the form's first line when nothing above it says whose it is (a task card's
     form, a top-level copy sent before the speaker's row); ``headed``: the card's row (cards/ui.py speaker_row) says
-    whose it is and 等你, so the form starts with its first question."""
+    whose it is and 等你, so the form starts with its first question; ``compact``: the open form drawn smaller, for a card
+    that cannot hold it whole (``_question_form``, ``fitted``)."""
     token = record["token"]
     if record.get("status") == "superseded" and not folded(record):
         return {"tag": "markdown", "element_id": "q_" + token,
@@ -140,12 +142,22 @@ def question_element(record, tags="", *, headed=False):
                 "content": "完整结果或问题控件尚未送达，请使用本话题任务卡的重试按钮，重新投递后再回答。"}
     if record.get("status") in {"cancelled", "uncertain", "submitting", "answered", SET_ASIDE}:
         return settled_element(record)
-    return _question_form(record, token, tags, headed)
+    return _question_form(record, token, tags, headed, compact)
 
 
 CANCEL_REASONS = {"switched": "话题已换配置，直接在话题里回复新模型即可", "rewound": "这一轮已回退，问题作废",
                   "stale": STALE_NOTE, "lead_stop": "负责人按你的意思停了这个话题",
-                  "web_stop": "你在网页上停了这个话题"}  # stale: closed by daily maintenance.
+                  "web_stop": "你在网页上停了这个话题", "butler_stop": "管家按你的意思停了这个话题",
+                  "project_done": "专项已做完，问题自动收起", "project_cancelled": "专项已结束，问题自动收起",
+                  "project_merged": "专项已并进别的专项，问题自动收起",
+                  "lead_closed": "负责人收起了这组问题"}  # stale: closed by daily maintenance.
+
+
+def cancel_reason_text(record) -> str:
+    """Why the cancelled question ``record`` was closed (CANCEL_REASONS), with the closer's ``cancel_note`` after it."""
+    reason = CANCEL_REASONS.get(record.get("cancel_reason"), "")
+    note = " ".join(str(record.get("cancel_note") or "").split())[:120]
+    return f"{reason}：{note}" if reason and note else reason or note
 
 
 def settled_title(record):
@@ -164,7 +176,7 @@ def settled_title(record):
         taken = record.get("continuation_job_id")
         return title + " · 你选了不处理" + (f" → 随 #{taken} 告诉了模型" if taken else "")
     if status == "cancelled":
-        reason = CANCEL_REASONS.get(record.get("cancel_reason"), "")
+        reason = cancel_reason_text(record)
         return title + " · 已取消" + (" · " + reason if reason else "")
     answer = "反馈" if record.get("response_kind") == "feedback" else "回答"
     if status == "submitting":
@@ -283,9 +295,12 @@ def answer_hint(record):
     return f"怎么回答：{done}后点“{SUBMIT_LABEL}”，也可以{_reply_where(record)}"
 
 
-def answer_help(record):
+def answer_help(record, compact=0):
     """The form's last element: ``answer_hint`` as one small grey line, folded on the rules (``how_to_answer``), the
-    chevron after its words as on the line with the owner's words (cards/answer_card.py words_fold)."""
+    chevron after its words as on the line with the owner's words (cards/answer_card.py words_fold); ``compact``: the
+    line alone, unfolded (COMPACT_HINTS when the answer boxes are gone)."""
+    if compact:
+        return md(grey(COMPACT_HINTS.get(compact) or answer_hint(record)), size="notation")
     return fold(HELP_ID + record["token"], md(grey(answer_hint(record)), size="notation"),
                 [md(how_to_answer(record), size="notation")], title_padding="0px 0px 0px 0px",
                 icon_position="follow_text", spacing="4px")
@@ -337,13 +352,43 @@ def waiting_state(record):
             else "其他工作继续")
 
 
-def _question_form(record, token, tags="", headed=False):
+BRIEF = 3
+COMPACT_HINTS = {2: f"怎么回答：逐题选择，选项都不合适的写在“补充说明”，最后点“{SUBMIT_LABEL}”",
+                 BRIEF: f"怎么回答：把每题的回答写在“补充说明”里，点“{SUBMIT_LABEL}”"}
+BRIEF_HEAD = "这组 {n} 道题放不下一张卡的逐题选项"
+BRIEF_HOW = f"把每题的回答写在下面的“补充说明”里（如“1 选 A；2 选 B”），再点“{SUBMIT_LABEL}”"
+BRIEF_WEB = "，或到网页工作台逐题作答"
+BRIEF_CHARS, BRIEF_BYTES = 160, 12_000  # Each question's words in the list; the list, the rest counted as 还有 N 题.
+
+
+def brief_questions(record):
+    """The questions of a form drawn BRIEF, as one Markdown element: how to answer them, then each question's number, header,
+    opening words and options."""
+    from covey.core.butler import is_butler_topic
+
+    questions = record["questions"]
+    count = len(questions)
+    web = "" if is_butler_topic(record.get("topic_id"), record.get("chat_id")) else BRIEF_WEB
+    lines = [f"**{BRIEF_HEAD.format(n=count)}**", grey(BRIEF_HOW + web + "。")]
+    used = sum(len(line.encode()) for line in lines)
+    for i, q in enumerate(questions):
+        lead = question_lead(i, count, q) or f"**{i + 1}.**"
+        line = f"{lead} {literal(compact_text(q.get('question') or '', BRIEF_CHARS))}"
+        options = " / ".join(str(o.get("label") or "")[:40] for o in q.get("options") or ())
+        if options:
+            line += "\n" + grey("选项：" + literal(options))
+        if used + len(line.encode()) > BRIEF_BYTES:
+            lines.append(grey(f"还有 {count - i} 题没有列出" + ("，到网页工作台看全部" if web else "")))
+            break
+        lines.append(line)
+        used += len(line.encode())
+    return md("\n".join(lines))
+
+
+def _question_form(record, token, tags="", headed=False, compact=0):
     """The open form: its first question right under the card's row (``headed``) or under one bold line that says whose
     it is, each question's fields, 补充说明, the buttons, then how to answer as one grey line that opens
-    (``answer_help``). Above the first question only what the owner needs to decide: a turn that does not wait for the
-    answer says so in grey, a question its project's lead handed on says why (``lead_notes``). Not questions after ten
-    lines of rules, without numbers or headers, their options in the same type as the questions; nor, before them, a
-    band that said the card's row and the first question's header again (the owner, 2026-11-23)."""
+    (``answer_help``)."""
     count = len(record["questions"])
     buttons = picks(record)
     if headed:  # The row says whose it is and 等你; "等你回答后继续" said nothing more.
@@ -354,15 +399,17 @@ def _question_form(record, token, tags="", headed=False):
     if triage.state(record) == triage.ESCALATED and triage.of(record).get("why"):
         elements.extend(lead_notes(record))
     draft = record.get(DRAFT) if isinstance(record.get(DRAFT), dict) else {}
-    for i, q in enumerate(record["questions"]):
-        elements.extend(_question_fields(i, q, count, record if buttons else None, draft))
+    if compact >= BRIEF:
+        elements.append(brief_questions(record))
+    for i, q in enumerate(record["questions"] if compact < BRIEF else ()):
+        elements.extend(_question_fields(i, q, count, record if buttons else None, draft, compact))
     # One place for anything beyond the answers, so no answer box doubles as a note.
     elements.append({"tag": "markdown", "content": "**补充说明**（可选）"})
     elements.append({"tag": "input", "name": SUPPLEMENT, "input_type": "multiline_text", "rows": 2,
                      "auto_resize": True, "max_rows": 5, "width": "fill", "max_length": 1000,
                      "placeholder": {"tag": "plain_text", "content": SUPPLEMENT_HINT}, **_typed(draft, SUPPLEMENT)})
     elements.append(_send_row(record, token))
-    elements.append(answer_help(record))
+    elements.append(answer_help(record, compact))
     return {"tag": "form", "element_id": "q_" + token, "name": "question_form_" + token, "elements": elements}
 
 
@@ -443,13 +490,16 @@ def short_question(q) -> bool:
             and not any(mark in text for mark in "*_`~"))
 
 
-def _question_fields(i, q, count=1, record=None, draft=None):
+def _question_fields(i, q, count=1, record=None, draft=None, compact=0):
     """Question ``i`` of ``count``: its number and header in bold, its text whole (one short question with neither in
     bold itself, ``short_question``: the band that said it is gone), its background (``question_context``) in small grey
     print under it, its options as a list, the dropdown (with ``record``, a picks() card's: a button per option), the
-    answer box and, without options, a skip box; each filled as ``draft`` (DRAFT) had it."""
+    answer box and, without options, a skip box; each filled as ``draft`` (DRAFT) had it. ``compact`` (``_question_form``):
+    the words, background and options one Markdown element; from 2 no answer box under the options."""
     draft = draft or {}
     elements = []
+    if compact:
+        return _compact_fields(i, q, count, record, draft, compact)
     lead = question_lead(i, count, q)
     text = f"**{q['question'].strip()}**" if not lead and short_question(q) else q["question"]
     for start in range(0, len(text), 6000):
@@ -496,6 +546,28 @@ def _question_fields(i, q, count=1, record=None, draft=None):
     return elements
 
 
+def _compact_fields(i, q, count, record, draft, compact):
+    """``_question_fields`` drawn ``compact`` (``_question_form``): the question's number and header, its words, its
+    background grey and its options listed in one Markdown element, then the same dropdown or buttons; the answer box
+    only below 2 or without options, the skip box without options."""
+    lead = question_lead(i, count, q)
+    words = str(q.get("question") or "").strip()[:6000]
+    parts = [lead, f"**{words}**" if not lead and short_question(q) else words]
+    background = question_context(q)
+    if background:
+        parts.append(grey("背景：" + literal(background)))
+    options = q.get("options") or []
+    if options and any(o.get("description") for o in options):
+        parts.append("\n".join(f"- **{o['label']}**" + (f"：{o['description']}" if o.get("description") else "")
+                               for o in options)[:3000])
+    elements = [{"tag": "markdown", "content": "\n".join(part for part in parts if part)}]
+    full = _question_fields(i, {**q, "context": None, "question": ""}, count, record, draft)
+    rest = [element for element in full if element.get("tag") != "markdown"]
+    if options and compact >= 2:
+        rest = [element for element in rest if not (element.get("tag") == "input" and element.get("name") == f"answer_{i}")]
+    return [*elements, *rest]
+
+
 def others_row(record):
     """The grey line 还有 N 件等你 under a settled question's card, with 去看板 when the bot has the 看板 (the button sends
     one, cards/board.py OPEN_KIND); [] unless the record says something else waits (``OTHERS``)."""
@@ -506,41 +578,68 @@ def others_row(record):
     return [item(line, text_button("去看板", {"kind": OPEN_KIND}))] if others.get("board") else [line]
 
 
+# What one card may hold (30 KB of JSON, 200 tagged nodes), a little kept free.
+CARD_BYTES, CARD_NODES = 29_000, 195
+
+
+@dataclasses.dataclass(frozen=True)
+class Fit:
+    """A question card drawn to fit one card (``fitted``): ``card``; ``whole``, nothing of it left out or drawn smaller;
+    ``left_out``, kept for signature parity."""
+    card: dict
+    whole: bool = True
+    left_out: tuple = ()
+
+
+def within(built) -> bool:
+    """Whether ``built`` keeps within what one card may hold (CARD_BYTES of JSON, CARD_NODES tagged nodes)."""
+    return json_size(built) <= CARD_BYTES and element_count(built) <= CARD_NODES
+
+
+def fitted(drawn, form) -> Fit:
+    """``drawn(compact)`` at the first compactness tier that keeps within one card (``within``), else at the last."""
+    steps = (0, 1, 2, BRIEF) if form else (0,)
+    built, whole = None, False
+    for step, compact in enumerate(steps):
+        built = drawn(compact)
+        if within(built):
+            whole = step == 0
+            break
+    return Fit(built, whole, ())
+
+
 def question_card(record, topic="", title="", *, rowed=False):
-    """The standalone question card; ``topic``: its topic's label. No 🔁 换配置: the task card above it has one.
-    ``refusal`` (not saved: app/interaction.py adds it) says under it why a click on its form sent nothing.
-    In its thread (``topic`` or ``title``, the topic's title) it opens with the topic's row as every card of a topic does
-    (cards/ui.py speaker_row: its T number's badge, its title, 等你 or how it was settled; no link, the card is in the
-    thread), and the first question follows it (docs/ui.md 5.2 问题卡). ``rowed``: a row goes above it either way (the
-    top-level copy's, ``mirror_card``). With no row the form's first line says whose it is (``question_element``)."""
+    """The standalone question card; ``topic``: its topic's label. Drawn to fit one card (``question_fit``)."""
+    return question_fit(record, topic, title, rowed=rowed).card
+
+
+def question_fit(record, topic="", title="", *, rowed=False, outer=None) -> Fit:
+    """``question_card`` as a ``Fit``. ``outer`` (card -> card): what goes round the card before it is sent (the top-level
+    copy's row, the turn's output, its 产物: ``mirror_fit``), counted with it, so what is sent is what was measured."""
     pending = record.get('status') == 'pending'
-    # A quiet butler turn's own card at the top level (app/question_display.py ask_block_for) has no task
-    # number: the owner saw no card with it (B4 review).
     number = "" if record.get("mirror_state") == "at_top" else f"#{record.get('job_id', '')}"
     tags = " · ".join(filter(None, [topic, number]))
     count = len(record['questions'])
     form = pending and not record.get("display_pending") and not (
         record.get("body_delivery_required") and not record.get("body_delivery_confirmed"))
-    # The open form had a conclusion band ("等你 · #431", 要你定：…, 等你回答后继续) between the row and the questions: it
-    # said the row's 等你 and the first question's header again and pushed the questions off the first screen (the owner,
-    # 2026-11-23). The row says whose it is and that it waits; what is asked is the chat list's preview alone
-    # (``ask_headline``: the questions' headers or words, not "2 件事"), with no task number in it.
     who = " ".join(part for part in (topic, " ".join(str(title or "").split())) if part)
     own_row = bool(who) and not record.get(TOP_COPY)
-    element = question_element(record, tags, headed=own_row or rowed)
-    # The topic list's preview while the card is the topic's latest message: what is asked of the owner, else what came
-    # of the question (``settled_title``).
     summary = (f"{topic + ' ' if topic else ''}{look.word('waiting')} · 要你定：{ask_headline(record)}" if form
                else f"{look.word('waiting')} · {count} 题" if pending else "相同问题已回答 · 无需重复提交"
                if record.get('status') == 'superseded' and not folded(record)
                else settled_title(record))
     row = [speaker_row({"who": who, "doing": "waiting"}, outcome="waiting",
                        tag=SETTLED_TAGS.get(record.get("status")), url="")] if own_row else []
-    elements = [*row, element, *others_row(record)]
-    if record.get('refusal'):
-        elements.append({"tag": "markdown", "content": "⚠️ " + record['refusal']})
     look_of = dict(padding=BODY_PADDING, spacing=BODY_SPACING) if own_row else {}
-    return banded(card(elements, summary, default_width=True, **look_of))  # The badge's colours.
+
+    def drawn(compact=0):
+        element = question_element(record, tags, headed=own_row or rowed, compact=compact)
+        elements = [*row, element, *others_row(record)]
+        if record.get('refusal'):
+            elements.append({"tag": "markdown", "content": "⚠️ " + record['refusal']})
+        built = banded(card(elements, summary, default_width=True, **look_of))
+        return outer(built) if outer else built
+    return fitted(drawn, form)
 
 
 SETTLED_TAGS = {"answered": ("已回答", "grey"), SET_ASIDE: ("不处理", "grey"), "cancelled": ("已取消", "grey"),
@@ -562,7 +661,7 @@ def settled_line(record):
     if folded(record):
         answer = f"已收起：#{record.get('superseded_by_job')} 又提了问题，在新卡上回答"
     elif status == "cancelled":
-        reason = CANCEL_REASONS.get(record.get("cancel_reason"), "")
+        reason = cancel_reason_text(record)
         answer = "已取消" + (" · " + reason if reason else "")
     elif status == SET_ASIDE:
         answer = "你选了不处理 · 话题下一轮开始前可以撤销"
@@ -619,45 +718,36 @@ OUTPUT_LABEL = "这一轮输出"
 
 
 def mirror_card(record, topic="", output="", ask=None, files=None):
-    """The question card again at the private chat's top level (app/question_display.py mirror): the same form, under
-    the speaker's row that says whose it is (cards/ui.py speaker_row: ``ask``, the "你问" block, becomes the row, a click
-    on it opening the topic's thread; the owner's words one line under it that opens, cards/answer_card.py words_fold).
-    ``output``, what the turn wrote before it asked, comes first, whole (cards/review.py reply_shown), then a thin rule
-    and the question and its options (nothing between them: the band that was there said the row again, the owner
-    2026-11-23), then ``files``,
-    the asking turn's 产物 panel as its answer card in the topic has it (app/artifacts.py answer_files). Settled, the
-    question is ``settled_element`` as on its card in the thread (its first lines, the rest folded with the answer, a line
-    under it of what he answered); the output stays, and the row says what it was about, not 要你定."""
+    """The question card again at the private chat's top level (app/question_display.py mirror), drawn to fit one card
+    with all of its outer parts (``mirror_fit``)."""
+    return mirror_fit(record, topic, output, ask, files).card
+
+
+def mirror_fit(record, topic="", output="", ask=None, files=None) -> Fit:
+    """``mirror_card`` as a ``Fit``: the row, the owner's words, the output and 产物 are counted with the form, so a copy
+    that cannot hold them all draws its form smaller (``fitted``) — never one CardKit refuses (300305)."""
+    from covey.cards.answer_card import says, words_fold
     from covey.cards.review import reply_body, reply_shown
 
     meta, _ = split_ask([ask] if ask else [])
     legacy = [ask] if ask and meta is None else []  # A block sent before the title bar: kept as it was, at the top.
-    # Options as buttons (``top_level_card``); the row this card opens with says whose it is, but not over a legacy block.
-    built = question_card({**record, TOP_COPY: True}, topic, rowed=not legacy)
     settled = SETTLED_TAGS.get(record.get("status"))
-    elements = list(built["body"]["elements"])
-    # The turn's output first (the owner, 2026-11-22: without it the questions cannot be understood), then the question.
-    # A thin rule between them (as cards/proxy_panel.py RULE), a dict of its own on each card.
     said = [*reply_shown(reply_body(output), OUTPUT_ID, label=OUTPUT_LABEL), {"tag": "hr"}] if output else []
-    from covey.cards.answer_card import words_fold
-
     words = [part for part in (words_fold(meta),) if part] if meta else []  # What he said, one line that opens.
-    elements = [*words, *said, *elements]
-    if files:
-        elements.append(files)
-    if legacy:
-        built["body"]["elements"] = [*legacy, *elements]
-    else:
-        if settled and meta:  # It no longer asks: "关于你 20:33 的问题", not "要你定".
-            from covey.cards.answer_card import says
+    if settled and meta and not legacy:
+        doing = "member_settled" if meta.get("doing") == "member" else "about"
+        meta = {**meta, "doing": doing, "says": says(meta.get("verb") or "你问", doing, meta.get("at") or "").strip()}
 
-            # A project's topic doing its lead's work says that still, "办负责人派的事" (cards/answer_card.py SAYS), not
-            # "关于你的问题" of words it never quoted; a copy sent before keeps its "member" too.
-            doing = "member_settled" if meta.get("doing") == "member" else "about"
-            meta = {**meta, "doing": doing, "says": says(meta.get("verb") or "你问", doing, meta.get("at") or "").strip()}
-        built["body"]["elements"] = [speaker_row(meta, outcome="waiting", label=topic or "话题", tag=settled), *elements]
-        built["body"].update(padding=BODY_PADDING, vertical_spacing=BODY_SPACING)
-    return banded(built)  # The topic's badge has its colour in the card's config.
+    def outer(built):
+        elements = [*words, *said, *built["body"]["elements"], *([files] if files else [])]
+        if legacy:
+            built["body"]["elements"] = [*legacy, *elements]
+        else:
+            built["body"]["elements"] = [speaker_row(meta, outcome="waiting", label=topic or "话题", tag=settled),
+                                         *elements]
+            built["body"].update(padding=BODY_PADDING, vertical_spacing=BODY_SPACING)
+        return banded(built)
+    return question_fit({**record, TOP_COPY: True}, topic, rowed=not legacy, outer=outer)
 
 
 OUTPUT_NEXT = "这一轮的输出，问题在下一条"

@@ -20,14 +20,13 @@ Only core modules are imported. Nothing here writes a job record or a card."""
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import hashlib
 import logging
-import os
 import time
 from pathlib import Path
 
 from covey.core import device_transport as dt
+from covey.core.file_lock import file_lock
 from covey.core.state import ensure_private_dir, read_object, write_json
 
 log = logging.getLogger(__name__)
@@ -57,15 +56,8 @@ def _locked(state_dir, alias):
     """One writer at a time across the Bridge and the task runners (flock on a file of its own)."""
     folder = _dir(state_dir, alias)
     ensure_private_dir(folder)
-    fd = os.open(folder / ".reap.lock", os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with file_lock(folder / ".reap.lock"):  # In COVEY_LOCK_ROOT when set (docs/runtime-locks.md).
         yield
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
 
 
 def entries(state_dir, alias):

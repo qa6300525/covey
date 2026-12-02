@@ -26,6 +26,7 @@ answered: the card has no record, patch_card replaces it).
 """
 from __future__ import annotations
 
+import logging
 from concurrent.futures import ThreadPoolExecutor
 
 from covey.app.access import FREE_MODES, FREE_SOME, MEMBER_MODES, free_talk_on, members_default
@@ -70,7 +71,8 @@ class GroupManager:
         def lookup(chat_id):
             try:
                 data = self.runtime.access.lookup(ctx.profile, chat_id) or {}
-            except Exception:  # noqa: BLE001 - a group without its name is still listed
+            except Exception as exc:  # a group without its name is still listed
+                logging.getLogger(__name__).warning("group name lookup failed: %s", type(exc).__name__)
                 return ''
             return str(data.get('name') or '') if isinstance(data, dict) else ''
         chats = [g['chat_id'] for g in groups]
@@ -104,7 +106,8 @@ class GroupManager:
         """Group ``chat_id``'s users but the owner, as the 免@ page lists them; None when Feishu did not list them."""
         try:
             found = self.runtime.access.members(ctx.profile, chat_id)
-        except Exception:  # noqa: BLE001 - the page says it could not read them
+        except Exception as exc:  # the page says it could not read them
+            logging.getLogger(__name__).warning("group members lookup failed: %s", type(exc).__name__)
             found = None
         if not isinstance(found, list):
             return None

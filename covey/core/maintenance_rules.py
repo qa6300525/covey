@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import gzip
 import hashlib
-import json
 import os
 import re
 import shutil
@@ -17,17 +16,17 @@ from pathlib import Path
 from covey.core.backup import backup_paths, backup_sets, old_backups
 from covey.core.checkpoint import artifact_key, upload_ledger
 from covey.core.history_storage import HISTORY_LOCK
-from covey.core.jobs import (FINISHED_UNREAD_FIELDS, job_file, read_job_record, slim_finished_job_record,
-                                      upsert_job_record)
-from covey.core.locks import LOCK, remove_unused_lock
+from covey.core.jobs import (FINISHED_UNREAD_FIELDS, job_file, read_job_record, repoint_job_checkpoint,
+                             slim_finished_job_record)
+from covey.core.locks import LOCK, remove_unused_lock, shared_file_lock
 from covey.core.maintenance_report import mib, stale_lines, tree_bytes
-from covey.core.process import paths_in_use
+from covey.core.process import open_paths_under
 from covey.core import project_library, project_memory
 from covey.core.projects import CANCELLED, DONE, valid_id
 from covey.core.proxy import BATCH_TRANSITIONS
-from covey.core.run_dir import RUNS, runner_alive, runner_info
+from covey.core.run_dir import ACKS, DONE as RUN_DONE, EXIT, HANDOFF, INBOX, LOG, REPLIES, REQUESTS, RUNNER, RUNS, WAKE, read_exit, runner_alive, runner_info
 from covey.core.stale import STALE_DAYS, stale_records
-from covey.core.state import DAY, read_json, read_object, write_private_text
+from covey.core.state import DAY, read_object
 from covey.core.statuses import NOT_ENDED
 from covey.core.store import JOURNAL, JOURNALED, directory_store
 from covey.core.trace_store import compress_trace, trace_path
@@ -50,7 +49,8 @@ DIFF_BYTES = 200 * 1024 * 1024
 
 # cards/ holds only the lock files of cards (core/locks.configure_card_locks): with no record beside them, each
 # goes once no one holds it, and is made again by the next write.
-LOCK_DIRS = ("jobs", "questions", "held-notes", "interaction-deliveries", "cards", "answer-cards", "projects")
+LOCK_DIRS = ("jobs", "questions", "held-notes", "interaction-deliveries", "cards", "answer-cards", "projects",
+             "verified-results")
 
 
 # main-thread/tracks (core/track_ledger.py): a track's ledger record stays this long (the Temporary rule); the track's
@@ -107,30 +107,16 @@ def _untouched_since(path, cutoff):
             return False
         if path.is_symlink() or not path.is_dir():
             return True
-        for folder, dirs, files in os.walk(path):
+        def unreadable(exc):
+            raise exc  # os.walk would silently skip an unreadable subtree when deciding its age.
+
+        for folder, dirs, files in os.walk(path, onerror=unreadable):
             for name in dirs + files:
                 if _touched(os.path.join(folder, name)) >= cutoff:
                     return False
     except OSError:
         return False
     return True
-
-
-def _fat_diff_index(path):
-    """A diff.json from before each diff was stored once: it repeats the diff text diff.md holds."""
-    with path.open("rb") as handle:
-        return b'"diff_text"' in handle.read(64 * 1024)
-
-
-# compat(30c3d17): diff.json files written before each diff was stored once, with _fat_diff_index and the plan's
-# slim_diffs; retire when no job-diffs/*/diff.json repeats its diff text (compat_report: fat-diff-index)
-def slim_diff_index(path):
-    """Drop the repeated diff text from an older diff.json; its per-file stats stay."""
-    data = read_json(path)
-    for item in data.get("files", []):
-        item.pop("diff_text", None)
-        item.pop("inline_text", None)
-    write_private_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
 def diff_uploaded(state, folder):
@@ -168,7 +154,7 @@ def _while_idle(idle, step=None, *args):
 
 
 def _archive(path):
-    with HISTORY_LOCK:
+    with HISTORY_LOCK, shared_file_lock(path):
         if path.is_file():
             archive_file(path)
 
@@ -180,7 +166,11 @@ def _compress_checkpoint(state, key, path):
     with gzip.open(gz, "wb") as out:
         out.write(path.read_bytes())
     gz.chmod(0o600)
-    upsert_job_record(state, key, checkpoint_path=str(gz))
+    # Housekeeping, not a move of the job: its updated_at stays (repoint_job_checkpoint), else every topic whose
+    # checkpoint turns 30 days old came back on the web page (TOPIC_DAYS) and the 看板 as just ended.
+    if not repoint_job_checkpoint(state, key, gz):
+        gz.unlink(missing_ok=True)  # The record went meanwhile: its checkpoint stays as it was.
+        return
     path.unlink()
 
 
@@ -202,12 +192,46 @@ def _ended_project(path):
     return read_object(path).get("state") in (DONE, CANCELLED)
 
 
+def _run_changed(path):
+    """Latest fixed protocol marker on a run with a confirmed exit. Inbox traffic changes its directory mtime."""
+    if path.is_symlink() or not path.is_dir() or (path / EXIT).is_symlink():
+        return None
+    exit_record = read_exit(path)
+    finished = exit_record.get('finished_at') if isinstance(exit_record, dict) else None
+    if type(finished) not in (float, int) or finished <= 0 or not exit_record.get('status'):
+        return None
+    try:
+        latest = max(finished, path.stat().st_mtime)
+        for name in (RUNNER, HANDOFF, WAKE, RUN_DONE, EXIT, LOG, 'live-text.txt', INBOX, ACKS, REQUESTS, REPLIES):
+            try:
+                latest = max(latest, (path / name).lstat().st_mtime)
+            except FileNotFoundError:
+                continue
+        return latest
+    except OSError:
+        return None
+
+
 class Run:
     """One maintenance pass over ``state``: what its rules read between them, once (the job records, the task
     runners in runs/), and ``idle`` for the cleanup (``_while_idle``)."""
 
     def __init__(self, state, now, days, *, history_bytes=None, idle=None):
-        self.state, self.now, self.days, self.history_bytes, self.idle = state, now, days, history_bytes, idle
+        self.state, self.now, self.days, self.history_bytes, self.idle = state.resolve(), now, days, history_bytes, idle
+
+    @cached_property
+    def occupied(self):
+        paths = open_paths_under(self.state)
+        if paths is None:
+            return None
+        # A directory containing an open file is in use too. Index ancestors once per pass.
+        used = set(paths)
+        for path in paths:
+            parent = path.parent
+            while parent != self.state and parent.is_relative_to(self.state):
+                used.add(parent)
+                parent = parent.parent
+        return used
 
     def cutoff(self, days):
         """``days`` before now; None: the run's ``days``."""
@@ -232,8 +256,11 @@ class Run:
                     live.add(info.get("key"))
                 continue
             # A finished task runner's directory: its record and process file stay in jobs/ and traces/.
-            ended.append((run, max((p.stat().st_mtime for p in run.rglob("*") if p.is_file()),
-                                   default=run.stat().st_mtime)))
+            if run.stat().st_mtime >= self.cutoff(TEMPORARY_DAYS):
+                continue
+            changed = _run_changed(run)
+            if changed is not None:
+                ended.append((run, changed))
         return live, ended
 
     @property
@@ -401,23 +428,67 @@ class Temporary(Rule):
                "turn-ends")
     title = "删除 tmp/、artifact-upload/、proxy/shots/ 条目"
 
-    def select(self, run):
-        found, cutoff = [], run.cutoff(self.days)
+    @staticmethod
+    def _children(folder):
+        return sorted(folder.iterdir()) if folder.is_dir() and not folder.is_symlink() else ()
+
+    def _entries(self, state):
         for name in self.folders:
-            folder = run.state / name
-            old = [p for p in sorted(folder.iterdir()) if not p.is_symlink() and _untouched_since(p, cutoff)] \
-                if folder.is_dir() else []
-            used = paths_in_use(folder) if old else set()  # A process's cwd or open file: still in use.
-            found += [str(p) for p in old if p not in used]
-        return found
+            for entry in self._children(state / name):
+                if name == 'tmp' and entry.name == 'node-compile-cache':
+                    # Node writes individual compiled modules into per-version namespaces. A new module keeps its
+                    # namespace busy without making older modules younger. Keep unfamiliar layouts intact.
+                    for version in self._children(entry):
+                        if re.fullmatch(r'v[\w.]+-[\w.-]+', version.name):
+                            yield from (f for f in self._children(version) if re.fullmatch('[0-9a-fA-F]{8}', f.name) and f.is_file())
+                else:
+                    yield entry
+        for name in sorted(JOURNALED):
+            folder = state / name
+            if not folder.is_symlink():
+                yield from (f for f in folder.glob('.index.*.tmp') if f.is_file())
+        yield from self._children(state / 'subagents' / 'runs')
+
+    @classmethod
+    def _eligible(cls, state, path, cutoff):
+        if not path.is_relative_to(state) or '..' in path.parts or path.is_symlink():
+            return False
+        rel = path.relative_to(state)
+        folder = rel.parent.as_posix()
+        if folder == 'tmp' and path.name == 'node-compile-cache':
+            return False
+        if folder.startswith('tmp/node-compile-cache/'):
+            if not (len(rel.parts) == 4 and re.fullmatch(r'v[\w.]+-[\w.-]+', rel.parts[2])
+                    and re.fullmatch('[0-9a-fA-F]{8}', path.name) and path.is_file()):
+                return False
+        elif folder in JOURNALED:
+            if not (path.match('.index.*.tmp') and path.is_file()):
+                return False
+        elif folder not in cls.folders and folder != 'subagents/runs':
+            return False
+        if not _untouched_since(path, cutoff) or path.parent.resolve() != path.parent:
+            return False
+        if folder == 'subagents/runs':
+            record_path = state / 'subagents' / (path.name + '.json')
+            if not path.is_dir() or record_path.is_symlink():
+                return False
+            card = read_object(record_path)
+            ended = card.get('ended_at')
+            return (card.get('source') == 'invited' and card.get('thread_id') == path.name
+                    and card.get('status') in ('completed', 'interrupted', 'failed')
+                    and type(ended) in (int, float) and 0 < ended < cutoff)
+        return True
+
+    def select(self, run):
+        found = [p for p in self._entries(run.state) if self._eligible(run.state, p, run.cutoff(self.days))]
+        return [str(p) for p in found if run.occupied is not None and p not in run.occupied]
 
     def apply(self, run, plan):
-        used = {}
+        # Cleanup normally creates a fresh Run after planning. Refresh here as well when a caller reuses one.
+        run.__dict__.pop('occupied', None)
         for name in plan[self.keys[0]]:
             path = Path(name)
-            if path.parent not in used:
-                used[path.parent] = paths_in_use(path.parent)
-            if path not in used[path.parent] and _untouched_since(path, run.cutoff(self.days)):
+            if run.occupied is not None and path not in run.occupied and self._eligible(run.state, path, run.cutoff(self.days)):
                 _remove_tree(path)
 
 
@@ -429,12 +500,18 @@ class Runs(Rule):
 
     def select(self, run):
         cutoff = run.cutoff(self.days)
-        return [str(folder) for folder, newest in run.runners[1] if newest < cutoff]
+        return [str(folder) for folder, newest in run.runners[1]
+                if newest < cutoff and run.occupied is not None and folder not in run.occupied]
 
     def apply(self, run, plan):
+        run.__dict__.pop('occupied', None)
         for name in plan[self.keys[0]]:
-            if not runner_alive(Path(name)):
-                shutil.rmtree(name, ignore_errors=True)
+            path = Path(name)
+            if path.parent != run.state / RUNS or path.parent.is_symlink() or runner_alive(path):
+                continue
+            changed = _run_changed(path)
+            if changed is not None and changed < run.cutoff(self.days) and run.occupied is not None and path not in run.occupied:
+                shutil.rmtree(path, ignore_errors=True)
 
 
 class ProxyBatches(Rule):
@@ -658,39 +735,30 @@ class Locks(Rule):
 
 class Diffs(Rule):
     """job-diffs/ folders to remove: older than ``days``, then the oldest uploaded ones while over DIFF_BYTES; never
-    one changed in the last day. The older diff.json files of the rest that repeat their diff text are slimmed."""
-    keys = ("remove_diffs", "slim_diffs")
+    one changed in the last day."""
+    keys = ("remove_diffs",)
     days = DIFF_DAYS
 
     def select(self, run):
-        remove, slim, rows = [], [], []
+        remove, rows = [], []
         folder = run.state / "job-diffs"
         for job in sorted(folder.iterdir()) if folder.is_dir() else []:
             if job.is_symlink() or not job.is_dir():
                 continue
             files = [p for p in job.iterdir() if p.is_file() and not p.is_symlink()]
             changed = max((p.stat().st_mtime for p in files), default=job.stat().st_mtime)
-            index = job / "diff.json"
-            fat = index in files and _fat_diff_index(index)
-            rows.append((changed, sum(p.stat().st_size for p in files if not (fat and p == index)), job, fat))
+            rows.append((changed, sum(p.stat().st_size for p in files), job))
         total = sum(row[1] for row in rows)
-        for changed, size, job, fat in sorted(rows, key=lambda row: row[0]):
+        for changed, size, job in sorted(rows, key=lambda row: row[0]):
             if changed < run.now - DAY and (changed < run.cutoff(self.days)
                                             or total > DIFF_BYTES and diff_uploaded(run.state, job)):
                 remove.append(str(job))
                 total -= size
-            elif fat:
-                slim.append(str(job / "diff.json"))
-        return remove, slim
+        return remove
 
     def apply(self, run, plan):
         for name in plan["remove_diffs"]:
             shutil.rmtree(name, ignore_errors=True)
-        for name in plan["slim_diffs"]:
-            try:
-                slim_diff_index(Path(name))
-            except (OSError, ValueError):
-                pass  # Removed or rewritten meanwhile; the next run looks again.
 
     def report(self, out, plan):
         state = out.state
@@ -699,7 +767,6 @@ class Diffs(Rule):
         for name in plan["remove_diffs"]:
             uploaded = "云空间上传已确认" if diff_uploaded(state, Path(name)) else f"上传未确认，满 {self.days} 天"
             lines.append(f"  {out.rel(name)} {mib(tree_bytes(name))} {out.changed(name):.1f} 天未改动 {uploaded}")
-        lines.append(f"精简旧 diff.json：{len(plan['slim_diffs'])} 个，现共 {mib(sum(tree_bytes(n) for n in plan['slim_diffs']))}")
         return lines
 
 

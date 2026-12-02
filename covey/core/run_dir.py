@@ -11,13 +11,15 @@ op id, ``<time_ns>-<hex8>``, read once, oldest first. A job waiting for its turn
 """
 from __future__ import annotations
 
-import json
+import errno
+import fcntl
 import os
 import re
 import secrets
 import time
 from pathlib import Path
 
+from covey.core.file_lock import open_lock
 from covey.core.jobs import job_path, running_job_records
 from covey.core.statuses import RUNNING
 from covey.core.process import process_identity
@@ -36,6 +38,23 @@ ACKS = "acks"
 REQUESTS = "requests"
 REPLIES = "replies"
 OP = re.compile(r"[0-9]+-[0-9a-f]+")
+# A read of a run directory's file that fails (OSError, or JSON cut short: ValueError) while the directory is there is
+# made again after each of these pauses (read_steady): on ByteFuse a read of runner.json that met another process
+# replacing it failed for a moment, and the Bridge took the runner it had just handed a job for dead and started a
+# second one for the same job (T740). A directory that is not there is not waited for.
+READ_PAUSES = (0.01, 0.04)
+# A task runner holds its run directory's lock (flock on runner.lock, through core/file_lock.py open_lock, so in
+# COVEY_LOCK_ROOT when that is set) from taking its handoff to its exit, and the OS lets go of it when the runner ends
+# however it ends. A second runner of the same job finds it held and runs nothing (hold_run_lock); the Bridge asks it
+# last in runner_here, so a runner whose runner.json and wake.json cannot be read for a while is still alive to it
+# (T814: a Bridge that took a live runner for gone started a second one, and both wrote the job's card). Runners of
+# releases before it hold no lock: for them the two files alone answer, as before.
+RUN_LOCK = "runner.lock"
+# How long a runner tries for the lock before it leaves the job to the one that holds it. A Bridge's look at the lock
+# (run_lock_held) holds it for a moment only; a runner that has the job holds it for the whole job.
+RUN_LOCK_WAIT = 3.0
+_BUSY = {errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES}
+_held: dict = {}  # The run directories whose lock this process holds (absolute path -> descriptor).
 
 
 def _stem(state_dir: Path, key: str) -> str:
@@ -51,29 +70,155 @@ def queued_path(state_dir: Path, key: str) -> Path:
     return Path(state_dir) / QUEUED / (_stem(state_dir, key) + ".json")
 
 
+def read_steady(path: Path):
+    """``read_json(path)``, made again after each of READ_PAUSES while it fails and ``path``'s directory is there; what the
+    last one raised is raised."""
+    path = Path(path)
+    for pause in READ_PAUSES:
+        try:
+            return read_json(path)
+        except (OSError, ValueError):
+            if not path.parent.is_dir():
+                raise
+        time.sleep(pause)
+    return read_json(path)
+
+
 def runner_info(directory: Path) -> dict | None:
+    """What runner.json says (read_steady); None when it cannot be read."""
     try:
-        return read_json(Path(directory) / RUNNER)
+        return read_steady(Path(directory) / RUNNER)
     except (OSError, ValueError):
         return None
 
 
-def runner_alive(directory: Path) -> bool:
-    """The task runner recorded in this run directory's runner.json is still the same live process."""
-    try:
-        info = json.loads((Path(directory) / RUNNER).read_text())
-    except (OSError, ValueError):
+_VERIFIED_RUNNERS: set[tuple[int, str, str, str]] = set()
+
+
+def names_alive(directory: Path, info) -> bool:
+    """``info`` (runner.json's, or wake.json's) names a live process of this user, by its pid, start time and boot,
+    that has ``directory`` as one argument."""
+    pid = info.get("pid") if isinstance(info, dict) else None
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
-    if not isinstance(info, dict) or not isinstance(info.get("pid"), int):
-        return False
-    identity = process_identity(info["pid"])
+    abs_dir = str(Path(directory).absolute())
+    if not os.path.isdir("/proc"):
+        cache_key = (pid, str(info.get("start_ticks") or ""), str(info.get("boot_id") or ""), abs_dir)
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            _VERIFIED_RUNNERS.discard(cache_key)
+            return False
+        identity = process_identity(pid)
+        if not identity:
+            if cache_key in _VERIFIED_RUNNERS:
+                from covey.core import procfs
+                if procfs.is_zombie_or_gone(pid) is None:
+                    return True
+                _VERIFIED_RUNNERS.discard(cache_key)
+            return False
+        if any(identity.get(k) != info.get(k) for k in ("start_ticks", "boot_id")):
+            _VERIFIED_RUNNERS.discard(cache_key)
+            return False
+        if cache_key in _VERIFIED_RUNNERS:
+            return True
+        from covey.core import procfs
+        args = procfs.pid_args(pid)
+        if not (args and abs_dir in args):
+            return False
+        if len(_VERIFIED_RUNNERS) >= 512:
+            _VERIFIED_RUNNERS.clear()
+        _VERIFIED_RUNNERS.add(cache_key)
+        return True
+    identity = process_identity(pid)
     if not identity or any(identity.get(k) != info.get(k) for k in ("start_ticks", "boot_id")):
         return False
     try:
-        argv = Path(f"/proc/{info['pid']}/cmdline").read_bytes().split(b"\0")
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
     except OSError:
         return False
-    return str(Path(directory).absolute()).encode() in argv
+    return abs_dir.encode() in argv
+
+
+def runner_alive(directory: Path) -> bool:
+    """The task runner recorded in this run directory's runner.json (read as runner_info does) is still the same live process."""
+    return names_alive(directory, runner_info(directory))
+
+
+def runner_here(directory: Path, *, patient: bool = True) -> bool:
+    """A live task runner holds ``directory``: the one its runner.json names (runner_alive), else the one its wake.json does
+    (a runner writes its identity there once it serves its inbox, app/runner_ipc.py accept_wake), read once, else one
+    holds its run lock (run_lock_held). Asked where a wrong no starts a second runner of a job or settles a live one's
+    (app/detached.py, app/runner_spawn.py start_runner, app/runner_ipc.py runner_for): two files and a lock, so a read of
+    the files that fails still leaves the lock, which no file read decides. ``patient`` False: runner.json is read once
+    too, for a directory where its absence is the rule (a prestarted runner's, before its handoff)."""
+    info = runner_info(directory) if patient else _read_once(Path(directory) / RUNNER)
+    return (names_alive(directory, info) or names_alive(directory, _read_once(Path(directory) / WAKE))
+            or run_lock_held(directory))
+
+
+def hold_run_lock(directory: Path, wait: float | None = None):
+    """In a task runner that has its handoff, before it writes anything of the job: take ``directory``'s run lock and hold
+    it until release_run_lock (or the process's end). True when held; False when another process held it all ``wait``
+    seconds (RUN_LOCK_WAIT): a runner of this job runs it, and this one must run nothing and change nothing there; None
+    when no lock can be taken there (its file cannot be made, or the filesystem refuses locks), and the runner goes on as
+    runners did before the lock."""
+    key = str(Path(directory).absolute())
+    if key in _held:
+        return True
+    try:
+        fd = open_lock(Path(key) / RUN_LOCK)
+    except (OSError, ValueError):
+        return None
+    deadline = time.monotonic() + (RUN_LOCK_WAIT if wait is None else wait)
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in _BUSY and time.monotonic() < deadline:
+                time.sleep(0.02)
+                continue
+            os.close(fd)
+            return False if exc.errno in _BUSY else None
+        _held[key] = fd
+        return True
+
+
+def release_run_lock(directory: Path) -> None:
+    """The runner is done with ``directory``: its run lock goes (the process's end would let go of it as well)."""
+    fd = _held.pop(str(Path(directory).absolute()), None)
+    if fd is not None:
+        os.close(fd)
+
+
+def run_lock_held(directory: Path) -> bool:
+    """A task runner holds ``directory``'s run lock (hold_run_lock): True when this process does, or another refuses it a
+    shared lock now. False when no lock file is there (no runner of a release with the lock was started there) or it
+    cannot be asked. This process never opens a lock it holds: on NFS a lock is the process's, and closing another
+    descriptor of the file would let go of it."""
+    key = str(Path(directory).absolute())
+    if key in _held:
+        return True
+    try:
+        fd = open_lock(Path(key) / RUN_LOCK, create=False)
+    except (OSError, ValueError):
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError as exc:
+        return exc.errno in _BUSY
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def _read_once(path: Path):
+    try:
+        return read_json(path)
+    except (OSError, ValueError):
+        return None
 
 
 def argv_dirs(root: Path) -> set[str] | None:
@@ -85,6 +230,23 @@ def argv_dirs(root: Path) -> set[str] | None:
     prefix = str(Path(root).absolute()).encode() + b"/"
     try:
         pids = [name for name in os.listdir("/proc") if name.isdigit()]
+    except FileNotFoundError:
+        from covey.core import procfs
+        argvs = procfs.user_argvs()
+        if argvs is None:
+            return None
+        str_prefix = str(Path(root).absolute()) + "/"
+        names = set()
+        for line in argvs:
+            pos = 0
+            while (idx := line.find(str_prefix, pos)) != -1:
+                if idx == 0 or line[idx - 1].isspace() or line[idx - 1] in ("=", '"', "'"):
+                    rest = line[idx + len(str_prefix):]
+                    name = rest.split(None, 1)[0].rstrip("\"'") if rest and not rest[0].isspace() else ""
+                    if name and "/" not in name:
+                        names.add(name)
+                pos = idx + len(str_prefix)
+        return names
     except OSError:
         return None
     uid, names = os.getuid(), set()
@@ -104,16 +266,18 @@ def argv_dirs(root: Path) -> set[str] | None:
 
 
 def _asked(root: Path, alive) -> list[Path]:
-    """The entries of ``root`` to ask ``alive`` about: with runner_alive only those argv_dirs names, by name;
-    with another test (a caller's or a test's), every one, as before argv_dirs."""
-    named = argv_dirs(root) if alive is runner_alive else None
+    """The entries of ``root`` to ask ``alive`` about: with runner_alive or runner_here only those argv_dirs names (a
+    runner that holds a run lock has its run directory in its argv too), by name; with another test (a caller's or a
+    test's), every one, as before argv_dirs."""
+    named = argv_dirs(root) if alive in (runner_alive, runner_here) else None
     if named is not None:
         return [root / name for name in sorted(named)]
     return sorted(root.iterdir()) if root.is_dir() else []
 
 
 def live_dirs(state_dir: Path, alive=runner_alive) -> list[Path]:
-    """The run directories whose task runner is alive (``alive``), absolute, by name: those a Bridge adopts at its start."""
+    """The run directories whose task runner is alive (``alive``; the Bridge's start asks runner_here), absolute, by name:
+    those a Bridge adopts at its start."""
     return [directory for directory in (entry.absolute() for entry in _asked(Path(state_dir) / RUNS, alive))
             if directory.is_dir() and alive(directory)]
 

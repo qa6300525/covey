@@ -650,7 +650,7 @@ class PanelTests(ProxyCase):
         self.assertEqual(self.click(panel.ADD_ALL, lookup=self.lookup_id(), revision=3), 'proxy_panel')
         self.assertIsNotNone(self.contact('p2p:ou_w'))
 
-    def test_a_card_drawn_by_the_release_before_still_adds_its_candidates(self):
+    def test_a_stale_card_index_cannot_add_a_contact(self):
         self.open()
         path = records.proxy_dir(self.state) / 'panels' / f'{self.token()}.json'
         record = self.record()
@@ -659,9 +659,9 @@ class PanelTests(ProxyCase):
              'key': 'p2p:ou_li'}]}}
         path.write_text(json.dumps(record, ensure_ascii=False))
         self.assertEqual(self.click(panel.ADD, index=0, revision=2), 'proxy_panel')
-        self.assertEqual(self.contact('p2p:ou_li')['name'], '李四')
-        self.assertEqual(self.buttons(panel.ADD), [])  # Added: the result left the card.
-        self.assertIsNone(self.record()['view']['found'])
+        self.assertIsNone(self.contact('p2p:ou_li'))
+        self.assertIn('已失效', self.text())
+        self.assertEqual(self.buttons(panel.ADD), [])
 
     def test_an_older_panel_is_expired_on_its_own_card(self):
         self.open('ev-old')

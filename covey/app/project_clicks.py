@@ -11,11 +11,12 @@ import dataclasses
 from pathlib import Path
 from types import SimpleNamespace
 
-from covey.app import project_loop
+from covey.app import project_end, project_loop
 from covey.app.card_publish import words
 from covey.cards.project_card import ASK_KINDS
 from covey.core import dispatch_records as drecords
 from covey.core import project_library, project_memory, projects
+from covey.core.jobs import job_key
 from covey.core.locks import topic_lock
 from covey.core.state import read_object
 from covey.core.topics import clear_topic_project, move_topic_message, route_message, topic_file, topic_label
@@ -28,12 +29,13 @@ def topic_ctx(state_dir, topic_id):
     return SimpleNamespace(history_path=topic_file(Path(state_dir), topic_id).parent / "history.jsonl")
 
 
-def downgrade(host, ctx, record) -> str:
+def downgrade(host, ctx, record, *, spare="") -> str:
     """不要专项: the line said to the owner. The record is cancelled first (``ProjectCards`` then shrinks the card to "⏹ 专项已降为
     普通话题"); the lead's queued and running tasks are stopped; the threads (and the topic the project grew from) lose their
     ``project`` field; the card's message, and the lines of the 派发卡 it took in, go back to the topic the project grew from
     (a direct project's, to its first thread; none when it has none). Every step is safe to repeat, so a click on a project that
-    was turned back half way finishes it. ``host`` is the component the click came to (its runtime, messenger and voice)."""
+    was turned back half way finishes it. ``host`` is the component the click came to (its runtime, messenger and voice).
+    ``spare``: the key of the lead's job not to stop, the turn whose own project_downgrade this is (app/project_tools.py)."""
     state, pid = Path(ctx.state_dir), str(record["id"])
     now = projects.read_record(state, pid) or record
     name = words(now.get("name"), 30) or "专项"
@@ -41,13 +43,18 @@ def downgrade(host, ctx, record) -> str:
         return f"专项「{name}」已经做完，没有要降的。"
     if now.get("state") == projects.CANCELLED and now.get("state_reason") != projects.DOWNGRADED:
         return f"专项「{name}」已经取消了。"
+    chat, lead = str(now.get("chat_id") or ""), str(now.get("lead_topic_id") or "")
+    paint = {"app": host, "ctx": ctx} if getattr(host, "questions", None) is not None and ctx.topic_id == lead else {}
+    log = getattr(getattr(host, "runtime", None), "log", None)
     if now.get("state") != projects.CANCELLED:
         try:
-            now = projects.set_state(state, pid, projects.CANCELLED, projects.DOWNGRADED)
+            now, _ = project_end.end(state, pid, projects.CANCELLED, projects.DOWNGRADED, spare=spare,
+                                     log=log, **paint)
         except ValueError:  # Done, or cancelled, since it was read.
             return f"专项「{name}」刚刚已经结束了，没有要降的。"
-    chat, lead = str(now.get("chat_id") or ""), str(now.get("lead_topic_id") or "")
-    stopped = stop_lead(host, ctx, lead, chat, pid)
+    else:
+        project_end.put_away(state, now, spare=spare, log=log, **paint)
+    stopped = stop_lead(host, ctx, lead, chat, pid, spare)
     origin = now.get("origin") if isinstance(now.get("origin"), dict) else {}
     topics = [topic for topic in dict.fromkeys([origin.get("topic_id"), *(now.get("threads") or ())])
               if isinstance(topic, str) and topic]
@@ -123,10 +130,13 @@ def stop_tasks(host, ctx, topics, chat, event_id, by="project") -> int:
     return stopped
 
 
-def stop_lead(host, ctx, lead, chat, pid) -> int:
-    """Stop the lead's tasks that are queued or running (as a stop on a task's own card does, ``stop_task``); how many."""
+def stop_lead(host, ctx, lead, chat, pid, spare="") -> int:
+    """Stop the lead's tasks that are queued or running (as a stop on a task's own card does, ``stop_task``), but the job of
+    key ``spare``; how many."""
     stopped = 0
     for job in host.runtime.jobs.open_in_topic(lead, chat):
+        if spare and job_key(job.message_id, job.job_id) == spare:
+            continue
         stop_task(host, ctx, lead, chat, job, f"project-downgrade-{pid}-{job.job_id}")
         stopped += 1
     return stopped

@@ -37,11 +37,13 @@ from covey.core.checkpoint import artifact_key, artifact_paths, checkpoint_deliv
 from covey.core.look import WAITS
 from covey.core.metrics import run_seconds, timings_of
 from covey.core.state import epoch_seconds
+from covey.core.text import COMMAND_TITLES, command_core, command_purpose
 from covey.core.trace_store import load_trace
 
 STEPS_KEPT = 80
 RUNNING_STEP = 10  # Seconds: the 用时 of a running turn moves by this much.
 LABEL_CHARS = 80
+CHECKPOINT_TITLE = "更新检查点"  # core/trace.py CHECKPOINT_STEP: a command that writes the task's checkpoint.
 DETAIL_CHARS = 400
 NOTE_KINDS = ("remembered", "voided", "undone", "skipped_ask", "reference")
 NOTES_KEPT = 20
@@ -106,6 +108,14 @@ def step_row(key, step) -> dict:
     words = plain_words(step.get("detail"))
     purpose, cut, command = words.partition(" · ")
     name, more = (purpose, command) if cut and purpose else (words, "")
+    if not (cut and purpose) and words and (title in COMMAND_TITLES or title == CHECKPOINT_TITLE):
+        # A command its model said nothing of in a field (Codex, an Antigravity call without its summary): a comment it began
+        # with, else what it runs past its wrappers and setup lines (core/text.py), never "set -euo pipefail for v in
+        # http_proxy…" (2026-11-24 T738); a checkpoint write by its title alone. The whole command is the detail.
+        text = html.unescape(re.sub(r"\\([`*_\[\]\\])", r"\1", str(step.get("detail") or "")))
+        said = command_purpose(text)
+        name = said or ("" if title == CHECKPOINT_TITLE else " ".join(command_core(text).split()))
+        more = words if name != words else ""
     label = f"{title}：{name}" if name else title
     if not more and len(label) > LABEL_CHARS:
         more = words
@@ -171,12 +181,15 @@ def figures(record, snapshot, running, now) -> dict:
         if type(used) is int and used > 0:
             window = shown["window"]
             out["context"] = {"used": used, "limit": window if type(window) is int and window > 0 else 0}
+        actual_model = snapshot.get("model")
+        if isinstance(actual_model, str) and actual_model.strip():
+            out["actual_model"] = actual_model.strip()[:120]
     return out
 
 
-def ran_with(record, menu=None, redaction=False, topic=None) -> dict:
+def ran_with(record, menu=None, redaction=False, topic=None, actual_model="") -> dict:
     """What the turn the job ``record`` made ran with, in the words the launch card names them (data contract v27 ``ran_with``, the
-    answer's foot on the page): {harness, provider, model, effort, workspace, redaction}. ``menu`` is the launch card's model menu
+    answer's foot on the page): {harness, provider, model, actual_model?, effort, workspace, redaction}. ``menu`` is the launch card's model menu
     (app/launch_models.py available_models; {} or None: the model's own name, core/model_names.py, and no provider); ``redaction`` is the
     topic's 敏感词脱敏 now, as the record does not keep it; ``topic`` (topic.json) names the Harness and workspace of an older record that
     does not. {} without a Harness."""
@@ -191,8 +204,10 @@ def ran_with(record, menu=None, redaction=False, topic=None) -> dict:
     model = str(record.get("model") or "")
     entry = menu.get(f"{harness}:{model}") or {}
     harnesses, providers, _ = tiers(menu, harness) if menu else ({}, {}, {})
+    actual = str(actual_model or "").strip()[:120]
     out = {"harness": str(harnesses.get(harness) or harness), "provider": str(providers.get(entry.get("provider", ""), "")) if entry else "",
            "model": str(entry.get("display_name") or entry.get("label") or "") or model_name(model) or model,
+           "actual_model": actual,
            "effort": str(record.get("effort") or ""), "workspace": str(record.get("workspace_name") or topic.get("workspace_name") or ""),
            "redaction": "on" if redaction else "off"}
     return {key: value for key, value in out.items() if value}
@@ -205,6 +220,7 @@ def artifacts_of(state, record, now=None) -> list:
     ``uploading`` while the upload is under way or, without a ledger, within UPLOAD_WAIT of the record's last change. A file's own name
     only: no local path goes to the page. [] without artifacts or when they cannot be read."""
     from covey.app.artifact_policy import drive_paths
+    from covey.core.app_manifest import artifact_upload
     try:
         if not artifact_paths(record):
             return []
@@ -215,13 +231,25 @@ def artifacts_of(state, record, now=None) -> list:
     files, errors = ledger.get("files"), ledger.get("errors")
     files, errors = files if isinstance(files, dict) else {}, errors if isinstance(errors, dict) else {}
     now = time.time() if now is None else now
-    going = ledger.get("status") == "uploading" or (not ledger and now - (epoch_seconds(record.get("updated_at")) or 0) < UPLOAD_WAIT)
+    going = ledger.get("status") == "uploading" or (
+        not ledger and artifact_upload() and now - (epoch_seconds(record.get("updated_at")) or 0) < UPLOAD_WAIT
+    )
     out = []
+    home = Path.home().resolve()
+    tmp_roots = (home, Path("/tmp").resolve(), Path("/private/tmp").resolve())
     for raw in paths:
         key = artifact_key(raw)
         up = files.get(key) if isinstance(files.get(key), dict) else {}
         link = str(up.get("url") or "")
         item = {"name": str(up.get("name") or Path(raw).name or raw)[:NAME_CHARS]}
+        try:
+            lp = Path(raw).expanduser().resolve()
+            if lp.is_file() and any(lp == root or root in lp.parents for root in tmp_roots):
+                item["path"] = str(lp)
+                if "size" not in item:
+                    item["size"] = lp.stat().st_size
+        except OSError:
+            pass
         if link.startswith("https://"):
             item["link"] = link
             if type(up.get("size")) is int:

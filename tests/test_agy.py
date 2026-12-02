@@ -13,7 +13,8 @@ from unittest import mock
 
 from support import FIXTURES
 from covey.app.unified import UnifiedBridgeApp
-from covey.backends.agy.bridge import (AntigravityEventAdapter, NOT_LOGGED_IN, models_from_listing, tool_inputs)
+from covey.backends.agy.bridge import (AntigravityEventAdapter, CONVERSATIONS, NOT_LOGGED_IN, models_from_listing, tool_inputs,
+                                      tool_summary)
 from covey.core.harness import RunCallbacks, RunInputs, RunRequest
 from covey.core.steer import SteerNotReady, SteerRefused
 
@@ -22,13 +23,18 @@ SID = "055a398f-db14-4c5f-abbb-1bf03f8120a7"
 FAKE = FIXTURES / "harness/agy_stream.py"
 
 
+def stat_mode(path) -> int:
+    return Path(path).stat().st_mode & 0o777
+
+
 class AntigravityTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         clean = {k: v for k, v in os.environ.items() if not k.startswith("FAKE_AGY")}
-        patcher = mock.patch.dict(os.environ, {**clean, "HOME": str(self.root),
+        patcher = mock.patch.dict(os.environ, {**clean, "HOME": str(self.root), "GEMINI_API_KEY": "fake-for-test",
+                                               "COVEY_DATA_HOME": str(self.root / "data"),
                                                "FAKE_AGY_RECORD": str(self.root / "record.json")}, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -39,15 +45,15 @@ class AntigravityTests(unittest.TestCase):
         self.ctx = dataclasses.replace(self.app.harnesses["agy"].context, backend_cmd=[sys.executable, "-I", str(FAKE)],
                                        model="gemini-3.8-pro-high", effort="high")
 
-    def run_agy(self, scenario, session=None, cancel=None, ctx=None):
+    def run_agy(self, scenario, session=None, cancel=None, ctx=None, **rules):
         os.environ["FAKE_AGY_SCENARIO"] = scenario
         events, replies, sessions = [], [], []
         result = self.backend.run(RunRequest(ctx or self.ctx, "做个任务", session_id=session, callbacks=RunCallbacks(
             event=lambda kind, data, control: events.append((kind, data)), session=sessions.append,
-            verified_reply=replies.append), inputs=RunInputs(cancel or threading.Event(), run_id=RUN)))
+            verified_reply=replies.append), inputs=RunInputs(cancel or threading.Event(), run_id=RUN), **rules))
         path = self.root / "record.json"
         record = json.loads(path.read_text()) if path.exists() else {}
-        for leftover in (path, path.with_name("record.json.all")):
+        for leftover in (path, path.with_name("record.json.all"), path.with_name("record.json.empty_once")):
             if leftover.exists():
                 leftover.unlink()
         return result, events, [r for r in replies if r is not None], sessions, record
@@ -99,8 +105,9 @@ class AntigravityTests(unittest.TestCase):
 
     def test_the_butlers_turn_gets_the_bridge_tools_through_a_home_of_its_own(self):
         """T614: agy reads MCP servers from ~/.gemini/config/mcp_config.json alone. The butler's turn runs with a home
-        of its own: every entry a link to the real one but that file, which adds the Bridge's server (eager tools, a
-        wait above the server's own 120 seconds) to the owner's; the real file is left alone and the home goes."""
+        of its own: every entry a link to the real one but that file, which adds the Bridge's server (lazy tools so agy
+        does not drop oversized schemas under its eager budget, and a wait above the server's own 120 seconds) to the
+        owner's; the real file is left alone and the home goes."""
         from covey.core.butler import mcp_config
         real = self.root / ".gemini" / "config"
         real.mkdir(parents=True)
@@ -126,8 +133,22 @@ class AntigravityTests(unittest.TestCase):
                          (config["mcpServers"]["bridge"]["command"], config["mcpServers"]["bridge"]["args"],
                           config["mcpServers"]["bridge"]["env"]))
         self.assertEqual(bridge["timeoutSeconds"], 150)
-        self.assertIn("topic_start", bridge["tools"])
-        self.assertTrue(all(tool == {"eager": True} for tool in bridge["tools"].values()))
+        self.assertNotIn("tools", bridge)
+
+    def test_lead_turn_keeps_bridge_tools_lazy_without_eager_overrides(self):
+        """agy excludes and disables eager MCP tools whose schema exceeds its per-tool budget (e.g.
+        project_topic_start). Leaving Bridge tools lazy keeps every lead and butler tool enabled."""
+        from covey.backends.agy.home import agy_servers
+        from covey.core.butler import mcp_config
+        with mock.patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_COLLAB": "1", "COVEY_PROJECT_TRIAGE": "1"},
+                             clear=False):
+            config = mcp_config(Path(__file__).resolve().parents[1], self.root / "state", "lead-1-1", sys.executable,
+                                lead="proj12345678")
+        servers = agy_servers(config, dict(os.environ))
+        bridge = servers["bridge"]
+        self.assertEqual(bridge["timeoutSeconds"], 150)
+        self.assertNotIn("tools", bridge)
+        self.assertEqual(bridge["env"].get("COVEY_PROJECT_LEAD"), "proj12345678")
 
     def test_a_private_home_links_everything_but_the_mcp_file_and_says_when_the_owners_file_is_not_json(self):
         from covey.backends.agy.home import PrivateHome
@@ -155,6 +176,129 @@ class AntigravityTests(unittest.TestCase):
     def test_any_other_turn_keeps_the_real_home(self):
         _result, _events, _replies, _sessions, record = self.run_agy("ok")
         self.assertEqual(Path(record["home"]), self.root)
+
+    def test_a_topics_conversations_are_its_own(self):
+        """T1167: a topic's turn sees its own conversations alone under ~/.gemini/covey-agy-topics/."""
+        from covey.backends.agy.home import PrivateHome, store
+        cli = self.root / ".gemini" / "antigravity-cli"
+        for name in ("conversations", "presence", "log", "brain"):
+            (cli / name).mkdir(parents=True)
+        (cli / "antigravity-oauth-token").write_text("login")
+        (cli / "conversation_summaries.db").write_text("everyone's")
+        (cli / "conversations" / "other.db").write_text("another topic's")
+
+        def home(key, conversation=""):
+            return PrivateHome(self.root / "state", self.root, None, {}, key=key, rules="rules", conversation=conversation)
+        with home("topic-1") as first, home("topic-2") as second:
+            own = first / ".gemini" / "antigravity-cli"
+            self.assertEqual(own.resolve(), store("topic-1", self.root).resolve())
+            self.assertEqual((second / ".gemini" / "antigravity-cli").resolve(), store("topic-2", self.root).resolve())
+            for name in ("conversations", "presence"):
+                self.assertTrue((own / name).is_dir() and not (own / name).is_symlink())
+            self.assertEqual(list((own / "conversations").iterdir()), [])
+            for name in ("antigravity-oauth-token", "log", "brain"):
+                self.assertEqual((own / name).resolve(), (cli / name).resolve())
+            self.assertFalse(os.path.lexists(own / "conversation_summaries.db"))
+            (own / "conversations" / "new.db").write_text("topic-1's")
+            (own / "conversation_summaries.db").write_text("topic-1's")
+            (own / "antigravity-oauth-token").unlink()
+            (own / "antigravity-oauth-token").write_text("renewed in the topic")
+        self.assertFalse(first.exists() or second.exists())
+        self.assertEqual((store("topic-1", self.root) / "conversations" / "new.db").read_text(), "topic-1's")
+        self.assertEqual((cli / "conversation_summaries.db").read_text(), "everyone's")
+        self.assertEqual(sorted(path.name for path in (cli / "conversations").iterdir()), ["other.db"])
+        with home("topic-1") as again:
+            own = again / ".gemini" / "antigravity-cli"
+            self.assertTrue((own / "conversations" / "new.db").is_file())
+            self.assertEqual((own / "conversation_summaries.db").read_text(), "topic-1's")
+            self.assertEqual((own / "antigravity-oauth-token").read_text(), "login")
+            self.assertEqual(stat_mode(store("topic-1", self.root)), 0o700)
+        with home("") as shared:
+            self.assertEqual((shared / ".gemini" / "antigravity-cli").resolve(), cli.resolve())
+
+    def test_a_conversation_from_before_is_moved_into_its_topics_own(self):
+        from covey.backends.agy.bridge import AntigravitySessionStore
+        from covey.backends.agy.home import PrivateHome, store
+        shared = self.root / ".gemini" / "antigravity-cli" / "conversations"
+        shared.mkdir(parents=True)
+        for part in ("", "-wal", "-shm"):
+            (shared / f"{SID}.db{part}").write_text(f"before{part}")
+        own = store("topic-1", self.root) / "conversations"
+        home = PrivateHome(self.root / "state", self.root, None, {}, key="topic-1", rules="r", conversation=SID)
+        with home as path:
+            self.assertEqual((path / ".gemini" / "antigravity-cli" / "conversations" / f"{SID}.db").read_text(), "before")
+        self.assertEqual(sorted(p.name for p in own.iterdir()), [f"{SID}.db", f"{SID}.db-shm", f"{SID}.db-wal"])
+        self.assertEqual((own / f"{SID}.db-wal").read_text(), "before-wal")
+        self.assertEqual(list(shared.iterdir()), [])
+        (shared / f"{SID}.db").write_text("a copy")
+        with PrivateHome(self.root / "state", self.root, None, {}, key="topic-1", rules="r", conversation=SID) as path:
+            self.assertEqual((path / ".gemini" / "antigravity-cli" / "conversations" / f"{SID}.db").read_text(), "before")
+        self.assertEqual((shared / f"{SID}.db").read_text(), "a copy")
+        self.assertEqual(AntigravitySessionStore().transcript(self.root, SID), own / f"{SID}.db")
+
+    def test_a_topics_turn_runs_in_its_own_home_with_its_conversation_moved_in(self):
+        from covey.backends.agy.home import home_name, store
+        shared = self.root / ".gemini" / "antigravity-cli" / "conversations"
+        shared.mkdir(parents=True)
+        (shared / f"{SID}.db").write_text("before")
+        spy = self.root / "spy_stream.py"
+        seen_file = self.root / "seen_conv.txt"
+        spy.write_text(f"import os, runpy, sys\n"
+                       f"open({str(seen_file)!r}, 'w').write(os.path.realpath(os.path.join("
+                       f"os.environ['HOME'], '.gemini', 'antigravity-cli', 'conversations')))\n"
+                       f"sys.argv = [{str(FAKE)!r}, *sys.argv[1:]]\n"
+                       f"runpy.run_path({str(FAKE)!r}, run_name='__main__')\n")
+        ctx = dataclasses.replace(self.ctx, topic_id="topic-1", backend_cmd=[sys.executable, "-I", str(spy)])
+        result, *_rest, record = self.run_agy("ok", session=SID, ctx=ctx)
+        self.assertFalse(result.is_error, result.text)
+        self.assertEqual(Path(record["home"]), self.root / "state" / "tmp" / home_name("topic-1", self.root))
+        self.assertEqual(Path(seen_file.read_text()), (store("topic-1", self.root) / "conversations").resolve())
+        self.assertTrue((store("topic-1", self.root) / "conversations" / f"{SID}.db").is_file())
+        self.assertFalse((shared / f"{SID}.db").exists())
+
+    def test_an_accounts_turn_keeps_the_accounts_login_and_the_topics_conversations(self):
+        from covey.backends.agy.home import PrivateHome, store
+        real, account = self.root / "real", self.root / "account"
+        (real / ".gemini" / "antigravity-cli" / "conversations").mkdir(parents=True)
+        (account / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        (account / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text("account b")
+        os.symlink(real / ".gemini" / "antigravity-cli" / "conversations",
+                   account / ".gemini" / "antigravity-cli" / "conversations")
+        (real / ".gemini" / "antigravity-cli" / "conversations" / f"{SID}.db").write_text("before")
+        with PrivateHome(self.root / "state", account, None, {}, key="topic-1", rules="r", name_home=real,
+                         conversation=SID) as path:
+            cli = path / ".gemini" / "antigravity-cli"
+            self.assertEqual((cli / "antigravity-oauth-token").read_text(), "account b")
+            self.assertEqual((cli / "conversations").resolve(), (store("topic-1", real) / "conversations").resolve())
+            self.assertEqual((cli / "conversations" / f"{SID}.db").read_text(), "before")
+
+    def test_a_rules_session_puts_them_in_the_homes_gemini_md_and_sends_the_owners_words(self):
+        # app/runs.py: an ordinary topic's session with the rules at system level. agy has no system prompt flag and
+        # reads ~/.gemini/GEMINI.md into its system prompt on each process: the turn runs in a home of its own whose
+        # GEMINI.md is the owner's with the rules after it; the turn's context goes in a file of the topic.
+        from covey.backends.agy.bridge import CONTEXT_FILE
+        (self.root / ".gemini").mkdir()
+        (self.root / ".gemini" / "GEMINI.md").write_text("主人自己的规则\n")
+        context_file = self.ctx.session_path.parent / CONTEXT_FILE
+        for session in (None, SID):
+            with self.subTest(resumed=bool(session)):
+                result, *_rest, record = self.run_agy("ok", session=session, instructions="RULES",
+                                                      user_message="主人的原话")
+                self.assertFalse(result.is_error, result.text)
+                self.assertEqual(json.loads(record["stdin"])["message"]["content"], "主人的原话")
+                self.assertTrue(record["rules"].startswith("主人自己的规则\n\nRULES\n\n"))
+                self.assertIn(str(context_file), record["rules"])
+                self.assertEqual(context_file.read_text(), "做个任务")
+                self.assertEqual(Path(record["home"]).parent, self.root / "state" / "tmp")
+                self.assertFalse(Path(record["home"]).exists())
+        self.assertEqual((self.root / ".gemini" / "GEMINI.md").read_text(), "主人自己的规则\n")
+        self.assertTrue(self.backend.capabilities(self.ctx).system_instructions)
+        # Without rules at system level: the real home and its GEMINI.md, the whole prompt as the message.
+        context_file.unlink()
+        *_rest, record = self.run_agy("ok", session=SID)
+        self.assertEqual((Path(record["home"]), record["rules"]), (self.root, "主人自己的规则\n"))
+        self.assertEqual(json.loads(record["stdin"])["message"]["content"], "做个任务")
+        self.assertFalse(context_file.exists())
 
     def test_agys_own_default_model_and_budget_pass_no_flag(self):
         result, *_rest, record = self.run_agy("ok", ctx=dataclasses.replace(self.ctx, model="", effort=""))
@@ -192,6 +336,18 @@ class AntigravityTests(unittest.TestCase):
                     failure = [d for k, d in events if k == "backend_failure"][-1]
                     self.assertFalse([line for line in failure["stderr"] if "oauth2" in line])
 
+    def test_empty_conversation_id_on_first_launch_retries_in_turn_without_stopping(self):
+        from covey.backends.agy import bridge
+        with mock.patch.object(bridge, "STARTUP_DELAYS", (0.01, 0.01, 0.01)):
+            result, events, replies, sessions, _record = self.run_agy("empty-cid-once")
+        self.assertFalse(result.is_error, result.text)
+        self.assertEqual((result.text, result.session_id, sessions), ("完成", SID, [SID]))
+        self.assertEqual(len(replies), 1)
+        retry_notes = [d for k, d in events if k == "progress_note" and isinstance(d.get("retry"), dict)]
+        self.assertEqual(len(retry_notes), 1)
+        self.assertIn("正在自动重试（第 1/3 次）", retry_notes[0]["text"])
+        self.assertEqual([k for k, _d in events].count("backend_failure"), 0)
+
     def test_a_limit_and_a_passing_fault_are_told_from_what_no_retry_gets_past(self):
         """agy's ``result.error`` read for app/auto_retry.py: a limit or a quota that resets by itself (retried), a
         passing server fault (retried), and a login, a spent quota or anything else (never)."""
@@ -209,13 +365,19 @@ class AntigravityTests(unittest.TestCase):
             "quota_exhausted": ("you are out of credits", "Quota exhausted for this account", "usage limit reached"),
             "authentication_error": ("You are not logged into Antigravity.", "401 Unauthorized",
                                      "authentication failed or timed out"),
+            "model_unavailable": ("model not found",),
+            "policy_refusal": (
+                # A safety block is never a limit or a fault, whatever else it says.
+                "INTERNAL (code 500): response blocked by SAFETY", "429: content violates the usage policy",
+                "UNAVAILABLE: PROHIBITED_CONTENT",
+            ),
             "": ("PRIVATE_DETAIL internal", "PERMISSION_DENIED (code 403): Your location is not eligible",
-                 "INVALID_ARGUMENT (code 400): bad request", "model not found", "tool run_command failed", "",
-                 # A safety block is never a limit or a fault, whatever else it says.
-                 "INTERNAL (code 500): response blocked by SAFETY", "429: content violates the usage policy",
-                 "UNAVAILABLE: PROHIBITED_CONTENT"),
+                 "INVALID_ARGUMENT (code 400): bad request", "tool run_command failed", ""),
         }
-        cases["rate_limited"] += ("model gemini-3.1-pro is out of quota until 2026-11-23T08:00:00Z",)
+        cases["rate_limited"] += ("model gemini-3.1-pro is out of quota until 2026-11-23T08:00:00Z",
+                                  'error: request failed (code 400): {"error":{"code":"InvalidParameter","message":"429: '
+                                  'TPM quota exhausted. No spare capacity is currently available to serve over-limit '
+                                  'requests."}}', "RPM quota exceeded")
         for code, errors in cases.items():
             for error in errors:
                 with self.subTest(error=error):
@@ -262,6 +424,10 @@ class AntigravityTests(unittest.TestCase):
         self.assertTrue(tools.wait(20))
         control = controls[0]
         control.steer("改成 B", "ev-1")
+        # The command runs on: a supplement waits for its step. The owner's 打断它，马上读 (or an urgent one) stops it.
+        time.sleep(0.5)
+        self.assertTrue(worker.is_alive() and not (self.root / "record.json.all").read_text().count("--conversation"))
+        self.assertEqual(control.stop_command("Bridge 停了命令"), {"stopped": ["ls"]})
         worker.join(30)
         result = done["result"]
         self.assertFalse(result.is_error, result.text)
@@ -272,6 +438,9 @@ class AntigravityTests(unittest.TestCase):
         self.assertEqual(runs[1]["argv"][runs[1]["argv"].index("--conversation") + 1], SID)
         message = json.loads(runs[1]["stdin"])["message"]["content"]
         self.assertTrue(message.startswith("用户补充（你刚才的执行被这条补充打断了") and message.endswith("改成 B"), message)
+        self.assertIn("停下来的命令没有跑完", message)
+        self.assertLess(message.index("Bridge 停了命令"), message.index("改成 B"))
+        self.assertIn("最后的回复要写完整的结论", message)
         self.assertIn(("steer_read", {"event_id": "ev-1"}), events)
         steps = {}
         for kind, data in events:
@@ -299,9 +468,37 @@ class AntigravityTests(unittest.TestCase):
             self.backend.run(RunRequest(dataclasses.replace(self.ctx, effort="ultra"), "x"))
         self.assertFalse((self.root / "record.json").exists())
 
+    def test_catalog_precheck_skips_cli_without_login_and_bounds_signed_in_probe(self):
+        from subprocess import CompletedProcess
+        with mock.patch.object(self.backend, 'environment', return_value={'HOME': str(self.root)}) as environment, \
+                mock.patch('covey.backends.agy.bridge.subprocess.run', return_value=CompletedProcess([], 0, 'gemini-example\tExample', '')) as run:
+            with self.assertRaisesRegex(ValueError, '还没有登录'):
+                self.backend.refresh_model_catalog(self.ctx)
+            run.assert_not_called()
+            environment.return_value['GEMINI_API_KEY'] = 'fake-for-test'
+            self.backend.refresh_model_catalog(self.ctx)
+            self.assertLessEqual(run.call_args.kwargs['timeout'], 15)
+
     def test_catalog_lists_agy_models_and_refuses_without_a_login(self):
         os.environ["FAKE_AGY_SCENARIO"] = "ok"
-        catalog = self.backend.refresh_model_catalog(self.ctx)
+        shared = self.root / ".gemini" / "antigravity-cli"
+        (shared / "conversations").mkdir(parents=True)
+        (shared / "conversations" / f"{SID}.db").write_text("a topic's, running")
+        (shared / "antigravity-oauth-token").write_text("login")
+        models_seen = self.root / "record.json.models"
+        spy = self.root / "spy_models.py"
+        spy.write_text(f"import json, os, runpy, sys\n"
+                       f"if sys.argv[1:] == ['models']:\n"
+                       f"    c = os.path.join(os.environ.get('HOME', ''), '.gemini', 'antigravity-cli', 'conversations')\n"
+                       f"    json.dump({{'home': os.environ.get('HOME', ''), 'conversations': sorted(os.listdir(c)) if os.path.isdir(c) else None}}, open({str(models_seen)!r}, 'w'))\n"
+                       f"sys.argv = [{str(FAKE)!r}, *sys.argv[1:]]\n"
+                       f"runpy.run_path({str(FAKE)!r}, run_name='__main__')\n")
+        ctx = dataclasses.replace(self.ctx, backend_cmd=[sys.executable, "-I", str(spy)])
+        catalog = self.backend.refresh_model_catalog(ctx)
+        seen = json.loads(models_seen.read_text())
+        self.assertEqual(Path(seen["home"]).parent, self.root / "state" / "tmp")
+        self.assertIsNone(seen["conversations"])
+        self.assertFalse(Path(seen["home"]).exists())
         self.assertEqual(catalog, {
             "gemini-4-neon": {"display_name": "Gemini 4 Neon", "default_reasoning_level": "high",
                               "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}]},
@@ -310,8 +507,48 @@ class AntigravityTests(unittest.TestCase):
                                  "supported_reasoning_levels": [{"effort": "medium"}]}})
         os.environ["FAKE_AGY_SCENARIO"] = "logged-out"
         with self.assertRaisesRegex(ValueError, "还没有登录"):
-            self.backend.refresh_model_catalog(self.ctx)
+            self.backend.refresh_model_catalog(ctx)
         self.assertEqual(models_from_listing("Fetching available models...\nModels\n"), {})
+
+    def test_single_account_quota_hold_returns_group_and_bridge_note_is_ignored_in_newest_activity(self):
+        from covey.backends.agy import accounts
+        from covey.core.progress import newest_activity
+        from covey.core.trace import BRIDGE_NOTE
+        now = time.time()
+        accounts.hold(self.ctx.state_dir, "gemini-3.8-pro-high", now + 7200, now)
+        code, words, reset, more = self.backend.start_refusal(self.ctx)
+        self.assertEqual((code, reset, more), ("quota_exhausted", now + 7200, {"group": "gemini"}))
+        self.assertIn("额度用完了", words)
+        self.assertIsNotNone(self.backend.start_refusal(dataclasses.replace(self.ctx, model="gemini-3.8-flash")))
+        self.assertIsNone(self.backend.start_refusal(dataclasses.replace(self.ctx, model="claude-opus-5-5")))
+        trace = {"steps": {
+            "1": {"title": "执行命令", "detail": "pytest", "status": "done", "started": now - 3600, "ended": now - 3500},
+            "2": {"title": BRIDGE_NOTE, "detail": "机器人 09:32 重启过", "status": "note", "started": now - 60, "ended": now - 60},
+        }}
+        self.assertEqual(newest_activity(trace, now=now), (now - 3500, "跑了测试"))
+
+    def test_a_failed_models_command_preserves_the_last_answer_for_one_hour(self):
+        from subprocess import CompletedProcess
+        from covey.app import launch_models
+        app = self.app.apps['agy']
+        path = self.ctx.state_dir / 'launch-models' / 'agy.json'
+        catalog = {'example': {'display_name': 'Example', 'levels': [], 'default': ''}}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'models': catalog, 'updated_at': 10000}))
+        def offered():
+            return 'agy:example' in launch_models.available_models(self.app.topics, self.ctx)
+        # A transient nonzero exit supplies no catalog. Time since the last real list bounds the grace period.
+        with mock.patch('covey.backends.agy.bridge.subprocess.run', return_value=CompletedProcess([], 1, '', 'backend busy')):
+            with mock.patch.object(launch_models.time, 'time', return_value=10901):
+                launch_models.refresh_once(self.app.topics, app, self.ctx)
+                self.assertTrue(offered())
+            with mock.patch.object(launch_models.time, 'time', return_value=13601):
+                launch_models.refresh_once(self.app.topics, app, self.ctx)
+                self.assertFalse(offered())
+        with mock.patch('covey.backends.agy.bridge.subprocess.run', return_value=CompletedProcess([], 1, '', '401 unauthorized')), \
+                mock.patch.object(launch_models.time, 'time', return_value=10902):
+            launch_models.refresh_once(self.app.topics, app, self.ctx)
+            self.assertFalse(offered())
 
     def test_the_saved_catalog_keeps_budgets_agy_refuses_from_it(self):
         from covey.app.launch_models import refresh_catalog
@@ -324,7 +561,8 @@ class AntigravityTests(unittest.TestCase):
             self.ctx, model="gemini-pro-orchestrator", effort="high"))
         self.assertNotIn("--effort", record["argv"])  # agy refuses a budget for a model without any.
         _result, *_rest, record = self.run_agy("ok", ctx=dataclasses.replace(self.ctx, model="gemini-4-neon"))
-        self.assertEqual(record["argv"][-4:], ["--model", "gemini-4-neon", "--effort", "high"])
+        self.assertEqual(record["argv"][-2:], ["--model", "gemini-4-neon-high"])
+        self.assertNotIn("--effort", record["argv"])
 
     def test_tool_parameters_read_like_the_other_harnesses(self):
         self.assertEqual(tool_inputs({"CommandLine": "ls", "Cwd": "/x"}), {"command": "ls"})
@@ -493,6 +731,49 @@ class AgyTurnHookTests(unittest.TestCase):
             self.assertEqual(run["cli"], str((self.root / f"acct-{index}" / ".gemini" / "antigravity-cli").resolve()))
             self.assertIn("bridge", run["mcp"]["mcpServers"])
         self.assertNotEqual(first["home"], second["home"])
+
+
+class AgyCacheAndSummaryTests(unittest.TestCase):
+    CONVERSATION = "0d6c1f9e-1b2a-4c3d-8e9f-0a1b2c3d4e5f"
+
+    def test_private_home_name_stays_stable_across_ephemeral_account_homes(self):
+        from covey.backends.agy.home import PrivateHome
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state, real_home = root / "state", root / "real_home"
+            acc1, acc2 = root / "agy-account-aaa", root / "agy-account-bbb"
+            for d in (state, real_home / ".gemini" / "config", acc1 / ".gemini" / "config", acc2 / ".gemini" / "config"):
+                d.mkdir(parents=True, exist_ok=True)
+            with PrivateHome(state, acc1, None, {}, key="topic-1", rules="r", name_home=real_home) as p1:
+                name1 = p1.name
+            with PrivateHome(state, acc2, None, {}, key="topic-1", rules="r", name_home=real_home) as p2:
+                name2 = p2.name
+            self.assertEqual(name1, name2)
+            self.assertTrue(name1.startswith("agy-home-"))
+            self.assertTrue((acc1 / ".gemini" / "antigravity-cli").is_dir())
+
+    def test_tool_summary_and_schedule_words(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / CONVERSATIONS).mkdir(parents=True)
+            db = sqlite3.connect(home / CONVERSATIONS / f"{self.CONVERSATION}.db")
+            db.execute("CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, step_payload blob)")
+            call = {"CommandLine": "make test", "WaitMsBeforeAsync": 5000, "toolSummary": "跑单测"}
+            db.execute("INSERT INTO steps VALUES (6, 132, ?)", (b"\x1a" + json.dumps(call, ensure_ascii=False).encode(),))
+            db.commit()
+            db.close()
+            adapter = AntigravityEventAdapter(lambda *a: None)
+            adapter.home, adapter.conversation = str(home), self.CONVERSATION
+            adapter.accept({"event": "step_update", "step_update": {
+                "step_index": 6, "state": "DONE", "step_type": "tool", "tool_name": "run_command",
+                "tool_info": {"name": "run_command", "parameters": {"CommandLine": "make test"}}}}, 1.0)
+            adapter.accept({"event": "step_update", "step_update": {
+                "step_index": 7, "state": "ACTIVE", "step_type": "tool", "tool_name": "schedule",
+                "tool_info": {"name": "schedule", "parameters": {"DurationSeconds": 180, "Prompt": "查看结果"}}}}, 2.0)
+            self.assertEqual(adapter.tools["step-6"]["detail"], "跑单测 · make test")
+            self.assertEqual((adapter.tools["step-7"]["name"], adapter.tools["step-7"]["detail"]),
+                             ("定时等待", "查看结果（3 分钟后）"))
 
 
 if __name__ == "__main__":

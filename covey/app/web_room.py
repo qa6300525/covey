@@ -58,9 +58,14 @@ class Room:
         """When ``job``'s conclusion went to the top level of the private chat (seconds); 0 when it did not."""
         return self.relays.get(job_key(str(job.get("message_id") or ""), job.get("job_id") or ""), 0.0)
 
-    def handed(self, state, job) -> list:
+    def handed(self, state, job, *, label=None, project=None, member=None) -> list:
         """[{key, kind, number, title, project_key, how}] the butler's ``job`` handed the owner's words to: ``kind`` "topic" (``how``
-        start, send or fork) or "lead" (a project's lead, ``project_key`` its project; ``how`` send)."""
+        start, send or fork) or "lead" (a project's lead, ``project_key`` its project; ``how`` send). ``label(topic)``, ``project(pid)``
+        (its record) and ``member(topic)`` (its TopicProject) are board_read.topic_label, projects.read_record and
+        projects.topic_project unless a caller keeps them (app/web_collect.py: the butler's turns are built every look it runs)."""
+        label = label or (lambda topic: board_read.topic_label(state, topic))
+        project = project or (lambda pid: projects.read_record(state, pid))
+        member = member or (lambda topic: projects.topic_project(state, topic))
         out, seen = [], set()
         for record in self.opened.get(job_key(str(job.get("message_id") or ""), job.get("job_id") or ""), ()):
             lead = str(record.get("lead_topic_id") or "")
@@ -69,7 +74,7 @@ class Room:
                 if (lead, "lead") in seen:
                     continue
                 seen.add((lead, "lead"))
-                found = projects.read_record(state, pid) if pid else {}
+                found = project(pid) if pid else {}
                 out.append({"key": lead, "kind": "lead", "number": 0, "title": str(found.get("name") or ""),
                             "project_key": pid, "how": butler_opened.SEND})
                 continue
@@ -77,8 +82,8 @@ class Room:
             if not topic or (topic, "topic") in seen:
                 continue
             seen.add((topic, "topic"))
-            label, title = board_read.topic_label(state, topic)
-            member = projects.topic_project(state, topic)
-            out.append({"key": topic, "kind": "topic", "number": int(label[1:]) if label[1:].isdigit() else 0, "title": title,
-                        "project_key": member.id if member is not None else "", "how": butler_opened.kind_of(record)})
+            number, title = label(topic)
+            found = member(topic)
+            out.append({"key": topic, "kind": "topic", "number": int(number[1:]) if number[1:].isdigit() else 0, "title": title,
+                        "project_key": found.id if found is not None else "", "how": butler_opened.kind_of(record)})
         return out[:HANDED_KEPT]

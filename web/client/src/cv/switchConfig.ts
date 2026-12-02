@@ -35,7 +35,7 @@ export function changedFields(base: SwitchSel, sel: SwitchSel): string[] {
 /** 网页上不能确认的原因；能确认返回 ''。running：话题在做或排队。
  *  lead（v36，专项负责人）：在做时等它做完（它没有任务卡可停）；模型要能当负责人；工作区和运行方式面板上不画，不查 worktree */
 export function switchBlock(d: LaunchData, base: SwitchSel, sel: SwitchSel, running: boolean, lead = false): string {
-  if (running) return lead ? '负责人在做时不能换，等它做完' : '在做时不能换，先停止';
+  if (running) return lead ? '负责人在做时不能换，请先停止' : '在做时不能换，先停止';
   const m: LaunchModel | undefined = d.models.find((x: LaunchModel) => x.key === sel.model);
   if (!m) return '这个模型已不在可选目录里，请重选模型';
   if (lead && m.bridge_tools !== true) return LEAD_ONLY;

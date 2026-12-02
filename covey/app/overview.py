@@ -355,7 +355,7 @@ class Overview:
             return known[0]
         try:
             url = link_for(state, topic, card=card, profile=self.profile)
-        except Exception:  # noqa: BLE001 - a row without a link, as before
+        except (OSError, ValueError):  # a row without a link, as before
             url = ""
         self.links[key] = (url, time.monotonic())
         return url

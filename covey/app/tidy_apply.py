@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from covey.app import project_loop
+from covey.app import project_end, project_loop
 from covey.app import tidy_facts as facts
 from covey.cards import project_proposal as cards
 from covey.core import butler_opened
@@ -109,7 +109,8 @@ class Applier:
                         join_topic(state, kept, topic, why="从合并的专项转来")
                     except ValueError:
                         pass
-                projects.set_state(state, other, projects.CANCELLED, projects.MERGED)
+                project_end.end(state, other, projects.CANCELLED, projects.MERGED,
+                                topics=getattr(self.env, "topics", None), log=self.runtime.log)
             if record.get("name") and not proposals.owner_named(current):
                 projects.update(state, kept, lambda data: data.update(name=record["name"]))
             return True, f"已合并进「{projects.read_record(state, kept).get('name')}」"
@@ -196,7 +197,7 @@ class Applier:
         label, _ = label_title(state, topic)
         try:
             config = butler_topics.config_line(self.env, record["plan"]) if record.get("plan") else ()
-        except Exception:  # noqa: BLE001 - the line without the configuration
+        except (OSError, ValueError, KeyError):  # the line without the configuration
             config = ()
         built = topic_card(record.get("title") or "", label=label, config=config, joined=joined)
         handle = file_card(path, record, shared=False)

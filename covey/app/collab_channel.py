@@ -10,7 +10,9 @@ of the helper's native session there.
 - ``fork_start`` (the task runner, app/runs.py, a channel's turn on a new session): fork the helper's session as it is now
   (Claude: ``fork_at`` the entry before a turn of the helper running meanwhile or a 回退 waiting in it, never removing
   the marker; Codex: ``thread/fork``, only while no turn of the helper runs), else start from the helper's recent history
-  (``RECORD``: 话题记录（无原会话）). What it stood on goes into the turn's own record (``collab_evidence``).
+  (``RECORD``: 话题记录（无原会话）), with what its native conversation did when its Harness reads that off this
+  machine's files (``trail``, Antigravity's ``session_digest``: ``TRAIL``, the digest after the turn's message,
+  ``record_note``). What it stood on goes into the turn's own record (``collab_evidence``).
 - ``ask_text``: what the turn reads: the integrator's question, a clarification's first round when the helper changed
   since, the butler's snapshot or a lead's state pack read without saving or taking anything (``read_only_view``).
 """
@@ -38,6 +40,7 @@ BINDING = ("harness_id", "model", "effort", "model_settings_snapshot", "work_mod
            "redaction")
 EVIDENCE = "collab_evidence"  # The ask's turn's record: what its answer stands on.
 RECORD_ONLY = "collab_record_only"  # A channel's turn's option: it starts from the helper's record, not its session.
+TRAIL_TEXT = "collab_trail"  # With RECORD_ONLY: the helper's native conversation as its Harness read it (``trail``).
 SNAPSHOT_CHARS = 6000  # Of the butler's snapshot or a lead's pack given to a consult of it.
 
 
@@ -131,6 +134,21 @@ def fork_plan(harness, ctx, helper, chat) -> dict:
     return plan
 
 
+def trail(harness, ctx, helper, log=lambda _: None) -> str:
+    """What the helper's native session did, read only off this machine's files by its Harness
+    (``backend.session_digest(ctx, session)``, Antigravity's: backends/agy/trajectory.py), for a turn that cannot fork it;
+    '' when the Harness has no such reading, the helper no session, or nothing could be read."""
+    reader = getattr(harness.backend, "session_digest", None)
+    session = helper_session(harness, ctx.state_dir, helper)
+    if not callable(reader) or not session:
+        return ""
+    try:
+        return str(reader(ctx, session) or "")
+    except Exception as exc:  # noqa: BLE001 - the record alone, then
+        log(f"collab trail unavailable helper={helper[:12]}: {type(exc).__name__}")
+        return ""
+
+
 def fork_start(harness, log, ctx, job, history_snapshot):
     """A channel's turn on a new session (the runner, app/runs.py _turn_message): ``ctx`` with the fork of the helper's
     session, else with ``RECORD_ONLY`` and ``history_snapshot`` the helper's recent history; the turn's record says which
@@ -147,7 +165,8 @@ def fork_start(harness, log, ctx, job, history_snapshot):
     from covey.app.collab_checks import last_ended
 
     base = last_ended(ctx.state_dir, chat, helper)
-    evidence = {"level": collab.FORKED if plan else collab.RECORD, "helper": helper,
+    read = "" if plan else trail(harness, ctx, helper, log)
+    evidence = {"level": collab.FORKED if plan else collab.TRAIL if read else collab.RECORD, "helper": helper,
                 "job_id": int(base.get("job_id") or 0), "prompt_uuid": str(base.get("prompt_uuid") or ""),
                 "session": str(plan.get("fork_session") or ""), "fork_at": str(plan.get("fork_at") or ""),
                 "at": time.time()}
@@ -159,9 +178,10 @@ def fork_start(harness, log, ctx, job, history_snapshot):
         options = {key: value for key, value in plan.items() if key in ("fork_session", "fork_at")}
         log(f"collab fork job=#{job.job_id} helper={helper[:12]} at={'entry' if plan.get('fork_at') else 'end'}")
         return dataclasses.replace(ctx, options={**ctx.options, **options}), history_snapshot
-    log(f"collab record only job=#{job.job_id} helper={helper[:12]}")
+    log(f"collab record only job=#{job.job_id} helper={helper[:12]} trail={len(read)}")
     rows = recent_history(topic_file(Path(ctx.state_dir), helper).parent / "history.jsonl")
-    return dataclasses.replace(ctx, options={**ctx.options, RECORD_ONLY: True}), [*rows, *(history_snapshot or [])]
+    options = {**ctx.options, RECORD_ONLY: True, **({TRAIL_TEXT: read} if read else {})}
+    return dataclasses.replace(ctx, options=options), [*rows, *(history_snapshot or [])]
 
 
 # The text of an ask's turn.
@@ -169,8 +189,11 @@ def fork_start(harness, log, ctx, job, history_snapshot):
 ASK_HEAD = ("[Bridge 协作咨询] {asker} 请你协助（协作 {short}，{which}）。这一轮在你自己会话的一个只读分叉里跑："
             "你原来的会话、记录和手上的事都不受影响，答复只回给 {asker}，不发给主人。")
 RECORD_NOTE = "（你的原会话这次接不上，上面“最近的对话”是这个话题最近的记录：答复以它为准，并说明证据只有话题记录。）"
-AGAIN_NOTE = ("你上一次（第 1 次）被问到：\n{asked}\n你上一次的回答：\n{answered}\n"
-              "在你上次回答之后，你原来的话题又跑了 {turns} 轮：以现在的状态为准，变了的地方说清楚。")
+TRAIL_NOTE = ("（你的原会话这次接不上：上面“最近的对话”是这个话题的记录，下面是 Bridge 从本机的会话文件只读读出的原会话轨迹。"
+              "答复以这两样为准，说明证据来自话题记录和轨迹；轨迹里没写全的，可以再读文件核对。）\n\n{trail}")
+AGAIN_NOTE = ("你上一次（第 1 次）被问到：\n{asked}\n你上一次的回答：\n{answered}\n{since}")
+SINCE_RAN = "在你上次回答之后，你原来的话题又跑了 {turns} 轮：以现在的状态为准，变了的地方说清楚。"
+SINCE_NONE = "在你上次回答之后，你原来的话题没有再跑。"
 
 
 def read_only_view(ctx, chat, helper, role, *, log=lambda _: None) -> str:
@@ -199,6 +222,15 @@ def read_only_view(ctx, chat, helper, role, *, log=lambda _: None) -> str:
     return ""
 
 
+def record_note(ctx) -> str:
+    """What a channel's turn that starts from the helper's record says after its message: TRAIL_NOTE with the helper's
+    conversation when its Harness read it (``TRAIL_TEXT``), RECORD_NOTE without; '' for a turn on a fork."""
+    if not ctx.options.get(RECORD_ONLY):
+        return ""
+    read = str(ctx.options.get(TRAIL_TEXT) or "")
+    return "\n\n" + (TRAIL_NOTE.format(trail=read) if read else RECORD_NOTE)
+
+
 def ask_text(record, ask, asker, *, again=None, view="") -> str:
     """The message of ``ask``'s turn: the head, the question, ``again`` ({asked, answered, turns}: a clarification on a
     new fork) and ``view`` (``read_only_view``)."""
@@ -206,8 +238,9 @@ def ask_text(record, ask, asker, *, again=None, view="") -> str:
     parts = [ASK_HEAD.format(asker=asker, short=str(record.get("id") or "")[:8], which=which),
              f"{asker} 的问题：\n{ask.get('text') or ''}"]
     if again:
+        turns = int(again.get("turns") or 0)
         parts.append(AGAIN_NOTE.format(asked=cut(again.get("asked"), 800), answered=cut(again.get("answered"), 3000),
-                                       turns=int(again.get("turns") or 0)))
+                                       since=SINCE_RAN.format(turns=turns) if turns else SINCE_NONE))
     if view:
         parts.append(view)
     return "\n\n".join(parts)

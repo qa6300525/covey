@@ -20,7 +20,7 @@ ERROR_CODES = frozenset({"", "child_error", "child_aborted", "child_unknown", "s
     "protocol_error", "session_guard", "process_exit", "identity_mismatch", "output_missing", "storage_failed",
     "max_turns", "budget_exceeded", "authentication_error", "rate_limited", "workspace_routing_timeout",
     "workdir_missing", "background_timeout", "quota_exhausted", "model_blocked", "redaction_failed",
-    "read_only_refused", "server_fault"}) | POLICY_CODES
+    "read_only_refused", "server_fault", "region_blocked", "model_unavailable"}) | POLICY_CODES
 
 
 # What the user can do next, where a failure has a clear way on. The plain words replace
@@ -44,13 +44,40 @@ RECOVERY = {
                            "带上本话题最近的对话；被停止的后台任务不会自动重跑。"),
     "redaction_failed": "问题解决后，在本话题再发一条消息即可接着做。",
     "read_only_refused": "点任务卡上的“🔁 换配置”换到 Claude 或 Codex 的模型，再在本话题发一条消息。",
+    "region_blocked": ("本轮没有产出回复。\n\n**怎么继续**\n"
+                       "- 当前出口地区不被该模型服务支持，重试不会成功。\n"
+                       "- 点任务卡上的“🔁 换配置”换其他模型，或检查代理出口地区。"),
+    # Without a policy event (one is POLICY_RECOVERY's): a Codex or Antigravity refusal said only by its error (T872).
+    "policy_refusal": ("本轮没有产出回复。\n\n**怎么继续**\n"
+                       "- 同样的内容原样重试或“继续”多半还会被拒，机器人也不会自动重试。\n"
+                       "- 把任务拆小、换个说法再试，或点任务卡上的“🔁 换配置”换一个模型接着做。"),
+    "model_unavailable": ("本轮没有产出回复。\n\n**怎么继续**\n"
+                          "- 这个模型在当前账号里用不了，重试和“继续”都不会成功，机器人也不会自动重试。\n"
+                          "- 点任务卡上的“🔁 换配置”换一个模型接着做。"),
 }
 RECOVERY_DEFAULT = "未取得可交付的已验证公开回复，原生会话不可续接。"
+RECOVERY_UNTOUCHED = "本轮在进入原会话前即中止，之前保存的会话仍保留，问题解决后可直接继续或重试。"
 # The line before a saved reply sent despite the failure, where the default wording misleads.
 NOTICE = {
     "background_timeout": ("以下是本轮最后一条完整回复。需要继续时，在本话题发一条消息：会开一个新会话，"
                            "带上本话题最近的对话；被停止的后台任务不会自动重跑。"),
     "cancelled": "以下是停止前最后一条完整回复。需要继续时，在本话题发一条消息：会开一个新会话，带上本话题最近的对话。",
+}
+# The same when the turn's native session was kept (app/sessions.py keeps: the owner's stop or a rate limit on a Harness
+# that resumes such a session): the next message resumes it instead of starting a new one.
+KEPT = ("在本话题再发一条消息会接着原来的会话继续，之前读过的内容都在；"
+        "被打断的命令不会自动重跑，需要时让模型先核对。")
+RECOVERY_KEPT = {
+    "rate_limited": ("本轮没有产出回复。\n\n**怎么继续**\n"
+                     "- 限流一般几分钟内恢复。稍后在本话题直接发一条消息（例如“继续”）：会接着原来的会话继续，"
+                     "之前读过的内容都在；被打断的命令不会自动重跑，需要时让模型先核对。\n"
+                     "- 着急或额度已用完时，点任务卡上的“🔁 换配置”，换一个模型接着做。"),
+    "server_fault": ("本轮没有产出回复。\n\n**怎么继续**\n"
+                     "- 这类故障一般很快恢复。可以点“现在重试”，或稍后在本话题发一条消息（例如“继续”）：会接着原来的会话继续，"
+                     "之前读过的内容都在；被打断的命令不会自动重跑，需要时让模型先核对。"),
+}
+NOTICE_KEPT = {
+    "cancelled": "以下是停止前最后一条完整回复。需要继续时，" + KEPT,
 }
 # The job record's status line after a turn that ended without a full reply, by error code; INCOMPLETE_STATUS
 # for the others (app/turn_settle.py _settle_status; app/auto_retry.py KINDS says it again once a retry is off).
@@ -59,8 +86,11 @@ STATUS_MESSAGES = {
     "server_fault": "模型服务临时故障，本轮没有产出回复",
     "quota_exhausted": "模型服务额度已用完，本轮没有产出回复",
     "model_blocked": "模型服务因安全拒绝拦截了当前账号，本轮没有产出回复",
+    "region_blocked": "当前网络出口地区不被该模型服务支持，本轮没有产出回复",
     "background_timeout": "已到任务的时间上限，后台任务已停止，发出最后一条完整回复",
     "cancelled": "任务已停止，发出停止前最后一条完整回复",
+    "policy_refusal": "模型服务的安全审查拒了这一轮，本轮没有产出回复",
+    "model_unavailable": "所选模型在当前账号里用不了，本轮没有产出回复",
 }
 INCOMPLETE_STATUS = "本轮执行未全部完成，原生会话不可续接"
 # The detail after a failure's label (ExecutionOutcome.summary: Claude Code and the failure card), by error
@@ -74,6 +104,7 @@ DETAILS = {
     "root_incomplete": "主任务的完整结束状态无法确认。",
     "policy_refusal": "模型服务明确拒绝了本轮内容，已停止自动继续。",
     "policy_fallback": "模型服务报告了明确降级，已停止自动继续。",
+    "model_unavailable": "所选模型在当前账号里用不了：账号没有它的权限、它已下线，或它不支持所选的思考档位。",
     "cancelled": "执行已取消。",
     "timeout": "任务执行时间已到。",
     "transport_error": "与执行后端的连接发生异常。",
@@ -96,6 +127,7 @@ DETAILS = {
     "background_timeout": "回复之后仍有后台任务在运行，已到任务的时间上限，机器人已停止执行进程和这些后台任务。",
     "redaction_failed": "本话题开着敏感词脱敏，但本轮没法脱敏，没有发给模型服务。",
     "read_only_refused": "这个群的群成员只读，这个 Harness 做不到只读，后端没有启动。",
+    "region_blocked": "模型服务拒绝了当前网络出口地区（User location is not supported），请换模型或检查代理出口。",
 }
 # The whole failure text of Codex, Pi and dsh by error code (core/reply_state.failure_text), the Harness that
 # failed named by {label}. The same codes are worded twice for now, in DETAILS and here.
@@ -106,6 +138,7 @@ FAILURES = {
     "rate_limited": "{label} 模型服务限流或当前用量额度不足。",
     "server_fault": "{label} 模型服务临时故障（过载、服务端错误或连接中断），与任务内容无关。",
     "quota_exhausted": "{label} 模型服务的用量额度已用完，与任务内容无关。",
+    "region_blocked": "{label} 当前网络出口地区不被该模型服务支持，请换模型或检查代理出口。",
     "root_incomplete": "{label} 本轮完整回复无法确认，原生会话不可续接。",
     "output_missing": "{label} 未返回本轮有效正文，原生会话不可续接。",
     "identity_mismatch": "{label} 返回的任务身份不匹配，原生会话不可续接。",
@@ -183,6 +216,7 @@ class ExecutionOutcome:
     resume_allowed: bool = False
     reply_fingerprint: str = ""
     policy_event: dict | None = None
+    session_untouched: bool = False
 
     def __post_init__(self):
         if self.policy_event is not None and (not valid_policy_event(self.policy_event) or self.resume_allowed
@@ -195,10 +229,12 @@ class ExecutionOutcome:
                 or not isinstance(self.error_code, str) or self.error_code not in ERROR_CODES):
             raise ValueError("invalid execution outcome")
         if any(type(v) is not bool for v in (self.identity_confirmed, self.cleanup_confirmed,
-                                             self.protection_confirmed, self.resume_allowed)):
+                                             self.protection_confirmed, self.resume_allowed, self.session_untouched)):
             raise ValueError("invalid execution confirmation")
         if self.resume_allowed and (self.status != "completed" or not self.delivery_authorized):
             raise ValueError("incomplete execution cannot authorize continuation")
+        if self.session_untouched and (self.status == "completed" or self.reply_fingerprint):
+            raise ValueError("completed execution cannot be marked untouched")
 
     @property
     def is_policy_stop(self):
@@ -210,6 +246,8 @@ class ExecutionOutcome:
         value = asdict(self)
         if self.policy_event is None:
             value.pop("policy_event")
+        if not self.session_untouched:
+            value.pop("session_untouched", None)
         return value
 
     @property
@@ -230,13 +268,20 @@ class ExecutionOutcome:
         label = {"cancelled": "本轮任务已停止", "timed_out": "本轮任务已超时"}.get(self.status, "本轮任务未全部完成")
         return label + "。" + (detail or DETAILS.get(self.error_code, ""))
 
-    def notice(self):
+    def notice(self, *, kept=False):
+        """The line before a saved reply of a turn that did not complete; ``kept``: its native session was kept."""
         if self.status == "completed":
             return ""
-        return self.summary() + NOTICE.get(self.error_code, "以下保留主任务在本轮正常生成的公开回复，原生会话不可续接。")
+        words = (NOTICE_KEPT if kept and self.error_code in NOTICE_KEPT else NOTICE).get(
+            self.error_code, "以下保留主任务在本轮正常生成的公开回复，原生会话不可续接。")
+        return self.summary() + words
 
-    def failure_reply(self, detail=""):
-        """The task card's text when the run produced no reply that may be sent; ``detail`` as in summary."""
+    def failure_reply(self, detail="", *, kept=False):
+        """The task card's text when the run produced no reply that may be sent; ``detail`` as in summary; ``kept``:
+        the turn's native session was kept (app/sessions.py keeps)."""
         if self.policy_event is not None:
             return self.summary(detail) + POLICY_RECOVERY
-        return self.summary(detail) + RECOVERY.get(self.error_code, RECOVERY_DEFAULT)
+        if kept and self.error_code in RECOVERY_KEPT:
+            return self.summary(detail) + RECOVERY_KEPT[self.error_code]
+        fallback = RECOVERY_UNTOUCHED if self.session_untouched else RECOVERY_DEFAULT
+        return self.summary(detail) + RECOVERY.get(self.error_code, fallback)

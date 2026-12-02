@@ -741,12 +741,14 @@ class Fake(unittest.TestCase):
         test = "test_golden_fake.Fake.test_send"
         events = json.loads(recorded)["events"][test]
         self.assertEqual([event[1] for event in events if event[1] in ("write", "feishu", "tree", "written")],
-                         ["write", "feishu", "tree", "written"])
+                         ["write", "feishu", "tree", "written", "written"])
         folder = f"<S>/tmp{hashlib.sha256(test.encode()).hexdigest()[:6]}w1"
         self.assertIn(["MainThread", "write", f"{folder}/runs/k/x.json", "0o600", {"a": 1}], events)
-        written = [event for event in events if event[1] == "written"]  # An append, not an os.replace.
-        self.assertEqual(written[0][2:4], [f"{folder}/topics/t1/history.jsonl", "0o600"])
-        self.assertEqual(written[0][4]["content"], "hello")
+        written = {path: (mode, value) for _, kind, path, mode, value in (e for e in events if e[1] == 'written')}
+        topic = f"{folder}/topics/t1"
+        self.assertEqual(written[f'{topic}/.locks/history.jsonl.lock'], ('0o600', ''))
+        mode, history = written[f'{topic}/history.jsonl']
+        self.assertEqual((mode, history['content']), ('0o600', 'hello'))
         self.assertEqual(self.main("compare", str(root / "a"), str(root / "b")),
                          (0, f"modules 1 tests 2 events {sum(map(len, json.loads(recorded)['events'].values()))}\n"
                              "real differences: 0\n"))

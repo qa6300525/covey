@@ -1,10 +1,13 @@
-import React from 'react';
-import { ChevronDown, ChevronUp } from 'lucide-react';
-import type { LaunchModel, SettingsOption } from '@shared/api.interface';
+import React, { useMemo, useState } from 'react';
+import { Activity, ChevronDown, ChevronUp, Loader2 } from 'lucide-react';
+import { useQueryClient } from '@tanstack/react-query';
+import { toast } from 'sonner';
+import type { LaunchModel, ModelHealthBadge, SettingsOption } from '@shared/api.interface';
+import { newOpId, PEER_SETTINGS_KEY, SETTINGS_KEY, usePeerSettings, useSettings } from '@client/src/hooks/use-workbench';
+import { CustomSelect, HealthDot, type CustomSelectOption } from './CustomSelect';
+import { sortModels } from './modelSort';
 import {
   harnessOptions,
-  pickKind,
-  modelOptions,
   onDevice,
   pickHarness,
   pickModel,
@@ -14,82 +17,321 @@ import {
   summaryTags,
   type LaunchBox,
 } from './launch';
+import { opWords } from './opWords';
+import { sendOp, type OpResult } from './sendOp';
 import './settings.css';
 import './launch.css';
-
-/** 一个选项是只读文字，其余一律下拉（和设置页「配置」同一套，规则在 launch.ts 的 pickKind） */
-const Pick: React.FC<{
-  label: string;
-  options: SettingsOption[];
-  value: string;
-  onPick: (v: string) => void;
-  disabled?: (v: string) => string;
-}> = ({ label, options, value, onPick, disabled }) => {
-  const kind = pickKind(options);
-  if (kind === 'one') return <span className="st-one" title={options[0]?.text ?? value}>{options[0]?.text ?? value}</span>;
-  return (
-    <select className="st-sel" title={options.find((o: SettingsOption) => o.value === value)?.text} value={value} aria-label={label} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => onPick(e.target.value)}>
-      {options.some((o: SettingsOption) => o.value === value) ? null : <option value={value}>{value}</option>}
-      {options.map((o: SettingsOption) => (
-        <option key={o.value} value={o.value} title={disabled?.(o.value) || o.text} disabled={!!disabled?.(o.value)}>{o.text}</option>
-      ))}
-    </select>
-  );
-};
+import './picker.css';
 
 /** 面板只用到的那几样：开新话题的 LaunchBox 是，话题页换配置（v20）也拼得出。
  *  fixedPlace（v36，负责人的换配置）：不画工作区、运行方式两行，选择里照带原值（负责人留在它读的地方） */
-export type PanelBox = Pick<LaunchBox, 'data' | 'sel' | 'edit' | 'setRedaction'> & { fixedPlace?: boolean };
+export type PanelBox = Pick<LaunchBox, 'data' | 'sel' | 'edit' | 'setRedaction' | 'peerUrl'> & { fixedPlace?: boolean };
 
-/** 配置面板：飞书启动卡的各行，A 版展开时、B 版一直在；话题页换配置也用它（v20） */
+function bestHealth(models: LaunchModel[]): ModelHealthBadge | undefined {
+  if (models.some((x) => x.health?.state === 'healthy')) {
+    return { state: 'healthy', label: '可用', detail: '有近期可用模型' };
+  }
+  if (models.some((x) => x.health?.state === 'degraded')) {
+    return { state: 'degraded', label: '重试中', detail: '有模型正在异常重试' };
+  }
+  if (models.length > 0 && models.every((x) => x.health?.state === 'cooldown')) {
+    return models[0].health;
+  }
+  return undefined;
+}
+
+/** 配置面板：自定义分段 Harness/预算 + 带可用性标签与一键探活的模型选择器 */
 export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: React.ReactNode }> = ({ box, className, foot }) => {
+  // 面板开着（挂着）时设置每 10 秒取一次：模型可用的小绿点、测一下的结果在里面
+  useSettings(true);
+  usePeerSettings(!!box.peerUrl);
   const { data, sel } = box;
+  const qc = useQueryClient();
+  const [probing, setProbing] = useState<string>('');
   const m: LaunchModel | undefined = data.models.find((x: LaunchModel) => x.key === sel.model);
-  const modes: SettingsOption[] = (m?.work_modes ?? []).map((v: string) => ({ value: v, text: m?.work_mode_texts?.[v] ?? v }));
+  const harness = m?.harness ?? '';
+  const provider = m?.provider ?? '';
+  const harnesses = useMemo(() => harnessOptions(data), [data]);
+  const providers = useMemo(() => providerOptions(data, harness), [data, harness]);
+  const visibleModels = useMemo(
+    () => data.models.filter((x: LaunchModel) => x.harness === harness && x.provider === provider),
+    [data.models, harness, provider],
+  );
+  const modelChoices: CustomSelectOption[] = useMemo(
+    () =>
+      sortModels(
+        visibleModels,
+        (x: LaunchModel) => x.key,
+        (x: LaunchModel) => x.label,
+        (x: LaunchModel) => x.health,
+      ).map(({ item: x, family }) => ({
+        value: x.key,
+        text: x.label,
+        group: family.label,
+        health: x.health,
+      })),
+    [visibleModels],
+  );
+  const modelSummary = useMemo(() => {
+    const ok = visibleModels.filter((x) => x.health?.state === 'healthy').length;
+    const cool = visibleModels.filter((x) => x.health?.state === 'cooldown' || x.health?.state === 'degraded').length;
+    const parts = [`共 ${visibleModels.length} 个模型`];
+    if (ok) parts.push(`${ok} 可用`);
+    if (cool) parts.push(`${cool} 异常/冷却`);
+    return parts.join(' · ');
+  }, [visibleModels]);
+
+  const budgets = m?.budgets ?? [];
+  const modes: CustomSelectOption[] = (m?.work_modes ?? []).map((v: string) => ({ value: v, text: m?.work_mode_texts?.[v] ?? v }));
   const device: boolean = onDevice(data, sel);
   const place: boolean = !box.fixedPlace;
-  const row = (label: string, body: React.ReactNode, note?: string): React.ReactNode => (
-    <div className={`lx-r st-cell${['模型', '工作区'].includes(label) ? ' wd' : ''}`}>
-      <div className="lx-l st-l">{label}</div>
-      <div className="lx-c">
-        {body}
-        {note ? <div className="lx-n">{note}</div> : null}
-      </div>
-    </div>
-  );
+
+  const runProbe = (keys: string[], tag: string): void => {
+    if (!keys.length || probing) return;
+    setProbing(tag);
+    const payload = keys.length === 1 ? { what: 'probe_model', model: keys[0] } : { what: 'probe_model', models: keys.slice(0, 6) };
+    void (async (): Promise<void> => {
+      try {
+        const r: OpResult = await sendOp({ op_id: newOpId(), kind: 'settings', payload }, undefined, undefined, 45000, box.peerUrl);
+        if (r.phase === 'done') {
+          toast.success(r.message || '探活完成');
+        } else {
+          toast.error(opWords(r.phase, r.message));
+        }
+        const key = box.peerUrl ? PEER_SETTINGS_KEY : SETTINGS_KEY;
+        void qc.invalidateQueries({ queryKey: key });
+        window.setTimeout(() => void qc.invalidateQueries({ queryKey: key }), 1500);
+      } finally {
+        setProbing('');
+      }
+    })();
+  };
+
   return (
     <div className={`lx-panel${className ? ` ${className}` : ''}`}>
-      <div className="st-gr cfg">
-      {row('Harness', <Pick label="Harness" options={harnessOptions(data)} value={m?.harness ?? ''} onPick={(v: string) => box.edit((d, s) => pickHarness(d, s, v))} />)}
-      {row('供应商', <Pick label="供应商" options={providerOptions(data, m?.harness ?? '')} value={m?.provider ?? ''} onPick={(v: string) => box.edit((d, s) => pickProvider(d, s, v))} />)}
-      {row('模型', <Pick label="模型" options={modelOptions(data, m?.harness ?? '', m?.provider ?? '')} value={sel.model} onPick={(v: string) => box.edit((d, s) => pickModel(d, s, v))} />)}
-      {row('思考预算', <Pick label="思考预算" options={m?.budgets ?? []} value={sel.effort} onPick={(v: string) => box.edit((_d, s) => ({ ...s, effort: v }))} />)}
+      <div className="mp-wrap">
+        {/* 第一行：Harness 分段切换 + 供应商 */}
+        <div className="mp-row">
+          <div className="mp-field">
+            <span className="mp-label">Harness</span>
+            {harnesses.length <= 1 ? (
+              <span className="mp-static-chip">{harnesses[0]?.text ?? harness}</span>
+            ) : (
+              <div className="mp-seg" role="radiogroup" aria-label="Harness">
+                {harnesses.map((h: SettingsOption) => {
+                  const hHealth = bestHealth(data.models.filter((x) => x.harness === h.value));
+                  const on = h.value === harness;
+                  return (
+                    <button
+                      key={h.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={on}
+                      className={`mp-seg-btn${on ? ' on' : ''}`}
+                      onClick={() => box.edit((d, s) => pickHarness(d, s, h.value))}
+                    >
+                      <HealthDot health={hHealth} />
+                      <span>{h.text}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="mp-field grow">
+            <span className="mp-label">供应商</span>
+            {providers.length <= 1 ? (
+              <span className="mp-static-chip">{providers[0]?.text ?? '自带'}</span>
+            ) : providers.length <= 4 ? (
+              <div className="mp-seg" role="radiogroup" aria-label="供应商">
+                {providers.map((p: SettingsOption) => {
+                  const pHealth = bestHealth(data.models.filter((x) => x.harness === harness && x.provider === p.value));
+                  const on = p.value === provider;
+                  return (
+                    <button
+                      key={p.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={on}
+                      className={`mp-seg-btn${on ? ' on' : ''}`}
+                      onClick={() => box.edit((d, s) => pickProvider(d, s, p.value))}
+                    >
+                      <HealthDot health={pHealth} />
+                      <span>{p.text}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <CustomSelect
+                label="供应商"
+                compact
+                showHealthDot
+                options={providers.map((p: SettingsOption) => ({
+                  value: p.value,
+                  text: p.text,
+                  health: bestHealth(data.models.filter((x) => x.harness === harness && x.provider === p.value)),
+                }))}
+                value={provider}
+                onPick={(v: string) => box.edit((d, s) => pickProvider(d, s, v))}
+              />
+            )}
+          </div>
+        </div>
+
+        {/* 第二行：模型主选择器（带彩色可用性徽章）+ 一键测活 */}
+        <div className="mp-row">
+          <div className="mp-field grow">
+            <span className="mp-label">模型</span>
+            <div className="mp-model-bar">
+              <CustomSelect
+                label="模型"
+                searchable
+                searchPlaceholder="搜索模型…"
+                showHealthDot
+                options={modelChoices}
+                value={sel.model}
+                onPick={(v: string) => box.edit((d, s) => pickModel(d, s, v))}
+                headerSummary={modelSummary}
+                headerAction={
+                  visibleModels.length > 1 ? (
+                    <button
+                      type="button"
+                      className="cs-head-act"
+                      disabled={!!probing}
+                      title="探活当前列表前 4 个模型并刷新标签"
+                      onClick={() => runProbe(visibleModels.slice(0, 4).map((x) => x.key), 'batch')}
+                    >
+                      {probing === 'batch' ? <Loader2 className="mp-spin" style={{ width: 12, height: 12 }} /> : <Activity style={{ width: 12, height: 12 }} />}
+                      <span>{probing === 'batch' ? '检测中…' : '测前 4 个'}</span>
+                    </button>
+                  ) : null
+                }
+              />
+              {sel.model ? (
+                <button
+                  type="button"
+                  className="mp-probe-btn"
+                  disabled={!!probing}
+                  title="向当前所选模型发一次轻量探活请求，立刻更新可用性标签"
+                  onClick={() => runProbe([sel.model], 'one')}
+                >
+                  {probing === 'one' ? <Loader2 className="mp-spin" aria-hidden="true" /> : <Activity aria-hidden="true" />}
+                  <span>{probing === 'one' ? '检测中…' : '测一下'}</span>
+                </button>
+              ) : null}
+            </div>
+          </div>
+        </div>
+
+        {/* 第三行：思考预算（<=5 档直接分段按钮，一步点选） */}
+        <div className="mp-row">
+          <div className="mp-field grow">
+            <span className="mp-label">思考预算</span>
+            {budgets.length <= 1 ? (
+              <span className="mp-static-chip">{budgets[0]?.text ?? (sel.effort || '模型自动管理')}</span>
+            ) : budgets.length <= 5 ? (
+              <div className="mp-seg" role="radiogroup" aria-label="思考预算">
+                {budgets.map((b: SettingsOption) => {
+                  const on = b.value === sel.effort;
+                  return (
+                    <button
+                      key={b.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={on}
+                      className={`mp-seg-btn${on ? ' on' : ''}`}
+                      onClick={() => box.edit((_d, s) => ({ ...s, effort: b.value }))}
+                    >
+                      {b.text}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <CustomSelect
+                label="思考预算"
+                compact
+                options={budgets.map((b: SettingsOption) => ({ value: b.value, text: b.text }))}
+                value={sel.effort}
+                onPick={(v: string) => box.edit((_d, s) => ({ ...s, effort: v }))}
+              />
+            )}
+          </div>
+        </div>
+
+        {/* 附加配置区（普通话题：工作区、运行方式、工作模式、脱敏） */}
+        {modes.length || place || m?.redaction ? (
+          <div className="mp-extras">
+            {place ? (
+              <div className="mp-extra-item">
+                <span className="mp-label">工作区</span>
+                <CustomSelect
+                  label="工作区"
+                  compact
+                  searchable
+                  searchPlaceholder="搜索工作区…"
+                  options={data.workspaces.map((w) => ({ value: w.name, text: w.device ? `${w.name}（${w.device}）` : w.name }))}
+                  value={sel.workspace}
+                  onPick={(v: string) => box.edit((d, s) => pickWorkspace(d, s, v))}
+                />
+              </div>
+            ) : null}
+            {place ? (
+              <div className="mp-extra-item">
+                <span className="mp-label">运行方式</span>
+                <CustomSelect
+                  label="运行方式"
+                  compact
+                  options={data.run_modes.map((r) => ({
+                    value: r.value,
+                    text: r.text,
+                    disabled: device && r.value === 'worktree' ? '设备上只能原目录' : undefined,
+                  }))}
+                  value={device ? 'direct' : sel.run_mode}
+                  onPick={(v: string) => box.edit((_d, s) => ({ ...s, run_mode: v }))}
+                />
+                {device ? <span className="mp-extra-note">设备上只能原目录</span> : null}
+              </div>
+            ) : null}
+            {modes.length ? (
+              <div className="mp-extra-item">
+                <span className="mp-label">工作模式</span>
+                <CustomSelect
+                  label="工作模式"
+                  compact
+                  options={modes}
+                  value={sel.work_mode}
+                  onPick={(v: string) => box.edit((_d, s) => ({ ...s, work_mode: v }))}
+                />
+              </div>
+            ) : null}
+            {m?.redaction ? (
+              <div className="mp-extra-item">
+                <span className="mp-label">脱敏</span>
+                <div className="mp-seg" role="radiogroup" aria-label="敏感词脱敏">
+                  {[
+                    { value: 'off', text: '不脱敏' },
+                    { value: 'on', text: '脱敏' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={sel.redaction === opt.value}
+                      className={`mp-seg-btn${sel.redaction === opt.value ? ' on' : ''}`}
+                      onClick={() => box.setRedaction(opt.value as 'on' | 'off')}
+                    >
+                      {opt.text}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
       </div>
-      {modes.length || place || m?.redaction ? (
-      <div className="st-gr cfg">
-      {modes.length ? row('工作模式', <Pick label="工作模式" options={modes} value={sel.work_mode} onPick={(v: string) => box.edit((_d, s) => ({ ...s, work_mode: v }))} />) : null}
-      {place ? row(
-        '工作区',
-        <Pick
-          label="工作区"
-          options={data.workspaces.map((w) => ({ value: w.name, text: w.device ? `${w.name}（${w.device}）` : w.name }))}
-          value={sel.workspace}
-          onPick={(v: string) => box.edit((d, s) => pickWorkspace(d, s, v))}
-        />,
-      ) : null}
-      {place ? row(
-        '运行方式',
-        <Pick label="运行方式" options={data.run_modes} value={device ? 'direct' : sel.run_mode} onPick={(v: string) => box.edit((_d, s) => ({ ...s, run_mode: v }))} disabled={(v: string) => (device && v === 'worktree' ? '设备上只能原目录' : '')} />,
-        device ? '设备上只能原目录' : undefined,
-      ) : null}
-      {m?.redaction
-        ? row(
-            '脱敏',
-            <Pick label="敏感词脱敏" options={[{ value: 'off', text: '不脱敏' }, { value: 'on', text: '脱敏' }]} value={sel.redaction} onPick={(v: string) => box.setRedaction(v as 'on' | 'off')} />,
-          )
-        : null}
-      </div>
-      ) : null}
       {foot}
     </div>
   );
@@ -112,7 +354,7 @@ export const LaunchLine: React.FC<{ box: LaunchBox }> = ({ box }) => {
             ))}
           </div>
           <button type="button" className="lx-edit" aria-expanded={box.open} onClick={() => box.setOpen(!box.open)}>
-            {box.open ? '收起' : '调整'}
+            {box.open ? '收起' : '换配置'}
             {box.open ? <ChevronUp /> : <ChevronDown />}
           </button>
         </>

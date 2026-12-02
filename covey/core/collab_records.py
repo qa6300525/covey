@@ -12,7 +12,9 @@ and ``helpers`` (participants: key, role, project, label; a helper ``named`` whe
 clarification), ``text``, ``state``, ``reason`` (why not taken, failed, expired, cancelled), ``channel``, ``message_id``
 and ``job_key`` of its turn, ``attempt``, ``deadline`` (the queue's), ``evidence`` (what the answer stands on: a fork of
 the helper's session or its record, the helper's last ended task then), ``reply`` (the answer's words as the turn's
-authorized reply had them, when, the goal it answered, how many turns of the helper ended since).
+authorized reply had them, when, the goal it answered, how many turns of the helper ended since). 交回 (core/collab.py
+TOPIC_ASK): the record says ``hand_back``, and its asks ``mode`` "topic" and ``after`` (the helper's task the answer comes
+after): no channel, no message id, the helper's own turn answers.
 
 Standard library and core only.
 """
@@ -136,24 +138,29 @@ def participant(key, role, project="", label="", named=False) -> dict:
             "named": bool(named)}
 
 
-def new_record(collab_id, chat, *, root, integrator, helpers, goal_rev, source, now=None) -> dict:
+def new_record(collab_id, chat, *, root, integrator, helpers, goal_rev, source, now=None, window=None) -> dict:
     """A collaboration's first record, open, with no ask yet. ``root``: {message_id, job_key, job_id, topic, words};
-    ``integrator``/``helpers``: ``participant``s; ``source``: who started it (core/turn_source.py provenance)."""
+    ``integrator``/``helpers``: ``participant``s; ``source``: who started it (core/turn_source.py provenance); ``window``:
+    its seconds, ``window_seconds`` unless given (交回's is core/collab.py TOPIC_WINDOW_SECONDS)."""
     now = time.time() if now is None else now
     root = {**root, "words": str(root.get("words") or "")[:WORDS_CHARS]}
     return {"id": collab_id, "chat_id": str(chat), "root": root, "goal_rev": int(goal_rev or 0),
             "integrator": integrator, "helpers": list(helpers), "asks": [], "replies": [], "state": collab.OPEN,
-            "stopped_by": "", "source": dict(source or {}), "deadline": now + window_seconds(),
+            "stopped_by": "", "source": dict(source or {}), "deadline": now + (window or window_seconds()),
             "created_at": now}
 
 
-def new_ask(collab_id, *, to, frm, number, text, channel, now=None) -> dict:
-    """An ask in CHECKING (core/collab.py ask_id)."""
+def new_ask(collab_id, *, to, frm, number, text, channel, now=None, mode=collab.CHANNEL_ASK, after=0) -> dict:
+    """An ask in CHECKING (core/collab.py ask_id). ``mode`` TOPIC_ASK (交回) is answered by the helper's own turns after its
+    task ``after``: it has no channel and no message id of its own; an ask without ``mode`` is a channel's, as before."""
     now = time.time() if now is None else now
-    return {"id": collab.ask_id(collab_id, to, number), "to": str(to), "from": str(frm), "number": int(number),
-            "text": str(text or "")[:TEXT_CHARS], "state": collab.CHECKING, "reason": "", "channel": channel,
-            "message_id": "", "job_key": "", "attempt": 0, "deadline": now + queue_seconds(),
-            "evidence": {}, "reply": {}, "created_at": now, "updated_at": now}
+    found = {"id": collab.ask_id(collab_id, to, number), "to": str(to), "from": str(frm), "number": int(number),
+             "text": str(text or "")[:TEXT_CHARS], "state": collab.CHECKING, "reason": "", "channel": channel,
+             "message_id": "", "job_key": "", "attempt": 0, "deadline": now + queue_seconds(),
+             "evidence": {}, "reply": {}, "created_at": now, "updated_at": now}
+    if mode == collab.TOPIC_ASK:
+        found.update(mode=collab.TOPIC_ASK, channel="", after=int(after or 0))
+    return found
 
 
 def view(record) -> dict:
@@ -166,7 +173,9 @@ def view(record) -> dict:
             "goal_rev": record.get("goal_rev"), "root": {key: (record.get("root") or {}).get(key)
                                                          for key in ("message_id", "job_id", "topic")},
             "stopped_by": record.get("stopped_by") or "", "deadline": record.get("deadline"),
+            "hand_back": bool(record.get("hand_back")),
             "asks": [{"id": ask.get("id"), "from": ask.get("from"), "to": ask.get("to"), "number": ask.get("number"),
+                      "mode": ask.get("mode") or collab.CHANNEL_ASK,
                       "text": ask.get("text"), "state": ask.get("state"), "words": collab.ASK_WORDS.get(ask.get("state"), ""),
                       "reason": ask.get("reason") or "", "evidence": ask.get("evidence") or {},
                       "reply": {key: (ask.get("reply") or {}).get(key)

@@ -117,21 +117,6 @@ def flow(*elements):
                         for element in elements]}
 
 
-# compat(73dd0f3): a panel view saved before lookups of several names; retire when no proxy/panels record
-# has ``found`` without ``lookup`` (compat_report: panel-lookup)
-def legacy_lookup(found):
-    """A view's ``found`` from before several names (one query, its candidates) as a lookup."""
-    if not isinstance(found, dict):
-        return None
-    candidates = [c for c in found.get('candidates') or [] if isinstance(c, dict) and c.get('key')]
-    return {'id': '', 'text': str(found.get('query') or ''), 'items': [
-        {'query': str(found.get('query') or ''), 'state': 'choices' if candidates else 'none', 'candidates': candidates}]}
-
-
-def lookup_of(view):
-    return view.get('lookup') or legacy_lookup(view.get('found'))
-
-
 def addable(lookup, listed):
     """The unique matches of ``lookup`` not whitelisted yet: what 全部添加 adds."""
     return [i['candidates'][0] for i in (lookup or {}).get('items') or []
@@ -411,7 +396,7 @@ def add_part(ui, view, listed):
                                    pending=members['id']),
                          ui.button(MEMBERS_CANCEL, '取消', fit=True, pending=members['id'])))
 
-    lookup, group_rows, candidate_rows = lookup_of(view), [], []
+    lookup, group_rows, candidate_rows = view.get('lookup'), [], []
     if not lookup:
         return part, group_rows, candidate_rows
     lines = []

@@ -26,6 +26,37 @@ export function missingTable(e: unknown): boolean {
   return err?.code === '42P01' || err?.cause?.code === '42P01';
 }
 
+/** 查询参数里的整数：不是整数、超出 [lo, hi] 就是 null（调用方用默认） */
+export function intParam(raw: unknown, lo: number, hi: number): number | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const n: number = Number(raw);
+  return Number.isInteger(n) && n >= lo && n <= hi ? n : null;
+}
+
+/** 查询参数里的数（秒、seq 这类）：不是有限数就是 null */
+export function numParam(raw: unknown): number | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const n: number = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** 多台机器共用一个后端（docs/web.md 多台机器）：机器名。主节点（老地址 /openapi/sync 来的 Bridge）是空串，
+ * 别的机器走 /openapi/node/<机器名>/sync，页面读它的数据时带请求头 x-covey-node */
+export const NODE_HEADER = 'x-covey-node';
+const NODE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/u;
+
+/** 机器名：空或没给是主节点 ''；不合法返回 null（调用方回 400） */
+export function nodeName(v: unknown): string | null {
+  const s: string = typeof v === 'string' ? v.trim() : Array.isArray(v) && typeof v[0] === 'string' ? v[0].trim() : '';
+  if (!s) return '';
+  return NODE_RE.test(s) ? s : null;
+}
+
+/** 主节点之外的机器的 sync_state 行名：settings@rubrics、asks@rubrics、last_sync@rubrics */
+export function nodeStateName(name: string, node: string): string {
+  return node ? `${name}@${node}` : name;
+}
+
 export const MAX_BODY_BYTES = 64 * 1024;
 
 /** 正文单条 ≤64 KB，超了截断并写明 */

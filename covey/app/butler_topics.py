@@ -41,21 +41,21 @@ from covey.app.butler_model_choice import resolve
 from covey.app.launch_models import available_models
 from covey.cards.topic_card import topic_card
 from covey.app.relay_targets import butler_job_owner_message
-from covey.core import criteria, devices, butler, butler_settings, dispatch_records, projects
+from covey.core import criteria, devices, butler, butler_settings, dispatch_records, model_health, placement, projects, topic_first
 from covey.core.attachments import attachment_block
 from covey.core.card_sequence import file_card, reserve
 from covey.core.harness import backend_capabilities
-from covey.core.jobs import find_job_record
-from covey.core.statuses import RUNNING
+from covey.core.jobs import find_job_record, topic_job_records
+from covey.core.statuses import ENDED, RUNNING
 from covey.core.locks import LOCK, topic_lock
-from covey.core.butler_opened import done, record_path, request_token, save
+from covey.core.butler_opened import by_token, done, record_path, request_token, save
 from covey.core.butler import is_butler_topic
 from covey.core.redaction import TOPIC_KEY as REDACTION_KEY
 from covey.core.state import read_object, write_json
 from covey.core.history_storage import append_history
 from covey.core.steer import SteerRefused, SteerUncertain
 from covey.core.topics import (claim_area_root, load_topic, message_topic, read_topic, topic_label,
-                                       retired_topic, topic_title, workspace_locked)
+                                       retired_topic, topic_file, topic_files, topic_title, workspace_locked)
 from covey.core.workspaces import RUN_MODES, load_config, topic_context, touch_workspace
 
 NO_CHAT = "还不知道主人和机器人的私聊（主人还没在私聊里发过消息），没有执行。"
@@ -74,12 +74,46 @@ def lead_of(env, request):
     return (found.id, projects.read_record(Path(env.state_dir), found.id).get("name") or "") if found else None
 
 
+def link_back(env, request, ctx, topic_id, *, text, after=None) -> str:
+    """交回 (T1142): the topic ``topic_id`` this call of the butler's opened or handed work to (``text``: what it was asked)
+    answers the topic whose ask the butler's turn answers, when that ask said ``back`` and 协作 is on (app/butler_asks.py
+    back_of, app/collab_flow.py hand_back; ``env.collab`` is None with it off). What the call's answer says of it ('' when
+    nothing is linked: no such ask, a lead's call, the asking topic itself). ``after``: the topic's latest ended task, which
+    does not answer it (the topic's ended tasks now when not given); 0 for a topic just opened."""
+    feature = getattr(env, "collab", None)
+    if feature is None or lead_of(env, request) is not None:
+        return ""
+    from covey.app import butler_asks
+
+    back = butler_asks.back_of(env.state_dir, request.job_key)
+    if not back or back["topic"] == topic_id:
+        return ""
+    chat = back["chat"] or env.chat()
+    if after is None:
+        after = max((int(row.get("job_id") or 0) for row in topic_job_records(Path(env.state_dir), topic_id, chat_id=chat)
+                     if row.get("status") in ENDED), default=0)
+    root = {"message_id": back["message_id"], "job_key": back["job_key"], "job_id": back["job_id"], "words": back["words"]}
+    found = feature.hand_back(ctx, chat, root=root, integrator=back["topic"], helper=topic_id, text=text or back["ask"],
+                              after=after)
+    label = topic_label(Path(env.state_dir), back["topic"]) or "发起的话题"
+    if found.get("refused"):
+        return f"没能约好做完交回 {label}（{found['refused']}）：回复里告诉主人结论要到这个话题里看"
+    return f"它做完 Bridge 会把结论交回 {label}，{label} 接着合起来交给主人，你不用转述、不用等"
+
+
+def joined(text, more) -> str:
+    """``text`` (a call's answer) with ``more`` after it as a sentence of its own ('' adds nothing)."""
+    return f"{text.rstrip('。')}。{more}。" if more else text
+
+
 def dispatch_card(env, request, topic_id, **how):
     """The 派发卡 of the work topic_send ``request`` handed to the topic ``topic_id`` that was there (app/dispatch_cards.py:
     a reply in the thread of the owner's question), only with COVEY_DISPATCH_CARD=1: without it nothing is called and the
     topic's own cards are all there is. None for a project's lead's call: the project's card is the one (phase 2's P2-4).
     topic_start and topic_fork call none: the topic they open hangs its thread under the owner's question, or has its own
     card at the chat's top level (a second topic of the question, a question not known), and a 派发卡 said the same again."""
+    if placement.feishu_quiet():
+        return
     if dispatch_cards.enabled() and lead_of(env, request) is None:
         token = dispatch_cards.created(env, request, topic_id, request.job_key, token=request_token(request), **how)
         if token and getattr(env, "projects", None) is not None and projects.enabled():
@@ -98,17 +132,33 @@ def find_topic(env, chat, name):
     return found if isinstance(found, str) else found[1]
 
 
+_numbered = {}  # (state dir, chat, T number) -> topic id: a topic's number never changes once given (numbered_topic).
+
+
+def numbered_topic(state_dir, chat, number) -> str:
+    """The topic id of T``number`` in ``chat``, '' when there is none. One look at every topic.json fills the index for all
+    of them (T1037: a lead's project_checklist naming 43 topics read the 1100 topic.json files once a topic, 836 s on the
+    network disk, while every other call to the Bridge's tools waited); a later name is one read of its topic.json, to
+    make sure it is still that topic, and a number not in the index looks again (a new topic)."""
+    key = (str(state_dir), str(chat or ""), int(number))
+    known = _numbered.get(key)
+    if known and read_object(topic_file(Path(state_dir), known)).get("topic_number") == key[2]:
+        return known
+    for path in topic_files(state_dir):
+        data = read_object(path)
+        seen, topic = data.get("topic_number"), data.get("topic_id") or path.parent.name
+        if type(seen) is int and isinstance(topic, str) and topic:
+            _numbered[(key[0], str(data.get("chat_id") or ""), seen)] = topic
+    return _numbered.get(key, "")
+
+
 def topic_ref(env, chat, name):
     """(topic id, (app, context, topic.json)) of the owner's topic ``name`` as ``find_topic`` finds it; a str saying why not."""
     text = arg_text(name)
     found = None
     number = re.fullmatch(r"[Tt]?(\d+)", text)
     if number:
-        for path in (Path(env.state_dir) / "topics").glob("*/topic.json"):
-            data = read_object(path)
-            if data.get("topic_number") == int(number.group(1)) and data.get("chat_id") == chat:
-                found = data.get("topic_id")
-                break
+        found = numbered_topic(env.state_dir, chat, int(number.group(1))) or None
     elif re.fullmatch("[0-9a-f]{16,128}", text):
         found = text
     if not found:
@@ -139,16 +189,95 @@ def media_dir(ctx) -> Path:
 
 def handed(env, request, ctx):
     """(the owner's message the request's butler turn answers, the attachments of it the call hands ``ctx``'s
-    topic, carried into its incoming_media)."""
-    owner = butler_handoff.asked(env.state_dir, request.job_key)
+    topic, carried into its incoming_media). A project's lead's call hands on its own words (Asked with ``lead``; nothing
+    said, but with 话题优先 on what the owner said in the lead's turn he is in, quoted after its task: ``lead_heard``) and
+    the files of its turn it names (``attachments``), none unnamed."""
     lead = lead_of(env, request)
     if lead is not None:
-        # The words of a lead's turn are the Bridge's wake-up message unless the owner spoke in it (its message is the
-        # owner's, not a synthetic one): never quoted to a thread as the owner's.
-        owner = dataclasses.replace(owner if butler_job_owner_message(env.state_dir, request.job_key) else butler_handoff.Asked(),
-                                    lead=lead[1] or "专项")
-    items = butler_handoff.picked(owner.attachments, request.args.get("attachments"))
+        chosen = request.args.get("attachments")
+        heard = lead_heard(env.state_dir, request.job_key) if topic_first.enabled() else butler_handoff.Asked()
+        said = {"said": heard.said, "full": heard.full} if heard.said else {}
+        if not chosen or chosen == "none":
+            return butler_handoff.Asked(lead=lead[1] or "专项", **said), []
+        turn = butler_handoff.asked(env.state_dir, request.job_key)
+        owner = butler_handoff.Asked(attachments=turn.attachments, roots=turn.roots, lead=lead[1] or "专项", **said)
+        items = butler_handoff.picked(owner.attachments, chosen)
+        return owner, butler_handoff.carry(items, media_dir(ctx), owner.roots) if items else []
+    owner = butler_handoff.asked(env.state_dir, request.job_key)
+    owner, items = butler_handoff.chosen(owner, request.args.get("message"), request.args.get("attachments"))
     return owner, butler_handoff.carry(items, media_dir(ctx), owner.roots) if items else []
+
+
+def lead_heard(state_dir, job_key) -> butler_handoff.Asked:
+    """What the owner said in the lead's turn ``job_key`` when he is in it, for its hand-ons to quote (话题优先)."""
+    from covey.app import relay_targets
+    from covey.core.jobs import job_key as key_of
+
+    Asked, asked = butler_handoff.Asked, butler_handoff.asked
+    lead_record = find_job_record(Path(state_dir), str(job_key or ""))
+    if not lead_record:
+        return Asked()
+    first, job_id = relay_targets._origin_job(state_dir, lead_record)
+    origin_key = key_of(first, job_id)
+    record = find_job_record(Path(state_dir), origin_key) or lead_record
+    if projects.is_wake(lead_record.get("message_id")) or projects.is_wake(first):
+        return start_words(state_dir, record)
+    if first.startswith(relay_targets.PREFIX):
+        opened = by_token(state_dir, first[len(relay_targets.PREFIX):])
+        butler_key = str(opened.get("job_key") or "")
+        owner = asked(state_dir, butler_key) if butler_key else Asked()
+        if not owner.message_id:
+            return Asked()
+        number = butler_handoff.message_number(opened.get("message"))
+        return _spoken(owner.only(number) if number is not None else owner)
+    if first.startswith(("om_", "web-", placement.CONTINUATION)):
+        return _spoken(asked(state_dir, origin_key if record is not lead_record else job_key))
+    return Asked()
+
+
+def start_words(state_dir, job) -> butler_handoff.Asked:
+    """话题优先: the owner's words of the butler's turn that opened the project whose lead's first turn ``job`` is."""
+    if not isinstance(job, dict):
+        return butler_handoff.Asked()
+    try:
+        found = projects.topic_project(state_dir, str(job.get("topic_id") or ""))
+        record = projects.read_record(state_dir, found.id) if found is not None else {}
+    except (KeyError, OSError, ValueError):
+        return butler_handoff.Asked()
+    origin = record.get("origin") if isinstance(record.get("origin"), dict) else {}
+    if origin.get("kind") != "direct" or str(job.get("message_id") or "") != projects.wake_id(found.id, 1):
+        return butler_handoff.Asked()
+    key = str(origin.get("job_key") or "")
+    return _spoken(butler_handoff.asked(state_dir, key)) if key else butler_handoff.Asked()
+
+
+def handover_words(text) -> str:
+    """The owner's words of a 话题转交管家 message: his message whole when it is there, else what follows 说：."""
+    lines = str(text or "").split("\n")
+    if not lines or not lines[0].startswith("↪ ") or "转给管家" not in lines[0]:
+        return text
+    for at, line in enumerate(lines):
+        if line.startswith("主人在 ") and "的原话全文" in line:
+            return "\n".join(line[2:] if line.startswith("> ") else line for line in lines[at + 1:]).strip()
+    said = [line.split("说：", 1)[1] for line in lines[1:2] if line.startswith("你在 ") and "说：" in line]
+    return "\n".join(said).strip()
+
+
+def _spoken(owner) -> butler_handoff.Asked:
+    """``owner``'s words for a lead's hand-on to quote."""
+    Asked, NOTE = butler_handoff.Asked, butler_handoff.NOTE
+    full = owner.full if len(owner.full) == len(owner.said) else tuple(words for words, _ in owner.said)
+    said, kept = [], []
+    for (words, at), whole in zip(owner.said, full):
+        if str(words).startswith(NOTE) or str(whole).startswith(NOTE):
+            words = whole = butler_handoff.quoted_words(whole or words)
+            if not words:
+                continue
+        words, whole = handover_words(words), handover_words(whole)
+        said.append((words, at))
+        kept.append(whole)
+    found = Asked(said=tuple(said), full=tuple(kept))
+    return found if found.words.strip() else Asked()
 
 
 # topic_start ---------------------------------------------------------------------------------------------------
@@ -226,7 +355,7 @@ def device_binding(env, workspace, value, harness, title):
     return binding, device
 
 
-def plan_start(env, args, settings, *, ask=False):
+def plan_start(env, args, settings, *, ask=False, probe=None):
     """What topic_start opens: the Harness, model and budget as ``resolve`` finds them; the settings' workspace
     (a workspace there is always the one), else the call's; the settings' run mode and redaction, the call's
     ``redaction`` (true or false) in place of the latter. A str saying why not. ``ask`` (topic_start's): a topic that
@@ -239,7 +368,9 @@ def plan_start(env, args, settings, *, ask=False):
     click on the launch card then). It never redacts: a topic that would is refused as above, in a device's words. With
     多设备 off, a workspace written ``alias:path`` is refused (DEVICE_SWITCH_OFF), never resolved as a path here."""
     defaults = settings.topic_defaults
-    found = resolve(env.topics, env.state_dir, env.chat(), defaults, args)
+    if probe is None:
+        probe = bool(ask) and getattr(env, "profile", "") != "test-bot"
+    found = resolve(env.topics, env.state_dir, env.chat(), defaults, args, probe=bool(probe))
     if isinstance(found, str):
         return found
     app, base = found["app"], found["base"]
@@ -268,6 +399,8 @@ def plan_start(env, args, settings, *, ask=False):
             "effort": found["effort"], "work_mode": getattr(base, "work_mode", "") or "", "workspace": workspace,
             "workdir": binding.value if binding else str(Path(value).expanduser().resolve()),
             "run_mode": "direct" if binding else run_mode, "redaction": bool(wanted and redacts)}
+    if found.get("fallback_from"):
+        plan["fallback_from"] = found["fallback_from"]
     if binding is not None:
         plan.update(device=binding.device, device_title=device.title)
         if run_mode == "worktree":
@@ -311,6 +444,10 @@ def topic_start(env, request):
         return reply(False, "title 和 prompt 都不能为空。")
     if butler_handoff.choice_error(args.get("attachments")):
         return reply(False, butler_handoff.choice_error(args.get("attachments")))
+    if lead_of(env, request) is None:
+        msg_err = butler_handoff.message_error(args.get("message"), butler_handoff.asked(env.state_dir, request.job_key))
+        if msg_err:
+            return reply(False, msg_err)
     if args.get("project") is True and getattr(env, "projects", None) is not None and projects.enabled() and lead_of(env, request) is None:
         return env.projects.start(request, args)  # 直接开专项: a project, not a topic (COVEY_PROJECTS=1; the butler's call alone).
     path = record_path(env.state_dir, request)
@@ -325,9 +462,7 @@ def topic_start(env, request):
         # A worktree takes minutes to check out; the launch card creates it and survives a restart. A device's workspace
         # runs in 原目录 only: with 独立 worktree in the settings the owner's click on the launch card starts it there.
         plan["start"] = plan["run_mode"] == "direct" and not plan.get("worktree_wanted")
-        # Judged read-only and started without the owner's click: its first turn says so and is held to it
-        # (app/tool_limits.py LOOK). A plan saved before it has none: as before.
-        plan["read_only"] = bool(plan["start"]) and args.get("readonly") is True
+        # No read-only first turn any more (T956); a plan saved with ``read_only`` by an older release keeps it.
         record = {"request": request.id, "job_key": request.job_key, "chat_id": chat, "title": title,
                   "why": why, "plan": plan, "at": time.time(), "sequence": 0}
         save(path, record)
@@ -363,6 +498,12 @@ def _open(env, request, path, record, chat, prompt, args):
             + ("（设备上的工作区只能用原目录运行，设置里的独立 worktree 用不了，启动卡预选了原目录）"
                if plan.get("worktree_wanted") else ""))
     text += f"。可能重复：{'、'.join(twins)} 也在同一个仓库做相近的事（照开，没拦）" if twins else ""
+    fb = plan.get("fallback_from")
+    if isinstance(fb, dict) and fb.get("model"):
+        why_fb = model_health.error_label(fb.get("error", ""))
+        how_fb = "实测不可用" if fb.get("probed") else "冷却中"
+        text += f"。原定模型 {fb.get('harness') or plan['harness']}:{fb['model']} {why_fb}（{how_fb}），已自动改用 {plan['harness']}:{plan['model']}"
+    text = joined(text, link_back(env, request, app.harness.context, record["topic_id"], text=prompt, after=0))
     return done(path, record, reply(True, text, topic_id=record["topic_id"], label=label, root_message_id=root,
                                      started=bool(plan["start"])))
 
@@ -370,6 +511,11 @@ def _open(env, request, path, record, chat, prompt, args):
 def _place(env, request, path, record, chat, token):
     """Where the topic goes (``place``), decided once, and the root it takes from that: the owner's question for a
     话题区."""
+    if placement.feishu_quiet() and record.get("plan", {}).get("start", True):
+        if "area_root" not in record:
+            record["area_root"], record["area_taken"] = "", False
+            save(path, record)
+        return
     if "area_root" not in record:  # Decided once: a second try opens the topic the same way.
         record["area_root"], record["area_taken"] = place(env, request, chat)
         save(path, record)
@@ -384,6 +530,11 @@ def send_root(env, path, record, chat, title, config, token) -> bool:
     """The topic card at the top level as the topic's root, when ``_place`` gave it none; whether it has a root."""
     if record.get("root_message_id"):
         return True
+    if placement.feishu_quiet() and record.get("plan", {}).get("start", True):
+        # Quiet direct launch: assign a deterministic local root without sending a Feishu topic card.
+        record["root_message_id"] = f"quiet-topic-{token}"
+        save(path, record)
+        return True
     def created(card_id):
         record["card_id"] = card_id  # Kept first: a second try sends the same card.
         save(path, record)
@@ -397,14 +548,15 @@ def send_root(env, path, record, chat, title, config, token) -> bool:
     return True
 
 
-def bind_topic(env, app, request, path, record, args, event, config, kind="main") -> str:
+def bind_topic(env, app, request, path, record, args, event, config, kind="main", *, defer_number=False) -> str:
     """The topic's topic.json: its Harness, where it came from (``kind``: "main" the butler's, "web" the page's,
-    app/web_launch.py), and the model settings when it starts at once; then its topic card numbered. Its label ('' when
-    it has no number yet)."""
+    app/web_launch.py), and the model settings when it starts at once; then its topic card numbered (unless
+    ``defer_number`` is True, in which case the caller numbers the card asynchronously after finalizing ``record``).
+    Its label ('' when it has no number yet)."""
     plan, title = record["plan"], record["title"]
     target = topic_context(app.harness.context, event, app.store.sessions_dir)
     origin = {"kind": kind, "request": request.id, "job_key": request.job_key, "why": record["why"],
-              "readonly": args.get("readonly") is True, "user_requested": args.get("user_requested") is True,
+              "user_requested": args.get("user_requested") is True,
               "title": title, "at": record["at"]}
     lead = lead_of(env, request)
     if not record.get("topic_id"):
@@ -432,7 +584,7 @@ def bind_topic(env, app, request, path, record, args, event, config, kind="main"
         if plan["start"]:
             touch_workspace(target.state_dir, target.default_workdir, plan["workspace"])
     label = topic_label(Path(env.state_dir), record["topic_id"])
-    if label and not record.get("numbered") and record.get("card_id"):
+    if not defer_number and label and not record.get("numbered") and record.get("card_id"):
         record["numbered"] = number_card(env, path, record, topic_card(title, label=label, why=record["why"],
                                                                          config=config))
     return label
@@ -464,8 +616,12 @@ def place(env, request, chat) -> tuple:
     False) with the switch off or that message not known: the topic card and its thread, as before."""
     if not butler.enabled():
         return "", False
-    owner = butler_job_owner_message(env.state_dir, request.job_key)
-    if not owner:
+    number = butler_handoff.message_number(request.args.get("message"))
+    if number is not None and lead_of(env, request) is None:
+        owner = butler_handoff.asked(env.state_dir, request.job_key).only(number).message_id
+    else:
+        owner = butler_job_owner_message(env.state_dir, request.job_key)
+    if not owner or not owner.startswith("om_"):
         return "", False
     held = message_topic(Path(env.state_dir), chat, owner)
     free = (not held or is_butler_topic(held, chat)) and not dispatch_records.threaded(env.state_dir, chat, owner)
@@ -507,6 +663,8 @@ def hand_line(env, ctx, chat, request, record, kind, owner, text, items, token):
     a card whose whole block opens the owner's message at its place in the chat (thread_card), as text when that place cannot be read. The card's message id is
     the request record's ``thread_message_id``: the hook under the owner's message opens the thread at it
     (app/butler_reply.py hook_topics). Its key is the one the text always had, the card's that key's "-card"."""
+    if placement.feishu_quiet():
+        return
     from covey.app.answer_cards import ask_url
 
     try:
@@ -548,6 +706,10 @@ def topic_send(env, request):
         return reply(False, "text 不能为空：写这次交给它的事。")
     if butler_handoff.choice_error(request.args.get("attachments")):
         return reply(False, butler_handoff.choice_error(request.args.get("attachments")))
+    if lead_of(env, request) is None:
+        msg_err = butler_handoff.message_error(request.args.get("message"), butler_handoff.asked(env.state_dir, request.job_key))
+        if msg_err:
+            return reply(False, msg_err)
     found = find_topic(env, chat, request.args.get("topic"))
     if isinstance(found, str):
         return reply(False, found)
@@ -572,32 +734,38 @@ def topic_send(env, request):
     title = arg_text(request.args.get("title"), 40) or topic_title(Path(env.state_dir), ctx.topic_id)
     owner, items = handed(env, request, ctx)
     job = live_turn(app, ctx, chat)
+
+    def end(answer):
+        if answer.get("ok"):  # Handed on: it may be the topic whose result goes back to the asking one (交回).
+            answer = {**answer, "text": joined(answer["text"], link_back(env, request, ctx, ctx.topic_id, text=text))}
+        return done(path, record, answer)
+
     if job is not None:
         steer = butler_handoff.handoff_prompt(butler_handoff.STEER, label=label, title=title, task=text, owner=owner,
                                             items=items, extra=note)
         try:
             saved = app.steering.deliver_steer(ctx, job, steer, mid, shown=butler_handoff.shown(owner, text, items))
         except SteerUncertain as exc:
-            return done(path, record, reply(False, f"补充可能已送到 {label} 的任务 #{job.job_id}，送达没有确认（{exc}）；"
-                                             "不会重发，别再转一次。", **data, job_id=job.job_id, uncertain=True))
+            return end(reply(False, f"补充可能已送到 {label} 的任务 #{job.job_id}，送达没有确认（{exc}）；"
+                                    "不会重发，别再转一次。", **data, job_id=job.job_id, uncertain=True))
         except SteerRefused as exc:  # Nothing was sent (rule 6).
-            return done(path, record, reply(False, f"没有送进 {label} 正在跑的任务 #{job.job_id}：{exc}。没有发出；"
-                                             "等这一轮结束后再转，或者告诉主人。", **data, job_id=job.job_id))
+            return end(reply(False, f"没有送进 {label} 正在跑的任务 #{job.job_id}：{exc}。没有发出；"
+                                    "等这一轮结束后再转，或者告诉主人。", **data, job_id=job.job_id))
         hand_line(env, ctx, chat, request, record, butler_handoff.STEER, owner, text, items, token)
         dispatch_card(env, request, ctx.topic_id, mid=job.message_id, **project_hint(request))
-        return done(path, record, reply(True, f"已转给 {label}：{steered_words(job, saved)}。",
-                                         **data, job_id=job.job_id, steered=True))
+        return end(reply(True, f"已转给 {label}：{steered_words(job, saved)}。",
+                         **data, job_id=job.job_id, steered=True))
     if not workspace_locked(ctx):
-        return done(path, record, reply(False, f"{label} 还在等主人点启动卡上的开始，没有转；等它开工后再转。", **data))
+        return end(reply(False, f"{label} 还在等主人点启动卡上的开始，没有转；等它开工后再转。", **data))
     hand_line(env, ctx, chat, request, record, butler_handoff.NEXT, owner, text, items, token)
     # As a message written in the topic: its open question takes it, and a topic whose result or question card
     # has not arrived takes nothing.
     waiting = len(app.questions.pending_questions(ctx, chat))
     if app.workspace_command(ctx, words, chat, mid, "\n".join(attachment_block(items))):
         if waiting:
-            return done(path, record, reply(True, f"已转给 {label}：它在等主人回答问题，这条没有开下一轮，按话题里的消息处理"
-                                             "（只有一道题时作为回答，否则留给下一次回答），结果看话题。", **data, steered=False))
-        return done(path, record, reply(False, f"{label} 没有开下一轮：它的结果或问题卡还没送达，话题里有说明。", **data))
+            return end(reply(True, f"已转给 {label}：它在等主人回答问题，这条没有开下一轮，按话题里的消息处理"
+                                   "（只有一道题时作为回答，否则留给下一次回答），结果看话题。", **data, steered=False))
+        return end(reply(False, f"{label} 没有开下一轮：它的结果或问题卡还没送达，话题里有说明。", **data))
     if not (find_job_record(Path(env.state_dir), mid) or app.runtime.jobs.settling(mid)):
         content = butler_handoff.shown(owner, text, items)
         append_history(ctx.history_path, "user", content, {"message_id": mid})
@@ -605,9 +773,9 @@ def topic_send(env, request):
                                            items=items, extra=note)
         # Its card is headed by the topic's title, not the owner's words about where it goes.
         if app.submission.enqueue_chat_job(ctx, content, chat, mid, prompt_content=sent, title=title) is None:
-            return done(path, record, reply(False, f"{label} 的下一轮没有提交：模型配置无法确认。", **data))
+            return end(reply(False, f"{label} 的下一轮没有提交：模型配置无法确认。", **data))
     dispatch_card(env, request, ctx.topic_id, **project_hint(request))
-    return done(path, record, reply(True, f"已转给 {label}：它已经停了，开了下一轮。", **data, steered=False))
+    return end(reply(True, f"已转给 {label}：它已经停了，开了下一轮。", **data, steered=False))
 
 
 # topic_fork ----------------------------------------------------------------------------------------------------
@@ -621,6 +789,10 @@ def topic_fork(env, request):
         return reply(False, "title 和 prompt 都不能为空。")
     if butler_handoff.choice_error(request.args.get("attachments")):
         return reply(False, butler_handoff.choice_error(request.args.get("attachments")))
+    if lead_of(env, request) is None:
+        msg_err = butler_handoff.message_error(request.args.get("message"), butler_handoff.asked(env.state_dir, request.job_key))
+        if msg_err:
+            return reply(False, msg_err)
     found = find_topic(env, chat, request.args.get("topic"))
     if isinstance(found, str):
         return reply(False, found)
@@ -653,7 +825,7 @@ def topic_fork(env, request):
         with LOCK:
             new_topic = load_topic(Path(env.state_dir), fork["topic_id"])
             new_topic["origin"] = {"kind": "main", "request": request.id, "job_key": request.job_key, "why": "",
-                                   "readonly": False, "user_requested": False, "title": title,
+                                   "user_requested": False, "title": title,
                                    "at": record["at"], "fork_of": ctx.topic_id}
             write_json(Path(env.state_dir) / "topics" / fork["topic_id"] / "topic.json", new_topic,
                        ensure_ascii=False, indent=2)

@@ -85,6 +85,15 @@ def proxy_sender():
         return False
 
 
+DRIVE_SCOPE_NAMES = frozenset({"drive:file:upload", "space:folder:create", "docs:permission.member:create"})
+
+
+def artifact_upload(env=None) -> bool:
+    """Whether task artifacts should be uploaded to the bot's Feishu Drive (COVEY_ARTIFACT_UPLOAD; default on, 0/off disables)."""
+    val = str(cenv.get("COVEY_ARTIFACT_UPLOAD", "1", os.environ if env is None else env)).strip().lower()
+    return val not in ("0", "off", "false", "no")
+
+
 def switch(env, name):
     return str(cenv.get(name, "", env)).strip() == "1"
 
@@ -111,7 +120,7 @@ def required(env=None):
     pinned = switch(env, "COVEY_PINNED_TOPICS")
     if pinned:
         needs.append(Need("event", READ_EVENT, "话题看过没有（已读）"))
-    scopes = list(SCOPES)
+    scopes = [item for item in SCOPES if artifact_upload(env) or item[0] not in DRIVE_SCOPE_NAMES]
     if pinned or switch(env, "COVEY_PINNED_OVERVIEW"):
         scopes += PIN_SCOPES
     group_all = switch(env, "COVEY_GROUP_ALL_MESSAGES")

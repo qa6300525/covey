@@ -62,9 +62,9 @@ class ReplyState:
             raise self.error(failure_text("storage_failed"), "storage_failed") from None
 
     def result(self, text, session_id, *, status="completed", code="", identity=False,
-               cleanup=False, protection=False):
+               cleanup=False, protection=False, session_untouched=False):
         if self.storage_failed:
-            status, code, protection = "failed", "storage_failed", False
+            status, code, protection, session_untouched = "failed", "storage_failed", False, False
         if status == "completed" and not (identity and cleanup and protection):
             status, code = "failed", "cleanup_unconfirmed"
         is_error = status != "completed"
@@ -73,22 +73,25 @@ class ReplyState:
         detail = self.texts.get(code, "") if is_error else ""
         if not self.enabled:
             return RunResult(visible, session_id, is_error, failure_detail=detail)
+        untouched = bool(session_untouched and is_error and self.reply is None)
         outcome = ExecutionOutcome(status, code, identity, cleanup, protection,
             status == "completed" and identity and cleanup and protection,
-            self.reply.fingerprint if self.reply is not None else "")
+            self.reply.fingerprint if self.reply is not None else "",
+            session_untouched=untouched)
         return RunResult(visible, session_id, is_error, self.reply, outcome, detail)
 
     def finish(self, text, session_id, status, code, *, identity, cleanup, protection=None, cancel_event=None,
-               emit=None):
+               emit=None, session_untouched=False):
         """The turn's result once its process is gone: a completed turn stopped meanwhile is cancelled, and
         ``emit`` (RunRequest.emit) closes the trace first, which never fails the turn. ``protection``
         defaults to ``cleanup``."""
         if status == "completed" and cancel_event is not None and cancel_event.is_set():
-            status, code = "cancelled", "cancelled"
+            status, code, session_untouched = "cancelled", "cancelled", False
         if emit is not None:
             try:
                 emit("trace_finished", {}, None)
             except Exception:
                 pass
         return self.result(text, session_id, status=status, code=code, identity=identity, cleanup=cleanup,
-                           protection=cleanup if protection is None else protection)
+                           protection=cleanup if protection is None else protection,
+                           session_untouched=session_untouched)

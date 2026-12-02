@@ -4,6 +4,7 @@ cards for the upload) and the line or "你问" block atop it, through app/saved_
 Feishu's audit refuses even masked goes as a file of the same saved text, with one line why (``refused_as_file``)."""
 from __future__ import annotations
 
+import logging
 import dataclasses
 
 from covey.app import answer_cards, revisit_hint, saved_send
@@ -37,7 +38,7 @@ class AnswerParts:
         # The butler's card is in the owner's message's thread (core/placement.py Row.answer TOP): its
         # answer goes to the top level as a message of its own, a "你问" link to that message above it.
         row = placement.plan(ctx.state_dir, job).row
-        top = row.answer == placement.TOP
+        top = row.answer == placement.TOP or not str(getattr(ctx, "reply_to_message_id", "") or "").startswith("om_")
         # In a 话题区's thread it leads with the turn's status, T number and title instead.
         headed = not top and self.headed(row)
         head = saved_send.heads(top, headed, self.ask_block, self.answer_head)
@@ -86,7 +87,8 @@ class AnswerParts:
         trace = getattr(self.job, "tool_trace", None)
         try:
             return trace.snapshot() if trace is not None else None
-        except Exception:  # noqa: BLE001 - the line goes without its figures
+        except Exception as exc:  # the line goes without its figures
+            logging.getLogger(__name__).warning("answer process snapshot failed: %s", type(exc).__name__)
             return None
 
     def answer_tail(self):

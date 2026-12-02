@@ -8,20 +8,27 @@ automatically: the caller's checkpoint-aware retry owns that decision.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
+import os
 import subprocess
 import sys
 import time
 
 from covey.backends.codex.events import CodexEventAdapter
 from covey.backends.codex.rpc import AppServer, RpcError, failed
-from covey.backends.codex.turn import close_turn, paused_question_end, read_turn
+from covey.backends.codex.turn import close_turn, logged_words, paused_question_end, read_turn, said_words
 from covey.backends.codex.usage import CodexTurnUsage
 from covey.backends.codex import consult
-from covey.core.harness import CONSULT, LEAD, LOOK, READ, TOOL_LIMIT, JobCancelled, RunResult
+from covey.core import env as cenv
+from covey.core.failure import said_of
+from covey.core.file_lock import LOCK_ROOT_ENV, runtime_locks_enabled
+from covey.core.harness import CONSULT, LEAD, LOOK, PROXY, READ, TOOL_LIMIT, JobCancelled, RunResult, split_turn
 from covey.core.paths import entry_script
 from covey.core.process import device_of
-from covey.core.protocol import deliver_event
+from covey.core.protocol import deliver_event, retry_note
+
+OPEN_DELAYS = (1.5, 3.0)
 from covey.core.reply_state import ReplyState
 from covey.core.result import is_identifier
 from covey.core.usage import ActiveGenerationClock
@@ -44,6 +51,10 @@ CODEX_INSTRUCTIONS = (
     "（不要使用 request_user_input_async），以便飞书展示。不要把未回答视为同意。提问正文支持长文本；避免在普通最终答案中假装等待工具回答。"
     "子 agent 仅执行明确的子任务；最终由主任务汇总结果。结束主任务前必须等待所有子 agent 达到最终状态并收集结果，不能把仍在运行的子 agent 留到下一轮。"
 )
+
+# A thread with the rules as its developer instructions gets the turn's context in this file of its topic, the owner's
+# words alone as the message (core/harness.py split_turn).
+CONTEXT_FILE = "codex-turn.md"
 
 
 # A Bridge tool's call may take as long as core/butler_requests.py waits for its answer (120 seconds): Codex gives
@@ -81,6 +92,13 @@ def sandbox_mode(ctx) -> str:
     return str(ctx.options.get("sandbox") or "danger-full-access")
 
 
+def lock_roots() -> list:
+    """COVEY_LOCK_ROOT when it is set (docs/runtime-locks.md): commands in the turn take their locks there, as the
+    services do, so the sandbox lets them open them. [] without (the locks are beside the files, in roots it has)."""
+    root = cenv.get(LOCK_ROOT_ENV) if runtime_locks_enabled() else ""
+    return [root] if root and os.path.isdir(root) else []  # The services made it: a sandbox root must be there.
+
+
 def thread_params(ctx, session_id, instructions="", process=None):
     """The thread/start, thread/resume or thread/fork parameters of this turn, and the session it
     forks (None unless a new topic forks one). Codex keeps the developer instructions a thread
@@ -99,6 +117,8 @@ def thread_params(ctx, session_id, instructions="", process=None):
     else:
         cwd = str(ctx.workdir)
         writable = [str(ctx.state_dir / "checkpoints")]
+        if sandbox_mode(ctx) == "workspace-write":
+            writable += lock_roots()
         command = sys.executable
         # Attachments of this topic are downloaded outside the workspace, and so is
         # the transcript a model switch hands over (app/switch_handoff.py).
@@ -106,7 +126,7 @@ def thread_params(ctx, session_id, instructions="", process=None):
                 "--extra-root", str(ctx.history_path.parent / "incoming_media"),
                 "--extra-root", str(ctx.history_path.parent / "handoff")]
     params = {
-        "model": ctx.model,
+        **({"model": ctx.model} if ctx.model else {}),
         "cwd": cwd,
         "approvalPolicy": "never",
         "sandbox": sandbox_mode(ctx),
@@ -129,13 +149,19 @@ def thread_params(ctx, session_id, instructions="", process=None):
     return params, fork
 
 
+QUESTION_FLAG = "features.default_mode_request_user_input=true"
+PROXY_FLAGS = (QUESTION_FLAG, "features.memories=false", "memories.generate_memories=false", "memories.use_memories=false")
+
+
 def server_flags(ctx) -> list:
     """The app server's -c switches after its thread limit: the non-blocking question on, as before; a CONSULT turn's
     (backends/codex/consult.py FLAGS) instead: apps, plugins, memories, hooks and the question off; a READ, LOOK or LEAD
-    turn's (READING_FLAGS): apps, plugins, memories and hooks off, the question on."""
+    turn's (READING_FLAGS): apps, plugins, memories and hooks off, the question on; a 代答 turn's or a gateway model's
+    turn's (``PROXY_FLAGS``, ``options["model_provider"]``): the question on and Codex's memories neither read into the
+    turn nor made by this server (T1167)."""
     limit = ctx.options.get(TOOL_LIMIT)
     flags = (consult.FLAGS if limit == CONSULT else consult.READING_FLAGS if limit in (READ, LOOK, LEAD)
-             else ("features.default_mode_request_user_input=true",))
+             else PROXY_FLAGS if limit == PROXY or ctx.options.get("model_provider") else (QUESTION_FLAG,))
     return [part for flag in flags for part in ("-c", flag)]
 
 
@@ -155,7 +181,7 @@ def start_turn(rpc, request, ctx, prompt, session_id):
         {
             "threadId": rpc.thread_id,
             "input": [{"type": "text", "text": prompt}] + [{"type": "localImage", "path": path} for path in image_paths(ctx, request.inputs.attachments)],
-            "model": ctx.model,
+            **({"model": ctx.model} if ctx.model else {}),
             **({"effort": ctx.effort} if ctx.effort else {}),
             # A read-only turn says so for the turn too, whatever the thread resumed with; any other turn sends nothing
             # here, as before (its thread/resume's sandbox holds).
@@ -169,7 +195,7 @@ def start_turn(rpc, request, ctx, prompt, session_id):
         raise failed("identity_mismatch")
 
 
-def open_thread(rpc, request, state, observe):
+def open_thread(rpc, request, state, observe, instructions):
     """Initialize the app server and start, resume or fork the thread; check its identity."""
     ctx, session_id = request.context, request.session_id
     rpc.reply_state = state
@@ -180,7 +206,7 @@ def open_thread(rpc, request, state, observe):
     rpc.request("initialize", {"clientInfo": {"name": "feishu_bridge", "version": "1.0"},
                 "capabilities": {"experimentalApi": True}})
     rpc.send({"method": "initialized"})
-    params, fork = thread_params(ctx, session_id, request.instructions, rpc.process)
+    params, fork = thread_params(ctx, session_id, instructions, rpc.process)
     reply = rpc.request("thread/resume" if session_id else "thread/fork" if fork else "thread/start", params, timeout=60)
     rpc.thread_id = reply["thread"]["id"]
     if (not is_identifier(rpc.thread_id) or (session_id is not None and rpc.thread_id != session_id)
@@ -191,7 +217,8 @@ def open_thread(rpc, request, state, observe):
 
 
 def run_appserver(request, env):
-    ctx, prompt, session_id = request.context, request.prompt, request.session_id
+    ctx, session_id = request.context, request.session_id
+    instructions, prompt = split_turn(request, CONTEXT_FILE)
     state = CodexReplyState(ctx.options, request.inputs.run_id, request.publish)
     rpc = None
     observe, control, callback = request.observers.process, request.observers.control, request.observers.event
@@ -203,19 +230,42 @@ def run_appserver(request, env):
     generation_clock = None
     status, code, text = "failed", "transport_error", ""
     identity = cleanup = protection = False
+    turn_sent = False
     native_question = False
     paused_turn_id = ""
     legacy_exception = None
     try:
         # Bound before anything can fail, so that finally closes the server.
-        rpc = AppServer([*ctx.backend_cmd, "app-server", "--stdio", "-c", "agents.max_threads=4", *server_flags(ctx)],
-                        ctx.workdir, env, **({"ctx": ctx} if device_of(ctx) else {}))
-        rpc.no_questions = ctx.options.get(TOOL_LIMIT) == CONSULT  # A 协作 ask asks nobody (backends/codex/turn.py).
-        open_thread(rpc, request, state, observe)
+        # Pre-prompt thread initialization is side-effect-free: retry transient cold-start connection hiccups in-turn.
+        argv = [*ctx.backend_cmd, "app-server", "--stdio", "-c", "agents.max_threads=4", *server_flags(ctx)]
+        open_attempts = 0
+        while True:
+            rpc = AppServer(argv, ctx.workdir, env, **({"ctx": ctx} if device_of(ctx) else {}))
+            rpc.no_questions = ctx.options.get(TOOL_LIMIT) == CONSULT  # A 协作 ask asks nobody (backends/codex/turn.py).
+            try:
+                open_thread(rpc, request, state, observe, instructions)
+                break
+            except RpcError as exc:
+                if (exc.code == "identity_mismatch" or type(rpc) is not AppServer
+                        or open_attempts >= len(OPEN_DELAYS) or request.inputs.cancel_event.is_set()):
+                    raise
+                open_attempts += 1
+                try:
+                    rpc.close()
+                except Exception:
+                    pass
+                rpc = None
+                now = time.time()
+                note = retry_note(open_attempts, "启动连接临时异常", received_at=now, limit=len(OPEN_DELAYS))
+                note["text"] = f"启动连接临时异常，正在自动重试（第 {open_attempts}/{len(OPEN_DELAYS)} 次）…"
+                event("progress_note", note, None)
+                if request.inputs.cancel_event.wait(OPEN_DELAYS[open_attempts - 1]):
+                    raise JobCancelled("任务已停止") from None
         # Its own thread is never one of its subtasks (CodexEventAdapter.agents).
         adapter = CodexEventAdapter(lambda kind, data: event(kind, data, rpc), rpc.thread_id)
         generation_clock = ActiveGenerationClock()
         first_token_start = generation_clock.last
+        turn_sent = True
         start_turn(rpc, request, ctx, prompt, session_id)
         identity = True
         control(rpc)
@@ -223,6 +273,10 @@ def run_appserver(request, env):
             rpc, request, ctx, state, adapter, generation_clock, first_token_start, event, started, turn_usage, text)
         if finished:
             event("turn_finished", {}, rpc)
+        if status == "failed" and getattr(rpc, "turn_error", None) is not None:
+            # Only the run's log hears Codex's own words (app/runs.py); the card shows them too, secrets hidden (said_words).
+            event("backend_failure", {"status": status, "code": code, "stage": "turn",
+                                      "stderr": logged_words(rpc.turn_error)}, rpc)
     except JobCancelled as exc:
         status, code, legacy_exception = "cancelled", "cancelled", exc
     except subprocess.TimeoutExpired:
@@ -242,7 +296,7 @@ def run_appserver(request, env):
                 except Exception:
                     pass
             status, code, cleanup, protection = close_turn(rpc, control, event, status, code)
-    sid = rpc.thread_id if rpc is not None and rpc.thread_id else session_id
+    sid = rpc.thread_id if rpc is not None and rpc.thread_id else (session_id if turn_sent or code == "identity_mismatch" else None)
     cancel = request.inputs.cancel_event
     if native_question and status == "completed" and not cancel.is_set():
         refused = paused_question_end(rpc, state, ctx, started, paused_turn_id, identity and cleanup and protection)
@@ -251,6 +305,14 @@ def run_appserver(request, env):
         status, code = refused
     if legacy_exception is not None and not state.enabled:
         raise legacy_exception
+    untouched = status != "completed" and not turn_sent and code != "identity_mismatch"
     # trace_finished went out with the controls (close_turn).
-    return state.finish(text, sid, status, code, identity=identity, cleanup=cleanup, protection=protection,
-                        cancel_event=cancel)
+    result = state.finish(text, sid, status, code, identity=identity, cleanup=cleanup, protection=protection,
+                          cancel_event=cancel, session_untouched=untouched)
+    said = said_words(getattr(rpc, "turn_error", None)) if rpc is not None and status == "failed" else ""
+    if not said and rpc is not None and status == "failed":
+        # No turn error said why (the app server ended, a protocol fault): its last error line, else its exit code.
+        lines = list(getattr(rpc, "error_lines", None) or ())
+        code_of = rpc.process.poll() if getattr(rpc, "process", None) is not None else None
+        said = said_of(lines[-1]) if lines else (f"codex app-server {code}，退出码 {code_of}" if type(code_of) is int else "")
+    return dataclasses.replace(result, backend_said=said) if said and result.is_error else result

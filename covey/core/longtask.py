@@ -190,7 +190,8 @@ class TaskMonitor:
         device = self.device_facts()
         steps, step_doing = step_text(self.steps, self.step_times, wall)
         waiting = cp.get("requires_user") is True and bool(question)
-        found = self.progress(wall, quiet, elapsed, waiting or bool(retry), alive)
+        retry_stalled = bool(retry) and quiet >= 120
+        found = self.progress(wall, quiet, elapsed, waiting or (bool(retry) and not retry_stalled), alive)
         return Facts(
             elapsed=elapsed, quiet=quiet, alive=alive, finished=alive is False and returncode == 0,
             phase=self.phase, last_event=self.last_event,
@@ -256,8 +257,8 @@ class TaskMonitor:
             self.stepped = self.stepped or bool(self.steps)
             self.step_times = clock_steps(self.steps, self.step_times, int(self.wall()))
             self.delivery = checkpoint_delivery(cp) or self.delivery
-            if self.images is not None:
-                self.images(cp)
+        if self.images is not None:
+            self.images(cp)  # Each reading: a file it lists may be written again, the checkpoint as it was.
         return cp, changed
 
     def trace_activity(self, now):
@@ -300,4 +301,4 @@ class TaskMonitor:
         self.thread.join()
         with self.lock:
             if self.images is not None:  # One written as the turn ended: its last tick may have been before it.
-                self.images(read_checkpoint(self.checkpoint))
+                self.images(read_checkpoint(self.checkpoint), final=True)

@@ -2,7 +2,14 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import type { LaunchData, LaunchModel, LaunchPayload, LaunchWorkspace, SayFile, SettingsOption, SnapshotResponse } from '@shared/api.interface';
-import { newOpId, SNAPSHOT_KEY, useSettings } from '@client/src/hooks/use-workbench';
+import {
+  isPeerTopic,
+  isPeerWorkspace,
+  mergeLaunchWorkspaces,
+  normalizePeerLaunchData,
+  rawPeerWorkspace,
+} from '@client/src/api/peer';
+import { newOpId, SNAPSHOT_KEY, useMe, usePeerSettings, useSettings } from '@client/src/hooks/use-workbench';
 import { pref, setPref } from './lib';
 import { opWords } from './opWords';
 import { sendOp, type OpResult } from './sendOp';
@@ -36,8 +43,6 @@ function uniq(d: LaunchData, pick: (m: LaunchModel) => [string, string], keep: (
 export const harnessOptions = (d: LaunchData): SettingsOption[] => uniq(d, (m: LaunchModel) => [m.harness, m.harness_title]);
 export const providerOptions = (d: LaunchData, harness: string): SettingsOption[] =>
   uniq(d, (m: LaunchModel) => [m.provider, m.provider_title], (m: LaunchModel) => m.harness === harness);
-export const modelOptions = (d: LaunchData, harness: string, provider: string): SettingsOption[] =>
-  uniq(d, (m: LaunchModel) => [m.key, m.label], (m: LaunchModel) => m.harness === harness && m.provider === provider);
 
 /** 规则 2：换 Harness */
 export function pickHarness(d: LaunchData, sel: Sel, harness: string): Sel {
@@ -119,15 +124,19 @@ export interface LaunchBox {
   setRedaction: (v: 'on' | 'off') => void;
   phase: Phase;
   message: string;
+  /** 目标数据机地址（选中数据机工作区时有值，本机为 undefined） */
+  peerUrl?: string;
   /** 发出；done 时调用 onDone（清输入框）；之后等话题出现在快照里再跳过去 */
   send: (text: string, onDone: () => void, files?: SayFile[]) => void;
 }
 
 const sleep = (ms: number): Promise<void> => new Promise<void>((r) => window.setTimeout(r, ms));
 
-/** 页面用的开新话题：没有 launch 块（旧 Covey）是 null */
+/** 页面用的开新话题：没有 launch 块（旧 Covey）是 null；配置了数据机时把数据机工作区一并纳入工作区下拉 */
 export function useLaunchBox(): LaunchBox | null {
   const { data: settings } = useSettings();
+  const { data: peerSettings } = usePeerSettings();
+  const { data: me } = useMe();
   const st: Store = useStore();
   const qc = useQueryClient();
   const nav = useNavigate();
@@ -140,15 +149,52 @@ export function useLaunchBox(): LaunchBox | null {
       alive.current = false;
     };
   }, []);
-  const data: LaunchData | undefined = settings?.data?.launch;
-  if (!data) return null;
+  const localLaunch: LaunchData | undefined = settings?.data?.launch;
+  const peer = me?.peer ?? null;
+  const peerLaunchRaw: LaunchData | undefined = peer ? peerSettings?.data?.launch : undefined;
+  const peerLaunch: LaunchData | undefined = peer && peerLaunchRaw ? normalizePeerLaunchData(peerLaunchRaw, peer) : undefined;
+  if (!localLaunch && !peerLaunch) return null;
+
+  const allWorkspaces: LaunchWorkspace[] = mergeLaunchWorkspaces(localLaunch, peerLaunchRaw, peer);
+  const targetPeer: boolean = !!peerLaunch && (!localLaunch || (!!st.touched && isPeerWorkspace(st.touched.workspace, peer)));
+  const activeBase: LaunchData = targetPeer ? peerLaunch! : localLaunch!;
+  const data: LaunchData = { ...activeBase, workspaces: allWorkspaces };
   const kept: Sel | null = st.touched && modelOf(data, st.touched.model) ? st.touched : null;
-  const sel: Sel = kept ?? data.preselect;
-  const edit = (f: (d: LaunchData, s: Sel) => Sel): void => put({ touched: f(data, sel) });
+  const sel: Sel =
+    kept ??
+    (st.touched && isPeerWorkspace(st.touched.workspace, peer) === targetPeer
+      ? { ...data.preselect, workspace: st.touched.workspace }
+      : data.preselect);
+  const peerUrl: string | undefined = targetPeer && peer ? peer.url : undefined;
+
+  const edit = (f: (d: LaunchData, s: Sel) => Sel): void => {
+    const rawNext: Sel = f(data, sel);
+    const nextIsPeer: boolean = !!peerLaunch && isPeerWorkspace(rawNext.workspace, peer);
+    if (nextIsPeer !== targetPeer) {
+      const nextBase: LaunchData | undefined = nextIsPeer ? peerLaunch : localLaunch;
+      if (nextBase) {
+        const nextData: LaunchData = { ...nextBase, workspaces: allWorkspaces };
+        const switched: Sel = pickWorkspace(nextData, { ...nextBase.preselect, workspace: rawNext.workspace }, rawNext.workspace);
+        put({ touched: switched });
+        return;
+      }
+    }
+    put({ touched: rawNext });
+  };
+
   const send = (text: string, onDone: () => void, files: SayFile[] = []): void => {
     const value: string = text.trim();
     if (!value || phase === 'sending') return;
-    const payload: LaunchPayload = { ...sel, text: value, run_mode: onDevice(data, sel) ? 'direct' : sel.run_mode, ...(files.length ? { files } : {}) };
+    const rawWs: string = targetPeer
+      ? rawPeerWorkspace(sel.workspace, peer, peerLaunchRaw?.preselect.workspace || 'workspace')
+      : sel.workspace;
+    const payload: LaunchPayload = {
+      ...sel,
+      workspace: rawWs,
+      text: value,
+      run_mode: onDevice(data, sel) ? 'direct' : sel.run_mode,
+      ...(files.length ? { files } : {}),
+    };
     setPhase('sending');
     setMessage('');
     void (async (): Promise<void> => {
@@ -159,7 +205,7 @@ export function useLaunchBox(): LaunchBox | null {
         }
       };
       // 开话题要先取回附件，回执可能比别的操作慢：多等一会（2 分钟），等满了也不算失败
-      const r: OpResult = await sendOp({ op_id: newOpId(), kind: 'launch', payload: { ...payload } }, undefined, () => !alive.current, 120000);
+      const r: OpResult = await sendOp({ op_id: newOpId(), kind: 'launch', payload: { ...payload } }, undefined, () => !alive.current, 120000, peerUrl);
       if (r.phase === 'unsent' || r.phase === 'failed') {
         show('failed', opWords(r.phase, r.message));
         return;
@@ -172,15 +218,18 @@ export function useLaunchBox(): LaunchBox | null {
       if (alive.current) onDone();
       show('done', r.message);
       const num: number = Number(/T(\d+)/.exec(r.message)?.[1] ?? 0);
-      // 等新话题推上来再跳（Covey 回执前就推它；现网第一次验收等了一分多钟，这里最多等 90 秒）
+      // 等新话题推上来再跳：按目标机器匹配 T 号，防止本机与数据机同号跳错
       for (let k = 0; num && k < 90 && alive.current; k += 1) {
-        void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
-        const t = qc.getQueryData<SnapshotResponse>(SNAPSHOT_KEY)?.topics.find((x) => x.number === num && x.kind === 'topic');
+        if (k > 0) await sleep(k < 12 ? 350 : 1000);
+        if (!alive.current) return;
+        await qc.refetchQueries({ queryKey: SNAPSHOT_KEY, type: 'active' });
+        const t = qc.getQueryData<SnapshotResponse>(SNAPSHOT_KEY)?.topics.find(
+          (x) => x.number === num && x.kind === 'topic' && isPeerTopic(x.key) === targetPeer,
+        );
         if (t) {
           nav(`/topics/${encodeURIComponent(t.key)}`);
           return;
         }
-        await sleep(1000);
       }
     })();
   };
@@ -189,6 +238,7 @@ export function useLaunchBox(): LaunchBox | null {
     sel,
     mode: st.mode,
     open: st.open,
+    peerUrl,
     setMode: (m: 'butler' | 'new') => {
       setPref('launch_mode', m);
       put({ mode: m });

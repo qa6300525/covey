@@ -2,11 +2,13 @@
 questions to the web page (网页应用) and fetches what the page sent, which app/web_ops.py does. Off by default: without the switch
 there is no thread and no request.
 
-- ``WebSync`` (app/unified.py PARTS ``web_sync``, a feature object: ``threads()``, none without the switch): three supervised threads.
+- ``WebSync`` (app/unified.py PARTS ``web_sync``, a feature object: ``threads()``, none without the switch): four supervised threads.
   ``web-push`` (the quick looks, ``push_hot``) builds the hot items (``Collector.collect_hot``, app/web_collect.py), keeps those whose ``rev``
   (core/web_sync.py) differs from what was sent, and posts them to /sync/upsert in batches, then a batch of what the pass read; ``web-pass``
   (``pass_once``) reads the full pass a slice a step into that backlog; ``web-inbox`` asks /sync/inbox, writes each operation's seq and op_id
-  into the ledger before it is done, does it (``Ops.run``) and acknowledges it at /sync/ack. A failed request backs off (2, 4 ... 30 seconds)
+  into the ledger before it is done, does it (``Ops.run``), acknowledges it at /sync/ack at once and then runs what it left for after the ack
+  (app/card_lanes.py ``after_ack``, in ``OpLanes``); ``web-touch`` (``touch_once``) builds what an operation touched and pushes it at once,
+  not at the quick look's turn. A failed request backs off (2, 4 ... 30 seconds)
   and touches no other thread.
 - What is read, and how often: every ``push_seconds``, and at once when this process wrote a job or a question (core/store.py listen: an
   answer on a card), only the running tasks, the pending questions and the tasks waiting for 开始 on a launch card (three index queries, the
@@ -32,17 +34,22 @@ there is no thread and no request.
 Rule 1 (AGENTS.md): no lock is held across a request; records are read, not locked."""
 from __future__ import annotations
 
+import collections
+from concurrent.futures import ThreadPoolExecutor
+import functools
+import itertools
 import json
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
-from covey.app import web_images
+from covey.app import card_lanes, web_images
 from covey.app.web_collect import Collector, Shared
 from covey.app.web_ops import Ops
-from covey.app.web_push_client import Client, Stuck, WebError, Worker
-from covey.core import avatars, store, web_sync
-from covey.core.state import read_object, write_json
+from covey.app.web_push_client import TIMEOUT, Client, Stuck, WebError, Worker
+from covey.core import avatars, queued_inputs, store, topic_pins, web_sync
+from covey.core.state import epoch_seconds, read_object, write_json
 
 FULL_SECONDS = web_sync.FULL_SECONDS  # A full pass starts this long after the last one ended (its own thread reads it a slice a step).
 STEP_BYTES = web_sync.BATCH_BYTES  # What a quick look sends of the pass's items (the backlog) after its own: one batch.
@@ -54,13 +61,82 @@ STUCK_SECONDS = 60  # A step with no progress in this long is left behind (an NF
 # The quick look's own limit: what runs, asks or just ended waits no longer than this for a read stuck on the network disk
 # (2026-11-23 T673: an open of a running topic's topic.json held its thread over 2 minutes while other processes read the file in 5 ms).
 HOT_STUCK_SECONDS = 15
+# A step waiting on the page's answer (``posting``: /sync/upsert) is not stuck before its request could time out: left behind at
+# 15 s of a 20 s request, its POST still went out and the new thread sent the same batch again (T86 体检第 6 条, 31 times).
+POSTING = "posting"
+POST_STUCK_SECONDS = TIMEOUT + 5
 HOT_WAIT = 5.0  # Seconds a quick look waits for a store's lock (core/store.py bounded) before it gives its step up: another thread's scan may be stuck.
 HOT_GAP = 0.25  # The least time between two quick looks, however often this process writes a record.
+HOT_PUSH_SECONDS = 0.5  # Faster quick-look cadence while any topic/subagent is actively running.
 PASS_PAUSE = 1.0  # Seconds between two steps of a pass (each a slice of PASS_SLICE topics), and between two checks whether one is due.
 BUSY_EVERY = 60  # A quick look given up for a busy store is logged the first time, then every this many.
 MAX_LEFT = 3  # Left-behind steps still stuck: with this many no new thread is started until one of them ends, or LEFT_WAIT has passed.
 LEFT_WAIT = 300  # Seconds waited at MAX_LEFT; then the next step runs in a new thread anyway (an open stuck for good must not stop the push).
 IMAGES_WAIT = 300  # Seconds images are held back after the page did not take one (push_images).
+INBOX_WAIT_MS = 8000  # Long-poll window on /sync/inbox when idle so page actions wake in ~0 ms without busy polling.
+INBOX_QUEUE_WAIT_MS = 400  # Shorter wait when a topic has queued_inputs waiting to drain on job completion.
+PACE_SECONDS = 60.0  # A quick look's and a touch's step times are logged once this often (Pace).
+PACED = ("push",)  # The loops whose step times are logged by loop(); a touch logs its own (from its wake, not its wait).
+PATCHES = ("seen", "dismiss", "topic_pin")
+
+
+class Pace:
+    """How long the steps of a loop took, one line a minute: ``web sync push steps=N p50=…ms p90=…ms max=…ms`` (2026-11-25 T765:
+    the quick look meant to run every second ran about every 3 s, and nothing said so)."""
+
+    def __init__(self, log, every=PACE_SECONDS, clock=time.monotonic) -> None:
+        self.log, self.every, self.clock = log, every, clock
+        self.seconds, self.since = {}, {}
+
+    def note(self, label, seconds) -> None:
+        now = self.clock()
+        self.seconds.setdefault(label, []).append(seconds)
+        since = self.since.setdefault(label, now)
+        if now - since >= self.every:
+            got = sorted(self.seconds.pop(label))
+            self.since[label] = now
+            at = lambda share: got[min(len(got) - 1, int(len(got) * share))] * 1000  # noqa: E731
+            self.log(f"web sync {label} steps={len(got)} p50={at(0.5):.0f}ms p90={at(0.9):.0f}ms max={got[-1] * 1000:.0f}ms")
+
+
+class OpLanes:
+    """The page's post-ack follow-ups in order within a lane (a topic, a project, the chat) and side by side across lanes: a thread
+    for each lane that has work, gone once it has none (one stuck on Feishu or the network disk holds its lane, not the others).
+    ``put`` gives the Event set once that work has run."""
+
+    def __init__(self, log) -> None:
+        self.log = log
+        self.lock = threading.Lock()
+        self.lanes = {}  # lane -> deque of (work, done); present while its thread runs
+        self.count = itertools.count(1)
+
+    def put(self, lane, work) -> threading.Event:
+        done = threading.Event()
+        with self.lock:
+            start = lane not in self.lanes
+            if start:
+                self.lanes[lane] = collections.deque()
+            self.lanes[lane].append((work, done))
+        if start:
+            threading.Thread(target=self.drain, args=(lane,), name=f"web-op-{next(self.count)}", daemon=True).start()
+        return done
+
+    def drain(self, lane) -> None:
+        while True:
+            with self.lock:
+                items = self.lanes[lane]
+                if not items:
+                    del self.lanes[lane]
+                    return
+                work, done = items[0]
+            try:
+                work()
+            except Exception as exc:  # noqa: BLE001 - one operation must not end its lane
+                self.log(f"web op lane error: {type(exc).__name__}")
+            finally:
+                done.set()
+                with self.lock:
+                    items.popleft()
 
 
 class WebSync:
@@ -75,9 +151,13 @@ class WebSync:
         self.images = None  # web_images.WebImages, made once the state directory is known (images_ready)
         self.collector = Collector(env, None, runtime.log, shared=self.shared)  # The quick looks' (push_hot).
         self.passer = Collector(env, None, runtime.log, shared=self.shared)  # The pass's (pass_once).
+        self.toucher = Collector(env, None, runtime.log, shared=self.shared)  # What the page just acted on (touch_once).
+        self.touch_due, self.touch_lock, self.touch_event = set(), threading.Lock(), threading.Event()
+        self.post_lock = threading.Lock()  # Choosing what is fresh and posting it, one thread at a time (push_hot, touch_once).
         self.images_ready()
-        self.ops = Ops(env, hear, fetch=self.client.request, login=login)
+        self.ops = Ops(env, hear, fetch=self.client.request, login=login, on_touch=self._touch_topic)
         self.sent = {}  # (type, key) -> the rev pushed last.
+        self.topic_items = {}  # topic id -> the topic item last posted (its ``sent`` rev): what ``patch_topic`` changes a field of.
         # (type, key) -> (item, whose, seq): what a pass read and the page has not got, the newest read of each; sent a batch a quick look.
         self.backlog, self.backlog_lock = {}, threading.Lock()
         # whose (a topic id, "project:<id>", "collab:<id>") -> the seq of its newest read handed to the page: an older read of it is
@@ -95,6 +175,15 @@ class WebSync:
         self.tidy_stamps, self.tidy_lock, self.tidy_failed = None, threading.Lock(), 0  # The 整理专项 item (push_tidy).
         self.asks_failed, self.asks_tried, self.asks_full = 0, None, False  # The 要你处理 item (push_asks): failures in a row, the rev tried last, a pass began.
         self.ledger = None
+        self.op_lanes = OpLanes(runtime.log)
+        self.inbox_waited = False
+        self.pace = Pace(runtime.log)
+        # The last completely consumed page. On restart scan from zero: the server only returns unacked rows,
+        # including any earlier rows left behind if a fast operation from their page was prioritized before a crash.
+        self._inbox_after = 0
+        self._in_flight_ops: set[str] = set()
+        self._in_flight_lock = threading.Lock()
+        self._slow_inbox_pool: ThreadPoolExecutor | None = None
         self.down = {}  # thread name -> failures in a row.
         self.images_wait, self.images_down = 0.0, 0  # push_images: no sending before this time; failures in a row.
 
@@ -108,22 +197,38 @@ class WebSync:
         return (("web-push", lambda ctx: self.run_push()),
                 ("web-pass", lambda ctx: self.loop("pass", self.pass_once, lambda: PASS_PAUSE, self.start_over_pass,
                                                    lambda: self.passer.moved, where=lambda: self.passer.doing)),
-                ("web-inbox", lambda ctx: self.loop("inbox", self.inbox_once, lambda: self.client.known("poll_seconds", web_sync.POLL_SECONDS),
-                                                    again=True)))
+                ("web-inbox", lambda ctx: self.loop("inbox", lambda: self.inbox_once(async_slow=True, wait_ms=INBOX_WAIT_MS),
+                                                    self.inbox_pause, again=True)),
+                ("web-touch", lambda ctx: self.loop("touch", self.touch_once, lambda: 0, self.start_over_touch,
+                                                    lambda: self.toucher.moved, stuck=HOT_STUCK_SECONDS, where=lambda: self.toucher.doing)))
+
+    def inbox_pause(self) -> float:
+        """Seconds between two asks of the inbox: none after one the page held (it waits for the next operation itself), else poll_seconds."""
+        return 0 if self.inbox_waited else self.client.known("poll_seconds", web_sync.POLL_SECONDS)
 
     def run_push(self) -> None:
         """The quick looks' thread: every push_seconds, and at once (HOT_GAP apart at most) when this process wrote a job or a question."""
         store.listen(self.heard)
         try:
-            self.loop("push", self.push_hot, lambda: self.client.known("push_seconds", web_sync.PUSH_SECONDS), self.start_over_hot,
+            def cadence() -> float:
+                base = self.client.known("push_seconds", web_sync.PUSH_SECONDS)
+                return min(base, HOT_PUSH_SECONDS) if self.collector.hot else base
+            self.loop("push", self.push_hot, cadence, self.start_over_hot,
                       lambda: self.collector.moved, stuck=HOT_STUCK_SECONDS, wake=self.wake, where=lambda: self.collector.doing)
         finally:
             store.unlisten(self.heard)
 
     def heard(self, folder, name) -> None:
-        """core/store.py listen: this process wrote record ``name`` in ``folder`` (a card's answer, a job's start or end)."""
-        if folder in ("jobs", "questions"):
+        """core/store.py listen: this process wrote record ``name`` in ``folder`` (a card's answer, a job's start or end, or a topic switch)."""
+        if folder in ("jobs", "questions", "topics"):
             self.wake.set()
+
+    def _touch_topic(self, topic: str) -> None:
+        """Mark ``topic`` dirty and wake both the touch thread and the quick push thread immediately."""
+        if topic:
+            self.collector.touch(topic)
+            self.wake.set()
+            self.touch_soon([topic])
 
     def loop(self, label, step, seconds, reset=None, moved=None, again=False, stuck=None, wake=None, where=None) -> None:
         """``step`` every ``seconds()``, in a Worker; a failure is logged (the first, then every tenth) and waited out 2, 4 ... MAX_BACKOFF
@@ -132,19 +237,27 @@ class WebSync:
         (none while MAX_LEFT left-behind ones are still stuck). With ``again``, a step that returned something (the inbox's new operations)
         is followed by the next at once: the page's next click is waiting. With ``wake`` (an Event), setting it ends the wait between two
         steps that went well early, HOT_GAP after the last at the least. ``where()``: what a step left behind was at, for its log line."""
-        limit = STUCK_SECONDS if stuck is None else stuck
+        base = STUCK_SECONDS if stuck is None else stuck
+
+        def allowance() -> float:
+            """``base``, or POST_STUCK_SECONDS while the step waits on the page's answer."""
+            return max(base, POST_STUCK_SECONDS) if where is not None and where() == POSTING else base
         worker, left = Worker(f"web-{label}-step"), []
         while not self.runtime.shutdown.is_set():
             backing = False
             try:
-                got = worker.call(step, limit, moved)
+                began = time.monotonic()
+                got = worker.call(step, allowance, moved)
+                if label in PACED:
+                    self.pace.note(label, time.monotonic() - began)
                 if self.down.pop(label, 0):
                     self.runtime.log(f"web sync {label} recovered")
                 wait = 0 if again and got else seconds()
             except Stuck:
                 left = [each for each in (*left, worker) if each.thread.is_alive()]
                 at = f", at: {where() or 'its end'}" if where is not None else ""
-                self.runtime.log(f"web sync {label} stuck: a step has not moved in {limit} s{at}; left behind ({len(left)} so far)")
+                limit = allowance()
+                self.runtime.log(f"web sync {label} stuck: a step has not moved in {limit:g} s{at}; left behind ({len(left)} so far)")
                 began = time.monotonic()
                 while len(left) >= MAX_LEFT and time.monotonic() - began < LEFT_WAIT and not self.runtime.shutdown.wait(
                         min(limit, LEFT_WAIT)):
@@ -193,6 +306,7 @@ class WebSync:
         self.leave_out(old, "push")
         fresh = Collector(self.env, None, self.runtime.log, self.images, shared=self.shared)
         fresh.hot, fresh.left, fresh.projects_due = set(old.hot), set(old.left), old.projects_due
+        fresh.projects_left = set(old.projects_left)  # The projects still to be built again since a pass started.
         self.collector = fresh
 
     def start_over_pass(self) -> None:
@@ -246,7 +360,7 @@ class WebSync:
             self.busy = 0
         if collector is not self.collector:
             return 0  # Left behind while it looked: what it read is old.
-        collector.mark("posting")
+        collector.mark(POSTING)
         # Keep avatar allocation outside the read-only Collector and finish its lock before any HTTP call.
         # Feishu and the web share this ledger, including collision handling and assignments already made.
         for each in items:
@@ -255,15 +369,13 @@ class WebSync:
                 if name:
                     each["data"]["avatar"] = name
                     each["rev"] = web_sync.rev(each["data"])
-        urgent = []
+        with self.post_lock:  # Held while its batches are posted: the touch thread posts between two looks, not inside one.
+            return self.post_hot(collector, sent)
+
+    def post_hot(self, collector, sent) -> int:
+        """push_hot's posting, under ``post_lock``: the look's fresh items, a batch of the backlog, the deletions, then 要你处理."""
         with self.backlog_lock:
-            for whose, seq, mine in collector.groups:
-                self.fresh[whose] = max(self.fresh.get(whose, 0), seq)
-                for each in mine:
-                    name = (each["type"], each["key"])
-                    self.backlog.pop(name, None)
-                    if sent.get(name) != each["rev"]:
-                        urgent.append(each)
+            urgent = self.fresh_items(collector.groups)
             later, size = [], 0
             for name, (each, whose, seq) in list(self.backlog.items()):
                 if seq < self.fresh.get(whose, 0) or sent.get(name) == each["rev"]:
@@ -288,6 +400,8 @@ class WebSync:
                     for each in batch:
                         name = (each["type"], each["key"])
                         sent[name] = each["rev"]
+                        if each["type"] == "topic":
+                            self.topic_items[each["key"]] = each
                         if (self.backlog.get(name) or (None,))[0] is each:
                             del self.backlog[name]
                 count += len(batch)
@@ -310,6 +424,8 @@ class WebSync:
             with self.backlog_lock:
                 for each in deleted:
                     sent.pop((each["type"], each["key"]), None)
+                for key in gone:
+                    self.topic_items.pop(key, None)
                 for name, (each, whose, _) in list(self.backlog.items()):  # Nothing of a topic deleted goes after it.
                     if whose in gone or each["key"] in gone or str((each.get("data") or {}).get("topic_key") or "") in gone:
                         del self.backlog[name]
@@ -319,6 +435,98 @@ class WebSync:
             self.push_asks(collector, full)
             collector.mark("")
         return count
+
+    def fresh_items(self, groups) -> list:
+        """Under ``backlog_lock``: of ``groups`` [(whose, seq, items)], the items the page should get. A read older than the newest
+        the page has of its topic is left out whole (the quick look's read from before an answer must not follow the touch's read
+        after it); the others are marked the newest, taken off the backlog, and kept when the page does not have their rev."""
+        out = []
+        for whose, seq, mine in groups:
+            if seq < self.fresh.get(whose, 0):
+                continue
+            self.fresh[whose] = seq
+            for each in mine:
+                name = (each["type"], each["key"])
+                self.backlog.pop(name, None)
+                if self.sent.get(name) != each["rev"]:
+                    out.append(each)
+        return out
+
+    def task_ended(self, topic) -> None:
+        """``topic``'s task ended in its task runner (app/detached.py release_done): its record is the runner's write, which ``heard``
+        does not hear, so the page got it only at the next quick look (p50 1.3 s, p90 2.3 s): a stop took that much longer to show
+        (T1130). Built and pushed by the touch thread at once, while COVEY_WEB=1."""
+        if topic and web_sync.enabled():
+            self.touch_soon([topic])
+
+    def touch_soon(self, topics) -> None:
+        """The page acted on ``topics``: the touch thread builds and pushes them at once (touch_once)."""
+        with self.touch_lock:
+            self.touch_due |= {str(topic) for topic in topics if topic}
+        self.touch_event.set()
+
+    def touch_once(self, now=None) -> int:
+        """Waits up to a second for topics the page acted on (touch_soon), builds just those (Collector.collect_touched: the board's
+        reading the last quick look left) and posts them; how many items went out. Each topic's read has its seq as every read has."""
+        if not self.touch_event.wait(1.0):
+            return 0
+        self.touch_event.clear()
+        woke = time.monotonic()
+        with self.touch_lock:
+            topics, self.touch_due = self.touch_due, set()
+        chat = self.runtime.access.owner_chat()
+        if not topics or not chat or not self.env.state_dir:
+            return 0
+        if not self.sent_loaded:
+            return 0  # The quick look loads what the page has first; it builds these too (Collector.touch).
+        self.images_ready()
+        toucher = self.toucher
+        toucher.touching = set(topics)
+        try:
+            with store.bounded(HOT_WAIT):
+                toucher.collect_touched(chat, sorted(topics), time.time() if now is None else now)
+        except store.Busy:
+            self.touch_soon(topics)  # The quick look builds them all the same; this one tries again.
+            return 0
+        if toucher is not self.toucher:
+            return 0  # Left behind while it looked: what it read is old.
+        toucher.mark(POSTING)
+        count = 0
+        try:
+            with self.post_lock:
+                with self.backlog_lock:
+                    items = self.fresh_items(toucher.groups)
+                for batch in web_sync.batches(items):
+                    if toucher is not self.toucher:
+                        return count
+                    self.client.request("POST", "/sync/upsert", {"items": batch, "deleted": []})
+                    toucher.moved = time.monotonic()
+                    with self.backlog_lock:
+                        for each in batch:
+                            self.sent[(each["type"], each["key"])] = each["rev"]
+                            if each["type"] == "topic":
+                                self.topic_items[each["key"]] = each
+                    count += len(batch)
+                    self.sent_changed = True
+        except Exception:
+            self.touch_soon(topics)
+            raise
+        toucher.touching = set()
+        self.pace.note("touch", time.monotonic() - woke)
+        toucher.mark("images")
+        self.push_images(toucher, time.time() if now is None else now, only=set(topics))
+        toucher.mark("")
+        return count
+
+    def start_over_touch(self) -> None:
+        """After a touch was left behind (a read stuck on the network disk): a new collector for it, the topics it had taken back in
+        the queue but the one it is stuck on (the quick look builds that one when its read comes back)."""
+        old = self.toucher
+        self.leave_out(old, "touch")
+        self.toucher = Collector(self.env, None, self.runtime.log, self.images, shared=self.shared)
+        again = set(getattr(old, "touching", ()) or ()) - self.shared.alive_stuck()
+        if again:
+            self.touch_soon(again)
 
     def pass_once(self, now=None) -> int:
         """One step of the full pass (Collector.collect_pass), in its own thread: when one is due (FULL_SECONDS after the last ended) it
@@ -336,7 +544,9 @@ class WebSync:
         full = not passer.pass_left and now - self.last_full >= FULL_SECONDS  # A full pass is due and none is under way.
         if full and (self.sent_since is None or now - self.sent_since >= SENT_KEEP_SECONDS):
             if self.sent_since is not None:
-                sent.clear()  # A day on: everything once more, a step's worth at a time behind the hot topics.
+                with self.backlog_lock:
+                    sent.clear()  # A day on: everything once more, a step's worth at a time behind the hot topics.
+                    self.topic_items.clear()
                 self.sent_changed = True
             self.sent_since = now
         # ``sent``: a topic whose inputs did not change is left unbuilt when the page has what its last build made (Collector.unchanged);
@@ -389,17 +599,18 @@ class WebSync:
         if self.images is not None or not self.env.state_dir:
             return
         self.images = web_images.WebImages(self.env.state_dir, self.runtime.log)
-        self.collector.images = self.passer.images = self.images
+        self.collector.images = self.passer.images = self.toucher.images = self.images
         self.passer.backfill = not self.images.backfilled
 
-    def push_images(self, collector, now) -> None:
+    def push_images(self, collector, now, only=None) -> None:
         """Some of the images the turns asked for (web_images.WebImages.upload), from the pass's thread; their topics are built again
-        on the next quick look, now with them. A page that does not take them (an older page without /sync/image, a refusal) only holds
-        the images back IMAGES_WAIT seconds: the items go on as before."""
-        if self.images is None or now < self.images_wait:
+        on the next quick look, now with them. ``only`` (from the touch's thread): just the images of the topics the page acted on,
+        and the touch builds and pushes them again. A page that does not take them (an older page without /sync/image, a refusal) only
+        holds the images back IMAGES_WAIT seconds: the items go on as before."""
+        if self.images is None or now < self.images_wait or only == set():
             return
         try:
-            topics = self.images.upload(self.client, now, lambda: setattr(collector, "moved", time.monotonic()))
+            topics = self.images.upload(self.client, now, lambda: setattr(collector, "moved", time.monotonic()), only=only)
         except WebError as exc:
             self.images_down += 1
             if self.images_down == 1 or self.images_down % 10 == 0:
@@ -407,6 +618,10 @@ class WebSync:
             self.images_wait = now + IMAGES_WAIT
             return
         self.images_down = 0
+        if only is not None:
+            if topics:
+                self.touch_soon(topics)
+            return
         for topic in topics:
             self.collector.touch(topic)
         if topics:
@@ -434,6 +649,12 @@ class WebSync:
         for row in rows:
             if isinstance(row, list) and len(row) == 3 and all(isinstance(part, str) for part in row):
                 self.sent.setdefault((row[0], row[1]), row[2])
+        # The topics the page has count as pushed (Shared.pushed_topics), so the first pass's end deletes those it no longer takes:
+        # one that left the TOPIC_DAYS window while no process ran a pass to its end stayed on the page for good (2026-12-02 T1155:
+        # 62 month-old topics, their times put right minutes before a restart).
+        topics = {name for name in self.sent if name[0] == "topic"}
+        with self.shared.lock:
+            self.shared.pushed_topics |= topics
 
     def save_sent(self, now=None) -> None:
         """``sent`` to <state>/web/sent.json for the next process (load_sent); a failure to write is only a slower next start."""
@@ -449,8 +670,7 @@ class WebSync:
             pass
 
     def settings_items(self, chat, now, full) -> list:
-        """The ``settings`` item (app/web_settings.py) when it is due: on a full look, after the page changed a setting, when main-thread.json
-        or the workspace list or the term list changed (three stats); else none. Never raises (a 设置 that cannot be read stops nothing)."""
+        """The ``settings`` item when due: on a full look, after a page change or when the settings files changed."""
         if getattr(self.env, "settings", None) is None:
             return []
         builder = self.ops.web_settings
@@ -553,19 +773,172 @@ class WebSync:
 
     # -- inbox ----------------------------------------------------------------------------------------------------------
 
-    def inbox_once(self) -> int:
-        """Fetch, do and acknowledge the page's operations; how many were new."""
+    def patch_topic(self, topic, kind) -> int:
+        """The topic item the page has, with what a 看过 (``seen``: not unseen, 有结果 now 做完), a 置顶 (``topic_pin``: its ``pinned_at`` as
+        core/topic_pins.py has it now) or a 不管了 (``dismiss``: off the board) changed in it, posted before the ack: the page that sees
+        done shows it at once, not after the touch's whole build, which follows and puts right anything else. Nothing when the item
+        the page has is not the one kept (``topic_items``). How many went (0 or 1); never raises."""
+        with self.backlog_lock:
+            kept = self.topic_items.get(topic)
+            if kept is None or self.sent.get(("topic", topic)) != kept["rev"]:
+                return 0
+        data = dict(kept.get("data") or {})
+        if kind == "seen":
+            data["unseen"] = False
+            if data.get("tone") == "result":
+                data["tone"] = "done"
+        elif kind == "dismiss" and "board" in data:
+            data["board"] = ""
+        elif kind == "topic_pin" and data.get("kind") == "topic":
+            at = topic_pins.read(self.env.state_dir, self.runtime.access.owner_chat()).get(topic)
+            if at is None:
+                data.pop("pinned_at", None)
+            else:
+                data["pinned_at"] = at
+        made = web_sync.item("topic", topic, data)
+        if made["rev"] == kept["rev"]:
+            return 0
+        seq = self.shared.next_seq()
+        if not self.post_lock.acquire(blocking=False):
+            return 0  # Another read of it is going up: the touch's, after the ack, puts it right.
+        try:
+            with self.backlog_lock:
+                if self.topic_items.get(topic) is not kept or self.sent.get(("topic", topic)) != kept["rev"] or seq < self.fresh.get(topic, 0):
+                    return 0
+                self.fresh[topic] = seq
+                self.backlog.pop(("topic", topic), None)
+            self.client.request("POST", "/sync/upsert", {"items": [made], "deleted": []})
+            with self.backlog_lock:
+                self.sent[("topic", topic)] = made["rev"]
+                self.topic_items[topic] = made
+            self.sent_changed = True
+            return 1
+        except Exception as exc:  # noqa: BLE001 - the ack goes on; the touch builds the topic all the same
+            self.runtime.log(f"web sync topic before ack failed: {self.why(exc) or type(exc).__name__}")
+            return 0
+        finally:
+            self.post_lock.release()
+
+    def prune_rewound_turns(self, topic_key: str, payload: Any) -> None:
+        """Delete stale turn rows above the rewound seq from the web store immediately so discarded trajectory never reappears."""
+        seq = payload.get("seq") if isinstance(payload, dict) else None
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
+            return
+        prefix = f"{topic_key}:"
+        stale_keys: list[str] = []
+        with self.backlog_lock:
+            for kind, key in list(self.sent):
+                if kind == "turn" and key.startswith(prefix):
+                    tail = key[len(prefix):]
+                    if tail.isdigit() and int(tail) > seq:
+                        stale_keys.append(key)
+                        self.sent.pop((kind, key), None)
+                        self.backlog.pop((kind, key), None)
+        if not stale_keys:
+            return
+        try:
+            self.client.request("POST", "/sync/upsert", {
+                "items": [],
+                "deleted": [{"type": "turn", "key": key} for key in sorted(stale_keys)],
+            })
+            self.sent_changed = True
+        except Exception as exc:  # noqa: BLE001 - next pass still reconciles
+            self.runtime.log(f"web prune rewound turns failed topic={topic_key[:12]}: {type(exc).__name__}")
+
+    SLOW_INBOX_KINDS = frozenset({"settings", "tidy", "tidy_decide", "quota_refresh"})
+    FAST_INBOX_KINDS = frozenset({"file_preview", "file_open"})
+
+    @staticmethod
+    def lane_of(row) -> str:
+        """The lane of an operation: its topic's, its project's, else the one of the chat-wide ones (settings, launch, tidy, memory)."""
+        if row.get("topic_key"):
+            return "topic:" + str(row["topic_key"])
+        if row.get("project_key"):
+            return "project:" + str(row["project_key"])
+        return "chat"
+
+    def _run_follow_ups(self, later, touched) -> None:
+        card_lanes.run_follow_ups(later, self.runtime.log)
+        if touched:
+            self.touch_soon(touched)
+
+    def _run_slow_inbox_op(self, ledger, row: dict, op_id: str, seq: int, kind_name: str) -> None:
+        """Execute a potentially slow settings/tidy operation off the main inbox lane so fast user clicks never stall."""
+        later = []
+        touched: list[str] = []
+        try:
+            ran = time.monotonic()
+            with card_lanes.collecting() as later:
+                state, message = self.ops.run(row)
+            ledger.finish(op_id, state, message)
+            run_ms = (time.monotonic() - ran) * 1000
+            if row.get("topic_key"):
+                touched.append(str(row["topic_key"]))
+                self.collector.touch(row["topic_key"])
+            self.wake.set()
+            began = time.monotonic()
+            chat = self.runtime.access.owner_chat()
+            if kind_name in ("settings", "quota_refresh"):
+                self.settings_due = True
+                if chat:
+                    self.push_settings(chat, time.time())
+            elif kind_name in ("tidy", "tidy_decide"):
+                self.tidy_stamps = None
+                if chat:
+                    self.push_tidy(time.time())
+            pushed = time.monotonic()
+            saved = ledger.get(op_id) or {"state": state, "message": str(message)[:500]}
+            self.client.request("POST", "/sync/ack", {"results": [{
+                "seq": seq,
+                "op_id": op_id,
+                "state": saved["state"],
+                "message": saved["message"],
+            }]})
+            ledger.acked([op_id])
+            self.runtime.log(
+                f"web op {kind_name} seq={seq} run={run_ms:.0f}ms "
+                f"push={(pushed - began) * 1000:.0f}ms ack={(time.monotonic() - pushed) * 1000:.0f}ms async=1"
+            )
+        except Exception as exc:  # noqa: BLE001 - isolate background slow op; next poll acks saved result if finished
+            self.runtime.log(f"web slow op {kind_name} seq={seq} failed: {type(exc).__name__}: {self.why(exc)}")
+        finally:
+            with self._in_flight_lock:
+                self._in_flight_ops.discard(op_id)
+        if touched:
+            self.touch_soon(touched)
+        if later:
+            self._run_follow_ups(later, touched)
+
+    def inbox_once(self, *, async_slow: bool = False, wait_ms: int = 0) -> int:
+        """Fetch, do and acknowledge the page's operations; how many were new. Each operation defers its Feishu card/notice
+        follow-ups (``card_lanes.collecting``) until after /sync/ack, and wakes ``web-touch`` (``touch_soon``) immediately."""
         if not self.env.state_dir:
             return 0
         if self.ledger is None:
             self.ledger = web_sync.Ledger(self.env.state_dir)
         ledger = self.ledger
-        data = self.client.request("GET", f"/sync/inbox?after={ledger.after()}&limit=100")
+        effective_wait = max(0, int(wait_ms or 0))
+        if effective_wait > INBOX_QUEUE_WAIT_MS and queued_inputs.topics_with_queue(self.env.state_dir):
+            effective_wait = INBOX_QUEUE_WAIT_MS
+        with self._in_flight_lock:
+            after, retry = ledger.poll(self._inbox_after, self._in_flight_ops)
+        # An ack may have succeeded remotely even when its response was lost. Retry directly from the ledger.
+        for offset in range(0, len(retry), 100):
+            chunk = retry[offset:offset + 100]
+            self.client.request("POST", "/sync/ack", {"results": chunk})
+            ledger.acked([each["op_id"] for each in chunk])
+        inbox_path = f"/sync/inbox?after={after}&limit=100"
+        if effective_wait > 0:
+            inbox_path += f"&wait_ms={effective_wait}"
+        req_began = time.monotonic()
+        data = self.client.request("GET", inbox_path)
+        fetched = time.time()
+        self.inbox_waited = bool(data.get("waited") is True or (effective_wait >= 1000 and (time.monotonic() - req_began) >= 0.2))
         results, fresh, wanted = [], 0, False
 
-        def flush(timing=None) -> None:
+        def flush(timing=None, row=None) -> None:
             """What the page reads before it sees done (the new settings, the tidy list), then the ack of the results so far: one
-            operation's ack does not wait for the ones after it in the same batch."""
+            operation's ack does not wait for the ones after it in the same batch or for its Feishu card follow-ups."""
             nonlocal results, wanted
             began = time.monotonic()
             if wanted:  # Only after an operation that changed them: an empty poll reads no file (T673).
@@ -579,38 +952,104 @@ class WebSync:
                 self.client.request("POST", "/sync/ack", {"results": results})
                 ledger.acked([each["op_id"] for each in results])
                 if timing is not None:  # Content-free: where the seconds of a page's change go (docs/web.md).
-                    self.runtime.log(f"web op {timing[0]} seq={timing[1]} run={timing[2]:.0f}ms push={(pushed - began) * 1000:.0f}ms "
+                    written = epoch_seconds(row.get("created_at")) if isinstance(row, dict) and row.get("created_at") else None
+                    wait = f"wait={max(0.0, fetched - written) * 1000:.0f}ms " if written else ""
+                    self.runtime.log(f"web op {timing[0]} seq={timing[1]} {wait}run={timing[2]:.0f}ms push={(pushed - began) * 1000:.0f}ms "
                                      f"ack={(time.monotonic() - pushed) * 1000:.0f}ms")
             results = []
 
-        for row in data.get("items") or ():
+        raw_items = list(data.get("items") or ())
+        if async_slow and len(raw_items) > 1:
+            raw_items.sort(key=lambda r: 0 if isinstance(r, dict) and str(r.get("kind") or "") in self.FAST_INBOX_KINDS else 1)
+
+        through = self._inbox_after
+        for row in raw_items:
             op_id, seq = str(row.get("op_id") or ""), row.get("seq")
             if not op_id or not isinstance(seq, int) or isinstance(seq, bool):
                 continue
+            through = max(through, seq)
+            with self._in_flight_lock:
+                if op_id in self._in_flight_ops:
+                    continue
             known = ledger.get(op_id)
             timing = None
+            raw_message = None
+            later = []
+            touched: list[str] = []
+            kind_name = str(row.get("kind") or "")
             if known is None:
                 fresh += 1
                 ledger.take(op_id, seq)
+                if async_slow and kind_name in self.SLOW_INBOX_KINDS:
+                    flush()
+                    with self._in_flight_lock:
+                        self._in_flight_ops.add(op_id)
+                        if self._slow_inbox_pool is None:
+                            self._slow_inbox_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="web-inbox-slow")
+                        pool = self._slow_inbox_pool
+                    pool.submit(self._run_slow_inbox_op, ledger, dict(row), op_id, seq, kind_name)
+                    continue
                 ran = time.monotonic()
-                state, message = self.ops.run(row)
-                ledger.finish(op_id, state, message)
-                timing = (str(row.get("kind") or ""), seq, (time.monotonic() - ran) * 1000)
+                with card_lanes.collecting() as later:
+                    state, message = self.ops.run(row)
+                if kind_name == "file_preview" and state == "done":
+                    raw_message = message
+                    ledger.finish(op_id, state, "file_preview ok")
+                else:
+                    ledger.finish(op_id, state, message)
+                timing = (kind_name, seq, (time.monotonic() - ran) * 1000)
                 if row.get("topic_key"):
-                    self.collector.touch(row["topic_key"])
+                    tk = str(row["topic_key"])
+                    touched.append(tk)
+                    if kind_name == "edit_resend" and state == "done":
+                        self.prune_rewound_turns(tk, row.get("payload"))
+                    self.collector.touch(tk)
+                    with self.shared.lock:
+                        stuck_t = self.shared.stuck.get(tk)
+                        if stuck_t is not None and not stuck_t.is_alive():
+                            self.shared.stuck.pop(tk, None)
                 opened = self.ops.opened_topic(row)
                 if opened:  # Else the page waits a minute for the topic it has just opened.
+                    touched.append(opened)
                     self.collector.touch(opened)
                 self.wake.set()  # The quick look builds what the operation touched now, not at its next tick.
-                if row.get("kind") in ("settings", "launch"):  # A launch changes what the next one preselects.
+                if kind_name in ("settings", "quota_refresh"):
                     self.settings_due = wanted = True  # Pushed below, before the ack: the page reads the new settings when it sees done.
-                if row.get("kind") == "tidy_decide":
+                elif kind_name == "launch":
+                    self.settings_due = True  # Preselect refresh runs asynchronously so launch ack is not blocked.
+                if kind_name == "tidy_decide":
                     self.tidy_stamps, wanted = None, True  # Pushed below, before the ack, as the settings are.
+                if kind_name in PATCHES and state == "done" and row.get("topic_key"):
+                    self.patch_topic(str(row["topic_key"]), kind_name)  # 看过, 不管了, 置顶: the topic's flag on the page with the ack.
             elif known.get("state") == "received":
                 ledger.finish(op_id, "failed", "这条执行到一半没有结果（Covey 重启或卡住了），结果不确定，没有重发")
             saved = ledger.get(op_id)
-            results.append({"seq": seq, "op_id": op_id, "state": saved["state"], "message": saved["message"]})
-            if timing is not None and timing[0] in ("settings", "launch", "tidy_decide"):
-                flush(timing)  # Acked at once, not after the rest of the batch.
+            results.append({
+                "seq": seq,
+                "op_id": op_id,
+                "state": saved["state"],
+                "message": raw_message if raw_message is not None else saved["message"],
+            })
+            if timing is not None:
+                flush(timing, row=row)  # Acked at once, before the rest of the batch and before Feishu card follow-ups.
+            if touched:
+                self.touch_soon(touched)  # Built and pushed by web-touch immediately.
+            if later:
+                if async_slow:
+                    self.op_lanes.put(self.lane_of(row), functools.partial(self._run_follow_ups, later, list(touched)))
+                else:
+                    self._run_follow_ups(later, touched)
         flush()
+        self._inbox_after = max(self._inbox_after, through)
+        chat = self.runtime.access.owner_chat()
+        if chat:
+            try:
+                drained = self.ops.drain_queued_inputs(Path(self.env.state_dir), chat)
+                for tk in drained:
+                    self.collector.touch(tk)
+                if drained:
+                    self.wake.set()
+                    self.touch_soon(drained)
+            except Exception as exc:  # noqa: BLE001 - never break inbox loop
+                self.runtime.log(f"queued inputs drain failed: {type(exc).__name__}")
         return fresh

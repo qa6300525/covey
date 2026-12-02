@@ -72,7 +72,7 @@ const MentionMenu: React.FC<{ at: DOMRect; info: MentionInfo; summarizer: boolea
   const style: React.CSSProperties = below ? { left, top: at.bottom + 4 } : { left, bottom: window.innerHeight - at.top + 4 };
   return createPortal(
     <div ref={box} className="mn-menu" role="menu" aria-label={`${info.label} 的菜单`} style={style} data-testid="mention-menu">
-      {canSet ? (
+      {canSet && info.kind !== 'model' ? (
         <button
           type="button"
           role="menuitem"
@@ -154,7 +154,10 @@ export const Mention = Node.create({
       return t ? { type: 'mention', raw: t.raw, key: t.key, label: t.label } : undefined;
     },
   },
-  parseMarkdown: (token) => ({ type: 'mention', attrs: { key: String(token.key ?? ''), label: String(token.label ?? '') } }),
+  parseMarkdown: (token) => {
+    const k = String(token.key ?? '');
+    return { type: 'mention', attrs: { key: k, label: String(token.label ?? ''), kind: k.startsWith('model:') ? 'model' : 'topic' } };
+  },
   renderMarkdown: (node) => mentionToken(String(node.attrs?.key ?? ''), String(node.attrs?.label ?? '')),
   addNodeView() {
     return ReactNodeViewRenderer(MentionView, { as: 'span' });

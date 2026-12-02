@@ -86,14 +86,22 @@ def _ask(address):
     return None
 
 
+def _socket_addr(name):
+    if sys.platform == 'linux':
+        return '\0lark-bridge-' + str(os.getuid()) + '-' + name
+    return f'/tmp/covey-{os.getuid()}/{name}.sock'
+
+
 def manager_health(root):
     key = hashlib.sha256(root.encode()).hexdigest()[:24]
-    return _ask('\0lark-bridge-' + str(os.getuid()) + '-manager-' + key)
+    return _ask(_socket_addr('manager-' + key))
 
 
 def boot_address(config_path):
     name = hashlib.sha256(str(config_path).encode()).hexdigest()[:24]
-    return '\0lark-bridge-boot-' + str(os.getuid()) + '-' + name
+    if sys.platform == 'linux':
+        return '\0lark-bridge-boot-' + str(os.getuid()) + '-' + name
+    return f'/tmp/covey-{os.getuid()}/boot-{name}.sock'
 
 
 def boot_health(config_path):
@@ -106,6 +114,16 @@ def init_identity():
                 'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip()}
     except (OSError, IndexError):
         return None
+
+
+def _peer_uid(conn):
+    if hasattr(socket, 'SO_PEERCRED'):
+        _, uid, _ = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        return uid
+    if hasattr(socket, 'LOCAL_PEERCRED'):
+        _, uid = struct.unpack('II', conn.getsockopt(0, socket.LOCAL_PEERCRED, 76)[:8])
+        return uid
+    return None
 
 
 def serve(sock, snapshot, stop):
@@ -123,7 +141,7 @@ def serve(sock, snapshot, stop):
         with conn:
             conn.settimeout(1)
             try:
-                _, uid, _ = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                uid = _peer_uid(conn)
                 if uid == os.getuid():
                     conn.sendall(json.dumps(snapshot()).encode())
             except (OSError, ValueError):

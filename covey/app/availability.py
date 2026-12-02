@@ -1,20 +1,17 @@
 """Separate local backend readiness from recently observed model access."""
 from __future__ import annotations
 
-import hashlib
 import json
-from pathlib import Path
 import shutil
 import subprocess
 import time
 
 from covey.core.loops import every
-from covey.core.state import read_json, write_json
-from covey.core.roster import HARNESSES
 from covey.core.process import device_of
 from covey.core.process_env import child_process_env, env_flag, process_device
 from covey.core import harness_probe
 from covey.core import gateways
+from covey.core import model_health
 from covey.core.result import ERROR_CODES
 
 # `claude auth status` takes 1.0-2.0 s before every Claude task (S33). A passing one is reused this long:
@@ -33,7 +30,9 @@ _logins: dict = {}  # executable -> monotonic time of its last passing login che
 
 def _executable(ctx):
     command = ctx.backend_cmd
-    return command[0] if isinstance(command, (list, tuple)) else command
+    if isinstance(command, (list, tuple)):
+        return command[0] if command else None
+    return command
 
 
 def probe_enabled():
@@ -66,9 +65,12 @@ def device_check(name, ctx):
     return {'status': 'configured', 'scope': 'device_preflight; model access not probed'}
 
 
-def local_check(name, ctx):
+def local_check(name, ctx, *, backend=None):
     if device_of(ctx):
         return device_check(name, ctx)
+    preflight = getattr(backend, "local_preflight", None) if not ctx.backend_cmd else None
+    if preflight is not None:
+        return preflight(ctx)
     executable = _executable(ctx)
     if not executable or not shutil.which(executable):
         return {'status': 'unavailable', 'reason': 'executable_missing', 'scope': 'local_preflight'}
@@ -116,58 +118,58 @@ def _command(ctx):
     return list(command) if isinstance(command, (list, tuple)) else command
 
 
-def observe(ctx, name, model, *, status, error=''):
+def observe(ctx, name, model, *, status, error='', cooldown=None, reset_at=None, retries=0, preserve_cooldown=False):
     # Only canonical backend outcome codes, never exception text or user content.
-    if error not in ERROR_CODES:
+    if error and error not in ERROR_CODES:
         error = 'process_exit'
-    key = name + '-' + hashlib.sha256(model.encode()).hexdigest()[:16]
-    write_json(ctx.state_dir / 'backend-health' / (key + '.json'), {
-        'backend': name, 'model': model, 'checked_at': time.time(), 'status': status,
-        'error': error, 'scope': 'last_task_observation; not an active availability probe'})
+    model_health.observe(
+        ctx.state_dir,
+        name,
+        model,
+        status=status,
+        error=error,
+        cooldown=cooldown,
+        reset_at=reset_at,
+        retries=retries,
+        preserve_cooldown=preserve_cooldown,
+    )
 
 
 def snapshot(state):
-    values = []
-    for path in (Path(state) / 'backend-health').glob('*.json'):
-        try:
-            row = read_json(path)
-            if row.get('backend') not in HARNESSES:
-                continue  # Left by a Harness no longer in the roster.
-            row['age_seconds'] = max(0, round(time.time() - row['checked_at']))
-            row['stale'] = row['age_seconds'] > 900
-            values.append(row)
-        except (OSError, ValueError, KeyError):
-            continue
-    return values
+    return model_health.snapshot(state)
 
 
 # A last task that failed this way: another one now would very likely fail the same (``usable``).
-NOT_NOW = frozenset({"rate_limited", "server_fault", "quota_exhausted", "model_blocked", "authentication_error"})
+NOT_NOW = frozenset({"rate_limited", "server_fault", "quota_exhausted", "model_blocked", "authentication_error", "region_blocked"})
 NOT_NOW_SECONDS = 900
 
 
-def usable(runtime, state, name, now=None) -> bool:
-    """Whether the Harness ``name`` may take a task now, as far as the Bridge knows without asking it: the availability
-    watch's last preflight (runtime.availability_health) does not say it is unavailable, and its latest task did not
-    fail in the last NOT_NOW_SECONDS with a limit or a login error (NOT_NOW; a later answer on it clears that). A
-    Harness never sampled or seen counts as usable."""
+def usable(runtime, state, name, now=None, *, model=None) -> bool:
+    """Whether the Harness ``name`` (or specific ``model`` on it) may take a task now, as far as the Bridge knows
+    without asking it: the availability watch's last preflight (runtime.availability_health) does not say it is
+    unavailable, and its latest observation is not in cooldown. A Harness or model never sampled counts as usable."""
     preflight = ((getattr(runtime, "availability_health", None) or {}).get("preflight") or {}).get(name) or {}
     if preflight.get("status") == "unavailable":
         return False
     now = time.time() if now is None else now
+    if model is not None:
+        cooling, _ = model_health.is_cooling_down(state, name, model, now=now)
+        return not cooling
     rows = [row for row in snapshot(state) if row.get("backend") == name and isinstance(row.get("checked_at"), (int, float))]
     latest = max(rows, key=lambda row: row["checked_at"], default=None)
     return not (latest and latest.get("status") == "failed" and latest.get("error") in NOT_NOW
                 and now - latest["checked_at"] < NOT_NOW_SECONDS)
 
 
-def check_or_raise(name, ctx):
+def check_or_raise(name, ctx, *, backend=None):
     executable = _executable(ctx)
     passed = _logins.get(executable) if name == 'claude' and not device_of(ctx) else None
     if passed is not None and time.monotonic() - passed < LOGIN_REUSE and shutil.which(executable):
         return {'status': 'configured', 'scope': 'local_preflight; login check reused'}
-    check = local_check(name, ctx)
+    check = local_check(name, ctx, backend=backend)
     if check['status'] == 'unavailable':
+        if check['reason'] == 'service_unavailable':
+            raise ValueError('本机模型服务尚未就绪')
         raise ValueError('模型后端尚未登录' if check['reason'] == 'authentication' else '模型后端程序不可用')
     return check
 
@@ -178,11 +180,12 @@ def watch(gateway, ctx):
 
 def sample(gateway, ctx):
     """Each Harness's local preflight and the model-access observations, for the health endpoint."""
-    contexts = {name: harness.context for name, harness in gateway.harnesses.items()}
     checks = {}
-    for name, target in contexts.items():
+    for name, harness in gateway.harnesses.items():
+        target = harness.context
         try:
-            checks[name] = {**local_check(name, target), 'checked_at': time.time()}
+            checks[name] = {**local_check(name, target, backend=getattr(harness, 'backend', None)),
+                            'checked_at': time.time()}
             check = checks[name]
             if name in PROBED and probe_enabled() and (check['status'] != 'unavailable' or check.get('scope') == 'live_probe'):
                 check['probe'] = probe_row(harness_probe.cached_probe(

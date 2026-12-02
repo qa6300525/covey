@@ -9,43 +9,53 @@ settled), and a checkpoint question the turn leaves behind.
 
 from __future__ import annotations
 
+import logging
 import dataclasses
 import datetime as _dt
+import hashlib
 import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-from covey.app import (collab_channel, device_files, knowledge_turn, memory_turn, owner_send, project_context, repo_peers, subagent_recovery,
-                       tool_limits, workspace_gists)
+from covey.app import (collab_channel, device_files, knowledge_turn, memory_turn, owner_send, project_context, repo_peers,
+                       session_recovery, subagent_recovery, tool_limits, workspace_gists)
 from covey.core.statuses import ENDED
 from covey.app.leftovers import stop_task_leftovers
 from covey.app.butler import butler_turn
-from covey.app.prompts import (MEMORY_FIX_RULE, REMEMBER_RULE, bridge_rules, earlier_history, first_turn_message,
-                                        principles_block, context_full, resume_message, resume_reminders, workspace_block)
-from covey.app.sessions import mark_system_rules, started_with_system_rules
+from covey.app.prompts import (FULL_SHARE, MEMORY_FIX_RULE, REMEMBER_RULE, RESUME_RULES_SAME, bridge_rules, earlier_history,
+                                        first_turn_message, principles_block, context_full, resume_message, resume_reminders,
+                                        workspace_block)
+from covey.app.sessions import mark_system_rules, pinned_system_rules, started_with_system_rules
 from covey.app.recovery_cards import paint_answered
 from covey.app.switch_handoff import capped
 from covey.cards.trace_view import BRIDGE_NOTE
 from covey.core.attachments import encoded_size, fit_images, native_image_attachments
-from covey.core import criteria, devices, turn_source, turn_words
-from covey.core.checkpoint import (audit_recovery, checkpoint_note, checkpoint_rules, gist_note, images_note,
-                                            read_checkpoint, release_user_wait)
-from covey.core.harness import (CONSULT, TOOL_LIMIT, BridgeContext, JobCancelled, RunCallbacks, RunInputs, RunRequest, RunResult,
+from covey.core import criteria, devices, model_health, projects, subagents as core_subagents, topic_first, turn_source, turn_words
+from covey.core import env as cenv
+from covey.core.checkpoint import (LEAD_RULE, audit_recovery, checkpoint_note, checkpoint_rules, gist_note, images_note,
+                                            needs_owner, normalize_questions, question_summary, read_checkpoint,
+                                            release_user_wait)
+from covey.core.harness import (CONSULT, LEAD, TOOL_LIMIT, BridgeContext, JobCancelled, RunCallbacks, RunInputs, RunRequest, RunResult,
                                          backend_capabilities, normalize_run_result)
 from covey.core.jobs import BridgeReplyJob as ReplyJob
-from covey.core.jobs import upsert_job_record
+from covey.core.jobs import job_key, topic_job_records, upsert_job_record
 from covey.core import memory
 from covey.core import principles as owner_principles
-from covey.core.butler import is_butler_topic, traits
+from covey.core.butler import is_butler_topic, is_lead, traits
+from covey.core.butler_tracks import track_of
 from covey.core.metrics import mark
 from covey.core.proxy import brief_history, owner_turn_note
 from covey.core.redaction import topic_redaction
-from covey.core.result import ExecutionOutcome
+from covey.core.result import ERROR_CODES, ExecutionOutcome
 from covey.core.saved_results import consume_paused_question_answer, observe_verified_reply
-from covey.core.session_guard import claim_native_session
+from covey.core.session_guard import claim_native_session, finish_native_session
 from covey.core.history_storage import recent_history
+from covey.core.state import read_json
 from covey.core.topics import proxy_topic, read_topic
+from covey.core.trace_store import load_trace
+
+MAX_IN_TURN_FAILOVERS = 2
 
 
 def _file_size(item) -> int:
@@ -96,7 +106,8 @@ def log_backend_failure(log, job_id, data) -> None:
             log(f"backend stderr job=#{job_id} | {line}")
         if not lines:
             log(f"backend stderr job=#{job_id} | (nothing)")
-    except Exception:  # noqa: BLE001 - a diagnosis never decides the turn
+    except Exception as exc:  # a diagnosis never decides the turn
+        logging.getLogger(__name__).warning("backend diagnostic sink failed: %s", type(exc).__name__)
         return
 
 
@@ -110,13 +121,103 @@ def proxy_turn_note(ctx, job) -> str:
     return owner_turn_note(ctx.state_dir, contact, job.message_id) if contact else ""
 
 
+# An ordinary topic's resumed turn whose session has no system-level rules (Runs._with_rules): the stable part of its
+# reminder (workspace, memory, principles, the project's memory, the checkpoint contract) goes whole only when it changed,
+# every RESUME_RULES_ENV turns, or the session may have lost it; other turns carry one line (RESUME_RULES_SAME) for it.
+RESUME_RULES_ENV = "COVEY_RESUME_RULES_EVERY"
+DEFAULT_RESUME_RULES_EVERY = 5
+# The previous turn ended so: its session holds what the turns before it were given.
+RESUME_RULES_KEPT = frozenset({"done", "continued", "waiting_user"})
+COMPACTION_STEP = "context_compaction"  # The process step a backend opens for a compaction within a turn.
+
+
+def resume_rules_every(environ=None) -> int:
+    """COVEY_RESUME_RULES_EVERY: the stable part goes whole at least every this many resumed turns; 1 is every turn
+    (as before); anything not a whole number of at least 1 is the default."""
+    raw = str(cenv.get(RESUME_RULES_ENV, "", environ) or "").strip()
+    try:
+        every = int(raw)
+    except ValueError:
+        return DEFAULT_RESUME_RULES_EVERY
+    return every if every >= 1 else DEFAULT_RESUME_RULES_EVERY
+
+
+def ordinary_topic(ctx, job) -> str:
+    """The topic of ``job`` when it is an ordinary one, as app/session_recovery.py settle_session tells them; '' for no
+    topic, a 代答 one, a project's lead, the butler's and its tracks."""
+    topic_id = str(getattr(job, "topic_id", "") or ctx.topic_id or "")
+    chat_id = str(getattr(job, "chat_id", "") or "")
+    if not topic_id or proxy_topic(ctx) or is_lead(topic_id, chat_id) or track_of(topic_id, chat_id) is not None:
+        return ""
+    return "" if is_butler_topic(topic_id, chat_id) else topic_id
+
+
+def _job_number(record) -> int:
+    try:
+        return int(record.get("job_id") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _compacted(state_dir, record) -> bool:
+    """Whether the turn of ``record`` had its session compacted (a COMPACTION_STEP in its process snapshot: Claude Code
+    and pi report one; Codex reports none). A snapshot that cannot be read counts as compacted."""
+    try:
+        steps = (load_trace(Path(state_dir), record) or {}).get("steps") or {}
+    except (OSError, ValueError):  # when unsure, the rules go whole
+        return True
+    rows = steps.values() if isinstance(steps, dict) else steps
+    return any(isinstance(step, dict) and step.get("name") == COMPACTION_STEP for step in rows)
+
+
+def _shrunk(previous, before) -> bool:
+    """Whether the token counts alone say the session of ``previous`` (a turn's record) may have been compacted, for a
+    backend that reports no compaction step (Codex): it ended past FULL_SHARE of its window, where the Harness
+    compacts by itself, or with less context than ``before``, the turn before it in the same session. Counts that
+    are not known say nothing."""
+    tokens, window = previous.get("context_tokens"), previous.get("context_window")
+    if type(tokens) is not int or tokens <= 0:
+        return False
+    if type(window) is int and window > 0 and tokens >= FULL_SHARE * window:
+        return True
+    earlier = (before or {}).get("context_tokens")
+    return type(earlier) is int and earlier > tokens
+
+
+def resume_rules_whole(ctx, job, topic_id: str, digest: str) -> bool:
+    """Whether ``job``'s resumed turn in ordinary topic ``topic_id`` sends the stable part whole: no earlier turn sent it
+    whole in the session ``job`` resumes, it changed since (``digest``), RESUME_RULES_ENV turns have passed, or the
+    previous turn (the topic's latest earlier one with a status) did not end in RESUME_RULES_KEPT, was in another
+    session, had its session compacted or looks compacted from its token counts (``_shrunk``)."""
+    session = str(getattr(job, "session_id", "") or "")
+    number = _job_number({"job_id": getattr(job, "job_id", 0)})
+    earlier = sorted((r for r in topic_job_records(ctx.state_dir, topic_id)
+                      if r.get("status") and 0 < _job_number(r) < number), key=_job_number)
+    if not session or not earlier:
+        return True
+    previous = earlier[-1]
+    if previous.get("status") not in RESUME_RULES_KEPT or str(previous.get("session_id") or "") != session:
+        return True
+    if _compacted(ctx.state_dir, previous):
+        return True
+    before = next((r for r in reversed(earlier[:-1]) if str(r.get("session_id") or "") == session), None)
+    if _shrunk(previous, before):
+        return True
+    whole = next((r for r in reversed(earlier) if r.get("rules_whole") is True), None)
+    if whole is None or whole.get("rules_digest") != digest or str(whole.get("session_id") or "") != session:
+        return True
+    turns = 1 + sum(1 for r in earlier if _job_number(r) > _job_number(whole))
+    return turns >= resume_rules_every()
+
+
 @dataclasses.dataclass
 class _Live:
     """What a run's callbacks (Runs._callbacks) read when they are called, not when they are made: the context the
-    turn runs in, which a fork, the butler, a ↩️ 回退 and a compaction replace, and whether its session has the
-    bridge rules at system level."""
+    turn runs in, which a fork, the butler, a ↩️ 回退 and a compaction replace, whether its session has the bridge
+    rules at system level, and the pinned system-rules text to record on a newly observed session."""
     ctx: BridgeContext
     rules_session: bool = False
+    system_rules_text: str = ""
 
 
 class Runs:
@@ -164,25 +265,69 @@ class Runs:
             checkpoint=self.checkpoint_rules(ctx, job),
         )
 
+    def fixed_rules(self, ctx: BridgeContext, job: ReplyJob) -> str:
+        """The rules every turn of an ordinary topic shares (constraints, workspace, checkpoint contract), for the system
+        level; the memory, principles, project memory and knowledge entries change and go in the turn (_changing_rules)."""
+        return bridge_rules(
+            backend_name=self.harness.spec.prompt_agent_name,
+            workspace_name=ctx.workspace_name,
+            workdir=ctx.workdir, device=ctx.device, remote_workdir=ctx.remote_workdir,
+            runtime_note=self.harness.backend.prompt_runtime_note(ctx),
+            notes=tuple(getattr(self.harness.backend, "prompt_notes", lambda ctx: ())(ctx)),
+            checkpoint=self.checkpoint_rules(ctx, job),
+        )
+
+    def _changing_rules(self, ctx: BridgeContext, job: ReplyJob, *, fresh: bool, updated_fixed: str = "") -> str:
+        """What of the rules changes from turn to turn, for a session with the rest at system level: the memory, the
+        principles and the project's memory whole on a new session and when ``_rules_whole`` says so (else one line), the
+        knowledge entries (since the previous turn when resumed), a new session's recent topics, and the rules for
+        writing entries and correcting memory when they apply. When ``fixed_rules`` changed after the session was
+        pinned (``updated_fixed``), the updated fixed rules travel in the turn's context without altering the session's
+        system prompt."""
+        owner = lambda: self.owner_turn(ctx, job)  # noqa: E731
+        memory_text = memory_turn.block(ctx, job, owner_turn=owner)
+        principles = self.principles(ctx, job)
+        project = project_context.block(ctx, job, resumed=not fresh)
+        whole = self._rules_whole(ctx, job, (updated_fixed, memory_text, principles, project)) or fresh
+        if whole:
+            memory_turn.record(ctx, job, owner, self.runtime.log)  # COVEY_MEMORY=1: the numbers carried.
+        parts = [updated_fixed, memory_text, principles, project] if whole else [RESUME_RULES_SAME]
+        parts.append(knowledge_turn.block(ctx, job, owner_turn=owner, resumed=not fresh))
+        if fresh:
+            parts.append(workspace_gists.block(ctx, job, owner_turn=owner))
+        if knowledge_turn.remembers(ctx, job, owner_turn=owner):
+            parts.append(REMEMBER_RULE)
+        if memory_turn.fix_rule(ctx, job, owner):
+            parts.append(MEMORY_FIX_RULE)
+        return "".join("\n\n" + part for part in parts if part)
+
     @staticmethod
     def slim(ctx: BridgeContext, job: ReplyJob | None) -> bool:
         """Whether ``job``'s turn is the butler's or a lead's (Traits.own_turn): it answers and dispatches, so its
         checkpoint contract has no steps, delivery or images (``checkpoint_rules``). No job: a topic's."""
         return job is not None and traits(job.topic_id or ctx.topic_id, job.chat_id).own_turn
 
+    @staticmethod
+    def lead_turn(ctx: BridgeContext, job: ReplyJob | None) -> bool:
+        if ctx.options.get(TOOL_LIMIT) == LEAD:
+            return True
+        return job is not None and is_lead(job.topic_id or ctx.topic_id, job.chat_id)
+
     def checkpoint_rules(self, ctx: BridgeContext, job: ReplyJob | None, *, resumed: bool = False) -> str:
         """The checkpoint contract of ``job``'s turn (core/checkpoint.py checkpoint_rules, 5.9 row 7): the part every turn
-        uses for a ``slim`` one; all of it at the head of a topic's new session, which may run long, change code or
-        show an image. A topic's ``resumed`` turn, whose session read that, is reminded of the part every turn uses and
-        of what the topic uses (``_used``)."""
+        uses for a ``slim`` one; LEAD_RULE for a project's lead; all of it at the head of a topic's new session. A topic's
+        ``resumed`` turn is reminded of the part every turn uses and of what the topic uses (``_used``)."""
         if ctx.options.get(TOOL_LIMIT) == CONSULT:
             return collab_channel.RULES  # A 协作 ask: no checkpoint at all (app/tool_limits.py CONSULT).
+        if self.lead_turn(ctx, job):
+            return LEAD_RULE
         if self.slim(ctx, job):
             return checkpoint_rules(steps=False, delivery=False, images=False)
+        first = topic_first.enabled()
         if not resumed or job is None:
-            return checkpoint_rules()
+            return checkpoint_rules(topic_first=first)
         steps, delivery, images = self._used(ctx, job)
-        return checkpoint_rules(steps=steps, delivery=delivery, images=images)
+        return checkpoint_rules(steps=steps, delivery=delivery, images=images, topic_first=first)
 
     def _used(self, ctx: BridgeContext, job: ReplyJob) -> tuple[bool, bool, bool]:
         """(steps, delivery, images): whether a turn of the topic before ``job`` listed steps (a long task), whether one
@@ -225,14 +370,15 @@ class Runs:
     ) -> RunResult:
         job.bridge_run_id = job.bridge_run_id or str(uuid.uuid4())
         job.native_session_claims = set()
+        job.session_touched = False
+        job.session_dropped = False
+        job.session_dropped_untouched = False
         job.result_backend = self.harness.spec.name
         job.last_backend_control = None
         live = _Live(ctx)
         if isinstance(job.recovery_context, dict) and "native_question_continuation" in job.recovery_context:
             session_id = consume_paused_question_answer(ctx, job, self.harness.spec.name, session_id)
         callbacks = self._callbacks(live, job, session_id)
-        if session_id:
-            callbacks.session(session_id)
         prompt, rules, system, attachments = self._prompt(live, job, session_id)
         cancel = getattr(job, "cancel_event", None)
         if cancel is not None and cancel.is_set():
@@ -242,11 +388,13 @@ class Runs:
         refused = self._refusal(live.ctx, session_id, job)
         if refused is not None:
             return refused
+        if session_id:
+            callbacks.session(session_id)
         live.ctx = self.rewinds.turn_context(live.ctx, job, session_id)
         live.ctx = self.compaction.turn_context(live.ctx, job, session_id)
         live.ctx = devices.spawn_extras(live.ctx, job.checkpoint_path)  # A device's checkpoint mirror and seed file.
         return self._run(live.ctx, job, session_id, progress_callback, callbacks, prompt, rules if system else "",
-                         attachments)
+                         attachments, live=live)
 
     def _callbacks(self, live: _Live, job: ReplyJob, session_id: str | None) -> RunCallbacks:
         """The run's callbacks: the backend's control, native sessions (claimed; marked as having the bridge rules
@@ -267,7 +415,7 @@ class Runs:
                 # Observation is not permission to activate a topic session.
                 if live.rules_session and sid != session_id:
                     try:
-                        mark_system_rules(live.ctx, self.harness.spec.name, sid)
+                        mark_system_rules(live.ctx, self.harness.spec.name, sid, live.system_rules_text)
                     except (OSError, ValueError) as exc:  # Unmarked only costs the fuller message.
                         self.runtime.log(f"session {sid} not marked: {type(exc).__name__}")
 
@@ -316,24 +464,65 @@ class Runs:
         live.ctx, prompt = butler_turn(live.ctx, job, prompt, session_id, self.compaction, self.runtime.log, self.harness)
         ctx = live.ctx
         fresh = fresh and not ctx.options.get("track_fork")  # A track's fork has its source's conversation and rules.
-        rules = self.bridge_rules(ctx, job, fresh=fresh)
         caps = backend_capabilities(self.harness.backend, ctx)
-        system = caps.system_instructions
-        # A native session keeps the system rules of its first invocation: a new one starts with
-        # them, a fork has its source's, a resumed one has them only if it started with them.
+        # System-level rules only for an ordinary topic on this machine: the turn's context file is read there.
+        system = (caps.system_instructions and bool(ordinary_topic(ctx, job)) and not ctx.device
+                  and ctx.options.get(TOOL_LIMIT) != CONSULT)
+        # A native session keeps the system rules of its first invocation: a new one starts with them, a resumed one
+        # has them only if it started with them. A fork's rules name its source topic's context file: its message
+        # carries them instead.
         source = session_id or ctx.options.get("fork_session")
-        live.rules_session = system and (started_with_system_rules(ctx, self.harness.spec.name, source) if source else True)
-        prompt = self._with_rules(ctx, job, prompt, rules, system=system, fresh=fresh, rules_session=live.rules_session)
+        live.rules_session = system and (caps.managed_system_instructions or not source or (
+            bool(session_id) and started_with_system_rules(ctx, self.harness.spec.name, session_id)))
+        updated_fixed = ""
+        if live.rules_session:
+            # At system level only the part every turn of the topic shares, pinned per session so mid-session
+            # config/wording changes never bust the session's prompt cache; updates travel in the turn's context.
+            current_fixed = self.fixed_rules(ctx, job)
+            if session_id:
+                pinned = pinned_system_rules(ctx, self.harness.spec.name, session_id)
+                if pinned:
+                    rules = pinned
+                    if pinned != current_fixed:
+                        updated_fixed = current_fixed
+                else:
+                    rules = current_fixed
+                    try:
+                        mark_system_rules(ctx, self.harness.spec.name, session_id, current_fixed)
+                    except (OSError, ValueError) as exc:
+                        self.runtime.log(f"session {session_id} rules not backfilled: {type(exc).__name__}")
+            else:
+                rules = current_fixed
+            live.system_rules_text = rules
+        else:
+            live.system_rules_text = ""
+            rules = self.bridge_rules(ctx, job, fresh=fresh)
+        prompt = self._with_rules(ctx, job, prompt, rules, fresh=fresh, rules_session=live.rules_session,
+                                  updated_fixed=updated_fixed)
         if ctx.options.get(TOOL_LIMIT) == CONSULT:
             # A 协作 ask: no checkpoint file, no context or repository note; its limit's words last.
-            prompt += ("\n\n" + collab_channel.RECORD_NOTE if ctx.options.get(collab_channel.RECORD_ONLY) else "") + tool_limits.note(ctx)
+            prompt += collab_channel.record_note(ctx) + tool_limits.note(ctx)
         else:
-            prompt += self._checkpoint_note(ctx, job) + self._context_note(ctx, job, session_id) + self._repo_note(ctx, job) + tool_limits.note(ctx)
+            prompt += self._checkpoint_note(ctx, job) + self._context_note(ctx, job, session_id) + self._repo_note(ctx, job) + self._subagents_note(ctx, job) + tool_limits.note(ctx)
         attachments = self._image_attachments(ctx, prompt)
         if ctx.device:
             prompt, attachments, live.ctx = self._stage_attachments(ctx, job, prompt, attachments)
         prompt, attachments = self._fit_images(live.ctx, job, caps, prompt, attachments)
-        return prompt, rules, system, attachments
+        return prompt, rules, live.rules_session, attachments
+
+    def _subagents_note(self, ctx: BridgeContext, job: ReplyJob) -> str:
+        """R6: Attach independently tracked active/newly-completed subagents to every ordinary topic turn."""
+        if self.slim(ctx, job) or proxy_topic(ctx):
+            return ""
+        topic_id = str(getattr(job, "topic_id", "") or ctx.topic_id or "")
+        if not topic_id:
+            return ""
+        try:
+            records = self.harness.topic_records(ctx, job.chat_id)
+            sids = core_subagents.topic_session_ids(ctx.state_dir, topic_id, records)
+            return core_subagents.prompt_block(ctx.state_dir, topic_id, sids)
+        except (OSError, ValueError):  # never block a turn
+            return ""
 
     def _stage_attachments(self, ctx: BridgeContext, job: ReplyJob, prompt: str, attachments):
         """(prompt, attachments, context) of a device turn with the files the prompt names put on the device (app/device_files.py):
@@ -378,38 +567,257 @@ class Runs:
         if ctx.device:
             detail = self._device_refusal(ctx, job)
             if detail:
-                outcome = ExecutionOutcome("failed", "workdir_missing", cleanup_confirmed=True, protection_confirmed=True)
+                outcome = ExecutionOutcome("failed", "workdir_missing", cleanup_confirmed=True,
+                                           protection_confirmed=True, session_untouched=True)
                 return RunResult(outcome.summary(detail), session_id, True, None, outcome, failure_detail=detail)
         elif not Path(ctx.workdir).is_dir():
             # Every backend would fail to start here, each with a generic transport error.
-            outcome = ExecutionOutcome("failed", "workdir_missing", cleanup_confirmed=True, protection_confirmed=True)
+            outcome = ExecutionOutcome("failed", "workdir_missing", cleanup_confirmed=True,
+                                       protection_confirmed=True, session_untouched=True)
             return RunResult(outcome.summary(), session_id, True, None, outcome)
         refused = self._redaction_refusal(ctx)
         if refused:
             # Never sent unredacted: a Harness without the relay does not start (core/redaction.py).
-            outcome = ExecutionOutcome("failed", "redaction_failed", cleanup_confirmed=True, protection_confirmed=True)
+            outcome = ExecutionOutcome("failed", "redaction_failed", cleanup_confirmed=True,
+                                       protection_confirmed=True, session_untouched=True)
             return RunResult(outcome.summary(refused), session_id, True, None, outcome, failure_detail=refused)
         refused = self._limit_refusal(ctx)
         if refused:
             # A member's turn of a read-only group never runs where it could do more (app/tool_limits.py READ).
-            outcome = ExecutionOutcome("failed", "read_only_refused", cleanup_confirmed=True, protection_confirmed=True)
+            outcome = ExecutionOutcome("failed", "read_only_refused", cleanup_confirmed=True,
+                                       protection_confirmed=True, session_untouched=True)
             return RunResult(outcome.summary(refused), session_id, True, None, outcome, failure_detail=refused)
         return None
+
+    def _backend_refusal(self, ctx: BridgeContext):
+        """The backend's own refusal of the turn (BackendRuntime.start_refusal), or None; one that fails is none."""
+        check = getattr(self.harness.backend, "start_refusal", None)
+        try:
+            found = check(ctx) if callable(check) else None
+        except Exception as exc:  # noqa: BLE001 - a check never stops a turn
+            self.runtime.log(f"start check of {self.harness.spec.name} failed: {type(exc).__name__}")
+            return None
+        if (not isinstance(found, tuple) or len(found) not in (3, 4) or found[0] not in ERROR_CODES or not found[0]
+                or not isinstance(found[1], str)):
+            return None
+        return found
 
     def _limit_refusal(self, ctx: BridgeContext) -> str:
         """Why the turn may not start for its limit (app/tool_limits.py refusal), or '' when it may."""
         return tool_limits.refusal(ctx, backend_capabilities(self.harness.backend, ctx), self.harness.spec.title)
 
-    def _run(self, ctx: BridgeContext, job: ReplyJob, session_id: str | None, progress_callback, callbacks, prompt: str,
-             system_rules: str, attachments) -> RunResult:
-        """The turn on the backend, then what its commands left running stopped and its checkpoint question left."""
+    def _same_harness_fallbacks(self, ctx: BridgeContext, tried: set[str]) -> list[tuple[str, dict]]:
+        """Healthy same-harness fallback ``(model, entry)`` candidates from the cached launch catalog."""
+        harness_name = self.harness.spec.name
+        catalog_path = Path(ctx.state_dir) / "launch-models" / f"{harness_name}.json"
         try:
-            result = normalize_run_result(self.harness.backend.run(RunRequest(ctx, prompt, session_id, progress_callback,
-                callbacks, RunInputs(job.cancel_event, job.checkpoint_path, tuple(attachments), job.bridge_run_id),
-                system_rules)))
-        finally:
-            # The backend has closed its Harness: what the turn's commands left running (app/leftovers.py).
-            stop_task_leftovers(self.runtime, self.interaction, ctx, job)
+            saved = read_json(catalog_path)
+            models = saved.get("models") if isinstance(saved, dict) else None
+        except (OSError, ValueError, TypeError):
+            return []
+        if not isinstance(models, dict) or not models:
+            return []
+        choices = {f"{harness_name}:{m}": {**row, "harness": harness_name, "model": m}
+                   for m, row in models.items() if isinstance(row, dict)}
+        first = tuple(ctx.options.get("models_first") or ())
+        fb_list = tuple(ctx.options.get("fallback_models") or ())
+        ordered = model_health.ordered_fallbacks(
+            ctx.state_dir,
+            harness_name,
+            ctx.model,
+            choices,
+            models_first={harness_name: first} if first else None,
+            fallback_list=fb_list,
+            same_harness_only=True,
+            configured_only=True,
+            exclude={(harness_name, m) for m in tried},
+        )
+        return [(model, entry) for _, model, _, entry in ordered]
+
+    @staticmethod
+    def _compatible_effort(entry: dict, current_effort: str) -> str:
+        levels = entry.get("levels") or []
+        if not levels:
+            return ""
+        if current_effort and current_effort in levels:
+            return current_effort
+        return str(entry.get("recommended") or entry.get("default") or levels[0])
+
+    @staticmethod
+    def _same_session_family(prev_model: str, next_model: str) -> bool:
+        """Whether ``prev_model`` and ``next_model`` share gateway route and model family so an untouched
+        native session can safely resume without cross-provider / encrypted-reasoning mismatch."""
+        a, b = str(prev_model or "").strip().lower(), str(next_model or "").strip().lower()
+        if not a or not b:
+            return False
+        gw_a = a.split("/", 1)[0] if "/" in a else ""
+        gw_b = b.split("/", 1)[0] if "/" in b else ""
+        if gw_a != gw_b:
+            return False
+        tail_a, tail_b = a.rsplit("/", 1)[-1], b.rsplit("/", 1)[-1]
+        for fam in ("claude", "gemini", "gpt", "deepseek", "qwen", "kimi"):
+            if (fam in tail_a) != (fam in tail_b):
+                return False
+        return True
+
+    def _switch_to_fallback(
+        self,
+        ctx: BridgeContext,
+        job: ReplyJob,
+        session_id: str | None,
+        callbacks,
+        prompt: str,
+        system_rules: str,
+        attachments,
+        *,
+        fb_model: str,
+        fb_effort: str,
+        untouched_prev: bool,
+        live: _Live | None,
+    ) -> tuple[BridgeContext, str | None, str, str, tuple, bool]:
+        """Switch the current turn (not ``topic.json``) onto ``fb_model`` / ``fb_effort``, preserving ``session_id``
+        when ``untouched_prev`` and ``_same_session_family`` hold, or cleanly releasing ``session_id`` and rebuilding
+        a fresh-session prompt with recent history."""
+        prev_model = ctx.model
+        keep_session = bool(session_id) and untouched_prev and self._same_session_family(prev_model, fb_model)
+        for claimed in list(job.native_session_claims):
+            try:
+                finish_native_session(
+                    ctx, self.harness.spec.name, claimed, job.bridge_run_id,
+                    allow_resume=bool(claimed == session_id and untouched_prev),
+                )
+            except (OSError, ValueError):
+                pass
+        ctx = dataclasses.replace(ctx, model=fb_model, effort=fb_effort)
+        if live is not None:
+            live.ctx = ctx
+        job.model = fb_model
+        job.effort = fb_effort
+        job.backend_retry = {}
+        job.verified_reply = None
+        job.bridge_run_id = str(uuid.uuid4())
+        job.native_session_claims = set()
+        if not keep_session and session_id is not None:
+            session_id = None
+            job.session_id = None
+            job.session_dropped = True
+            job.session_dropped_untouched = bool(untouched_prev)
+            if live is not None:
+                prompt, rules, system, attachments = self._prompt(live, job, None)
+                live.ctx = devices.spawn_extras(live.ctx, job.checkpoint_path)
+                ctx = live.ctx
+                system_rules = rules if system else ""
+        else:
+            job.session_id = session_id
+            if session_id:
+                callbacks.session(session_id)
+        try:
+            upsert_job_record(ctx.state_dir, job.message_id, model=fb_model, effort=fb_effort)
+        except OSError:
+            pass
+        return ctx, session_id, prompt, system_rules, attachments, keep_session
+
+    def _run(self, ctx: BridgeContext, job: ReplyJob, session_id: str | None, progress_callback, callbacks, prompt: str,
+             system_rules: str, attachments, *, live: _Live | None = None) -> RunResult:
+        """The turn on the backend, skipping a cooling-down model or failing over in-turn without mutating ``topic.json``."""
+        # The turn's own message alone (as _turn_message takes it: attachments and quotes included; an answer's words
+        # without its card), for a session with the rules at system level: the rest of ``prompt`` is the turn's context.
+        words = (job.recovery_context or {}).get("submitted_words", job.prompt_text or job.user_text)
+        tried = {str(ctx.model or "")}
+        failovers = 0
+        if (
+            ctx.model
+            and not job.cancel_event.is_set()
+            and not getattr(job, "interrupted", False)
+            and ctx.options.get(TOOL_LIMIT) != CONSULT
+        ):
+            cooling, info = model_health.is_cooling_down(ctx.state_dir, self.harness.spec.name, ctx.model)
+            if cooling:
+                candidates = self._same_harness_fallbacks(ctx, tried)
+                if candidates:
+                    fb_model, fb_entry = candidates[0]
+                    fb_effort = self._compatible_effort(fb_entry, ctx.effort)
+                    prev_model = ctx.model
+                    tried.add(fb_model)
+                    ctx, session_id, prompt, system_rules, attachments, keep_session = self._switch_to_fallback(
+                        ctx, job, session_id, callbacks, prompt, system_rules, attachments,
+                        fb_model=fb_model, fb_effort=fb_effort, untouched_prev=True, live=live,
+                    )
+                    why = model_health.error_label(str(info.get("error") or ""))
+                    self.runtime.log(f"cooldown model skip job=#{job.job_id} harness={self.harness.spec.name} "
+                                     f"from={prev_model} to={fb_model} keep_session={keep_session}")
+                    try:
+                        self._bridge_note(ctx, job, "bridge-failover-cooldown",
+                                          f"模型 {prev_model} 仍在冷却中（{why}），本轮临时改用 {fb_model}")
+                    except Exception as exc:
+                        logging.getLogger(__name__).warning("cooldown skip card update failed: %s", type(exc).__name__)
+        while True:
+            found = self._backend_refusal(ctx)
+            if found:
+                code, refused, reset, *more = found
+                outcome = ExecutionOutcome("failed", code, cleanup_confirmed=True, protection_confirmed=True,
+                                           session_untouched=True)
+                said = more[0] if more and isinstance(more[0], dict) else {}
+                result = RunResult(outcome.summary(refused), session_id, True, None, outcome, failure_detail=refused,
+                                   limit={**said, "reset_at": reset} if reset else (said or None))
+                job.session_touched = False
+            else:
+                job.session_touched = True
+                try:
+                    user_message = words if live is not None and live.rules_session else None
+                    result = normalize_run_result(self.harness.backend.run(RunRequest(ctx, prompt, session_id, progress_callback,
+                        callbacks, RunInputs(job.cancel_event, job.checkpoint_path, tuple(attachments), job.bridge_run_id),
+                        system_rules, user_message=user_message)))
+                finally:
+                    # The backend has closed its Harness: what the turn's commands left running (app/leftovers.py).
+                    stop_task_leftovers(self.runtime, self.interaction, ctx, job)
+                outcome = result.outcome
+                if outcome is not None and getattr(outcome, "session_untouched", False) is True:
+                    job.session_touched = False
+            fail_code = outcome.error_code if outcome is not None else ""
+            zero_progress = (
+                getattr(job.tool_trace, "total", 0) == 0
+                and result.public_reply is None
+                and not getattr(job, "verified_result_key", "")
+            )
+            can_failover = (
+                result.is_error
+                and fail_code in model_health.FAILOVER_CODES
+                and zero_progress
+                and failovers < MAX_IN_TURN_FAILOVERS
+                and not job.cancel_event.is_set()
+                and not getattr(job, "interrupted", False)
+                and ctx.options.get(TOOL_LIMIT) != CONSULT
+                and bool(ctx.model)
+            )
+            if not can_failover:
+                break
+            try:
+                model_health.observe(ctx.state_dir, self.harness.spec.name, ctx.model,
+                                     status="failed", error=fail_code, cooldown=True)
+            except OSError:
+                pass
+            candidates = self._same_harness_fallbacks(ctx, tried)
+            if not candidates:
+                break
+            fb_model, fb_entry = candidates[0]
+            fb_effort = self._compatible_effort(fb_entry, ctx.effort)
+            prev_model = ctx.model
+            failovers += 1
+            tried.add(fb_model)
+            untouched_prev = getattr(outcome, "session_untouched", False) is True
+            ctx, session_id, prompt, system_rules, attachments, keep_session = self._switch_to_fallback(
+                ctx, job, session_id, callbacks, prompt, system_rules, attachments,
+                fb_model=fb_model, fb_effort=fb_effort, untouched_prev=untouched_prev, live=live,
+            )
+            why = model_health.error_label(fail_code)
+            self.runtime.log(f"in-turn model failover job=#{job.job_id} harness={self.harness.spec.name} "
+                             f"from={prev_model} to={fb_model} code={fail_code} keep_session={keep_session}")
+            try:
+                self._bridge_note(ctx, job, f"bridge-failover-{failovers}",
+                                  f"模型 {prev_model} {why}，已自动切换到 {fb_model} 重试（第 {failovers}/{MAX_IN_TURN_FAILOVERS} 次）")
+            except Exception as exc:  # failover goes on without the card note
+                logging.getLogger(__name__).warning("failover card update failed: %s", type(exc).__name__)
         self._leave_checkpoint_question(ctx, job, result)
         return result
 
@@ -451,6 +859,19 @@ class Runs:
                            and not self._limit_refusal(ctx)),
             note=lambda text: self._bridge_note(ctx, job, "bridge-handoff", text),
             show=lambda element: self._handoff_block(ctx, job, element))
+        if not handoff and not proxy_topic(ctx) and not self.slim(ctx, job):
+            history_snapshot, handoff = session_recovery.recover_turn(
+                ctx,
+                job,
+                history_snapshot,
+                harness=self.harness,
+                topics=getattr(self.switch, "topics", None),
+                cancel=getattr(job, "cancel_event", None),
+                ready=lambda: ((bool(ctx.device) or Path(ctx.workdir).is_dir()) and not self._redaction_refusal(ctx)
+                               and not self._limit_refusal(ctx)),
+                note=lambda text: self._bridge_note(ctx, job, "bridge-recovery", text),
+                log=self.runtime.log,
+            )
         earlier = earlier_history(history_snapshot, job.message_id, user_text)
         if proxy_topic(ctx):
             earlier = brief_history(earlier)  # Each earlier batch by its messages; its rules are this batch's.
@@ -473,12 +894,14 @@ class Runs:
             "id": f"{key}-{job.job_id}", "title": BRIDGE_NOTE, "text": f"机器人 {at}：{text}"}, None, from_backend=False)
 
     def _with_rules(self, ctx: BridgeContext, job: ReplyJob, prompt: str, rules: str, *,
-                    system: bool, fresh: bool, rules_session: bool) -> str:
-        if fresh or not rules_session:
-            memory_turn.record(ctx, job, lambda: self.owner_turn(ctx, job), self.runtime.log)  # COVEY_MEMORY=1: the numbers carried.
-        if not system and fresh:
+                    fresh: bool, rules_session: bool, updated_fixed: str = "") -> str:
+        if rules_session:
+            # The rules are at system level (fixed_rules); what changes from turn to turn joins the turn's context.
+            return prompt + self._changing_rules(ctx, job, fresh=fresh, updated_fixed=updated_fixed)
+        memory_turn.record(ctx, job, lambda: self.owner_turn(ctx, job), self.runtime.log)  # COVEY_MEMORY=1: the numbers carried.
+        if fresh:
             prompt = rules + "\n\n" + prompt
-        elif not rules_session and not proxy_topic(ctx):
+        elif not proxy_topic(ctx):
             # A 代答 topic's batch prompts carry its rules each turn (core/proxy.py batch_prompt): nothing appended.
             # Sessions without the rules at system level (older ones, or no such channel); their original prompts may still describe the tool repository as the
             # output root, or compaction may have dropped them.
@@ -492,20 +915,51 @@ class Runs:
             remember = knowledge_turn.remembers(ctx, job, owner_turn=owner)
             memory_text = memory_turn.block(ctx, job, owner_turn=owner)
             memory_fix = memory_turn.fix_rule(ctx, job, owner)
+            workspace = workspace_block(ctx.workspace_name, ctx.workdir, ctx.device, ctx.remote_workdir)
+            checkpoint = self.checkpoint_rules(ctx, job, resumed=True)
+            # An ordinary topic sends the stable part whole only when it changed, every few turns, or the session may
+            # have lost it (resume_rules_whole); the butler's family and the rest send it every turn, as before.
+            whole = self._rules_whole(ctx, job, (workspace, memory_text, principles, project, checkpoint))
+            if whole:
+                stable = ("\n\n" + workspace + ("\n\n" + memory_text if memory_text else "")
+                          + ("\n\n" + principles if principles else "")
+                          + ("\n\n" + project if project else "")
+                          + ("\n\n" + knowledge_text if knowledge_text else "")
+                          + "\n\n" + checkpoint)
+            else:
+                stable = "\n\n" + RESUME_RULES_SAME + ("\n\n" + knowledge_text if knowledge_text else "")
             prompt += "\n\n" + resume_reminders() + (
-                "\n\n" + workspace_block(ctx.workspace_name, ctx.workdir, ctx.device, ctx.remote_workdir) + ("\n\n" + memory_text if memory_text else "")
-                + ("\n\n" + principles if principles else "")
-                + ("\n\n" + project if project else "")
-                + ("\n\n" + knowledge_text if knowledge_text else "")
-                + "\n\n" + self.checkpoint_rules(ctx, job, resumed=True) + ("\n\n" + REMEMBER_RULE if remember else "")
+                stable + ("\n\n" + REMEMBER_RULE if remember else "")
                 + ("\n\n" + MEMORY_FIX_RULE if memory_fix else ""))
         return prompt
 
+    def _rules_whole(self, ctx: BridgeContext, job: ReplyJob, parts) -> bool:
+        """Whether a resumed turn sends the stable ``parts`` of its reminder whole; an ordinary topic's turn records
+        their digest and the answer in its job record (``rules_digest``, ``rules_whole``). Nothing raises into the turn."""
+        topic_id = ordinary_topic(ctx, job)
+        if not topic_id:
+            return True
+        digest = hashlib.sha256("\n\n".join(part for part in parts if part).encode("utf-8")).hexdigest()
+        try:
+            whole = resume_rules_whole(ctx, job, topic_id, digest)
+        except Exception as exc:  # noqa: BLE001 - when unsure, the rules go whole
+            self.runtime.log(f"resume rules check failed: {type(exc).__name__}")
+            whole = True
+        try:
+            upsert_job_record(ctx.state_dir, job_key(job.message_id, job.job_id), rules_digest=digest, rules_whole=whole)
+        except Exception as exc:  # noqa: BLE001 - the record only shortens later turns
+            self.runtime.log(f"resume rules not recorded: {type(exc).__name__}")
+        return whole
+
     def _checkpoint_note(self, ctx: BridgeContext, job: ReplyJob) -> str:
         """The checkpoint file and the previous status; continuing an answered task closes its card. None in a 代答
-        topic: its turns never wait for the owner and write no checkpoint (app/prompts.py proxy_constraints)."""
+        topic; a project's lead gets only what an answered question continuation left to check (never its checkpoint path)."""
         if not job.checkpoint_path or proxy_topic(ctx):
             return ""
+        if self.lead_turn(ctx, job):
+            prior = owner_send.untaken(ctx, job, job.recovery_context)
+            told = checkpoint_note(Path(job.checkpoint_path), prior).partition("\n")[2] if prior else ""
+            return "\n\n" + told if told else ""
         prior = job.recovery_context
         if prior is None:
             prior = self._continue_previous(ctx, job)
@@ -587,11 +1041,11 @@ class Runs:
 
     @staticmethod
     def _revisit_note(ctx: BridgeContext, job: ReplyJob) -> str:
-        """到点回来看's rule (COVEY_REVISIT=1, an ordinary topic: app/revisits.py ordinary), '' otherwise."""
+        """到点回来看's rule (COVEY_REVISIT=1, a topic that may ask for one: app/revisits.py may_revisit), '' otherwise."""
         from covey.app import revisits
 
         topic = job.topic_id or ctx.topic_id
-        if not revisits.records.enabled() or not revisits.ordinary(ctx.state_dir, topic, job.chat_id):
+        if not revisits.records.enabled() or not revisits.may_revisit(ctx.state_dir, topic, job.chat_id):
             return ""
         return "\n\n" + revisits.REVISIT_RULE
 
@@ -602,7 +1056,7 @@ class Runs:
 
         if not butler_asks.offered(self.runtime.access, ctx.state_dir, job, job.topic_id or ctx.topic_id):
             return ""
-        return "\n\n" + butler_asks.RULE
+        return "\n\n" + butler_asks.rule()
 
     def _collab_note(self, ctx: BridgeContext, job: ReplyJob) -> str:
         """协作 (app/collab_flow.py, COVEY_COLLAB=1): the rule for asking other topics in the owner's own turn of a topic
@@ -619,7 +1073,7 @@ class Runs:
         """A task of the topic waiting for answers when ``job`` starts without being one: it becomes continued and
         its card says its questions went unanswered. Its checkpoint, which ``job`` goes on from; None without one. A turn whose
         source may not answer a waiting question (core/turn_source.py answers_questions: a 协作 turn) leaves it waiting."""
-        if not turn_source.behavior(job).answers_questions:
+        if not turn_source.behavior(job).answers_questions or projects.is_wake(job.message_id):
             return None
         previous = next((r for r in self.harness.topic_records(ctx,job.chat_id)
                          if r.get("status") == "waiting_user" and r.get("checkpoint_path")), None)
@@ -683,13 +1137,16 @@ class Runs:
             self.runtime.log(f"proxy job=#{job.job_id} checkpoint question dropped")
             return
         question_allowed = result.outcome is None or (result.outcome.status == "completed" and result.outcome.resume_allowed)
-        asks = question_allowed and not result.is_error and cp.get("requires_user") is True and bool(cp.get("question"))
+        # Something to ask (core/checkpoint.py needs_owner): ``question``, or only ``questions``, which used to stand 等你
+        # with no card; ``requires_user`` with neither waits for nothing.
+        asks = question_allowed and not result.is_error and needs_owner(cp)
+        if question_allowed and not result.is_error and cp.get("requires_user") is True and not asks:
+            self.runtime.log(f"checkpoint asks nothing job=#{job.job_id}: requires_user without a question; not waiting")
         # Only a native question still waiting holds the checkpoint's back; answered ones do not.
         if asks and self.questions.has_open_native_questions(ctx, job.job_id):
             self.runtime.log(f"checkpoint question skipped job=#{job.job_id}: native question still open")
             asks = False
         if asks:
-            questions = cp.get("questions") or [{"id": "answer", "header": "补充信息", "question": cp["question"]}]
             # Registration is delivery bookkeeping, not a second model result.
             # Preserve a successful backend reply even if question storage fails.
             job.checkpoint_question_deferred = True
@@ -698,9 +1155,15 @@ class Runs:
                 upsert_job_record(ctx.state_dir, job.message_id, final_text=result.text,
                                   execution_status="waiting_user", delivery_ok=False,
                                   checkpoint_question_deferred=True, checkpoint_question_registration_pending=True)
-                self.questions.defer_checkpoint_question(ctx, job, questions)
+                questions = normalize_questions(cp.get("questions"), question_summary(cp))
+                origin = "project_ask" if cp.get("origin") == "project_ask" and self.lead_turn(ctx, job) else ""
+                self.questions.defer_checkpoint_question(ctx, job, questions, origin=origin)
                 upsert_job_record(ctx.state_dir, job.message_id, checkpoint_question_registration_pending=False)
                 job.checkpoint_question_registration_pending = False
             except Exception as exc:
                 job.checkpoint_question_error = "问题登记失败（" + type(exc).__name__ + "）"
                 self.runtime.log(job.checkpoint_question_error)
+                try:  # The first try: a redelivery's second one that fails too stops the wait (app/redelivery.py).
+                    upsert_job_record(ctx.state_dir, job.message_id, checkpoint_question_tries=1)
+                except Exception as error:  # noqa: BLE001 - its redelivery then tries once more before it stops
+                    self.runtime.log(f"checkpoint question tries not kept: {type(error).__name__}")

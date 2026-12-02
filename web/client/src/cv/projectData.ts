@@ -10,18 +10,16 @@ import { isStopped } from './topicText';
 const OWNER_STOP = '主人停止';
 /** 护栏停住的专项（停住了，要你处理，能「继续」）：停住、不是你自己停的；认不得的原因也算（和 Covey 一样，不当成你停的） */
 export const isHalted = (p: Pick<SnapshotProject, 'status' | 'status_reason'>): boolean => p.status === '停住' && p.status_reason !== OWNER_STOP;
-/** 专项自己的状态词表 key：护栏停住 stopped、你停的 cancelled、收起 idle；别的（在做、等你、做完）不归它说，是 '' */
-export function projectTone(p: Pick<SnapshotProject, 'status' | 'status_reason'>): ToneKey | '' {
-  if (p.status === '停住') return isHalted(p) ? 'stopped' : 'cancelled';
-  if (p.status === '收起') return 'idle';
-  if (p.status === '已取消') return 'cancelled';
-  return '';
-}
 /** 胶囊和卡上的字：护栏停住的“停住了 · token 用完了”，你停的“已停止” */
 export function haltWords(p: Pick<SnapshotProject, 'status' | 'status_reason'>): string {
   if (!isHalted(p)) return p.status === '停住' ? '已停止' : p.status;
   return p.status_reason ? `停住了 · ${p.status_reason}` : '停住了';
 }
+
+/** 专项的固定顺序，侧栏、专项页、看板共用：新开的在前（started_at 是 Covey 记的开专项时间），同秒按 key；旧数据没有 started_at 的排最后。
+ * 不看话题的动静和专项状态：话题有进展、有题等你时专项不挪位置，那些靠角标和色条看；专项里的话题照旧按动静排 */
+type ProjectOrd = Pick<SnapshotProject, 'key' | 'started_at'>;
+export const byProjectStart = (a: ProjectOrd, b: ProjectOrd): number => (b.started_at ?? 0) - (a.started_at ?? 0) || a.key.localeCompare(b.key);
 
 /** 专项名下面那行灰字：目标；没写目标时用 Covey 给的一句状态说明（有问题等你回答、没有新的事）。
  * 停住的不用：原因已经在胶囊上（停住了 · token 用完了），你自己停的那句是内部的“主人停止”，不给人看 */
@@ -59,11 +57,6 @@ export const askCounts = (a: Asks): { waiting: number; stopped: number; stuck: n
   stopped: a.stopped.length + a.projects.length,
   stuck: a.stuck.length,
 });
-/** 要你处理一共几件：每处说的都是这个数（covey board_read act_count） */
-export const askTotal = (a: Asks): number => {
-  const c = askCounts(a);
-  return c.waiting + c.stopped + c.stuck;
-};
 /** 要你处理各几件（v34）：Covey 推了算好的（snap.asks，core/board_read.py Asks.counts）就以它为准，跨 24 小时的旧题、刚点过不管了的
  * 那一拍也和飞书一样；旧 Covey 没推时用本地数的（asks）。卡片和列表照旧按本地的话题画 */
 export function askNumbers(a: Asks, authority?: SettingsAsks | null): { waiting: number; stopped: number; stuck: number } {

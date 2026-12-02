@@ -51,15 +51,77 @@ def service_key(state: Path) -> str:
     return hashlib.sha256(str(state.expanduser().resolve()).encode()).hexdigest()[:24]
 
 
+def _unix_socket_dir() -> Path:
+    folder = Path(f"/tmp/covey-{os.getuid()}")
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        folder.chmod(0o700)
+    return folder
+
+
+class _LockedUnixSocket(socket.socket):
+    """AF_UNIX socket holding a companion flock file on non-Linux systems without abstract sockets."""
+
+    def __init__(self, lock_fd: int, sock_path: str):
+        super().__init__(socket.AF_UNIX)
+        self._lock_fd: int | None = lock_fd
+        self._sock_path: str | None = sock_path
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            path, self._sock_path = self._sock_path, None
+            if path:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+            fd, self._lock_fd = self._lock_fd, None
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+
 def socket_address(name: str) -> str:
-    """The abstract Unix socket named ``name``: ``instance_lock`` binds it, ``query`` asks it."""
-    return "\0lark-bridge-" + str(os.getuid()) + "-" + name
+    """The abstract Unix socket named ``name`` on Linux, or a private filesystem Unix socket on macOS."""
+    if sys.platform == "linux":
+        return "\0lark-bridge-" + str(os.getuid()) + "-" + name
+    folder = Path(f"/tmp/covey-{os.getuid()}")
+    safe = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in name)
+    candidate = str(folder / f"{safe}.sock")
+    if len(candidate.encode()) > 96:
+        candidate = str(folder / (hashlib.sha256(name.encode()).hexdigest()[:32] + ".sock"))
+    return candidate
 
 
 def instance_lock(name: str):
-    sock = socket.socket(socket.AF_UNIX)
+    if sys.platform == "linux":
+        sock = socket.socket(socket.AF_UNIX)
+        try:
+            sock.bind(socket_address(name))
+        except OSError:
+            sock.close()
+            return None
+        return sock
     try:
-        sock.bind(socket_address(name))
+        folder = _unix_socket_dir()
+        if folder.stat().st_uid != os.getuid():
+            return None
+        addr = socket_address(name)
+        lock_fd = os.open(addr + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(lock_fd)
+        return None
+    with contextlib.suppress(OSError):
+        os.unlink(addr)
+    sock = _LockedUnixSocket(lock_fd, addr)
+    try:
+        sock.bind(addr)
+        with contextlib.suppress(OSError):
+            os.chmod(addr, 0o600)
     except OSError:
         sock.close()
         return None
@@ -90,43 +152,92 @@ def process_identity(pid: int):
     """What tells this live process of this user apart from a later one given the same PID: its start time,
     as the string /proc shows (runner.json and wake.json compare it so), and the boot. None when the process
     has gone, is a zombie or is another user's."""
-    stat = procfs.stat(pid)
-    if stat is None or stat.state == "Z":
+    row = procfs.stat_with_uid(pid)
+    if row is None:
+        return None
+    uid, stat = row
+    if stat.state == "Z":
         return None
     try:
-        if (Path("/proc") / str(pid)).stat().st_uid != os.getuid():
+        if uid != os.getuid():
             return None
         return {"pid": pid, "start_ticks": str(stat.start_ticks), "boot_id": procfs.boot_id()}
     except (OSError, ValueError):
         return None
 
 
+def owned_state(identity) -> bool | None:
+    """Tri-state ownership check: True when confirmed live and matching ``identity``, False when confirmed gone,
+    zombie, another user's or a recycled PID, and None when ``ps`` transiently timed out while the kernel confirms
+    a same-user process with ``pid`` still exists."""
+    if not isinstance(identity, dict):
+        return False
+    raw_pid = identity.get("pid")
+    if not isinstance(raw_pid, int) or isinstance(raw_pid, bool) or raw_pid <= 0:
+        return False
+    current = process_identity(raw_pid)
+    if current is not None:
+        return current == identity
+    if not os.path.isdir("/proc"):
+        try:
+            os.kill(raw_pid, 0)
+        except OSError:
+            return False
+        if procfs.is_zombie_or_gone(raw_pid) is None:
+            return None
+    return False
+
+
 def is_owned(identity):
-    return bool(identity and process_identity(int(identity["pid"])) == identity)
+    return owned_state(identity) is True
+
+
+def open_paths_under(root: Path) -> set[Path] | None:
+    """Files or working directories in this tree in use by this user. Unknown occupancy yields None."""
+    root = Path(root).resolve()
+    prefix = str(root) + os.sep
+    if not os.path.isdir('/proc'):
+        if sys.platform != 'darwin':
+            return None
+        # One process snapshot for the whole tree. No +D recursion through the cache being cleaned.
+        try:
+            result = subprocess.run(['/usr/sbin/lsof', '-nP', '-u', str(os.getuid()), '-F0n'],
+                                    capture_output=True, timeout=20, check=True)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.stderr or not result.stdout.startswith(b'p'):
+            return None  # Permission warnings and incomplete listings cannot establish that a path is unused.
+        paths = (os.fsdecode(field[1:]) for field in result.stdout.split(b'\0') if field.startswith(b'n/'))
+        return {Path(name) for name in paths if name == str(root) or name.startswith(prefix)}
+    used = set()
+    try:
+        for proc in Path('/proc').iterdir():
+            if not proc.name.isdigit():
+                continue
+            try:
+                if proc.stat().st_uid != os.getuid():
+                    continue
+                for link in [proc / 'cwd', *(proc / 'fd').iterdir()]:
+                    try:
+                        name = os.readlink(link)
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                    if name == str(root) or name.startswith(prefix):
+                        used.add(Path(name))
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # A process or descriptor can exit during the scan.
+    except OSError:
+        return None
+    return used
 
 
 def paths_in_use(root: Path) -> set[Path]:
-    """The entries directly under ``root`` that some process of this user has as its working
-    directory or holds open, read from /proc."""
-    root = Path(root).absolute()
-    used = set()
-    for proc in Path("/proc").iterdir():
-        if not proc.name.isdigit():
-            continue
-        try:
-            if proc.stat().st_uid != os.getuid():
-                continue
-            links = [proc / "cwd", *(proc / "fd").iterdir()]
-        except OSError:
-            continue  # Exited, or not ours to read.
-        for link in links:
-            try:
-                target = Path(os.readlink(link))
-            except OSError:
-                continue
-            if target.is_relative_to(root) and target != root:
-                used.add(root / target.relative_to(root).parts[0])
-    return used
+    """Direct entries used under root. An uninspectable tree counts as occupied."""
+    root = Path(root).resolve()
+    paths = open_paths_under(root)
+    if paths is None or root in paths:
+        return {root}
+    return {root / p.relative_to(root).parts[0] for p in paths}
 
 
 def device_of(ctx):
@@ -194,10 +305,19 @@ def terminate_owned(identity, timeout=15):
         raise RuntimeError("service no longer owns its process group")
     os.killpg(pid, signal.SIGTERM)
     deadline = time.monotonic() + timeout
-    while is_owned(identity) and time.monotonic() < deadline:
+    while owned_state(identity) is not False and time.monotonic() < deadline:
         time.sleep(0.1)
-    if is_owned(identity):
-        os.killpg(pid, signal.SIGKILL)
+    state = owned_state(identity)
+    if state is True or (state is None and _owns_pgroup(pid)):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pid, signal.SIGKILL)
+
+
+def _owns_pgroup(pid: int) -> bool:
+    try:
+        return os.getpgid(pid) == pid
+    except OSError:
+        return False
 
 
 def cleanup_group(identity):
@@ -205,6 +325,30 @@ def cleanup_group(identity):
     if not identity or identity.get("boot_id") != procfs.boot_id():
         return
     pid = identity["pid"]
+    if not os.path.isdir("/proc"):
+        try:
+            out = procfs.run_ps(["ps", "-u", str(os.getuid()), "-o", "pid=,pgid=,lstart="], timeout=5)
+            min_start = int(identity["start_ticks"])
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) < 7 or not parts[0].isdigit() or not parts[1].isdigit():
+                    continue
+                other_pid, other_pgid = int(parts[0]), int(parts[1])
+                if other_pgid != pid:
+                    continue
+                try:
+                    sess = os.getsid(other_pid)
+                except OSError:
+                    continue
+                if sess != pid:
+                    continue
+                start_sec = int(time.mktime(time.strptime(" ".join(parts[2:7]), "%a %b %d %H:%M:%S %Y")))
+                if start_sec >= min_start:
+                    os.killpg(pid, signal.SIGKILL)
+                    return
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return
     for proc in Path("/proc").iterdir():
         if not proc.name.isdigit() or (stat := procfs.stat(proc.name)) is None:
             continue

@@ -1,24 +1,23 @@
 /* 大厅（T624）：成员栏、@ 和引用、话题结论一行、问题行、专项进出 */
-.rm-lbl{font-size:12px;color:var(--t3);margin-right:2px;white-space:nowrap;flex:none}
-.rm-dot{width:7px;height:7px;border-radius:50%;background:var(--lk-brand);flex:none}
-.rm-dot.wait{background:var(--st-waiting)}
-
 .rm-top{display:flex;flex-direction:column;gap:4px}
 .rm-top:empty{display:none}
 .rm-picks{display:flex;flex-direction:column;gap:2px;padding:4px;border:1px solid var(--line2);border-radius:8px;background:var(--s1);max-height:180px;overflow:auto}
+.rm-picks.rm-mpicks{max-height:260px;box-shadow:0 6px 20px rgba(0,0,0,.18)}
+.rm-mhead{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px 6px;border-bottom:1px solid var(--line);font-size:11.5px;font-weight:600;color:var(--t2)}
+.rm-mgroup{padding:6px 8px 2px;font-size:11px;font-weight:600;color:var(--t3);letter-spacing:.02em}
+.rm-mpick .rm-mname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--t1);font-weight:500}
 .rm-pick{display:flex;align-items:center;gap:8px;height:28px;padding:0 8px;border:0;border-radius:6px;background:none;color:var(--t1);font-size:13px;cursor:pointer;text-align:left}
-.rm-pick.on,.rm-pick:hover{background:var(--hover)}
+.rm-pick.on{background:var(--hover)}
+@media (hover:hover){.rm-pick:hover{background:var(--hover)}}
 .rm-none{font-size:12px;padding:4px 8px}
 .rm-quote{display:flex;align-items:center;gap:6px;padding:4px 8px;border-left:3px solid var(--accent-t);background:var(--s2);border-radius:0 6px 6px 0;font-size:12px;min-width:0}
 .rm-quote svg{width:12px;height:12px;color:var(--accent-t);flex:none}
 .rm-qwho{color:var(--t2);font-weight:600;white-space:nowrap;flex:none}
 .rm-qtx{color:var(--t3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
-.rm-to{display:flex;align-items:center;gap:8px;font-size:12px}
 .rm-x{display:inline-grid;place-items:center;width:18px;height:18px;border:0;border-radius:9px;background:none;color:var(--t3);cursor:pointer;flex:none}
-.rm-x:hover{color:var(--t1);background:var(--hover)}
+@media (hover:hover){.rm-x:hover{color:var(--t1);background:var(--hover)}}
 .rm-x svg{width:12px;height:12px}
 .mcroute{padding:0 12px 6px}
-
 .rm-relay{position:relative;margin:10px 0;border:1px solid var(--line);border-radius:10px;background:var(--s1);overflow:hidden}
 .rm-relay.hl{box-shadow:0 0 0 2px var(--st-waiting)}
 .rm-rhead{display:flex;align-items:center;gap:8px;width:100%;min-height:32px;padding:4px 10px;border:0;background:none;color:var(--t1);font-size:13px;text-align:left;cursor:pointer}
@@ -30,13 +29,17 @@
 .rm-rbody{padding:0 12px 6px 31px}
 .rm-acts{position:absolute;top:5px;right:8px;display:flex;gap:2px;padding-left:24px;background:linear-gradient(90deg,transparent,var(--s1) 22px);opacity:0;transition:opacity .12s}
 .rm-relay:hover .rm-acts,.rm-relay:focus-within .rm-acts{opacity:1}
-@media (hover:none){.rm-acts{position:static;opacity:1;background:none;padding:0 8px 4px 31px}}
+@media (hover:none){
+  .rm-acts{position:static;opacity:1;background:none;padding:0 8px 4px 31px}
+}
 .rm-act{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 6px;border:0;border-radius:6px;background:none;color:var(--t3);font-size:12px;cursor:pointer;text-decoration:none}
-.rm-act:hover{color:var(--accent-t);background:var(--hover)}
+@media (hover:hover){.rm-act:hover{color:var(--accent-t);background:var(--hover)}}
 .rm-act svg{width:12px;height:12px}
 .msg .rm-qbtn{opacity:0;transition:opacity .12s}
 .msg:hover .rm-qbtn,.msg:focus-within .rm-qbtn{opacity:1}
-@media (hover:none){.msg .rm-qbtn{opacity:1}}
+@media (hover:none){
+  .msg .rm-qbtn{opacity:1}
+}
 .rm-ask{display:flex;align-items:center;gap:8px;margin:8px 0;padding:6px 10px;border-radius:10px;border:1px solid var(--line);background:var(--s1);font-size:13px;min-width:0}
 .rm-wait{flex:none;font-size:12px;font-weight:500;color:var(--st-waiting)}
 .rm-ask .t2{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -46,8 +49,8 @@
 .rm-selq{position:fixed;z-index:30;display:inline-flex;align-items:center;gap:4px;height:26px;padding:0 10px;border:1px solid var(--line2);border-radius:13px;background:var(--s3);color:var(--t1);font-size:12px;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.25);transform:translate(-50%,-100%)}
 .rm-selq svg{width:12px;height:12px;color:var(--accent-t)}
 .rm-lead-note{font-size:12px;margin:0 0 6px;padding:0 28px}
-/* 说话人的头像和飞书私聊区一样（T645）：管家、负责人是图（圆的），话题是自己的 T 号（covey docs/ui.md“话题头像”：
-   28px 高的圆角块按比例缩到 20、22px，深色底白色粗体，宽度跟着号码走，五六位数也一样大的字） */
+/* 专项页负责人对话顶上的“等你 · 要你定”（T952）：话题页总览同一条带子，贴着上面那行说明 */
+.rm-askband{padding-top:0;padding-bottom:8px}
 .rm-pic{display:inline-flex;flex:none}
 .rm-pic .a-avatar{display:block;border-radius:50%;object-fit:cover}
 .cv .msg .who .a-tbadge{color:#fff;font-size:11.5px}
@@ -56,5 +59,8 @@
 .rm-av.butler{background:linear-gradient(135deg,var(--a1),var(--a2))}
 .rm-av.lead{background:linear-gradient(135deg,#d08a2e,#b5651d)}
 .rm-av.topic{width:18px;height:18px;border-radius:5px;font-size:10px;background:linear-gradient(135deg,#3a8f7a,#2a6b5b);flex:none}
-.rm-dot.lead{background:#d08a2e}
-@media (max-width:767px){.rm-lead-note{padding:0 12px}}
+@media (max-width:767px){
+  .rm-lead-note{padding:0 12px}
+  .rm-askband{padding:0 12px 6px}
+  .rm-askband .ov2-head{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+}

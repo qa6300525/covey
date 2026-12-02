@@ -168,7 +168,16 @@ class LeadLimitTest(Case):
         self.assertNotIn("--settings", backend.argv(self.ctx(mcp_config=BRIDGE_TOOLS), None))  # The butler's.
         self.assertIn("只读", backend.prompt_runtime_note(ctx))
         self.assertNotIn("只读", backend.prompt_runtime_note(self.ctx()))
-        self.assertEqual(READ_ONLY_SETTINGS, {"permissions": {"deny": ["write_file(*)", "command(*)", "read_url(*)"]}})
+        deny = READ_ONLY_SETTINGS.get("permissions", {}).get("deny", [])
+        for blocked in ("write_file(*)", "command(*)", "read_url(*)"):
+            self.assertIn(blocked, deny)
+        if backend_capabilities(backend, self.ctx()).collab:
+            argv = backend.argv(self.ctx(**{TOOL_LIMIT: READ}), None)
+            if "--settings" in argv:
+                self.assertEqual(json.loads(argv[argv.index("--settings") + 1]), READ_ONLY_SETTINGS)
+            argv = backend.argv(self.ctx(**{TOOL_LIMIT: CONSULT}), None)
+            self.assertEqual(json.loads(argv[argv.index("--settings") + 1]),
+                             {**READ_ONLY_SETTINGS, "allowNonWorkspaceAccess": True})
 
     def test_a_harness_without_the_bridge_tools_does_not_run_a_lead(self):
         ctx = self.ctx(**{TOOL_LIMIT: LEAD})

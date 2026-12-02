@@ -384,12 +384,14 @@ class TwoStagePromptTest(unittest.TestCase):
         self.assertNotIn("最近的对话", prompt)
         self.assertNotIn("你是 Claude Code", prompt)
 
-    def _turn(self, backend, sid=None, *, user_text="帮我检查代码", history=None, message_id="om", options=None):
+    def _turn(self, backend, sid=None, *, user_text="帮我检查代码", history=None, message_id="om", options=None,
+              prompt_text=None):
         app = harness_app(CLAUDE_SPEC, backend, ClaudeSessionStore())
         quiet(app)
-        ctx = make_context(self.root, options=options or {})
+        # An ordinary topic's turn: the one whose rules go at system level on a Harness with that channel.
+        ctx = make_context(self.root, options=options or {}, topic_id="t" * 32)
         job = ReplyJob(job_id=1, user_text=user_text, chat_id="oc", message_id=message_id, timeout=0,
-                       history_snapshot=history)
+                       history_snapshot=history, topic_id=ctx.topic_id, prompt_text=prompt_text)
         job.checkpoint_path = str(self.root / "checkpoint.json")
         app.runs.generate_reply_for_worker(ctx, job, sid, None)
         for claimed in job.native_session_claims:  # Settled as the worker does, so the next turn may resume it.
@@ -439,7 +441,7 @@ class TwoStagePromptTest(unittest.TestCase):
         job = ReplyJob(job_id=3, user_text="接着做", chat_id="oc", message_id="om3", timeout=0, topic_id=ctx.topic_id)
         self.assertEqual(app.runs.checkpoint_rules(ctx, job), checkpoint_rules())
         self.assertEqual(app.runs.checkpoint_rules(ctx, job, resumed=True), CHECKPOINT_RULES)
-        resumed = app.runs._with_rules(ctx, job, "MSG", "", system=False, fresh=False, rules_session=False)
+        resumed = app.runs._with_rules(ctx, job, "MSG", "", fresh=False, rules_session=False)
         self.assertTrue(resumed.endswith("\n\n" + CHECKPOINT_RULES))
         job.user_text = "登录要扫码，把二维码发我"
         self.assertEqual(app.runs.checkpoint_rules(ctx, job, resumed=True), CHECKPOINT_RULES + "\n" + IMAGES_RULE)
@@ -457,21 +459,32 @@ class TwoStagePromptTest(unittest.TestCase):
                   status="done", delivery={"commit": "a6bc148"})  # Nor another topic's.
         self.assertNotIn(IMAGES_RULE, app.runs.checkpoint_rules(ctx, job, resumed=True))
 
-    def test_claude_and_codex_carry_the_rules_in_the_message(self) -> None:
-        # Owner 2026-11-02: the model's own system prompt (developer instructions) stays as it is.
+    def test_the_harnesses_with_a_system_channel_get_the_rules_there_and_the_owners_words_as_the_message(self) -> None:
+        # Owner 2026-12-01: Claude Code's rules are appended to its system prompt and the message is the owner's words
+        # alone; the same for Codex, Pi, dsh and agy (owner 2026-12-02: agy's through the GEMINI.md of a home of its own).
+        from covey.backends.agy.bridge import AntigravityBackend
         from covey.backends.codex.bridge import CodexBackend
-        for real in (ClaudeBackend, CodexBackend):
+        from covey.backends.dsh.bridge import DshBackend
+        from covey.backends.pi.bridge import PiBackend
+        for real, system in ((ClaudeBackend, True), (CodexBackend, True), (PiBackend, True), (DshBackend, True),
+                             (AntigravityBackend, True)):
             with self.subTest(backend=real.__name__):
-                backend = InstructedBackend(note="unit sandbox note")
+                backend = InstructedBackend(note="unit sandbox note", sid=str(uuid.uuid4()))
                 backend.capabilities = real().capabilities
                 first, _ = self._turn(backend)
-                self.assertEqual(backend.instructions[-1], "")
-                self.assertTrue(first.startswith("你是 Claude Code，通过飞书回复用户。"))
-                for part in ("unit sandbox note", CHECKPOINT_RULES):
-                    self.assertIn(part, first)
-                resumed, _ = self._turn(backend, "11111111-1111-4111-8111-111111111111")
-                self.assertEqual(backend.instructions[-1], "")
-                self.assert_lean(resumed, False)
+                self.assertEqual(bool(backend.instructions[-1]), system)
+                self.assertEqual(backend.user_messages[-1], "帮我检查代码" if system else None)
+                self.assertEqual(first.startswith("你是 Claude Code，通过飞书回复用户。"), not system)
+                resumed, _ = self._turn(backend, backend.sid)
+                self.assertEqual(bool(backend.instructions[-1]), system)
+                self.assert_lean(resumed, system)
+
+    def test_the_message_at_system_level_is_the_turn_s_own_text_with_its_attachments(self) -> None:
+        # A message with a file or a quote: its turn text (prompt_text) goes, not the bare words (user_text).
+        backend = InstructedBackend(sid=str(uuid.uuid4()))
+        backend.capabilities = ClaudeBackend().capabilities
+        self._turn(backend, user_text="看看这个", prompt_text="看看这个\n\n附件：/absolute/a.png")
+        self.assertEqual(backend.user_messages[-1], "看看这个\n\n附件：/absolute/a.png")
 
     def assert_lean(self, prompt, lean):
         for part in (resume_reminders(), f"当前工作目录：{self.root.resolve()}", CHECKPOINT_RULES):
@@ -494,23 +507,27 @@ class TwoStagePromptTest(unittest.TestCase):
         self.assert_lean(resumed, False)
         self.assertIn("本任务检查点文件：" + checkpoint, resumed)
         self.assertNotIn("这个桥接器的约束", resumed)
-        self.assertIn(CHECKPOINT_RULES, backend.instructions[-1])  # Sent anyway: harmless if ignored.
+        # The message carries the rules: nothing at system level, and the whole message is sent.
+        self.assertEqual((backend.instructions[-1], backend.user_messages[-1]), ("", None))
         self.assertFalse(started_with_system_rules(make_context(self.root), CLAUDE_SPEC.name,
                                                    "22222222-2222-4222-8222-222222222222"))
 
-    def test_a_native_fork_inherits_its_source_mark(self) -> None:
+    def test_a_native_fork_carries_the_rules_in_its_messages(self) -> None:
+        # Its source's system prompt names the source topic's context file: the fork's message carries the rules.
         for marked in (True, False):
             with self.subTest(source_marked=marked):
                 source, forked = str(uuid.uuid4()), str(uuid.uuid4())
                 ctx = make_context(self.root)
                 if marked:
                     mark_system_rules(ctx, CLAUDE_SPEC.name, source)
-                first, _ = self._turn(InstructedBackend(sid=forked), options={"fork_session": source})
+                backend = InstructedBackend(sid=forked)
+                first, _ = self._turn(backend, options={"fork_session": source})
                 self.assertIn("最近的对话", first)
-                self.assertEqual(started_with_system_rules(ctx, CLAUDE_SPEC.name, forked), marked)
-                self.assert_lean(first.split("用户最新的消息", 1)[1], marked)
+                self.assertTrue(first.startswith("你是 Claude Code，通过飞书回复用户。"))
+                self.assertEqual((backend.instructions[-1], backend.user_messages[-1]), ("", None))
+                self.assertFalse(started_with_system_rules(ctx, CLAUDE_SPEC.name, forked))
                 resumed, _ = self._turn(InstructedBackend(sid=forked), forked)
-                self.assert_lean(resumed, marked)
+                self.assert_lean(resumed, False)
 
     def test_a_lost_or_unreadable_mark_means_the_fuller_message(self) -> None:
         sid, ctx = "33333333-3333-4333-8333-333333333333", make_context(self.root)
@@ -743,7 +760,9 @@ class RetiredHarnessTests(unittest.TestCase):
             'token': 'cd' * 8, 'topic_id': self.topic.topic_id, 'chat_id': 'chat', 'job_id': 2, 'job_key': 'old-running',
             'status': 'pending', 'native_live_question': True, 'request_id': 'que_1', 'questions': [],
             'live_question_proof': {'version': 1, 'backend': GONE}}))
-        with mock.patch('covey.app.detached.alive', side_effect=lambda d: Path(d).name == live.name):
+        is_live = lambda d, **_: Path(d).name == live.name
+        with mock.patch('covey.app.detached.alive', side_effect=is_live), \
+                mock.patch('covey.app.detached.here', side_effect=is_live):
             self.assertEqual([b['key'] for b in restart_blockers(self.state)], ['old-running'])
             recover_question_delivery(self.ctx, [a.questions for a in self.app.apps.values()], self.app.runtime.log)
             self.app.notify_stale_jobs(self.ctx)

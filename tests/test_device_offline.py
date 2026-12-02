@@ -479,8 +479,7 @@ class HooksTest(unittest.TestCase):
             pass
         with mock.patch.object(policy_guard, "stop_tree", return_value={"confirmed": True, "processes": []}), \
                 mock.patch.object(device_turns, "reap_run", return_value=confirmed_by_device) as reap, \
-                mock.patch.object(policy_guard.policy_retry, "stop_text", side_effect=Stop), \
-                mock.patch.object(policy_guard, "policy_summary", return_value=""):
+                mock.patch.object(policy_guard, "policy_summary", side_effect=Stop):
             with self.assertRaises(Stop):
                 policy_guard.finish(None, SimpleNamespace(state_dir=self.state), intent)
         return read_object(intent), reap
@@ -493,8 +492,7 @@ class HooksTest(unittest.TestCase):
         # The device answers on a later pass: the stop is confirmed then.
         path = self.state / "policy-intent.json"
         with mock.patch.object(device_turns, "reap_run", return_value=True), \
-                mock.patch.object(policy_guard.policy_retry, "stop_text", side_effect=KeyError), \
-                mock.patch.object(policy_guard, "policy_summary", return_value=""):
+                mock.patch.object(policy_guard, "policy_summary", side_effect=KeyError):
             with self.assertRaises(KeyError):
                 policy_guard.finish(None, SimpleNamespace(state_dir=self.state), path)
         again = read_object(path)

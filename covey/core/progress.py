@@ -48,6 +48,7 @@ import statistics
 import time
 
 from covey.core import env as cenv
+from covey.core.trace import BRIDGE_NOTE
 from covey.core.checkpoint import checkpoint_steps, current_step
 from covey.core.metrics import run_seconds, run_start, timings_of
 from covey.core.state import epoch_seconds
@@ -153,7 +154,9 @@ def _parts(node):
 
 def newest_activity(trace, now=None):
     """(epoch seconds, words) of the trace's newest step anywhere in it, a sub-task's start or end too: a step's start or,
-    once it ended, its end; (None, '') without one. A sub-task's own step names it (子任务「标注」在跑测试)."""
+    once it ended, its end; (None, '') without one. A sub-task's own step names it (子任务「标注」在跑测试). The Bridge's
+    own lines (BRIDGE_NOTE: "机器人 09:32 重启过", a reminder it sent) are none: a restart made a turn silent for 13 hours
+    read 100 minutes, and put off what waits for its silence (app/unstick.py), T1167."""
     stamp, words, _ = _newest(trace, now)
     return stamp, words
 
@@ -244,6 +247,8 @@ def _newest(trace, now=None):
         for key, step in (steps.items() if isinstance(steps, dict) else ()):
             if not isinstance(step, dict) or step.get("agent_id") is not None or key in agents:
                 continue
+            if step.get("title") == BRIDGE_NOTE:
+                continue  # The Bridge's own line (a restart, a reminder it sent): no sign of the turn (T1167).
             ended = _number(step.get("ended"))
             stamp = ended if plausible(ended) else _number(step.get("started"))
             if plausible(stamp) and (best[0] is None or stamp >= best[0]):

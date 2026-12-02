@@ -44,12 +44,13 @@ class FakeBackend(BackendRuntime):
 
 
 class InstructedBackend(FakeBackend):
-    """A FakeBackend with a system channel: also records each turn's ``request.instructions``
+    """A FakeBackend with a system channel: also records each turn's ``request.instructions`` and ``user_message``
     and, given ``sid``, reports that native session as the turn's."""
 
     def __init__(self, note: str = "", sid: str | None = None) -> None:
         super().__init__(note)
         self.instructions: list[str] = []
+        self.user_messages: list[str | None] = []
         self.sid = sid
 
     def capabilities(self, ctx):
@@ -57,6 +58,7 @@ class InstructedBackend(FakeBackend):
 
     def run(self, request):
         self.instructions.append(request.instructions)
+        self.user_messages.append(request.user_message)
         if self.sid:
             request.observers.session(self.sid)
         self.prompts.append(request.prompt)

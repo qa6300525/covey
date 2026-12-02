@@ -158,7 +158,13 @@ def running_jobs(state, chat) -> list:
             if listed(record.get("topic_id"), chat)]
 
 
-def read(state, chat, now, keep=frozenset()) -> Read:
+# Fields used by groups, pins.rows_of / aimed and the board's relay lookup for topics_list.
+# Other readers of Read use the whole job (for example to explain a failed turn).
+BOARD_COLUMNS = ('chat_id', 'topic_id', 'job_id', 'key', 'message_id', 'created_at', 'updated_at',
+                 'status', 'timings', 'merged_into_job_id', 'never_started', 'card_message_id', 'answer_message_id')
+
+
+def read(state, chat, now, keep=frozenset(), *, summary=False) -> Read:
     """``chat`` now, one query of each index: ``Read``. ``keep``: topics whose older jobs are wanted too (the board
     record's ``results``: one on the board may have ended before RESULT_AGE). A job record whose indexed and carried
     fields (core/store.py) show it is none of those is not read (``may_be_read``): in a new process, a few hundred
@@ -170,8 +176,8 @@ def read(state, chat, now, keep=frozenset()) -> Read:
     questions = pending_questions(state, chat)
     jobs = select_job_records(state, lambda record: listed(record.get("topic_id"), chat) and (
         fresh(record, now) or record.get("topic_id") in wanted), chat_id=chat,
-        narrow=lambda fields: may_be_read(fields, now, wanted, chat))
-    return Read(questions, jobs, read_seen(state), times(Path(state) / PRIORITY), keep, cells, starts(state, chat))
+        narrow=lambda fields: may_be_read(fields, now, wanted, chat), **({'columns': BOARD_COLUMNS} if summary else {}))
+    return Read(questions, jobs, read_seen(state), times(Path(state) / PRIORITY), keep, cells, starts(state, chat, summary=summary))
 
 
 def asks(record) -> bool:
@@ -263,13 +269,14 @@ def waits(state, chat, now, off=()) -> Waits:
                  [wait for wait in rows if now - wait.since > QUESTION_AGE])
 
 
-def starts(state, chat) -> dict:
+def starts(state, chat, *, summary=False) -> dict:
     """topic -> its Wait for 开始 (``kind`` "start") of ``chat``'s topics ``listed``: its newest job waiting for 开始
     (START), when the topic has a launch card that can still start it (``launch_card``, the Wait's ``card``); a
     topic without such a card waits for nothing the owner can act on. Index queries only: the jobs in START and the
     launch forms of their topics. ``waits`` counts them under 等我; ``read`` hands them to the board (``groups``)."""
     newest = {}
-    for record in select_job_records(state, None, chat_id=chat, status=frozenset({START})):
+    for record in select_job_records(state, None, chat_id=chat, status=frozenset({START}),
+                                     **({'columns': BOARD_COLUMNS} if summary else {})):
         topic = record.get("topic_id") or ""
         if topic and listed(topic, chat):
             at = started_at(record)
@@ -283,11 +290,11 @@ def starts(state, chat) -> dict:
     return found
 
 
-def topic_jobs(state, chat) -> dict:
+def topic_jobs(state, chat, *, columns=None) -> dict:
     """Every job record of ``chat``'s topics by topic id, each topic's oldest first; not the butler's, no 咨询通道's
     (core/collab.py is_channel: no topic of the owner's)."""
     topics = {}
-    for _, record in directory_store(jobs_dir(state)).query(chat_id=chat):
+    for _, record in directory_store(jobs_dir(state)).query(chat_id=chat, columns=columns):
         topic_id = record.get("topic_id")
         if isinstance(topic_id, str) and topic_id and not is_butler_topic(topic_id, chat) and not is_channel(topic_id):
             topics.setdefault(topic_id, []).append(record)
@@ -310,10 +317,11 @@ def job_number(record):
         return 0
 
 
-def topic_questions(state, chat) -> dict:
+def topic_questions(state, chat, *, topic=None) -> dict:
     """topic_id -> its pending question records that wait for the owner (``asks``), oldest first."""
     found = {}
-    rows = directory_store(Path(state) / "questions").query(chat_id=chat, status="pending")
+    rows = directory_store(Path(state) / "questions").query(chat_id=chat, status="pending",
+                                                            **({'topic_id': topic} if topic is not None else {}))
     for _, row in sorted(rows, key=lambda item: item[1].get("created_at") or 0):
         if asks(row):  # As 等我 counts a question (``waits``).
             found.setdefault(row["topic_id"], []).append(row)

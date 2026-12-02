@@ -25,6 +25,7 @@ from covey.app.card_actions import action_value
 from covey.cards.answer_card import ARTIFACTS_ID
 from covey.cards.artifact_panels import artifact_panel, drive_artifact_panel
 from covey.core import background
+from covey.core.app_manifest import artifact_upload
 from covey.core.jobs import find_job_record, job_key, upsert_job_record
 from covey.core.locks import resource_lock, shared_file_lock
 from covey.core.state import private_folder, private_staging, read_json, write_json, write_private_text
@@ -38,7 +39,9 @@ DAYS_KEPT = 7  # Day folders root-folder.json remembers; older ones stay on Driv
 
 def answer_files(state_dir, record, topic_id, voice):
     """The 产物 panel of an answer card (app/answer_cards.py) for the job ``record`` as its upload stands now; None
-    without artifacts."""
+    without artifacts or when Drive artifact upload is disabled (COVEY_ARTIFACT_UPLOAD=0)."""
+    if not artifact_upload():
+        return None
     paths = drive_paths(record) if record else None
     if not paths:
         return None
@@ -71,7 +74,7 @@ class Artifacts:
         task card then leaves them out), else on the task card right under its body (a slim card's too, not in
         its folded 详情). A quiet butler turn that sent no task card
         (core/placement.py Row.quiet, job.progress None) still has its answer card's 产物 uploaded and redrawn."""
-        if job.artifact_controls_attached:
+        if not artifact_upload() or job.artifact_controls_attached:
             return
         record = find_job_record(ctx.state_dir, job.message_id)
         if not record or not drive_paths(record):
@@ -321,7 +324,7 @@ class Artifacts:
                 reply_to = str(record.get("reply_to_message_id") or "")
                 content = {"msg_type": "file", "content": json.dumps({"file_key": saved["file_key"]}),
                            "uuid": self.voice.safe_key("artifact-" + ledger.stem)}
-                if reply_to:
+                if reply_to.startswith("om_"):
                     result = self.messenger.cardkit(
                         ctx.profile, "POST", f"/open-apis/im/v1/messages/{reply_to}/reply",
                         {**content, **({"reply_in_thread": True}

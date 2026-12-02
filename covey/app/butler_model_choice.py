@@ -11,17 +11,48 @@ budget nobody named (模型原生默认), so its cards say which model and budge
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from covey.app.butler_env import arg_text
 from covey.app.launch import launch_defaults
 from covey.app.launch_models import available_models, run_choice
+from covey.core import model_health
 from covey.core.defaults import RECOMMENDED
 from covey.core.menu_choice import NATIVE, budget_effort, explicit, find_choice, plain_budget
 from covey.core.roster import NAMES
 
 # Where a field topic_start opens with came from, in the order resolve looks.
 CALL, SETTINGS, LAST, BRIDGE = "call", "settings", "last", "bridge"
+PROBE_TIMEOUT = 20
+MAX_PROBE_FALLBACKS = 3
+
+
+def _check_availability(topics, state_dir, harness: str, model: str, *, probe: bool) -> tuple[bool, str, int]:
+    """Return ``(ok, error_code, cooldown_remaining)`` for ``(harness, model)``.
+
+    - Fresh healthy observation (within HEALTHY_RECENT_SECONDS): available immediately (0 ms).
+    - Active cooldown or recent degraded failure: unavailable immediately (0 ms).
+    - Unknown / stale / half-open: when ``probe`` is True, actively verify via ``model_probe.probe_one``.
+    """
+    info = model_health.model_state(state_dir, harness, model)
+    hstate = info.get("health_state")
+    if hstate == "healthy" and not info.get("stale"):
+        return True, "", 0
+    if hstate in ("cooldown", "degraded"):
+        return False, str(info.get("error") or ""), int(info.get("cooldown_remaining") or 0)
+    if not probe:
+        return True, "", 0
+    from covey.app import model_probe
+    try:
+        res = model_probe.probe_one(topics, state_dir, harness, model, timeout=PROBE_TIMEOUT)
+    except Exception as exc:  # isolate probe failures
+        logging.getLogger(__name__).warning("model availability probe failed: %s", type(exc).__name__)
+        return False, "server_fault", int(model_health.cooldown_duration("server_fault"))
+    if res.get("ok"):
+        return True, "", 0
+    err = str(res.get("error") or "server_fault")
+    return False, err, int(model_health.cooldown_duration(err))
 
 
 def last_launch(state_dir, chat):
@@ -68,7 +99,7 @@ def _harness_id(topics, value):
     return lowered
 
 
-def resolve(topics, state_dir, chat, defaults, args=None, choices=None):
+def resolve(topics, state_dir, chat, defaults, args=None, choices=None, *, probe=False):
     """The Harness, model and budget a topic the butler opens runs with, each field on its own (a
     Harness alone in the settings had dropped the last launch's model): the call's value, else the settings'
     default (core/butler_settings.py TopicDefaults; its model and budget only for its Harness), else the
@@ -123,6 +154,63 @@ def resolve(topics, state_dir, chat, defaults, args=None, choices=None):
         if named:
             key, model = named, named.partition(":")[2]
     choice = choices.get(key)
+    fallback_from = None
+    if model:
+        ok, err, rem = _check_availability(topics, state_dir, name, model, probe=probe)
+        if not ok:
+            first_map = {
+                h: tuple((getattr(a.harness.context, "options", None) or {}).get("models_first") or ())
+                for h, a in topics.apps.items()
+            }
+            fb_list = tuple((getattr(app.harness.context, "options", None) or {}).get("fallback_models") or ())
+            candidates = model_health.ordered_fallbacks(
+                state_dir,
+                name,
+                model,
+                choices,
+                models_first=first_map,
+                fallback_list=fb_list,
+                same_harness_only=(sources.get("harness") == CALL),
+            )
+            picked = None
+            probed_count = 0
+            for fb_harness, fb_model, fb_key, fb_entry in candidates:
+                cand_info = model_health.model_state(state_dir, fb_harness, fb_model)
+                cand_state = cand_info.get("health_state")
+                if cand_state == "healthy" and not cand_info.get("stale"):
+                    picked = (fb_harness, fb_model, fb_key, fb_entry)
+                    break
+                if cand_state in ("cooldown", "degraded"):
+                    continue
+                if not probe:
+                    picked = (fb_harness, fb_model, fb_key, fb_entry)
+                    break
+                if probed_count >= MAX_PROBE_FALLBACKS:
+                    continue
+                probed_count += 1
+                fb_ok, _, _ = _check_availability(topics, state_dir, fb_harness, fb_model, probe=True)
+                if fb_ok:
+                    picked = (fb_harness, fb_model, fb_key, fb_entry)
+                    break
+            if picked is not None:
+                fb_harness, fb_model, fb_key, fb_entry = picked
+                fallback_from = {
+                    "harness": name,
+                    "model": model,
+                    "error": err,
+                    "remaining": rem,
+                    "probed": bool(probe),
+                }
+                name = fb_harness
+                app = topics.apps[name]
+                base = app.models.configured_context(app.harness.context)
+                listed = {k: entry for k, entry in choices.items() if entry.get("harness", k.partition(":")[0]) == name}
+                model, key, choice = fb_model, fb_key, fb_entry
+                follows = last is not None and last[0] == name
+                own = defaults.harness.lower() == name
+            else:
+                why_unavail = model_health.error_label(err)
+                return f"没有开话题：模型 {name}:{model} 当前不可用（{why_unavail}），且备选模型检测也未通过，请换一个可用模型后再开。"
     levels = (choice or {}).get("levels") or []
     asked = arg_text(args.get("effort"))
     if asked and asked != "default" and levels and asked not in levels:
@@ -155,5 +243,8 @@ def resolve(topics, state_dir, chat, defaults, args=None, choices=None):
         except ValueError as exc:
             return f"{model}：{exc}。"
     # The launch card offers only its menu: a model not on it preselects the Harness's first entry there.
-    return {"harness": name, "app": app, "base": base, "model": model, "label": label,
-            "model_key": key or next(iter(listed), ""), "effort": effort, "sources": sources}
+    result = {"harness": name, "app": app, "base": base, "model": model, "label": label,
+              "model_key": key or next(iter(listed), ""), "effort": effort, "sources": sources}
+    if fallback_from is not None:
+        result["fallback_from"] = fallback_from
+    return result

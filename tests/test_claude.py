@@ -395,23 +395,35 @@ class ClaudeAlignmentTests(unittest.TestCase):
             process = ScriptedClaudeProcess(clock, ctx, "success", cancel=cancel)
             process.send = lambda row, send=process.send: (sent.append(row), send(row))
             return process
-        # The system channel, for when Claude declares system_instructions again (off since 2026-11-02:
-        # test_harness's test_claude_and_codex_carry_the_rules_in_the_message).
-        # A new session, a resumed one, and a fork of another: the rules are passed on every invocation.
+        # An ordinary topic's session with the rules at system level (app/runs.py): the rules and the line naming the
+        # turn's context file on every invocation, the turn's context in that file, the owner's words alone on stdin.
+        context_file = self.ctx.session_path.parent / runtime.CONTEXT_FILE
         for sid, fork in ((None, ""), (SID, ""), (None, OTHER)):
             with self.subTest(resumed=bool(sid), fork=bool(fork)):
                 ctx = dataclasses.replace(self.ctx, options={"transport": "stream-json",
                                                              **({"fork_session": fork} if fork else {})})
                 with mock.patch.object(runtime, "ClaudeProcess", launch), mock.patch.object(
                         runtime, "CompletionBudget", functools.partial(CompletionBudget, clock=clock.monotonic)):
-                    self.backend.run(RunRequest(ctx, "本轮消息", sid, inputs=RunInputs(self.cancel, run_id=RUN),
-                                                instructions=rules))
+                    self.backend.run(RunRequest(ctx, "本轮上下文：检查点文件 /x.json\n\n主人的原话", sid,
+                                                inputs=RunInputs(self.cancel, run_id=RUN), instructions=rules,
+                                                user_message="主人的原话"))
                 argv = argvs[-1]
-                self.assertEqual(argv[argv.index("--append-system-prompt") + 1], rules)
+                appended = argv[argv.index("--append-system-prompt") + 1]
+                self.assertTrue(appended.startswith(rules + "\n\n"))
+                self.assertIn(str(context_file), appended)
                 self.assertEqual("--fork-session" in argv, bool(fork))
+                self.assertEqual(context_file.read_text(), "本轮上下文：检查点文件 /x.json\n\n主人的原话")
                 user = [row for row in sent if row.get("type") == "user"][-1]
-                self.assertNotIn("Constraints for this bridge", json.dumps(user, ensure_ascii=False))
-                self.assertIn("本轮消息", json.dumps(user, ensure_ascii=False))
+                self.assertEqual([part.get("text") for part in user["message"]["content"]], ["主人的原话"])
+        # Without rules at system level the whole prompt is the message, and no context file is written.
+        context_file.unlink()
+        with mock.patch.object(runtime, "ClaudeProcess", launch), mock.patch.object(
+                runtime, "CompletionBudget", functools.partial(CompletionBudget, clock=clock.monotonic)):
+            self.backend.run(RunRequest(self.ctx, "规定加本轮消息", SID, inputs=RunInputs(self.cancel, run_id=RUN)))
+        self.assertNotIn("--append-system-prompt", argvs[-1])
+        self.assertFalse(context_file.exists())
+        user = [row for row in sent if row.get("type") == "user"][-1]
+        self.assertEqual([part.get("text") for part in user["message"]["content"]], ["规定加本轮消息"])
         self.assertNotIn("--append-system-prompt", stream_argv(self.backend, self.ctx))
         self.assertNotIn("--append-system-prompt", stream_argv(self.backend, self.ctx, catalog=True,
                                                                 instructions=rules))
@@ -669,6 +681,36 @@ class ClaudeAlignmentTests(unittest.TestCase):
         keep_gateway_models(ctx, newer, now=5000)
         self.assertEqual(keep_gateway_models(ctx, aliases, now=6000), newer)
 
+    def test_merge_picker_settings_enriches_channel_labels_and_missing_models(self):
+        from covey.backends.claude.models import merge_picker_settings
+        cfg_dir = self.root / "claude-cfg"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "settings.json").write_text(json.dumps({
+            "modelPicker": {
+                "options": [
+                    {"model": "auto/claude-opus-5-5[1m]", "label": "Claude Opus 5.5 · routing group", "description": "via magpie"},
+                    {"model": "claude-share/claude-opus-5-5[1m]", "label": "Claude Opus 5.5 · Claude Share (experimental)"},
+                    {"model": "claude-share/claude-fable-5-2[1m]", "label": "Claude Fable 5.2 · Claude Share (experimental)"},
+                ]
+            },
+            "env": {
+                "CLAUDE_CODE_MODEL_CAPABILITIES": "claude-share/claude-fable-5-2=effort,xhigh_effort,max_effort",
+            },
+        }))
+        raw_catalog = {
+            "default": {"slug": "default", "display_name": "Default (recommended)", "supported_reasoning_levels": [], "default_reasoning_level": ""},
+            "claude-share/claude-opus-5-5": {"slug": "claude-share/claude-opus-5-5", "display_name": "Claude Share Opus 5.5",
+                                             "supported_reasoning_levels": [{"effort": "high"}], "default_reasoning_level": ""},
+            "auto/claude-opus-5-5": {"slug": "auto/claude-opus-5-5", "display_name": "Claude Opus 5.5",
+                                     "supported_reasoning_levels": [{"effort": "high"}], "default_reasoning_level": ""},
+        }
+        merged = merge_picker_settings(raw_catalog, {"CLAUDE_CONFIG_DIR": str(cfg_dir)})
+        self.assertEqual(merged["auto/claude-opus-5-5"]["display_name"], "Claude Opus 5.5 · routing group")
+        self.assertEqual(merged["claude-share/claude-opus-5-5"]["display_name"], "Claude Opus 5.5 · Claude Share (experimental)")
+        self.assertEqual(merged["claude-share/claude-fable-5-2"]["display_name"], "Claude Fable 5.2 · Claude Share (experimental)")
+        self.assertEqual([r["effort"] for r in merged["claude-share/claude-fable-5-2"]["supported_reasoning_levels"]],
+                         ["low", "medium", "high", "xhigh", "max", "ultracode"])
+
     def test_a_topic_on_a_removed_gateways_model_is_told_so_before_claude_code_starts(self):
         # A "<gateway>/<model>" id not on the account's menu must not reach the account's Claude Code; one the
         # account's gateway lists (claude/claude-opus-5, e8c34ee) runs.
@@ -708,17 +750,12 @@ class ClaudeAlignmentTests(unittest.TestCase):
                         ClaudeBackend().run(RunRequest(dataclasses.replace(self.ctx, model=model), "hi"))
                     stream.assert_not_called()
 
-    def test_the_removed_trae_options_still_parse_and_do_nothing(self):
-        # The live harnesses.json passes both (rule 10): they parse, stay out of --help and change no option.
-        def config(*argv):
-            parser = argparse.ArgumentParser()
-            ClaudeBackend().add_cli_args(parser)
-            return parser, ClaudeBackend().build_config(parser.parse_args(list(argv)))
-        parser, old = config("--claude-transport", "stream-json", "--traex-ppe-env", "ppe_trae_eval", "--traex-site", "i18n-tt")
-        _, plain = config()
-        self.assertEqual(old, plain)
-        self.assertEqual(old.options, {"transport": "stream-json"})
-        self.assertNotIn("traex", parser.format_help())
+    def test_retired_profile_and_trae_configuration_is_refused(self):
+        parser = argparse.ArgumentParser()
+        ClaudeBackend().add_cli_args(parser)
+        for flag in ("--traex-ppe-env", "--traex-site", "--claude-profiles"):
+            with self.subTest(flag=flag), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                parser.parse_args([flag, "unused"])
 
     def test_stream_delta_and_child_tools_keep_root_separate(self):
         events = []
@@ -1040,6 +1077,15 @@ class ClaudeCompactionTests(unittest.TestCase):
         kinds = [k for k, _ in self.events]
         self.assertLess(kinds.index("tool"), kinds.index("answer_snapshot"))
 
+    def test_a_request_that_says_why_has_its_words_on_the_step(self):
+        # The net under an ordinary topic (app/session_recovery.py NET_WHY) is no arrangement on a task card.
+        why = "上一轮结束时上下文接近模型窗口上限，先压缩再接着做"
+        answer = self.run_turn(compact_first=True, compact_why=why)
+        self.assertFalse(answer.is_error)
+        running, done = self.steps()
+        self.assertTrue(running["detail"].startswith(why), running["detail"])
+        self.assertEqual(done["detail"], why + " · 压缩前 41.2 万 token → 摘要 9,800 token")
+
     def test_the_command_carries_the_instructions_it_was_given_and_only_those(self):
         # The butler's (app/butler.py COMPACT_INSTRUCTIONS) on one line; a topic's compaction has none.
         for instructions, expected in (("摘要不超过\n约 2000 token", "/compact 摘要不超过 约 2000 token"),
@@ -1068,12 +1114,55 @@ class ClaudeCompactionTests(unittest.TestCase):
                 if compacts:
                     self.assertEqual(self.steps()[0]["detail"], "上一轮结束时上下文 35.2 万 token，超过 30.0 万")
 
+    def attempts(self):
+        path = self.root / "compact-attempts.txt"
+        return len(path.read_text().splitlines()) if path.exists() else 0
+
     def test_a_failed_compaction_leaves_the_turn_on_the_session_as_it_was(self):
         answer = self.run_turn("compact-error", compact_first=True)
         self.assertFalse(answer.is_error)
         self.assertEqual(answer.public_reply.text, "Complete answer")
         self.assertEqual(self.steps()[-1]["status"], "failed")
-        self.assertEqual(self.steps()[-1]["detail"], "按任务卡上的安排 · Claude Code 报告压缩失败，本轮按原上下文继续")
+        # Tried once more in a process of its own before the turn went on without it.
+        self.assertEqual(self.attempts(), 2)
+        self.assertEqual(len([p for p in self.processes if p is not None]), 3)
+        self.assertEqual(self.steps()[-1]["detail"],
+                         "按任务卡上的安排 · Claude Code 报告压缩失败，再试一次也没压成，本轮按原上下文继续")
+
+    def test_a_compaction_that_failed_once_is_tried_again_in_the_same_turn(self):
+        """Claude Code's occasional failure (2.1.332: summarization produced empty response, T86 #2321): the
+        second /compact in a new process compacts and the turn resumes the compacted session."""
+        for scenario, failure in (("compact-error-once", "Claude Code 报告压缩失败"),
+                                  ("compact-exit-once", "Claude Code 进程提前结束")):
+            with self.subTest(scenario=scenario):
+                self.events.clear()
+                self.processes.clear()
+                for name in ("compact-attempts.txt", "compact-failed-once"):
+                    (self.root / name).unlink(missing_ok=True)
+                answer = self.run_turn(scenario, compact_first=True)
+                self.assertFalse(answer.is_error)
+                self.assertEqual(answer.public_reply.text, "Complete answer")
+                self.assertEqual(self.attempts(), 2)
+                self.assertEqual(len([p for p in self.processes if p is not None]), 3)
+                steps = self.steps()
+                self.assertEqual([step["status"] for step in steps], ["running", "running", "done"])
+                self.assertEqual(steps[1]["detail"], f"按任务卡上的安排 · 第一次没压成（{failure}），再试一次")
+                self.assertEqual(steps[-1]["detail"], "按任务卡上的安排 · 压缩前 41.2 万 token → 摘要 9,800 token"
+                                                      f" · 第一次没压成（{failure}），再试一次压成了")
+                # The second request is the one counted; it is still not the context the next turn resumes with.
+                usage = [d for k, d in self.events if k == "token_usage"][-1]
+                self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (410002, 1900))
+                self.assertNotIn("context_tokens", usage)
+
+    def test_a_compaction_past_its_time_is_not_tried_again(self):
+        # Another 20 minutes would hold the turn twice as long; it runs on the session as it was.
+        with mock.patch("covey.backends.claude.compaction.COMPACT_SECONDS", 0):
+            answer = self.run_turn(compact_first=True)
+        self.assertFalse(answer.is_error)
+        self.assertEqual(answer.public_reply.text, "Complete answer")
+        self.assertEqual(len([p for p in self.processes if p is not None]), 2)
+        self.assertEqual(self.steps()[-1]["status"], "failed")
+        self.assertEqual(self.steps()[-1]["detail"], "按任务卡上的安排 · 超过 20 分钟仍未完成，本轮按原上下文继续")
 
     def test_compacting_alone_runs_one_process_and_shows_nothing(self):
         """compact_session (the butler's idle compaction, app/idle_compaction.py): /compact on the session with
@@ -1093,7 +1182,8 @@ class ClaudeCompactionTests(unittest.TestCase):
                 argv = json.loads((self.root / "compact-argv.json").read_text())
                 self.assertEqual(argv[argv.index("--resume") + 1], SID)
                 self.assertEqual((self.root / "compact-command.txt").read_text(), "/compact 短一点")
-                self.assertEqual(len([p for p in self.processes if p is not None]), 1)
+                # A failure is tried once more, as before a turn.
+                self.assertEqual(len([p for p in self.processes if p is not None]), 1 if expected else 2)
                 self.assertEqual(self.events, [])
 
     def test_a_new_session_has_nothing_to_compact(self):
@@ -1140,6 +1230,23 @@ class ClaudeCompactionTests(unittest.TestCase):
         usage = [d for k, d in events if k == "token_usage"][-1]
         self.assertEqual((usage["context_tokens"], usage["context_window"]), (5260, 1000000))
         self.assertEqual(usage["input_tokens"], 6120)
+
+    def test_real_response_model_id_overrides_init_alias_and_ignores_synthetic(self):
+        events = []
+        adapter = ClaudeEventAdapter(lambda k, d: events.append((k, dict(d))))
+        adapter.accept({"type": "system", "subtype": "init", "session_id": SID, "model": "gw/opus"})
+        adapter.accept({"type": "stream_event", "session_id": SID, "event": {"type": "message_start", "message": {
+            "id": "m1", "model": "claude-opus-4-6-20250514",
+            "usage": {"input_tokens": 100, "cache_read_input_tokens": 0,
+                      "cache_creation_input_tokens": 0, "output_tokens": 1}}}})
+        adapter.accept({"type": "assistant", "session_id": SID, "message": {
+            "id": "syn", "model": "<synthetic>",
+            "usage": {"input_tokens": 0, "cache_read_input_tokens": 0,
+                      "cache_creation_input_tokens": 0, "output_tokens": 1}}})
+        adapter.accept({**result(), "modelUsage": {"gw/opus": {"contextWindow": 1000000}}})
+        usage = [d for k, d in events if k == "token_usage"][-1]
+        self.assertEqual(usage["model"], "claude-opus-4-6-20250514")
+        self.assertEqual(usage["context_window"], 1000000)
 
     def test_the_compaction_request_is_counted_but_is_not_generation(self):
         from covey.backends.claude.usage import ClaudeTurnUsage
@@ -1672,6 +1779,62 @@ class ClaudeTransportDiagnosticsTests(unittest.TestCase):
     def test_initialize_failure_is_distinct(self):
         result = self.run_failure(stage="initialize", error=RuntimeError("Claude initialization failed"))
         self.assertEqual(result["reason"], "initialize_rejected")
+
+    def test_initialize_timeout_marks_session_untouched_and_preserves_pointer(self):
+        from covey.core.session_guard import session_is_blocked
+        from support.sessions import write_session_id
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ctx = dataclasses.replace(
+                codex_context(root, "stream-json"),
+                backend_cmd=["never-run-claude"],
+                options={"transport": "stream-json"},
+                session_path=root / "state" / "topics" / "t1" / "claude_session_id",
+                history_path=root / "state" / "topics" / "t1" / "history.jsonl",
+                topic_id="ab" * 16,
+            )
+            ctx.session_path.parent.mkdir(parents=True, exist_ok=True)
+            write_session_id(ctx.session_path, SID)
+
+            def make_proc(*, stage="initialize", close_ok=True):
+                proc = mock.Mock()
+                proc.prelude, proc.deadline = [], None
+                proc.process.poll.return_value = 1 if close_ok else None
+                proc.close.return_value = close_ok
+                proc.write_size, proc.write_offset = 0, 0
+                proc.stderr_tail = []
+                if stage == "initialize":
+                    proc.initialize.side_effect = RuntimeError("Timed out waiting for Claude initialization")
+                else:
+                    proc.send.side_effect = RuntimeError("Claude input delivery is uncertain; do not replay")
+                return proc
+
+            # 1) initialize_timeout with clean process exit -> session_untouched=True, pointer & guard preserved
+            app = harness_app(CLAUDE_SPEC, ClaudeBackend(), ClaudeSessionStore())
+            app.cards.streaming = False
+            job = BridgeReplyJob(
+                job_id=11,
+                user_text="继续",
+                chat_id="oc_test",
+                message_id="om_init_to",
+                topic_id=ctx.topic_id,
+                timeout=0,
+            )
+            with mock.patch("covey.backends.claude.runtime.ClaudeProcess", return_value=make_proc(stage="initialize", close_ok=True)):
+                app.process_reply_job(job, ctx)
+            self.assertFalse(session_is_blocked(ctx, "claude", SID))
+            self.assertEqual(app.sessions.read_session_id(ctx.session_path), SID)
+
+            # 2) initialize_timeout with unconfirmed cleanup -> session_untouched=False
+            with mock.patch("covey.backends.claude.runtime.ClaudeProcess", return_value=make_proc(stage="initialize", close_ok=False)):
+                unclean = ClaudeBackend().run(RunRequest(ctx, "hi", SID, inputs=RunInputs(threading.Event(), run_id=RUN)))
+            self.assertFalse(unclean.outcome.session_untouched)
+
+            # 3) send_input failure -> session WAS entered, session_untouched=False
+            with mock.patch("covey.backends.claude.runtime.ClaudeProcess", return_value=make_proc(stage="send_input", close_ok=True)):
+                sent = ClaudeBackend().run(RunRequest(ctx, "hi", SID, inputs=RunInputs(threading.Event(), run_id=RUN)))
+            self.assertFalse(sent.outcome.session_untouched)
 
     def test_partial_input_is_not_replayed(self):
         result = self.run_failure(stage="send_input",

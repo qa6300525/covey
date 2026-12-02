@@ -92,7 +92,7 @@ class TopicFixture:
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.addCleanup(stop_background, self, lambda: [self.app], Leftovers())
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         # As the Bridge builds a Harness's context: its topics are bound to this Harness.
         self.ctx = make_context(self.root, options={"harness_id": "claude"})
         self.backend = RecordingBackend()
@@ -176,7 +176,7 @@ class UnifiedCase(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.built = []  # Every UnifiedBridgeApp bridge() made: one per restart.
         self.addCleanup(stop_background, self, lambda: self.built, Leftovers())
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.work = self.root / 'project'
         self.work.mkdir()
         self.logs = []

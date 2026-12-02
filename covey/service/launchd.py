@@ -41,7 +41,7 @@ def plist_data(root, label=DEFAULT_LABEL, *, python=None, environ=None):
         'RunAtLoad': True,
         'KeepAlive': True,
         'ThrottleInterval': 10,
-        'ProcessType': 'Background',
+        'ProcessType': 'Standard',
         # 停掉 Manager 不连带结束它的子进程：下一个 Manager 接管还在跑的 Bridge，任务进程自己跑完。
         'AbandonProcessGroup': True,
         'Umask': 0o077,

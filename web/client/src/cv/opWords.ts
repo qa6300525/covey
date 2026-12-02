@@ -10,16 +10,6 @@ export type OpPhase = 'sending' | 'waiting' | 'done' | 'failed' | 'unsent' | 'ti
 export const OP_WAIT_MS = 60000;
 /** 第 i 次问之前隔多久：头三次 0.7 秒，之后 1.5 秒 */
 export const opDelay = (i: number): number => (i < 3 ? 700 : 1500);
-/** 等满 OP_WAIT_MS 要问几次 */
-export const OP_TRIES: number = (() => {
-  let ms = 0;
-  let n = 0;
-  while (ms < OP_WAIT_MS) {
-    ms += opDelay(n);
-    n += 1;
-  }
-  return n;
-})();
 
 /** 回执里给人看的那句：去掉开关名这类内部词（“整理专项没有开（COVEY_PROJECT_TIDY）”→“整理专项没有开”），多余的空白收成一个 */
 export function plainReceipt(message: string | null | undefined): string {
@@ -52,8 +42,29 @@ export function opWords(phase: OpPhase, message?: string | null): string {
   }
 }
 
+/** 输入框发的话，气泡里写的几个词：写进网页库了（POST 成功）、Covey 回执后写它的原话 */
+export const SENT_WORD = '✓ 已发出';
+const SENT_TITLE = '消息已提交，服务在线将立即处理，离线时会自动排队';
+
+export function bubbleWords(
+  p: { phase: 'sending' | 'sent' | 'failed'; error?: string },
+  row?: { state: string; message?: string | null },
+  tracked?: { phase: OpPhase; message?: string | null },
+): { text: string; tone: 'wait' | 'ok' | 'bad'; faded: boolean; title: string } {
+  if (p.phase === 'failed') return { text: opWords('unsent', p.error), tone: 'bad', faded: false, title: '' };
+  const state: string = row && row.state !== 'new' ? row.state : tracked?.phase === 'done' || tracked?.phase === 'failed' ? tracked.phase : '';
+  const message: string | null | undefined = row && row.state !== 'new' ? row.message : tracked?.message;
+  if (state === 'failed') return { text: opWords('failed', message), tone: 'bad', faded: false, title: '' };
+  if (state === 'done') return { text: opWords('done', message), tone: 'ok', faded: false, title: '' };
+  if (p.phase === 'sent') return { text: SENT_WORD, tone: 'wait', faded: false, title: SENT_TITLE };
+  return { text: opWords('sending'), tone: 'wait', faded: true, title: '' };
+}
+
 /** 发件箱一行的状态换成 OpPhase（new 还在等） */
 export const rowPhase = (state: string): OpPhase => (state === 'done' ? 'done' : state === 'failed' ? 'failed' : 'waiting');
+
+/** 已请求停止、还没停下（T765 F2 的停止钮，T1130 起在跑那一轮的状态、页头、侧栏、看板也这么写） */
+export const STOPPING_WORD = '正在停…';
 
 /** 话题页“动作”的名字：结果行写“停止：已执行”“作废记忆：没办成：…” */
 export const OP_NAME: Record<string, string> = {
@@ -71,6 +82,14 @@ export const OP_NAME: Record<string, string> = {
   project_stop: '停止专项',
   memory_undo: '撤销记忆',
   revisit_cancel: '取消定时回看',
+  project_join: '收进专项',
+  topic_pin: '置顶',
+  edit_resend: '修改并重发',
+  council: '多模型讨论',
+  council_stop: '停止多模型讨论',
+  queue_edit: '修改排队消息',
+  queue_remove: '移出待发队列',
+  queue_steer: '插入本轮',
 };
 
 /** 话题页里一条动作（回答、补充说明、停止、换配置、恢复…）的结果行。换配置、恢复办好时直接写 Covey 的回执（从什么换成什么、任务几号） */

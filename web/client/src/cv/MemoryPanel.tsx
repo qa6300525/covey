@@ -13,6 +13,7 @@ import {
   type Layer, type LayerKey, type Part, type Who,
 } from './memoryLayers';
 import { sendAndWait } from './sendOp';
+import { ConfirmButton } from './ui';
 import './rail.css';
 import './memory.css';
 
@@ -148,7 +149,7 @@ const Row: React.FC<{
               {can.once ? <button type="button" disabled={busy} onClick={() => void fix('once', '已发出：只限当次')} title="只算那一次，以后不照着做">只限当次</button> : null}
               {can.confirm ? <button type="button" disabled={busy} onClick={() => void fix('confirm', '已发出：确认长期')} title="你确认：以后一直照着做">确认长期</button> : null}
               {/* 撤销一条记忆网页上一律叫「不对」（同飞书答案卡；专项右栏也是它），点了作废这条；红色只给停住了，这里不用红 */}
-              {can.forget ? <button type="button" disabled={busy} onClick={() => void forget()} title="这条记错了：作废它，以后不再照着做">不对</button> : null}
+              {can.forget ? <ConfirmButton className="" confirm="确认作废" disabled={busy} onConfirm={() => void forget()} title="这条记错了：作废它，以后不再照着做。要再点一下">不对</ConfirmButton> : null}
             </div>
           )}
         </div>

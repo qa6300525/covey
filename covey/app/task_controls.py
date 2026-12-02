@@ -3,21 +3,21 @@ a saved result or question is app/redelivery.py Redelivery, a part of TaskContro
 
 from __future__ import annotations
 
+import logging
 import dataclasses
 import functools
 import signal
 import threading
 from pathlib import Path
 
-from covey.core import placement, recovery, timing, turn_source
-from covey.core.butler import traits, worded
+from covey.core import placement, projects, recovery, timing, turn_source
+from covey.core.butler import is_lead, traits, worded
 from covey.core.checkpoint import read_checkpoint
 from covey.core.harness import BridgeContext
 from covey.core.jobs import BridgeReplyJob as ReplyJob
 from covey.core.jobs import (RECALLED, STOP_SOURCES, carry_device, context_for_job, find_job_record,
                              parse_job_stop_action_value, upsert_job_record)
 from covey.core.model_settings import recorded_work_mode, strict_recorded_model_settings
-from covey.core.model_policy import retried_line
 from covey.core.process import signal_group
 from covey.core.state import utc_now_iso
 from covey.core.history_storage import recent_history
@@ -50,7 +50,7 @@ TOP_CARD = "card_top_level"
 # Seconds after a 停止 before the backend's process group gets SIGTERM from the stop itself. The turn's own thread stops
 # it within a second or two (it checks the stop between rows); this is for when that thread is held, as on a stalled
 # disk (held on a job record's lock for minutes, Claude ran on).
-HARD_STOP_AFTER = 5.0
+HARD_STOP_AFTER = 2.5
 
 
 RECALLED_QUEUED = "原消息已撤回，未执行"  # The record of a queued task whose message the owner recalled.
@@ -298,11 +298,16 @@ class TaskControls(Redelivery):
         asks about still waits for its answer, so that task waits on, and the turn has the checkpoint it was given.
         Every turn first takes the questions the owner set aside there (不处理: Questions.take_set_aside)."""
         self.questions.take_set_aside(ctx, job)
-        if str(job.message_id or "").startswith(ASK_PREFIX):
+        mid = str(job.message_id or "")
+        if mid.startswith(ASK_PREFIX) or projects.is_wake(mid) or not turn_source.behavior(job).answers_questions:
             return None
         previous = next(iter(self.harness.topic_records(ctx, job.chat_id, status="waiting_user")), None)
         timing.mark("ack_query")
         if not previous:
+            return None
+        topic = str(getattr(job, "topic_id", "") or getattr(ctx, "topic_id", "") or "")
+        if ((traits(topic, job.chat_id).top_level or is_lead(topic, job.chat_id))
+                and not mid.startswith("answer-") and self._still_asked(ctx, previous)):
             return None
         if job.recovery_context is None and previous.get("checkpoint_path"):
             job.recovery_context = read_checkpoint(Path(previous["checkpoint_path"]))
@@ -317,6 +322,12 @@ class TaskControls(Redelivery):
         if not previous.get("card_id"):
             return None
         return functools.partial(self.paint_answered, ctx, job.chat_id, job.job_id, previous)
+
+    @staticmethod
+    def _still_asked(ctx, previous) -> bool:
+        """Whether a question of the task ``previous`` (its record) still waits for its answer (pending)."""
+        return any(row.get("job_key") == previous.get("key") for _, row in directory_store(ctx.state_dir / "questions").query(
+            topic_id=previous.get("topic_id"), chat_id=previous.get("chat_id"), status="pending"))
 
     def paint_answered(self, ctx, chat, job_id, previous):
         paint_answered(self.cards, self.runtime.log, ctx, chat, job_id, previous)
@@ -412,6 +423,9 @@ class TaskControls(Redelivery):
         goes out (it would quote a message that is gone)."""
         also = f"还有 {others} 件事在做。" if others > 0 else ""
         recalled = action.get("by") == RECALLED
+        # The page's stop (app/web_ops.py Ops.stop) has its own receipt there and the page reads the record: no text in Feishu,
+        # where it was a message of its own at the top of the private chat for a topic opened on the page (T1130).
+        quiet = recalled or action.get("by") == "web"
         try:
             job_id = int(action.get("job_id") or "0")
         except ValueError:
@@ -419,7 +433,9 @@ class TaskControls(Redelivery):
         if job_id <= 0:
             return False
         job = self.runtime.jobs.find(job_id, action.get("message_id") or "")
-        if job is None and recalled:
+        if job is None and quiet:
+            if not recalled:
+                self.runtime.log(f"job stop from the page: #{job_id} not running nor queued here")
             return True
         if job is None:
             self.messenger.reply(
@@ -434,7 +450,7 @@ class TaskControls(Redelivery):
             self.runtime.log(f"ignored job stop action for mismatched chat job=#{job.job_id} chat={chat_id}")
             return True
         ctx = context_for_job(ctx, job)
-        if job.cancel_event.is_set() and recalled:
+        if job.cancel_event.is_set() and quiet:
             return True
         if job.cancel_event.is_set():
             self.messenger.reply(
@@ -461,8 +477,8 @@ class TaskControls(Redelivery):
                                      "你撤回了这条消息，它不会执行；其他任务继续。" if recalled else "本条消息不会执行；其他任务继续。",
                                      self.voice.key("cancel-queued", message_id))
             butler_reactions.unqueue(self.messenger, ctx.state_dir, ctx.profile, job, self.runtime.log)
-            if recalled:
-                self.runtime.log(f"job cancelled for its recalled message job=#{job.job_id}")
+            if quiet:
+                self.runtime.log(f"job cancelled {'for its recalled message' if recalled else 'from the page'} job=#{job.job_id}")
                 return True
             self.messenger.reply(ctx, chat_id, f"已取消排队任务 #{job.job_id}，其他任务继续。{also}",
                                  self.voice.key("cancel-queued-ack", message_id), voice=self.voice)
@@ -485,7 +501,7 @@ class TaskControls(Redelivery):
                     allow_replacement=False,
                 )
             self.steering.close_task_controls(ctx, job)
-        elif not recalled:
+        elif not quiet:
             self.messenger.reply(
                 ctx,
                 chat_id,
@@ -538,7 +554,8 @@ class TaskControls(Redelivery):
                 _, outcome = load_authorized_reply(ctx, {**record, "execution_status": "done"}, self.harness.spec.name, chat_id)
                 if outcome.status != "completed" or not outcome.resume_allowed:
                     raise ValueError("normal question completion is not authorized")
-            except Exception:
+            except Exception as exc:  # Fail closed: no saved question may authorize work after a check fails.
+                logging.getLogger(__name__).warning("saved question verification failed: %s", type(exc).__name__)
                 return "保存的回复或问答权限未通过核对；不会重新执行任务。"
             kind = decided.after
         if kind in RETRY_REFUSALS:
@@ -556,28 +573,24 @@ class TaskControls(Redelivery):
         found = subagent_recovery.collect(self.harness, ctx, record)
         return {"subagents": found} if found else {}
 
-    def requeue(self, ctx, chat_id, message_id, record, *, automatic=0, fallback=None):
+    def requeue(self, ctx, chat_id, message_id, record, *, automatic=0):
         """Queue the recorded task again with its recorded model settings, under the topic's
-        current binding (a click on a stale card was refused before this). ``fallback``: a retry after a safety
-        refusal (app/policy_retry.py; {"of", "category", "model", "name"}): the same request on that model, as a new
-        turn, not 检查并继续: no recovery context, the refused turn left out of the recent conversation."""
+        current binding (a click on a stale card was refused before this)."""
         self.runtime.refuse_new_job()  # Not in a task runner (its retries are bot_only): before anything is written.
-        history = recent_history(ctx.history_path)
         kind = auto_retry.kind_of(record) if automatic else ""
+        if automatic and not kind:
+            return "自动重试记录缺少有效类型，请手动检查并继续。"
+        history = recent_history(ctx.history_path)
         counts = auto_retry.chain_counts(record, automatic)
         try:
             model, effort = strict_recorded_model_settings(record, native_default_model=self.harness.spec.native_default_model)
-            if fallback:
-                model = fallback["model"]
-                history = [row for row in history if row.get("message_id") != record.get("message_id")
-                           and not (row.get("role") == "assistant" and row.get("content") == record.get("final_text"))]
             model, effort = self.models.effort_preset(ctx, model, effort)
         except ValueError as exc:
             return "无法重试：" + str(exc)
         job = ReplyJob(job_id=self.runtime.jobs.next_id(), user_text=str(record.get("user_text") or ""),
                        model=model, effort=effort, model_settings_snapshot=True, work_mode=recorded_work_mode(record),
                        prompt_text=str(record.get("prompt_text") or "") or None,
-                       recovery_context=None if fallback else {
+                       recovery_context={
                            "previous_status":record.get("status"),"previous_result":record.get("final_text"),
                            "checkpoint":read_checkpoint(Path(record["checkpoint_path"])) if record.get("checkpoint_path") else (record.get("recovery_context") or {}).get("checkpoint", {}),
                            "workdir":record.get("workdir"),
@@ -596,14 +609,11 @@ class TaskControls(Redelivery):
         if record.get(turn_source.FIELD):
             # The same turn again keeps where it came from (a 协作 continuation stays one: its words are not the owner's).
             job.turn_source = dict(record[turn_source.FIELD])
-        if fallback:
-            job.policy_retry = {name: fallback[name] for name in ("of", "category", "model")}
-        elif record.get("policy_retry"):
+        if record.get("policy_retry"):
             # A continuation of such a retry (检查并继续, an automatic retry): still on its older model, its subagents
             # too, and never retried after a refusal (app/policy_retry.py eligible).
             job.policy_retry = dict(record["policy_retry"])
-        moved = retried_line(fallback["category"], fallback["name"]) if fallback else ""
-        queued = moved or (auto_retry.queued_line(kind, automatic) if automatic else "重试已入队")
+        queued = auto_retry.queued_line(kind, automatic) if automatic else "重试已入队"
         # A quiet butler turn's (core/placement.py Row.quiet, D1): no card of its own yet (one at the top level
         # is its recovery card), its card held back as the first turn's was, its reactions on the owner's message.
         # A lead's never has a card (Row.task_card), whatever an older release sent for the turn it retries.
@@ -618,6 +628,7 @@ class TaskControls(Redelivery):
         # The topic's binding, as context_for_topic read it: its controls and a later retry check it,
         # as for a job from a message.
         job.binding_revision = int(ctx.options.get("binding_revision") or 0)
+        remember_topic_message(ctx.state_dir, ctx.topic_id, chat_id, message_id)
         with LOCK:
             self.runtime.jobs.register(job)  # Idle maintenance sees it before its card is sent.
         recorded = False
@@ -642,6 +653,6 @@ class TaskControls(Redelivery):
         elif job.top_message:
             butler_reactions.top_queued(self.messenger, ctx.profile, job, self.runtime.log, again=True)
         self.cards.replace_record_card(ctx, record, self.asked_card(ctx, record, recovery_card(
-            record, state_dir=ctx.state_dir, moved_to=job.job_id, automatic=kind, moved=moved)))
+            record, state_dir=ctx.state_dir, moved_to=job.job_id, automatic=kind)))
         queued_line = f"本话题任务已重新入队，任务 #{job.job_id}。"
         return f"{queued_line}\n{card_notice}" if card_notice else queued_line

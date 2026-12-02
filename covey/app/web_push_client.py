@@ -3,17 +3,40 @@ is stuck (``Worker``, ``Stuck``). No records are read here."""
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import queue
+import select
 import threading
 import time
+import urllib.parse
+import urllib.request
 
 from covey.core import env as cenv
 from covey.core import http_upstream, web_sync
 
 TIMEOUT = 20
 CHECK_SECONDS = 10  # How often the config file's stat is looked at (Client.settings).
+KEEPALIVE_IDLE_SECONDS = 45.0  # Max idle reuse age for a persistent HTTPS socket before opening a fresh one.
+
+
+def _uses_https_proxy(host: str) -> bool:
+    proxies = urllib.request.getproxies()
+    if not (proxies.get("https") or proxies.get("all")):
+        return False
+    return not urllib.request.proxy_bypass(host)
+
+
+def _socket_eof(sock) -> bool:
+    """True when an idle HTTP/1.1 client socket is already readable (peer sent FIN/RST or TLS close_notify)."""
+    if sock is None:
+        return True
+    try:
+        readable, _, _ = select.select([sock], [], [], 0.0)
+        return bool(readable)
+    except (OSError, ValueError):
+        return True
 
 
 def config_stamp():
@@ -59,19 +82,25 @@ class Worker:
 
     def call(self, step, seconds, moved=None):
         """``step``'s value (its exception is raised here). Stuck when it has not ended ``seconds`` after it began, or, with ``moved`` (the
-        monotonic time of the step's last progress), ``seconds`` after its last progress: a long first push that keeps sending is not stuck."""
+        monotonic time of the step's last progress), ``seconds`` after its last progress: a long first push that keeps sending is not stuck.
+        ``seconds`` may be a function, asked again each time the wait runs out: a step's allowance can grow while it runs (WebSync.loop
+        gives one waiting on the page's answer the request's own TIMEOUT)."""
+        allowance = seconds if callable(seconds) else (lambda: seconds)
         self.steps.put(step)
         last = time.monotonic()
         while True:
             try:
-                value, exc = self.ends.get(timeout=max(0.0, last + seconds - time.monotonic()))
+                value, exc = self.ends.get(timeout=max(0.0, last + allowance() - time.monotonic()))
                 break
             except queue.Empty:
                 newer = moved() if moved is not None else 0.0
-                if newer <= last:
-                    self.steps.put(None)
-                    raise Stuck from None
-                last = newer
+                if newer > last:
+                    last = newer
+                    continue
+                if time.monotonic() < last + allowance():
+                    continue  # Its allowance grew meanwhile.
+                self.steps.put(None)
+                raise Stuck from None
         if exc is not None:
             raise exc
         return value
@@ -83,8 +112,91 @@ class Client:
     an NFS open that hung held the push for minutes (2026-11-23 T673)."""
 
     def __init__(self) -> None:
-        self.opener = http_upstream.opener()
+        self._default_opener = self.opener = http_upstream.opener()
+        self._local = threading.local()
         self.loaded, self.config, self.stamp = 0.0, None, None
+
+    def _https_connection(self, host: str, port: int, timeout: float) -> http.client.HTTPSConnection:
+        return http.client.HTTPSConnection(host, port, timeout=timeout)
+
+    def close(self) -> None:
+        """Close persistent HTTPS connections cached on the calling thread."""
+        conns = getattr(self._local, "conns", None)
+        if not conns:
+            return
+        for conn, _ in list(conns.values()):
+            try:
+                conn.close()
+            except OSError:
+                pass
+        conns.clear()
+
+    def _request_https_keepalive(
+        self, method: str, url: str, data: bytes | None, headers: dict[str, str], timeout: float,
+    ) -> tuple[int, bytes]:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname or ""
+        port = parts.port or 443
+        target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        key = (host, port)
+        conns: dict[tuple[str, int], tuple[http.client.HTTPSConnection, float]] | None = getattr(self._local, "conns", None)
+        if conns is None:
+            conns = {}
+            self._local.conns = conns
+        cached = conns.pop(key, None)
+        conn: http.client.HTTPSConnection | None = None
+        if cached is not None:
+            cand, last_used = cached
+            if cand.sock is not None and (time.monotonic() - last_used) <= KEEPALIVE_IDLE_SECONDS and not _socket_eof(cand.sock):
+                conn = cand
+            else:
+                try:
+                    cand.close()
+                except OSError:
+                    pass
+        reused = conn is not None
+        req_headers = {**headers, "Connection": "keep-alive"}
+        req_body = b"" if data is None and method in ("POST", "PUT", "PATCH") else data
+
+        def _once(active: http.client.HTTPSConnection) -> tuple[int, bytes]:
+            if active.timeout != timeout:
+                active.timeout = timeout
+                if active.sock is not None:
+                    active.sock.settimeout(timeout)
+            active.request(method, target, body=req_body, headers=req_headers)
+            resp = active.getresponse()
+            raw_bytes = resp.read()
+            conn_hdr = str(resp.getheader("Connection") or "").lower()
+            if resp.will_close or "close" in conn_hdr or resp.status >= 300:
+                active.close()
+            else:
+                conns[key] = (active, time.monotonic())
+            return resp.status, raw_bytes
+
+        if conn is None:
+            conn = self._https_connection(host, port, timeout)
+        try:
+            return _once(conn)
+        except (OSError, http.client.HTTPException) as exc:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            if reused and method == "GET":
+                fresh = self._https_connection(host, port, timeout)
+                try:
+                    return _once(fresh)
+                except (OSError, http.client.HTTPException) as retry_exc:
+                    try:
+                        fresh.close()
+                    except OSError:
+                        pass
+                    if isinstance(retry_exc, OSError):
+                        raise
+                    raise OSError(type(retry_exc).__name__) from retry_exc
+            if isinstance(exc, OSError):
+                raise
+            raise OSError(type(exc).__name__) from exc
 
     def settings(self) -> web_sync.Config:
         now = time.monotonic()
@@ -100,16 +212,27 @@ class Client:
         for the loops' own threads, which no stuck check watches (WebSync.loop)."""
         return getattr(self.config, name, default) if self.config is not None else default
 
-    def request(self, method, path, body=None) -> dict:
+    def request(self, method, path, body=None, *, timeout=TIMEOUT) -> dict:
         try:
             config = self.settings()
         except ValueError as exc:
             raise WebError(f"config: {exc}") from None
         data = None if body is None else json.dumps(body, ensure_ascii=False).encode()
         headers = {"Authorization": "Bearer " + config.key, **({"Content-Type": "application/json"} if data is not None else {})}
+        full_url = config.base_url + path
+        host = urllib.parse.urlsplit(full_url).hostname or ""
+        use_keepalive = (
+            self.opener is self._default_opener
+            and full_url.startswith("https://")
+            and bool(host)
+            and not _uses_https_proxy(host)
+        )
         try:
-            status, response = http_upstream.send(self.opener, method, config.base_url + path, data, headers, TIMEOUT)
-            raw = response.read()
+            if use_keepalive:
+                status, raw = self._request_https_keepalive(method, full_url, data, headers, timeout)
+            else:
+                status, response = http_upstream.send(self.opener, method, full_url, data, headers, timeout)
+                raw = response.read()
         except OSError as exc:
             raise WebError(type(exc).__name__) from None
         if status >= 300:

@@ -80,6 +80,7 @@ def _selection(env, choices, config, harnesses, reads, draft=None):
 def catalog(env, ctx, chat) -> dict:
     """The data contract v17 ``launch`` block (see the module's docstring)."""
     from covey.app.launch_models import available_models
+    from covey.core import model_health
     from covey.core.menu_choice import budget_options, harness_of, plain_budget, plain_budgets, tiers
     from covey.core.defaults import WORK_MODES
     from covey.core.workspaces import RUN_MODES
@@ -98,9 +99,12 @@ def catalog(env, ctx, chat) -> dict:
         options = plain_budgets(entry)
         start = plain_budget(entry, _selection(env, choices, config, harnesses, reads, draft={"model": key}).effort)
         default = plain_budget(entry, budget_options(entry)[1])
+        model_id = str(entry.get("model") or key.partition(":")[2])
+        health = entry.get("health") if isinstance(entry.get("health"), dict) else model_health.badge(ctx.state_dir, harness, model_id)
         models.append({"key": key, "harness": harness, "harness_title": names.get(harness, harness),
                        "provider": entry.get("provider", ""), "provider_title": providers.get(entry.get("provider", ""), "自带"),
-                       "label": str(entry.get("display_name") or entry.get("label") or key.partition(":")[2]),
+                       "label": str(entry.get("display_name") or entry.get("label") or model_id),
+                       "health": health,
                        "budgets": [{"value": value, "text": text} for value, text in options], "default_budget": default,
                        "start_budget": start, "redaction": bool(entry.get("redaction")),
                        # v36: a project's lead can run on it (its Harness takes the Bridge's tools, app/lead_harness.py).
@@ -109,10 +113,12 @@ def catalog(env, ctx, chat) -> dict:
                        # The card's words for each mode (core/defaults.py WORK_MODES: name（what it does）).
                        "work_mode_texts": {mode: "{}（{}）".format(*WORK_MODES[mode]) if mode in WORK_MODES else mode
                                            for mode in entry.get("work_modes") or ()}})
+    from covey.core import slash_catalog
     defaults = reads["defaults"]
     workspaces = [{"name": name, "device": titles.get(name, ""), "harnesses": list(harnesses.get(name) or ())}
                   for name in found.names]
     return {"models": models, "workspaces": workspaces,
+            "commands": slash_catalog.items(),
             "run_modes": [{"value": key, "text": text} for key, text in RUN_MODES.items()],
             "preselect": {"model": found.model, "effort": plain_budget(ranked.get(found.model) or {}, found.effort), "work_mode": found.work_mode,
                           "redaction": "on" if defaults.redaction else "off", "workspace": found.workspace,
@@ -245,7 +251,7 @@ def launch(env, op_id, chat, payload, fetch=None) -> str:
         raise ValueError("话题卡没有发出去，没有开话题；可以稍后再开")
     root = record["root_message_id"]
     event = {"chat_id": chat, "message_id": root, "root_id": root}
-    label = butler_topics.bind_topic(env, app, request, path, record, {}, event, config, kind="web")
+    label = butler_topics.bind_topic(env, app, request, path, record, {}, event, config, kind="web", defer_number=True)
     message = "web-" + str(op_id)
     from covey.core.history_storage import append_history
     from covey.core.jobs import find_job_record
@@ -257,7 +263,7 @@ def launch(env, op_id, chat, payload, fetch=None) -> str:
             text = with_files(text, placed_files(record["files"], target.history_path.parent / "incoming_media"))
         append_history(target.history_path, "user", text, {"message_id": message, "chat_id": chat, **({"sender_id": owner} if owner else {})})
         if app.submission.enqueue_chat_job(target, text, chat, message, prompt_content=text, title=record["title"],
-                                           sender_id=owner) is None:
+                                           sender_id=owner, defer_card=True) is None:
             raise ValueError(f"{label or '话题'}已开，但第一轮没有排上：模型配置无法确认（见话题里的说明）")
     if plan["start"] and not record.get("remembered"):
         remember_launch(env.state_dir, chat, plan, form="web-" + str(op_id), log=env.runtime.log)
@@ -268,4 +274,18 @@ def launch(env, op_id, chat, payload, fetch=None) -> str:
               else f"已开 {named}：独立 worktree 要由启动卡创建，启动卡已按你的选择填好，在飞书话题里点开始任务")
     record["answer"] = answer
     write_json(path, record, ensure_ascii=False)
+    if label and not record.get("numbered") and record.get("card_id"):
+        import threading
+        from covey.cards.topic_card import topic_card
+        snap_rec = dict(record)
+        card_payload = topic_card(snap_rec["title"], label=label, why=snap_rec["why"], config=config)
+
+        def _number_later():
+            try:
+                if path.exists():
+                    butler_topics.number_card(env, path, snap_rec, card_payload)
+            except Exception as exc:  # noqa: BLE001 - top-level card keeps title alone if numbering fails
+                env.runtime.log(f"web launch topic card not numbered: {type(exc).__name__}")
+
+        threading.Thread(target=_number_later, daemon=True, name="web-launch-number").start()
     return answer

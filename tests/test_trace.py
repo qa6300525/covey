@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import tempfile
 import time
 import unittest
@@ -31,11 +32,8 @@ from covey.cards.trace_updates import incremental_actions, panel_json
 from covey.cards.trace_view import (
     FOLD_CHARS, TRACE_ELEMENTS, TraceView, element_count, json_size as json_bytes, text_chunks)
 from covey.core.text import safe_text, short_count
-from covey.core.jobs import job_path, read_job_record
-from covey.core.maintenance import dry_run_report, maintain
-from covey.core.migrate import MIGRATIONS, migrate, pending
 from covey.core.trace import TRACE_BYTES, ToolTrace, task_trace
-from covey.core.trace_store import compress_trace, load_trace, save_embedded, save_trace, trace_path
+from covey.core.trace_store import compress_trace, load_trace, save_trace, trace_path
 from covey.feishu.events import CARD_ACTION_EVENT_JQ
 
 
@@ -315,6 +313,26 @@ class CheckpointStepTest(unittest.TestCase):
         self.assertIn(self.CP.split("/")[-1].replace("_", "\\_"), titles["b"][1])  # Its command stays visible.
         self.assertEqual(titles["r"], ("写入文件", "/repo/notes.md"))
 
+    def test_a_write_riding_along_with_the_next_command_keeps_the_commands_title(self):
+        """T1129: the rules have a checkpoint write ride along with the next command, so a Codex turn at max effort does not
+        think one more round for it alone. That step is the command's (执行命令, the status line names what runs); a command
+        that only writes the checkpoint (a variable for its path, a mkdir, a verifying cat) still reads 更新检查点."""
+        from covey.backends.claude.events import ClaudeEventAdapter
+        trace = self.trace()
+        codex = CodexEventAdapter(trace.accept)
+        ride = "/bin/bash -lc " + shlex.quote(f"# 写检查点并跑测试\ncat > {self.CP}.tmp <<'EOF'\n{{}}\nEOF\n"
+                                               f"mv {self.CP}.tmp {self.CP} && python3 -B -m pytest -q tests")
+        alone = "/bin/bash -lc " + shlex.quote(f"mkdir -p /r\nCP={self.CP}\ncat > \"$CP\" <<'EOF'\n{{}}\nEOF\ncat \"$CP\"")
+        for key, command in (("ride", ride), ("alone", alone)):
+            codex.item("item/started", {"id": key, "type": "commandExecution", "command": command})
+        claude = ClaudeEventAdapter(trace.accept)
+        claude.accept({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "b", "name": "Bash",
+             "input": {"command": f"cat > {self.CP} <<'EOF'\n{{}}\nEOF\nnpm test", "description": "写检查点并跑测试"}}]}})
+        titles = self.titles(trace)
+        self.assertEqual((titles["ride"][0], titles["alone"][0], titles["b"][0]), ("执行命令", "更新检查点", "执行命令"))
+        self.assertIn("pytest", titles["ride"][1])
+
     def test_the_status_line_names_it_too(self):
         from covey.core.text import step_event, step_label
         trace = self.trace()
@@ -535,25 +553,10 @@ class StoppedStepsTest(unittest.TestCase):
                               cards=SimpleNamespace(update_record_panel=shown), runtime=SimpleNamespace(log=Mock()))
         ctx = SimpleNamespace(state_dir=Path("unused"), topic_id="topic")
         with patch("covey.app.interaction.load_trace", return_value=self.trace().snapshot()):
-            Interaction.show_trace_page(app, ctx, "chat", "mid", {}, {"job_id": 7}, {})
+            Interaction.show_trace_page(app, ctx, "chat", "mid", {}, {"job_id": 7})
         text = str(shown.call_args.args[5])
         self.assertIn("执行命令** <font color='grey'>· 结束状态未确认", text)
         self.assertNotIn("执行中", text)
-
-    def test_a_page_that_does_not_exist_is_noted_above_the_records(self):
-        from covey.app.interaction import Interaction
-        record, shown = {"job_id": 7, "status": "done", "elapsed_seconds": 5}, Mock()
-        app = SimpleNamespace(harness=SimpleNamespace(topic_record=lambda *a: record),
-                              cards=SimpleNamespace(update_record_panel=shown), runtime=SimpleNamespace(log=Mock()))
-        ctx = SimpleNamespace(state_dir=Path("unused"), topic_id="topic")
-        with patch("covey.app.interaction.load_trace", return_value=self.trace().snapshot()):
-            Interaction.show_trace_page(app, ctx, "chat", "mid", {"input_value": "9"},
-                                        {"job_id": 7, "verb": "jump", "page_count": 3}, {})
-        panel = shown.call_args.args[5]
-        self.assertEqual(panel["element_id"], "process_panel")
-        details = panel["columns"][0]["elements"][0]
-        self.assertEqual([e["element_id"] for e in details["elements"]], ["trace_page_notice", "trace_body"])
-        self.assertIn("不是有效页码", details["elements"][0]["content"])
 
     def test_a_turn_closed_by_a_stop_finishes_its_trace_stopped(self):
         # Codex and dsh send trace_finished as the turn closes, before the worker has the outcome.
@@ -596,12 +599,34 @@ class OperationGroupsTest(unittest.TestCase):
                                   "public_progress": True})
         text = json.dumps(trace_panel(trace, True), ensure_ascii=False)
         self.assertIn("<font color='grey'>截图话题", text)
-        self.assertIn("timeout 125s python3 -B …/scripts/run.py --x 1", text)
+        self.assertIn("python3 -B …/scripts/run.py --x 1", text)  # Not its time limit either (T738).
         self.assertIn("https://code.example.com/a/b/c/d/e", text)
-        for gone in ("/data", "tail -", "cut -c", "bash -lc", "2&gt;&amp;1"):
+        for gone in ("/data", "tail -", "cut -c", "bash -lc", "2&gt;&amp;1", "timeout 125s"):
             self.assertNotIn(gone, text)
         # The step keeps the whole command: core/text.py command_kind reads its kind from it.
         self.assertIn("cut -c1-60", trace.steps["c"]["detail"])
+
+    def test_codex_and_agy_commands_read_as_what_they_are_for(self):
+        """T738 (2026-11-24): 执行过程 of Codex and Antigravity turns read "set -euo pipefail for v in http_proxy https_proxy…" one
+        under another. A comment a command begins with is its purpose (the bridge rules ask for one, app/prompts.py); without
+        one a step reads as what it runs, past its wrappers and setup lines."""
+        trace = task_trace()
+        trace.public_progress = True
+        codex = CodexEventAdapter(trace.accept)
+        boiler = "set -euo pipefail\nfor v in http_proxy https_proxy all_proxy; do unset \"$v\"; done\nS=state/pool-a\n"
+        rows = [{"id": "p", "type": "commandExecution",
+                 "command": "/bin/bash -lc '# 看 a 池 7 台机器的在线状态\n" + boiler + "python3 tools/check.py'"},
+                {"id": "b", "type": "commandExecution", "command": "/bin/bash -lc '" + boiler + "svc-cli rollout status --pool a'"}]
+        for row in rows:
+            codex.item("item/started", row)
+        trace.accept("tool", {"id": "a", "name": "bash", "status": "running", "started_at": 1000, "public_progress": True,
+                              "detail": "set -e\nfor v in http_proxy https_proxy; do\n  unset \"$v\"\ndone\nmake -C build test"})
+        self.assertTrue(trace.steps["p"]["detail"].startswith("看 a 池 7 台机器的在线状态 · /bin/bash"))
+        text = json.dumps(trace_panel(trace, True), ensure_ascii=False)
+        for said in ("看 a 池 7 台机器的在线状态", "svc-cli rollout status --pool a", "make -C build test"):
+            self.assertIn(said, text)
+        for gone in ("pipefail", "http\\\\_proxy", "http_proxy", "unset"):
+            self.assertNotIn(gone, text)
 
     def test_an_ended_turn_without_records_has_nothing_to_unfold(self):
         # T320: "执行过程 · 无执行记录 · 用时 6 秒" over an empty 查看过程记录.
@@ -699,7 +724,7 @@ class OperationGroupsTest(unittest.TestCase):
         trace.checkpoint = "/state/checkpoints/cp.json"
         trace.note("intro", "开始", received_at=999)
         trace.accept("tool", {"id": "cp", "name": "bash", "status": "done", "started_at": 1000, "ended_at": 1001,
-                              "exit_code": 0, "detail": "timeout 10s python3 - <<'PY' open('/state/checkpoints/cp.json') PY"})
+                              "exit_code": 0, "detail": "timeout 10s python3 - <<'PY'\nopen('/state/checkpoints/cp.json')\nPY"})
         trace.accept("tool", {"id": "cp2", "name": "bash", "status": "done", "started_at": 1001, "ended_at": 1001.5,
                               "detail": "Save evidence and checkpoint · cat > /state/checkpoints/cp.json"})
         for n in range(6):
@@ -1035,108 +1060,6 @@ class IncrementalTests(unittest.TestCase):
         self.assertTrue(incremental_actions(old,new))
 
 
-class EmbeddedTraceMigrationTest(unittest.TestCase):
-    """core/migrate.py writes the process snapshot an older job record embeds to its traces/ file once."""
-
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.state = Path(temp.name)
-        # This step alone: the others (desk-retire, tests/test_compat_desk_topics.py) have their own tests.
-        from covey.core import migrate as steps
-        self.enterContext(patch.dict(steps.STEPS, {steps.EMBEDDED_TRACE: steps.STEPS[steps.EMBEDDED_TRACE]},
-                                          clear=True))
-
-    def embed(self, key, note, **fields):
-        trace = ToolTrace()
-        trace.started_at, trace.ended_at, trace.output_tokens = 1000, 1030, 77
-        trace.note('b', note)
-        trace.note('a', 'first ' + note)
-        snapshot = trace.snapshot()
-        snapshot['step_order'] = ['a', 'b']  # A record's order may differ from its steps' key order.
-        path = job_path(self.state, key)
-        path.write_text(json.dumps({'key': key, 'job_id': 1, 'trace_snapshot': snapshot, **fields}, indent=2))
-        return path, snapshot
-
-    def test_each_embedded_snapshot_is_written_once_and_reads_as_it_did(self):
-        one, embedded = self.embed('one', 'alpha')
-        two, _ = self.embed('two', 'beta')
-        none = job_path(self.state, 'none')
-        none.write_text(json.dumps({'key': 'none', 'job_id': 3}))
-        save_trace(self.state, 'two', {'steps': {'x': {'title': 'newer', 'started': 1}}})
-        saved = trace_path(self.state, 'two')
-        records = {path: path.read_bytes() for path in (one, two, none)}
-        self.assertIsNone(load_trace(self.state, read_job_record(one)))
-        lines = []
-        self.assertEqual(migrate(self.state, log=lines.append), {'embedded-trace': {'written': 1, 'failed': 0}})
-        self.assertEqual(len(lines), 1)
-        self.assertTrue(lines[0].startswith('record migrations embedded-trace:written=1,failed=0 elapsed_ms='))
-        self.assertEqual({path: path.read_bytes() for path in records}, records)  # The records are not touched.
-        self.assertEqual(ToolTrace.restore(load_trace(self.state, read_job_record(one))).snapshot(),
-                         ToolTrace.restore(embedded).snapshot())
-        self.assertEqual(list(load_trace(self.state, read_job_record(one))['steps']), ['a', 'b'])
-        self.assertEqual(list(load_trace(self.state, read_job_record(two))['steps']), ['x'])  # Its own file stays.
-        self.assertFalse(trace_path(self.state, 'none').exists())
-        files = {path: path.read_bytes() for path in (trace_path(self.state, 'one'), saved)}
-        self.assertTrue(json.loads((self.state / MIGRATIONS).read_text())['embedded-trace']['done'])
-        self.assertEqual(migrate(self.state, log=lines.append), {})  # Done: one read of migrations.json.
-        (self.state / MIGRATIONS).unlink()
-        self.assertEqual(migrate(self.state), {'embedded-trace': {'written': 0, 'failed': 0}})  # Idempotent anyway.
-        self.assertEqual(({path: path.read_bytes() for path in files}, len(lines)), (files, 1))
-
-    def test_a_gzipped_file_counts_and_a_run_cut_short_resumes(self):
-        self.embed('a', 'alpha')
-        self.embed('b', 'beta')
-        self.embed('c', 'gamma')
-        save_trace(self.state, 'c', {'steps': {'x': {'title': 'own', 'started': 1}}})
-        compress_trace(self.state, 'c', older_than=time.time() + 1, finished=lambda: True)
-        self.assertTrue(trace_path(self.state, 'c').with_suffix('.jsonl.gz').exists())
-        real = save_embedded
-
-        def cut(state, key, snapshot):
-            if key == 'b':
-                raise OSError('disk')
-            return real(state, key, snapshot)
-        with patch('covey.core.migrate.save_embedded', side_effect=cut):
-            self.assertEqual(migrate(self.state), {'embedded-trace': {'written': 1, 'failed': 1}})
-        self.assertFalse((self.state / MIGRATIONS).exists())  # Not done: the next run goes on.
-        first = trace_path(self.state, 'a').read_bytes()
-        self.assertEqual(migrate(self.state), {'embedded-trace': {'written': 1, 'failed': 0}})
-        self.assertEqual(trace_path(self.state, 'a').read_bytes(), first)
-        self.assertIn('beta', json.dumps(load_trace(self.state, {'key': 'b'})))
-        self.assertEqual(list(load_trace(self.state, {'key': 'c'})['steps']), ['x'])
-        self.assertFalse(trace_path(self.state, 'c').exists())
-
-    def test_maintenance_apply_migrates_too(self):
-        self.embed('one', 'alpha')
-        plan = maintain(self.state, apply=True, backup=False)
-        self.assertEqual(plan['migrated'], {'embedded-trace': {'written': 1, 'failed': 0}})
-        self.assertIn('alpha', json.dumps(load_trace(self.state, {'key': 'one'})))
-
-    def test_records_it_cannot_write_are_named_and_do_not_stop_the_start(self):
-        self.embed('fine', 'alpha')
-        self.embed('blocked', 'beta')
-        trace_path(self.state, 'blocked').mkdir(parents=True)  # Its file cannot be written.
-        # By hand: a record from before the migration, its snapshot malformed.
-        job_path(self.state, 'odd').write_text(json.dumps({'key': 'odd', 'trace_snapshot': {'children': {'c': 'x'}}}))
-        lines = []
-        with patch('covey.core.migrate.FAILED_KEYS', 1):
-            self.assertEqual(migrate(self.state, log=lines.append), {'embedded-trace': {'written': 1, 'failed': 2}})
-        self.assertRegex(lines[0], r'^record migrations embedded-trace:written=1,failed=2 elapsed_ms=\d+ '
-                                   r'embedded-trace:failed_keys=(blocked|odd),\+1$')
-        self.assertFalse((self.state / MIGRATIONS).exists())  # Not done: the next start tries them again.
-        self.assertEqual(pending(self.state), {'embedded-trace': 2})
-
-    def test_the_dry_run_lists_the_migration_until_it_is_done(self):
-        self.embed('one', 'alpha')
-        last = lambda: dry_run_report(self.state).splitlines()[-1]
-        self.assertEqual(last(), '旧记录迁移（core/migrate.py，--apply 和 Bridge 启动时先做）：embedded-trace 还没做完，'
-                                 '内嵌执行过程待写成 traces/ 文件的记录 1 条')
-        self.assertFalse(trace_path(self.state, 'one').exists())  # The dry run writes nothing.
-        migrate(self.state)
-        self.assertEqual(last(), '旧记录迁移（core/migrate.py，--apply 和 Bridge 启动时先做）：已做完')
-
-
 class TracePaginationTest(unittest.TestCase):
     """A page picked on a card sent with page controls (before 2026-11-04) redraws the one page."""
 
@@ -1147,7 +1070,7 @@ class TracePaginationTest(unittest.TestCase):
         trace = ToolTrace()
         trace.note('n', '进展全文' * 15000)
         self.record = dict(job_id=5, key='job', card_message_id='original', card_id='card', trace_snapshot=trace.snapshot())
-        save_embedded(self.ctx.state_dir, 'job', self.record['trace_snapshot'])  # As core/migrate.py writes it.
+        save_trace(self.ctx.state_dir, 'job', self.record['trace_snapshot'])
         self.app = build_claude_app()
         self.app.harness.topic_records = lambda *_: [self.record]
         self.app.harness.topic_record = lambda *_: self.record
@@ -1247,41 +1170,18 @@ class TracePaginationTest(unittest.TestCase):
                 self.assertNotIn('verb', e['behaviors'][0]['value'])
         self.assertFalse([e for e in walk_dicts(panel) if e.get('tag') == 'select_static'])
 
-    def test_invalid_jump_does_not_update_card(self):
+    def test_a_stale_page_picker_draws_the_current_panel_and_starts_no_job(self):
         self.event['action_value'].update(verb='jump', page_count=10)
-        for value in ('', '0', '-1', '11', '1.5', 'abc'):
-            self.event['form_value'] = {'trace_page': value}
-            with FakeCardKit() as lark:
-                with self.assertRaisesRegex(ValueError, '整数页码'):
-                    self.app.interaction.interaction_action(self.ctx, self.event)
-                self.assertEqual(lark.calls, [])
+        self.event['form_value'] = {'trace_page': 'invalid'}
+        with FakeCardKit({}) as lark:
+            self.app.interaction.interaction_action(self.ctx, self.event)
+        self.assertIn('进展全文', lark.last.data['element'])
+        self.app.messenger.publish_card.assert_not_called()
 
     def test_event_consumer_preserves_selected_option(self):
         fields = [field.strip() for field in CARD_ACTION_EVENT_JQ.strip('{}').split(',')]
         self.assertIn('option', fields)
         self.assertIn('input_value', fields)  # The page-number box.
-
-    def test_a_record_from_before_process_files_renders_once_migrated(self):
-        # Older job records embed the process (trace_snapshot, tool_steps and child_steps beside it) and have no
-        # traces/ file until core/migrate.py writes one.
-        trace = ToolTrace()
-        trace.steps = {'n1': {'title': '进展说明', 'detail': '先读取目录结构', 'status': 'note', 'started': 1000},
-                       'agent-c1': {'title': '子任务', 'detail': '核对配置', 'status': 'done', 'started': 1001,
-                                    'agent_id': 'c1'}}
-        trace.agents = {'c1': {'name': '核对配置', 'status': 'completed', 'started_at': 1001, 'ended_at': 1010,
-                               'background': False, 'parent_id': None}}
-        trace.children['c1'] = ToolTrace()
-        trace.children['c1'].steps = {'m1': {'title': '进展说明', 'detail': '配置一致', 'status': 'note', 'started': 1002}}
-        self.record = dict(job_id=5, key='old-job', card_message_id='original', card_id='card', status='done',
-                           elapsed_seconds=30, trace_snapshot=trace.snapshot(), tool_steps=trace.steps,
-                           child_steps={'c1': trace.children['c1'].steps}, agents=trace.agents)
-        job_path(self.ctx.state_dir, 'old-job').write_text(json.dumps(self.record))  # By hand: from before the migration.
-        migrate(self.ctx.state_dir)
-        with FakeCardKit({}) as lark:
-            self.assertTrue(self.app.interaction.interaction_action(self.ctx, self.event))
-        element = json.loads(lark.last.data['element'])
-        self.assertIn('先读取目录结构', json.dumps(element, ensure_ascii=False))
-        self.assertIn('核对配置', json.dumps(element, ensure_ascii=False))
 
     def test_paused_question_keeps_live_card_sequence_in_sync(self):
         progress = SimpleNamespace(card_id='card', sequence=10)

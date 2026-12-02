@@ -6,24 +6,29 @@ import type {
   ActivityItem, FeedItem, OutboxStatus, QuestionView, SnapshotProject, SnapshotResponse, SnapshotTopic, StatsResponse, UsageDay,
 } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { newOpId, postOutboxQuiet, prefetchTurns, useSendOutbox, useSettings, useSnapshot, useStats, useTidy, useUsage } from '@client/src/hooks/use-workbench';
-import { fetchOutboxStatus } from '@client/src/api/workbench';
+import { newOpId, prefetchTurns, useSendOutbox, useSettings, useSnapshot, useStats, useTidy, useUsage } from '@client/src/hooks/use-workbench';
+import { fetchOutboxStatus, postOutbox } from '@client/src/api/workbench';
+import { isPeerTopic } from '@client/src/api/peer';
+import { toast } from 'sonner';
 import { errorText, oneLineText } from '@client/src/lib/workbench-format';
-import { cleanLabel, isRec, quickAnswerable, useAnswer } from './Question';
-import { Head, SyncDot } from './Shell';
-import { ConclusionBand, Dot, Pill, RollNum, Spark, StateBar, StepCells, TodoBar, useTick } from './ui';
+import { cleanLabel, isRec, quickAnswerable } from './Question';
+import { Head, SyncDot } from './Head';
+import { ConclusionBand, ConfirmButton, Dot, Pill, RollNum, Spark, StateBar, StepCells, TodoBar, useTick } from './ui';
 import { byNumberDesc, byRecent, fmtTok, hhmm, pref, setPref, staleWords, toneOf, waitText, type ToneKey } from './lib';
 import { BRAND, STATES } from './look.gen';
 import { TidyPanel } from './Tidy';
 import { etaText, FALLBACK_FAILURE, listTone, progressNote, splitTitle } from './topicText';
 import { UsageBars } from './UsageBars';
 import { cachePct, shownDays, spanOf, weekWord } from './usageData';
-import { askNumbers, asks, askSum, haltWords, isHalted, type Asks } from './projectData';
-import { DismissButton, RecoverActions, useBoardOn } from './RecoverBits';
+import { askNumbers, asks, askSum, byProjectStart, haltWords, isHalted, type Asks } from './projectData';
+import { DismissButton, EndButton, RecoverActions, useBoardOn } from './RecoverBits';
+import { canDo } from './v34';
 import { RoleAvatar, TopicBadge } from './RoleAvatar';
-import { useOutboxOp } from './sendOp';
+import { LONG_WAIT_MS, useOutboxOp } from './sendOp';
 import { LaterPanel, ProjectOps } from './V34Bits';
 import { OP_WAIT_MS, opWords } from './opWords';
+import { liveSubagents, liveSubagentsText, onlySubagents } from './subagentWords';
+import { useJoinDrop } from './ProjectJoin';
 
 const topicPath = (t: SnapshotTopic): string => `/topics/${encodeURIComponent(t.key)}`;
 const tno = (t: SnapshotTopic): string => (t.number ? `T${t.number}` : '');
@@ -38,18 +43,20 @@ const Who: React.FC<{ t: SnapshotTopic; p: SnapshotProject | undefined }> = ({ t
 );
 
 /** 话题、管家、负责人的“要你处理”卡：等你、停住了、可能卡住。一张卡最多一个主按钮。
- * 等你：管家的题只能在飞书里答（Covey 不收网页替管家答），负责人的题在它的话题页答；停住了：按钮照 v33 的 failure 画，点了发 recover */
+ * 等你：话题、管家、负责人都支持在卡片上点快捷选项或点「不处理」直接收掉；停住了：按钮照 v33 的 failure 画，点了发 recover */
 const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotResponse; q?: QuestionView }> = ({ t, tone, snap, q }) => {
   const nav = useNavigate();
   const qc = useQueryClient();
   const now: number = useTick(30000);
-  const ans = useAnswer(t.key);
+  const waitOp = useOutboxOp();
   const board: boolean = useBoardOn();
-  const feishu: string = useSettings().data?.data?.feishu ?? '';
+  const settingsData = useSettings().data?.data;
+  // 终结（Covey 认 end 时）：停掉、取消自动重试、不再算进要你处理；旧 Covey 退回「不管了」（要开着 Pin 看板）
+  const endable: boolean = canDo(settingsData?.ops, 'end');
   const p: SnapshotProject | undefined = snap.projects.find((x: SnapshotProject) => x.key === t.project_key);
   const item = q?.questions[0];
   const butler: boolean = t.kind === 'butler';
-  const quick: boolean = tone === 'waiting' && !butler && !!q && quickAnswerable(q) && (item?.options.length ?? 0) <= 3;
+  const quick: boolean = tone === 'waiting' && !!q && quickAnswerable(q) && (item?.options.length ?? 0) <= 3;
   const f = t.latest_failure;
   const since: string = waitText(Math.max(60, now - t.updated_at));
   let line: React.ReactNode;
@@ -67,23 +74,41 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
     line = <>{t.progress?.last_activity ? `${t.progress.last_activity}，` : ''}{quiet}</>;
     meta = t.progress?.plan_total ? `${t.progress.plan_done ?? 0}/${t.progress.plan_total} 步` : '';
   }
-  // 负责人的题在它的话题页答（专项页的负责人对话里没有问题面板）；管家的在大厅看、去飞书答
   const where: string = butler ? '/butler' : topicPath(t);
   const open = (): void => { void nav(where); };
   // 不管了：告诉 Covey 把话题从看板拿掉（同飞书看板卡），推回来 board 为空就不算要你处理了；不再在本机另记（P1-C3）
-  const dismissBtn: React.ReactNode = board && t.kind === 'topic' ? <DismissButton topicKey={t.key} /> : null;
+  const dismissBtn: React.ReactNode =
+    t.kind !== 'topic' ? null : endable ? <EndButton topicKey={t.key} /> : board ? <DismissButton topicKey={t.key} /> : null;
+  const dismissWaiting = (): void => {
+    if (q) {
+      void waitOp.run({ op_id: newOpId(), kind: 'answer', topic_key: t.key, payload: { token: q.token, aside: true } });
+    } else {
+      void waitOp.run({ op_id: newOpId(), kind: 'stop', topic_key: t.key, payload: {} });
+    }
+  };
+  const waitDone: boolean = tone === 'waiting' && waitOp.phase === 'done';
   return (
     <article className={`nb-act tone-${tone}`} onMouseEnter={() => prefetchTurns(qc, t.key)} onTouchStart={() => prefetchTurns(qc, t.key)}>
       <div className="nb-acth">
         <Pill tone={tone} />
-        <span className="nb-meta">{meta}</span>
+        <span className="nb-acth-right">
+          <span className="nb-meta">{meta}</span>
+          {(tone === 'stopped' || tone === 'stuck') && dismissBtn ? <span className="nb-end-slot">{dismissBtn}</span> : null}
+        </span>
       </div>
       <Link to={where} className="nb-actt" title={t.kind === 'topic' && t.number ? `${tno(t)} ${t.title}` : undefined}><Who t={t} p={p} /></Link>
       <p className="nb-clamp2">{line}</p>
-      {quick && q && item ? (
+      {quick && q && item && !waitDone ? (
         <div className="nb-opts">
           {item.options.map((o) => (
-            <button type="button" key={o.label} className={`btn sm${isRec(o) ? ' pri' : ''}`} disabled={ans.pending} onClick={() => ans.send(q, { [item.id]: o.label })} title="点一下就写入回答">
+            <button
+              type="button"
+              key={o.label}
+              className={`btn sm${isRec(o) ? ' pri' : ''}`}
+              disabled={waitOp.busy}
+              onClick={() => void waitOp.run({ op_id: newOpId(), kind: 'answer', topic_key: t.key, payload: { token: q.token, answers: { [item.id]: o.label }, note: '' } })}
+              title="点一下就写入回答"
+            >
               {cleanLabel(o)}
             </button>
           ))}
@@ -99,29 +124,34 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
           noJob={open}
           // 换个模型：进话题页，输入框下沿的换配置面板直接展开（?switch=1）
           onSwitch={() => { void nav(`${topicPath(t)}?switch=1`); }}
-          extra={<>{dismissBtn}<button type="button" className="btn sm" onClick={open}>打开话题</button></>}
+          extra={<button type="button" className="btn sm" onClick={open}>打开话题</button>}
         />
       ) : (
         <div className="nb-btns">
           {tone === 'waiting' ? (
-            butler ? (
+            waitDone ? null : (
               <>
-                {feishu ? <a className="btn sm pri" href={feishu} target="_blank" rel="noopener noreferrer">去飞书回答</a> : null}
-                <button type="button" className={`btn sm${feishu ? '' : ' pri'}`} onClick={open}>打开大厅</button>
-              </>
-            ) : (
-              <>
-                {quick ? null : <button type="button" className="btn sm pri" onClick={open}>去回答</button>}
-                <button type="button" className="btn sm" onClick={open}>打开话题</button>
+                {quick ? null : <button type="button" className="btn sm pri" onClick={open}>{butler ? '打开大厅回答' : '去回答'}</button>}
+                {q ? (
+                  <button type="button" className="btn sm" disabled={waitOp.busy} onClick={dismissWaiting} title="不需要处理这道题：从要你处理里撤下">
+                    不处理
+                  </button>
+                ) : (
+                  // 没带题目的“等你”：能做的只有停掉这个话题，照实叫停止，并且要再点一下
+                  <ConfirmButton className="btn sm" confirm="确认停止" disabled={waitOp.busy} onConfirm={dismissWaiting} title="这个话题在等你，但没有带题目：停掉它，从要你处理里撤下">
+                    停止
+                  </ConfirmButton>
+                )}
+                {quick ? <button type="button" className="btn sm" onClick={open}>{butler ? '打开大厅' : '打开话题'}</button> : null}
               </>
             )
           ) : (
             <button type="button" className="btn sm pri" onClick={open}>打开话题</button>
           )}
-          <span className="nb-meta nb-proj">{p && t.kind === 'topic' ? p.title : ''}</span>
+          <span className="nb-meta nb-proj">{p && t.kind === 'topic' ? p.title : isPeerTopic(t.key) ? (t.workspace ?? '') : ''}</span>
         </div>
       )}
-      {ans.error ? <div role="alert" className="a-errt">{opWords('unsent', ans.error)}</div> : null}
+      {waitOp.line ? <div role={waitOp.phase === 'failed' || waitOp.phase === 'unsent' ? 'alert' : 'status'} className={`nb-meta${waitOp.phase === 'failed' || waitOp.phase === 'unsent' ? ' a-errt' : ''}`}>{waitOp.line}</div> : null}
     </article>
   );
 };
@@ -164,9 +194,13 @@ const RunRow: React.FC<{ t: SnapshotTopic }> = ({ t }) => {
   const p = t.progress;
   const total: number = p?.plan_total ?? r?.plan_total ?? 0;
   const done: number = p?.plan_total ? (p.plan_done ?? 0) : (r?.plan_done ?? 0);
-  const phase: string = p?.phase || r?.plan_doing || (t.latest_role !== 'owner' ? oneLineText(t.latest, 80) : '') || '在做';
+  // 只有子 Agent 在做（v37）：主模型这一轮已结束，写几个子 Agent 在做，不拿上一轮的阶段和结论
+  const phase: string = onlySubagents(t)
+    ? liveSubagentsText(liveSubagents(t))
+    : p?.phase || r?.plan_doing || (t.latest_role !== 'owner' ? oneLineText(t.latest, 80) : '') || '在做';
   const note: string = progressNote(p, now).text;
   const eta: string = etaText(p?.eta_seconds);
+  const wherePrefix: string = isPeerTopic(t.key) && t.workspace ? `${t.workspace} · ` : '';
   return (
     <div
       className="nb-trow tone-running"
@@ -181,7 +215,8 @@ const RunRow: React.FC<{ t: SnapshotTopic }> = ({ t }) => {
       <TopicBadge number={t.number} />
       <span className="nb-tt">
         <b>{t.title}</b>
-        <small>{note ? `${phase} · ${note}` : phase}</small>
+        {/* 正在停（v58）时没有阶段就只写“正在停…”，不拼成“在做 · 正在停…” */}
+        <small>{wherePrefix}{note ? (p?.stopping && !(p?.phase || r?.plan_doing) ? note : `${phase} · ${note}`) : phase}</small>
       </span>
       <span className="nb-eta">{eta}</span>
       {total ? <StepCells done={done} total={total} /> : <span />}
@@ -195,20 +230,29 @@ const ResultRow: React.FC<{ t: SnapshotTopic }> = ({ t }) => {
   const nav = useNavigate();
   const [seen, setSeen] = useState<boolean>(false);
   const line: string = t.latest_role !== 'owner' ? oneLineText(t.latest, 90) : '';
+  const wherePrefix: string = isPeerTopic(t.key) && t.workspace ? `${t.workspace} · ` : '';
   return (
     <div className="nb-row nb-res" role="link" tabIndex={0} onClick={() => nav(topicPath(t))} onKeyDown={(e: React.KeyboardEvent) => { if (e.key === 'Enter') nav(topicPath(t)); }}>
       <div className="nb-rowh">
         <Pill tone="result" />
         <TopicBadge number={t.number} />
         <b className="nb-rowt">{t.title}</b>
-        <span className="nb-rowl nb-inl">{line}</span>
+        <span className="nb-rowl nb-inl">{wherePrefix}{line}</span>
         {seen ? (
           <span className="nb-meta nb-right">已记为看过</span>
         ) : (
           <button
             type="button"
             className="btn sm nb-right"
-            onClick={(e: React.MouseEvent) => { e.stopPropagation(); postOutboxQuiet({ op_id: newOpId(), kind: 'seen', topic_key: t.key, payload: {} }); setSeen(true); }}
+            onClick={(e: React.MouseEvent) => {
+              e.stopPropagation();
+              setSeen(true);
+              // 没记上就改回来并说一声（以前失败了也显示已记为看过）
+              postOutbox({ op_id: newOpId(), kind: 'seen', topic_key: t.key, payload: {} }).catch((err: unknown) => {
+                setSeen(false);
+                toast.error(`没记上：${errorText(err)}`);
+              });
+            }}
           >
             记为看过
           </button>
@@ -225,17 +269,20 @@ interface ProjectView {
 }
 
 /** 专项（右栏是索引）：名字和一行计数；护栏停住的写红色“停住了 · 原因”（「继续」在上面要你处理的卡上）。描述和进度条在专项页，不在这里重复 */
-const ProjectCard: React.FC<{ x: ProjectView }> = ({ x }) => {
+const ProjectCard: React.FC<{ x: ProjectView; all: readonly SnapshotProject[] }> = ({ x, all }) => {
   const { p } = x;
   const parts: [ToneKey, number][] = (['waiting', 'stopped', 'stuck', 'result', 'running', 'done'] as ToneKey[]).map((k: ToneKey): [ToneKey, number] => [k, x.tones.filter((v: ToneKey) => v === k).length]);
+  // 从侧栏拖来的话题放在这张卡上就收进这个专项（v38 project_join）
+  const drop = useJoinDrop(p, all);
   return (
-    <Link to={`/projects/${encodeURIComponent(p.key)}`} className="nb-proj-card">
+    <Link to={`/projects/${encodeURIComponent(p.key)}`} className={`nb-proj-card${drop.cls}`} {...drop.props}>
       <b className="nb-clamp1" title={p.goal || p.title}>{p.title}</b>
       {isHalted(p) ? <span className="nb-pc tone-stopped nb-halt">{haltWords(p)}</span> : null}
       <span className="nb-meta">
         {p.counts.topics} 个话题
         {parts.filter(([, n]) => n > 0).map(([k, n]) => <span key={k} className={`nb-pc tone-${k}`}> · {n} {STATES[k].word}</span>)}
       </span>
+      {drop.hint}
     </Link>
   );
 };
@@ -297,9 +344,10 @@ const TidyButton: React.FC = () => {
   const now: number = useTick(5000);
   const st = useQuery<OutboxStatus>({
     queryKey: ['outbox', op?.id],
-    queryFn: () => fetchOutboxStatus(op?.id ?? ''),
+    // 长轮询（T86 体检 S-4）：挂着等回执，到了立刻回来；还没回就接着挂（间隔只是挂下一次前的空档，不会并发）
+    queryFn: ({ signal }) => fetchOutboxStatus(op?.id ?? '', { waitMs: LONG_WAIT_MS, signal }),
     enabled: !!op && !send.isPending,
-    refetchInterval: (q) => (q.state.data && q.state.data.state !== 'new' ? false : 2000),
+    refetchInterval: (q) => (q.state.data && q.state.data.state !== 'new' ? false : 500),
     retry: 2,
   });
   const go = (): void => {
@@ -396,12 +444,9 @@ const Board: React.FC = () => {
     const own: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key);
     return { p, tones: own.map(listTone), last: Math.max(p.updated_at, ...own.map((t: SnapshotTopic) => t.updated_at)) };
   });
-  const rank = (x: ProjectView): number => {
-    if (isHalted(x.p)) return 0;
-    const hot: number = ['waiting', 'stopped', 'stuck', 'running', 'result'].findIndex((k: string) => x.tones.includes(k as ToneKey));
-    return hot < 0 ? (['做完', '收起', '已取消'].includes(x.p.status) ? 9 : 8) : hot + 1;
-  };
-  views.sort((x: ProjectView, y: ProjectView) => rank(x) - rank(y) || y.last - x.last || x.p.key.localeCompare(y.p.key));
+  // 专项按开的时间固定排（同侧栏、专项页，byProjectStart），话题有进展不挪位置；只按专项自己的状态把做完、收起、取消的放到后面
+  const ended = (x: ProjectView): number => (['做完', '收起', '已取消'].includes(x.p.status) ? 1 : 0);
+  views.sort((x: ProjectView, y: ProjectView) => ended(x) - ended(y) || byProjectStart(x.p, y.p));
   const feed: FeedItem[] = mergedFeed(st);
   // Covey 停推了（超过 3 分钟没同步）：右上和结论带都照实说，不再写“已同步”“都在掌握中”（T647 P1-C1）
   const stale: string = staleWords(snap.synced_at, now * 1000);
@@ -448,7 +493,7 @@ const Board: React.FC = () => {
   const projects = views.length ? (
     <section className="nb-panel">
       <h3 className="nb-ph">专项<em>{views.length}</em>{tidyOn ? <TidyButton /> : null}</h3>
-      <div className="nb-plist">{views.slice(0, 8).map((x: ProjectView) => <ProjectCard key={x.p.key} x={x} />)}</div>
+      <div className="nb-plist">{views.slice(0, 8).map((x: ProjectView) => <ProjectCard key={x.p.key} x={x} all={snap.projects} />)}</div>
     </section>
   ) : (
     <section className="nb-panel">

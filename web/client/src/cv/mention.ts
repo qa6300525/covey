@@ -7,6 +7,11 @@
  */
 
 export const SCHEME = 'covey-mention:';
+export const MODEL_MENTION_PREFIX = 'model:';
+
+export const isModelMention = (key: string): boolean => key.startsWith(MODEL_MENTION_PREFIX);
+export const modelKeyFromMention = (key: string): string => (isModelMention(key) ? key.slice(MODEL_MENTION_PREFIX.length) : '');
+export const modelMentionKey = (modelKey: string): string => `${MODEL_MENTION_PREFIX}${modelKey}`;
 
 /** 一枚记号：label 里转义过 \ [ ]；key 是 encodeURIComponent 之后再把括号编掉的，好让 `[^)\s]` 能找到它的结尾 */
 const TOKEN_SRC = String.raw`\[@((?:\\.|[^\]\\\n])*)\]\(covey-mention:([^)\s]*)\)`;
@@ -88,10 +93,16 @@ export const dropMention = (md: string, key: string): string => outsideCode(
   }),
 );
 
-/** 胶囊的属性：key 是话题（管家、负责人）的 key，kind 和 label 是插入时的样子，avatar、number 画头像用；刷新后从草稿读回时只有 key 和 label，样子由 env 补上 */
+/** 去掉所有 @ 胶囊后的纯任务正文（用于校验除了 @模型 外是否写了具体问题） */
+export const stripMentionsText = (md: string): string => outsideCode(
+  md,
+  (plain: string) => plain.replace(new RegExp(TOKEN_SRC, 'gu'), ''),
+).trim();
+
+/** 胶囊的属性：key 是话题（管家、负责人）的 key 或 model:<catalogKey>，kind 和 label 是插入时的样子，avatar、number 画头像用；刷新后从草稿读回时只有 key 和 label，样子由 env 补上 */
 export interface MentionAttrs {
   key: string;
-  kind: 'butler' | 'lead' | 'topic';
+  kind: 'butler' | 'lead' | 'topic' | 'model';
   label: string;
   avatar?: string;
   number?: number | null;

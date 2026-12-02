@@ -1,4 +1,4 @@
-import { Injectable, Inject, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
+import { Injectable, Inject, NotFoundException, BadRequestException, ConflictException, Optional } from '@nestjs/common';
 import { DRIZZLE_DATABASE, type PostgresJsDatabase } from '@lark-apaas/fullstack-nestjs-core';
 import { sql } from 'drizzle-orm';
 import {
@@ -6,6 +6,7 @@ import {
   MEMORY_FIXES,
   PROXY_OPS,
   LAUNCH_RUN_MODES,
+  ROOM_LIMIT_MAX,
   UPLOAD_MAX_BYTES,
   UPLOAD_MAX_FILES,
   type SayFile,
@@ -13,16 +14,16 @@ import {
   type SettingsResponse,
   type TidyResponse,
   artifactsOf,
-  type HomeResponse,
   type LibraryItem,
   type MemoryItem,
   type OutboxRequest,
   type OutboxResponse,
   type OutboxView,
-  type ProjectBrief,
-  type ProjectDetailResponse,
   type QuestionView,
   type ActivityItem,
+  type ArchiveTopicResponse,
+  type QueuedInputView,
+  type RenameTopicResponse,
   type FeedItem,
   type OutboxStatus,
   type ReportResponse,
@@ -31,44 +32,36 @@ import {
   type StatsResponse,
   type UsageResponse,
   type StepView,
+  type LiveProcessEvent,
   type PlanItem,
   type SnapshotProject,
   type SnapshotResponse,
   type SnapshotTopic,
+  type SubagentCard,
+  type SubagentDetailResponse,
+  type SubagentToolCall,
+  type SubagentTurnView,
   type TopicKind,
   type TurnsResponse,
   type RoomResponse,
   type HandedTarget,
   type CollabView,
+  type CouncilView,
   type LocateResponse,
   type TurnRanWith,
-  type TopicBrief,
-  type TopicDetailResponse,
   type TurnImage,
   type TurnView,
-  type WaitingItem,
   type SettingsAsks,
 } from '@shared/api.interface';
 import { usageFromSnapshot } from '@shared/usage';
+import { WorkbenchWakeService } from './workbench.wake.service';
+import { WAKE_FALLBACK_MS } from './workbench.wake.logic';
 import { collabOf, turnCollabOf } from '@shared/collab';
-import { arr, asRows, missingTable, num, obj, oneLine, str, unescapeHtml } from './workbench.util';
+import { arr, asRows, missingTable, nodeName, nodeStateName, num, obj, oneLine, str, unescapeHtml } from './workbench.util';
 import {
-  answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectOpShape, recoverShape, revisitCancelShape, revisitOf,
+  answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectOpShape, recoverShape, revisitCancelShape, revisitOf, sessionOf, topicPinShape,
 } from './workbench.v4';
 
-interface TopicRow {
-  key: string;
-  number: number | null;
-  title: string;
-  project_key: string | null;
-  state: string;
-  unseen: boolean;
-  updated_at: number;
-  data: Record<string, unknown>;
-  latest: string | null;
-  latest_role: string | null;
-  latest_status: string | null;
-}
 interface ProjectRow {
   key: string;
   title: string;
@@ -85,6 +78,7 @@ interface QuestionRow {
 }
 interface SnapTopicRow {
   key: string;
+  node: string | null;
   number: number | null;
   title: string;
   project_key: string | null;
@@ -95,6 +89,7 @@ interface SnapTopicRow {
   harness: string | null;
   model: string | null;
   model_name: string | null;
+  workspace: string | null;
   latest: string | null;
   latest_role: string | null;
   round: string | null;
@@ -113,6 +108,11 @@ interface SnapTopicRow {
   config: unknown;
   revisit: unknown;
   owner_send: unknown;
+  session: unknown;
+  pinned_at: number | string | null;
+  subagents: unknown;
+  councils: unknown;
+  queued_inputs: unknown;
 }
 interface SearchRow {
   topic_key: string;
@@ -140,23 +140,18 @@ const SHOWN = sql.raw(`(coalesce(nullif(u.data->>'display', ''), u.body) || '')`
 /** v31：协助方答咨询的那几行（collab.role = helper，含回执行）不算话题自己的最新一轮：侧栏摘要、停住和“先放着”都照它自己的工作算 */
 const OWN_TURN = sql.raw(`coalesce(u.data->'collab'->>'role', '') <> 'helper'`);
 
-const TOPIC_SELECT = sql`select t.key, t.number, t.title, t.project_key, t.state, t.unseen, t.updated_at, t.data,
-  l.body as latest, l.role as latest_role, l.status as latest_status
-  from topics t left join lateral (
-    select ${SHOWN} as body, role, status from turns u where u.topic_key = t.key and ${OWN_TURN} order by u.seq desc limit 1
-  ) l on true`;
-
 /** 快照用的话题一行：每个话题带最新一轮（lateral + 索引 (topic_key, seq)），正文只取前 600 字。
  * 截正文一律先 `body || ''`：PostgreSQL 17.5 对压缩存放（TOAST）的长中文直接 left()/substring() 只解压一段，
  * 段尾切在汉字中间就报 22021“invalid byte sequence”，整条查询失败（2026-11-18 现网首推后整页 500）。 */
 const SNAP_TOPICS = sql`select t.key, t.number, t.title, t.project_key, t.state, t.unseen, t.updated_at,
-  coalesce(nullif(t.data->>'kind', ''), 'topic') as kind, t.data->>'harness' as harness, t.data->>'model' as model,
-  t.data->>'model_name' as model_name, left(l.body || '', 600) as latest, l.role as latest_role, l.status as latest_status, l.lkey as latest_key, l.ljob as latest_job, l.failure as latest_failure,
+  coalesce(nullif(t.data->>'kind', ''), 'topic') as kind, t.data->>'node' as node, t.data->>'harness' as harness, t.data->>'model' as model,
+  t.data->>'model_name' as model_name, t.data->>'workspace' as workspace, left(l.body || '', 600) as latest, l.role as latest_role, l.status as latest_status, l.lkey as latest_key, l.ljob as latest_job, l.failure as latest_failure,
   t.data->>'round' as round,
   case when jsonb_typeof(t.data->'started_at') = 'number' then (t.data->>'started_at')::float8 end as started_at,
   t.data->'context' as context, t.data->'gist' as gist, t.data->'progress' as progress, t.data->>'tone' as tone, t.data->>'board' as board,
   case when jsonb_typeof(t.data->'joined_at') = 'number' then (t.data->>'joined_at')::float8 end as joined_at, t.data->'config' as config,
-  t.data->'revisit' as revisit, t.data->'owner_send' as owner_send, r.data as rdata
+  case when jsonb_typeof(t.data->'pinned_at') = 'number' then (t.data->>'pinned_at')::float8 end as pinned_at,
+  t.data->'revisit' as revisit, t.data->'owner_send' as owner_send, t.data->'session' as session, t.data->'subagents' as subagents, t.data->'councils' as councils, t.data->'queued_inputs' as queued_inputs, r.data as rdata
   from topics t left join lateral (
     select ${SHOWN} as body, role, status, u.key as lkey, u.data->>'job_id' as ljob, u.data->'failure' as failure from turns u where u.topic_key = t.key and ${OWN_TURN}
       order by u.seq desc limit 1
@@ -165,6 +160,9 @@ const SNAP_TOPICS = sql`select t.key, t.number, t.title, t.project_key, t.state,
     select data from turns w where w.topic_key = t.key and w.status = 'running' and w.role <> 'owner'
       order by w.seq desc limit 1
   ) r on (t.state = '在做' or t.data->>'tone' in ('running', 'stuck'))`;
+
+/** 这一行属于哪台机器（data.node，主节点没有）：alias 是表别名 */
+const onNode = (alias: 't' | 'q' | 'u' | 'a' | 'p', node: string) => sql`coalesce(${sql.raw(alias)}.data->>'node', '') = ${node}`;
 
 const UPLOAD_ID = /^[0-9a-f]{32}$/u;
 /** 话题、协作、记忆条目的 key：Covey 给的 id（十六进制哈希、web-<op_id> 之类），不含空白和斜杠 */
@@ -176,7 +174,19 @@ const SAY_TO_MAX = 8;
 /** v31：say 的 to、integrator、quote、room。形状不对抛 400；旧网页发的 to（一个 key）、quote（{key, text}，Covey 从来不读）
  * 换成新形状或去掉，免得开着旧页面的人发不出去 */
 function sayRouting(payload: Record<string, unknown>, topicKey: string): void {
+  if (payload.queue !== undefined && typeof payload.queue !== 'boolean') throw new BadRequestException('queue 要是布尔');
   if (payload.room !== undefined && typeof payload.room !== 'boolean') throw new BadRequestException('room 要是布尔');
+  if (payload.models !== undefined) {
+    const models: unknown = payload.models;
+    if (
+      !Array.isArray(models)
+      || !models.length
+      || models.length > 6
+      || !models.every((m: unknown) => typeof m === 'string' && m.trim().length > 0 && m.length <= 200)
+    ) {
+      throw new BadRequestException('models 要是 1–6 个模型');
+    }
+  }
   if (typeof payload.to === 'string') payload.to = payload.to ? [payload.to] : undefined;
   if (payload.to !== undefined) {
     const to: unknown = payload.to;
@@ -258,6 +268,8 @@ function v4Topic(r: SnapTopicRow): Partial<SnapshotTopic> {
   if (r.tone) out.tone = r.tone;
   if (typeof r.board === 'string') out.board = r.board;
   if (r.joined_at !== null && r.joined_at !== undefined && Number(r.joined_at) > 0) out.joined_at = Number(r.joined_at);
+  // v59 置顶：只有普通话题有
+  if ((r.kind === 'topic' || !r.kind) && r.pinned_at !== null && r.pinned_at !== undefined && Number(r.pinned_at) > 0) out.pinned_at = Number(r.pinned_at);
   // v20 话题现在的配置；v36 起负责人也带（它的换配置）。管家的不在这里换
   const config = r.kind === 'topic' || r.kind === 'lead' || !r.kind ? configOf(r.config) : undefined;
   if (config) out.config = config;
@@ -266,6 +278,9 @@ function v4Topic(r: SnapTopicRow): Partial<SnapshotTopic> {
   if (revisit) out.revisit = revisit;
   const drafts = ownerSendOf(r.owner_send);
   if (drafts) out.owner_send = drafts;
+  // v47 会话体检：只有管家和负责人有
+  const session = r.kind === 'butler' || r.kind === 'lead' ? sessionOf(r.session) : undefined;
+  if (session) out.session = session;
   return out;
 }
 
@@ -309,13 +324,14 @@ function v34Turn(d: Record<string, unknown>): Partial<TurnView> {
   return out;
 }
 
-/** v27：这一轮用的什么配置，只留认得的字段、每个最多 60 字 */
+/** v27：这一轮用的什么配置，只留认得的字段、每个最多 60 字（真实模型 ID 最多 120 字） */
 function ranWithOf(v: unknown): TurnRanWith {
   const o: Record<string, unknown> = obj(v);
   const out: TurnRanWith = {};
   for (const k of ['harness', 'provider', 'model', 'effort', 'workspace', 'redaction'] as const) {
     if (typeof o[k] === 'string' && o[k]) out[k] = (o[k] as string).slice(0, 60);
   }
+  if (typeof o.actual_model === 'string' && o.actual_model) out.actual_model = o.actual_model.slice(0, 120);
   return out;
 }
 
@@ -332,6 +348,64 @@ function handedOf(v: unknown): HandedTarget[] {
 const ROOM_BUTLER = 160;
 const ROOM_LEAD = 60;
 const ROOM_RELAYED = 80;
+const ROOM_PAGE = 40;
+/** 发到私聊的话题结论：relayed_at 是数的行，按它排 */
+const RELAYED = sql.raw(`jsonb_typeof(u.data->'relayed_at') = 'number'`);
+const RELAYED_AT = sql.raw(`((u.data->>'relayed_at')::double precision)`);
+/** K3：一行在大厅时间线上的时刻（秒），同页面 room.ts 的 turnAt：发到私聊的按 relayed_at，你说的按开始，回答按结束（在跑的按开始） */
+const ROOM_AT = sql.raw(`coalesce(
+    case when jsonb_typeof(u.data->'relayed_at') = 'number' and (u.data->>'relayed_at')::double precision <> 0 then (u.data->>'relayed_at')::double precision end,
+    case when u.role = 'owner'
+      then coalesce(case when jsonb_typeof(u.data->'started_at') = 'number' then (u.data->>'started_at')::double precision end,
+        case when jsonb_typeof(u.data->'ended_at') = 'number' then (u.data->>'ended_at')::double precision end)
+      else coalesce(nullif(case when jsonb_typeof(u.data->'ended_at') = 'number' then (u.data->>'ended_at')::double precision end, 0),
+        nullif(case when jsonb_typeof(u.data->'started_at') = 'number' then (u.data->>'started_at')::double precision end, 0)) end,
+    0)`);
+const OUT_PAYLOAD = sql.raw(`payload - '_patched' as payload`);
+type RoomRow = TurnRow & { topic_key: string; at: string | Date };
+type Frag = ReturnType<typeof sql>;
+
+export interface PageOptions {
+  limit?: number | null;
+  before?: number | null;
+}
+
+/** 专项页的负责人对话（T1144）：大厅里只和一个专项有关的那部分（仅限主节点） */
+interface RoomScope {
+  lead: string;
+  topics: string[];
+}
+const keyList = (keys: string[]): Frag => sql.join(keys.map((k: string) => sql`${k}`), sql`, `);
+const inKeys = (col: Frag, keys: string[]): Frag => (keys.length ? sql`${col} in (${keyList(keys)})` : sql`false`);
+const scopeKeys = (s: RoomScope): string[] => (s.lead ? [s.lead, ...s.topics] : s.topics);
+
+/** 管家交给这位负责人的那几轮（仅限主节点轮次） */
+function butlerToLead(butler: string, lead: string): Frag {
+  const handed: Frag = sql`jsonb_build_array(jsonb_build_object('key', ${lead}::text))`;
+  return sql`turns u join (select a.key, a.seq, a._updated_at as at,
+        (select max(p.seq) from turns p where p.topic_key = ${butler} and ${onNode('p', '')} and p.role <> 'owner' and p.seq < a.seq) as prev
+      from turns a where a.topic_key = ${butler} and ${onNode('a', '')} and a.role <> 'owner' and a.data->'handed' @> ${handed}) ans
+    on u.topic_key = ${butler} and ${onNode('u', '')} and (u.key = ans.key or (u.role = 'owner' and u.seq < ans.seq and u.seq > coalesce(ans.prev, -1)))`;
+}
+/** 协作：汇总方或协助方是这几位之一 */
+function collabIn(keys: string[]): Frag {
+  if (!keys.length) return sql`false`;
+  return sql`(integrator in (${keyList(keys)}) or exists (select 1 from jsonb_array_elements_text(case when jsonb_typeof(data->'helpers') = 'array'
+    then data->'helpers' else '[]'::jsonb end) h(k) where h.k in (${keyList(keys)})))`;
+}
+
+function safeJson(s: string): unknown {
+  try {
+    return JSON.parse(s);
+  } catch {
+    return null;
+  }
+}
+
+function jsonRows<T>(v: unknown): T[] {
+  const raw: unknown = typeof v === 'string' ? safeJson(v) : v;
+  return Array.isArray(raw) ? (raw as T[]) : [];
+}
 
 /** Covey 的本周用量快照 → 看板右栏的数：总 token = input + output（input 已含缓存读），缓存命中 = cache_read / input，每日取 daily 最后 7 天 */
 function weekFromUsage(u: Record<string, unknown>): {
@@ -370,25 +444,10 @@ function turnImages(v: unknown): TurnImage[] {
 
 @Injectable()
 export class WorkbenchQueryService {
-  constructor(@Inject(DRIZZLE_DATABASE) private readonly db: PostgresJsDatabase) {}
-
-  private brief(r: TopicRow): TopicBrief {
-    return {
-      key: r.key,
-      number: r.number,
-      title: r.title,
-      project_key: r.project_key,
-      state: r.state,
-      unseen: r.unseen,
-      updated_at: num(r.updated_at),
-      harness: str(r.data?.harness),
-      model: str(r.data?.model),
-      ...(str(r.data?.model_name) ? { model_name: str(r.data?.model_name) } : {}),
-      latest: oneLine(r.latest ?? ''),
-      latest_role: r.latest_role ?? '',
-      latest_status: r.latest_status ?? '',
-    };
-  }
+  constructor(
+    @Inject(DRIZZLE_DATABASE) private readonly db: PostgresJsDatabase,
+    @Optional() private readonly wake?: WorkbenchWakeService,
+  ) {}
 
   private questionView(q: QuestionRow): QuestionView {
     const d: Record<string, unknown> = obj(q.data);
@@ -406,8 +465,8 @@ export class WorkbenchQueryService {
     };
   }
 
-  private async syncedAt(): Promise<string | null> {
-    const res = await this.db.execute(sql`select value from sync_state where name = 'last_sync'`);
+  private async syncedAt(node = ''): Promise<string | null> {
+    const res = await this.db.execute(sql`select value from sync_state where name = ${nodeStateName('last_sync', node)}`);
     const row = asRows<{ value: Record<string, unknown> }>(res)[0];
     return row ? str(row.value?.at) || null : null;
   }
@@ -420,130 +479,6 @@ export class WorkbenchQueryService {
         : await this.db.execute(sql`select seq::int as seq, op_id, kind, topic_key, project_key, payload, state, message,
             _created_at as created_at from outbox where project_key = ${key} order by seq desc limit ${n}`);
     return asRows<OutboxView>(res);
-  }
-
-  async home(): Promise<HomeResponse> {
-    const topicRows = asRows<TopicRow>(
-      await this.db.execute(sql`${TOPIC_SELECT} order by t.updated_at desc`),
-    );
-    const questionRows = asRows<QuestionRow>(
-      await this.db.execute(sql`select key, topic_key, turn_key, state, data from questions where state = 'open'`),
-    );
-    const projectRows = asRows<ProjectRow>(
-      await this.db.execute(sql`select key, title, status, updated_at, data from projects order by updated_at desc`),
-    );
-    const briefs: TopicBrief[] = topicRows.map((r: TopicRow) => this.brief(r));
-    const byKey = new Map<string, TopicBrief>(briefs.map((b: TopicBrief) => [b.key, b]));
-    const waiting: WaitingItem[] = [];
-    const seen = new Set<string>();
-    for (const q of questionRows) {
-      const topic: TopicBrief | undefined = byKey.get(q.topic_key);
-      if (!topic) continue;
-      seen.add(topic.key);
-      waiting.push({ topic, question: this.questionView(q) });
-    }
-    for (const b of briefs) {
-      if (b.state === '等你' && !seen.has(b.key)) waiting.push({ topic: b, question: null });
-    }
-    const projects: ProjectBrief[] = projectRows.map((p: ProjectRow): ProjectBrief => {
-      const own: TopicBrief[] = briefs.filter((b: TopicBrief) => b.project_key === p.key);
-      return {
-        key: p.key,
-        title: p.title,
-        status: p.status,
-        status_reason: str(p.data?.status_reason),
-        goal: str(p.data?.goal),
-        topic_count: own.length,
-        waiting_count: own.filter((b: TopicBrief) => b.state === '等你').length,
-        running_count: own.filter((b: TopicBrief) => b.state === '在做').length,
-        updated_at: num(p.updated_at),
-      };
-    });
-    const running: TopicBrief[] = briefs.filter((b: TopicBrief) => b.state === '在做');
-    const unseen: TopicBrief[] = briefs.filter((b: TopicBrief) => b.state === '做完' && b.unseen);
-    const shown = new Set<string>([...waiting.map((w: WaitingItem) => w.topic.key), ...running.map((b: TopicBrief) => b.key), ...unseen.map((b: TopicBrief) => b.key)]);
-    const loose: TopicBrief[] = briefs.filter((b: TopicBrief) => !b.project_key && !shown.has(b.key));
-    return {
-      waiting,
-      running,
-      unseen,
-      projects,
-      loose,
-      synced_at: await this.syncedAt(),
-    };
-  }
-
-  async project(key: string): Promise<ProjectDetailResponse> {
-    const res = await this.db.execute(
-      sql`select key, title, status, updated_at, data from projects where key = ${key}`,
-    );
-    const p: ProjectRow | undefined = asRows<ProjectRow>(res)[0];
-    if (!p) throw new NotFoundException('没有这个专项');
-    const topicRows = asRows<TopicRow>(
-      await this.db.execute(sql`${TOPIC_SELECT} where t.project_key = ${key} order by t.number asc nulls last`),
-    );
-    const d: Record<string, unknown> = obj(p.data);
-    return {
-      key: p.key,
-      title: p.title,
-      goal: str(d.goal),
-      status: p.status,
-      status_reason: str(d.status_reason),
-      lead_topic_key: str(d.lead_topic_key) || null,
-      memory: arr<MemoryItem>(d.memory),
-      library: arr<LibraryItem>(d.library),
-      updated_at: num(p.updated_at),
-      topics: topicRows.map((r: TopicRow) => this.brief(r)),
-      outbox: await this.outboxFor('project_key', key, 10),
-      synced_at: await this.syncedAt(),
-    };
-  }
-
-  async topic(key: string): Promise<TopicDetailResponse> {
-    const res = await this.db.execute(sql`${TOPIC_SELECT} where t.key = ${key}`);
-    const t: TopicRow | undefined = asRows<TopicRow>(res)[0];
-    if (!t) throw new NotFoundException('没有这个话题');
-    const turnRows = asRows<TurnRow>(
-      await this.db.execute(
-        sql`select key, seq, role, status, body, data from turns where topic_key = ${key} order by seq asc`,
-      ),
-    );
-    const qRow: QuestionRow | undefined = asRows<QuestionRow>(
-      await this.db.execute(
-        sql`select key, topic_key, turn_key, state, data from questions
-          where topic_key = ${key} and (state = 'open' or data->>'restorable' = 'true') order by _created_at desc limit 1`,
-      ),
-    )[0];
-    let projectTitle: string | null = null;
-    if (t.project_key) {
-      const pr = asRows<{ title: string }>(
-        await this.db.execute(sql`select title from projects where key = ${t.project_key}`),
-      )[0];
-      projectTitle = pr?.title ?? null;
-    }
-    const turns: TurnView[] = turnRows.map((r: TurnRow): TurnView => {
-      const d: Record<string, unknown> = obj(r.data);
-      return {
-        key: r.key,
-        seq: r.seq,
-        role: r.role,
-        status: r.status,
-        body: r.body,
-        job_id: str(d.job_id) || null,
-        started_at: typeof d.started_at === 'number' ? d.started_at : null,
-        ended_at: typeof d.ended_at === 'number' ? d.ended_at : null,
-        artifacts: artifactsOf(d.artifacts),
-      };
-    });
-    return {
-      topic: this.brief(t),
-      workspace: str(t.data?.workspace),
-      project_title: projectTitle,
-      turns,
-      question: qRow ? this.questionView(qRow) : null,
-      outbox: await this.outboxFor('topic_key', key, 20),
-      synced_at: await this.syncedAt(),
-    };
   }
 
   private turnView(r: TurnRow): TurnView {
@@ -559,6 +494,7 @@ export class WorkbenchQueryService {
       ended_at: typeof d.ended_at === 'number' ? d.ended_at : null,
       artifacts: artifactsOf(d.artifacts),
       ...(Array.isArray(d.steps) ? { steps: arr<StepView>(d.steps).map((x: StepView) => (typeof x.label === 'string' ? { ...x, label: unescapeHtml(x.label) } : x)) } : {}),
+      ...(Array.isArray(d.live_events) ? { live_events: arr<LiveProcessEvent>(d.live_events) } : {}),
       ...(Array.isArray(d.plan) ? { plan: arr<PlanItem>(d.plan) } : {}),
       ...(d.usage && typeof d.usage === 'object' ? { usage: obj(d.usage) } : {}),
       ...(typeof d.seconds === 'number' ? { seconds: d.seconds } : {}),
@@ -569,6 +505,8 @@ export class WorkbenchQueryService {
         ? { started_topics: arr<NonNullable<TurnView['started_topics']>[number]>(d.started_topics) }
         : {}),
       ...(Array.isArray(d.images) ? { images: turnImages(d.images) } : {}),
+      // v58：在跑的这一轮已请求停止、还没停下
+      ...(d.stopping === true ? { stopping: true } : {}),
       ...v4Turn(d),
       ...v31Turn(d),
       ...v34Turn(d),
@@ -594,25 +532,92 @@ export class WorkbenchQueryService {
       harness: r.harness ?? '',
       model: r.model ?? '',
       ...(r.model_name ? { model_name: r.model_name } : {}),
+      ...(r.workspace ? { workspace: r.workspace } : {}),
+      ...(r.node ? { node: r.node } : {}),
+      ...(Array.isArray(r.subagents) && r.subagents.length ? { subagents: arr<SubagentCard>(r.subagents) } : {}),
+      ...(Array.isArray(r.councils) && r.councils.length ? { councils: arr<CouncilView>(r.councils) } : {}),
+      ...(Array.isArray(r.queued_inputs) && r.queued_inputs.length ? { queued_inputs: arr<QueuedInputView>(r.queued_inputs) } : {}),
       latest: oneLine(r.latest ?? ''),
       latest_role: r.latest_role ?? '',
       ...v4Topic(r),
     };
   }
 
+  private async archivedKeys(): Promise<Set<string>> {
+    const res = await this.db.execute(sql`select payload from outbox where op_id = 'web-archived-topics'`);
+    const row = asRows<{ payload: unknown }>(res)[0];
+    const keys = arr<unknown>(obj(row?.payload).keys).filter((k: unknown): k is string => typeof k === 'string' && !!k);
+    return new Set<string>(keys);
+  }
+
+  /** 归档或取消归档话题（存 outbox 的专用行 web-archived-topics，state='done' 不进 Covey 收件箱；满足妙搭 RLS 主人读写策略，跨设备同步） */
+  async setTopicArchived(key: string, archived: boolean): Promise<ArchiveTopicResponse> {
+    const k: string = str(key).trim();
+    if (!isId(k)) throw new BadRequestException('话题 key 不合法');
+    const set: Set<string> = await this.archivedKeys();
+    if (archived) set.add(k);
+    else set.delete(k);
+    const val: string = JSON.stringify({ keys: [...set], at: new Date().toISOString() });
+    await this.db.execute(
+      sql`insert into outbox(op_id, kind, topic_key, project_key, payload, state, message)
+        values ('web-archived-topics', 'archive_state', null, null, ${val}::jsonb, 'done', '')
+        on conflict (op_id) do update set payload = excluded.payload, state = 'done', _updated_at = now()`,
+    );
+    return { ok: true, key: k, archived };
+  }
+
+  private async customTitles(): Promise<Record<string, string>> {
+    const res = await this.db.execute(sql`select payload from outbox where op_id = 'web-topic-titles'`);
+    const row = asRows<{ payload: unknown }>(res)[0];
+    const raw = obj(obj(row?.payload).titles);
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof v === 'string' && v.trim()) out[k] = v.trim();
+    }
+    return out;
+  }
+
+  /** 重命名话题（存 outbox 的专用行 web-topic-titles，state='done' 不进 Covey 收件箱；满足妙搭 RLS 主人读写策略，跨设备同步；传空串恢复原标题） */
+  async setTopicTitle(key: string, title: string): Promise<RenameTopicResponse> {
+    const k: string = str(key).trim();
+    if (!isId(k)) throw new BadRequestException('话题 key 不合法');
+    const clean: string = str(title).replace(/\s+/gu, ' ').trim().slice(0, 120);
+    const map: Record<string, string> = await this.customTitles();
+    if (clean) map[k] = clean;
+    else delete map[k];
+    const val: string = JSON.stringify({ titles: map, at: new Date().toISOString() });
+    await this.db.execute(
+      sql`insert into outbox(op_id, kind, topic_key, project_key, payload, state, message)
+        values ('web-topic-titles', 'title_state', null, null, ${val}::jsonb, 'done', '')
+        on conflict (op_id) do update set payload = excluded.payload, state = 'done', _updated_at = now()`,
+    );
+    return { ok: true, key: k, title: clean };
+  }
+
   /** 侧栏、看板、专项页的列表都从这里来：几条 SQL 并行，一次返回 */
-  async snapshot(): Promise<SnapshotResponse> {
-    const [topicRes, projectRes, questionRes, syncedAt, asks] = await Promise.all([
-      this.db.execute(sql`${SNAP_TOPICS} order by t.updated_at desc`),
-      this.db.execute(sql`select key, title, status, updated_at, data from projects order by updated_at desc`),
-      this.db.execute(sql`select key, topic_key, turn_key, state, data from questions where state = 'open'`),
-      this.syncedAt(),
-      this.snapshotData('asks'),
+  /** node：读哪台机器的（页面带 x-covey-node 请求头），主节点 ''。专项只在主节点 */
+  async snapshot(node = ''): Promise<SnapshotResponse> {
+    const [topicRes, projectRes, questionRes, syncedAt, asks, archivedSet, titleMap] = await Promise.all([
+      this.db.execute(sql`${SNAP_TOPICS} where ${onNode('t', node)} order by t.updated_at desc`),
+      node ? Promise.resolve([]) : this.db.execute(sql`select key, title, status, updated_at, data from projects order by updated_at desc`),
+      this.db.execute(sql`select key, topic_key, turn_key, state, data from questions q where state = 'open' and ${onNode('q', node)}`),
+      this.syncedAt(node),
+      this.snapshotData(nodeStateName('asks', node)),
+      this.archivedKeys(),
+      this.customTitles(),
     ]);
-    const all: SnapshotTopic[] = asRows<SnapTopicRow>(topicRes).map((r: SnapTopicRow) => this.snapTopic(r));
-    // 网页里 kind=butler 的话题只留一个（updated_at 最新，已按它倒序）
-    const butler: SnapshotTopic | undefined = all.find((t: SnapshotTopic) => t.kind === 'butler');
-    const topics: SnapshotTopic[] = all.filter((t: SnapshotTopic) => t.kind !== 'butler' || t === butler);
+    const all: SnapshotTopic[] = asRows<SnapTopicRow>(topicRes).map((r: SnapTopicRow) => {
+      const t: SnapshotTopic = this.snapTopic(r);
+      const customTitle: string | undefined = titleMap[t.key];
+      const archived: boolean = archivedSet.has(t.key);
+      if (!customTitle && !archived) return t;
+      return { ...t, ...(customTitle ? { title: customTitle } : {}), ...(archived ? { archived: true } : {}) };
+    });
+    // 网页里 kind=butler 的话题只留一个（updated_at 最新，已按它倒序）；别的机器不暴露管家和专项负责人
+    const butler: SnapshotTopic | undefined = node ? undefined : all.find((t: SnapshotTopic) => t.kind === 'butler');
+    const topics: SnapshotTopic[] = node
+      ? all.filter((t: SnapshotTopic) => t.kind !== 'butler' && t.kind !== 'lead')
+      : all.filter((t: SnapshotTopic) => t.kind !== 'butler' || t === butler);
     const projects: SnapshotProject[] = asRows<ProjectRow>(projectRes).map((p: ProjectRow): SnapshotProject => {
       const d: Record<string, unknown> = obj(p.data);
       const own: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key && t.kind !== 'lead');
@@ -649,15 +654,76 @@ export class WorkbenchQueryService {
     };
   }
 
-  /** 增量 turns：seq > after 的，加上在跑的那一轮（每次都带）；after 省略 = 最近 200 轮 */
-  async turns(key: string, after: number | null): Promise<TurnsResponse> {
-    const [headRes, turnRes, qRes, outbox] = await Promise.all([
+  /** 子 Agent 完整对话页（R5）：从父话题读卡片元数据，从 turns 表读 topic_key = 'subagent:<tid>' 的全部轮次 */
+  async subagent(threadId: string): Promise<SubagentDetailResponse> {
+    const tid: string = str(threadId).trim();
+    if (!isId(tid)) throw new BadRequestException('threadId 不合法');
+    const [parentRes, turnRes] = await Promise.all([
+      this.db.execute(sql`select key, number, title, data->>'workspace' as workspace, data->>'node' as node,
+          coalesce(nullif(data->>'kind', ''), 'topic') as kind, data->'subagents' as subagents
+        from topics where jsonb_typeof(data->'subagents') = 'array'`),
+      this.db.execute(sql`select key, seq, role, status, body, data from turns
+        where topic_key = ${`subagent:${tid}`} order by seq asc`),
+    ]);
+    let card: SubagentCard | null = null;
+    let parent: SubagentDetailResponse['parent'] = null;
+    let parentNode = '';
+    for (const row of asRows<{ key: string; number: number | null; title: string; workspace: string | null; node: string | null; kind: string; subagents: unknown }>(parentRes)) {
+      const rNode: string = str(row.node);
+      if (rNode && (row.kind === 'butler' || row.kind === 'lead')) continue;
+      const list: SubagentCard[] = arr<SubagentCard>(row.subagents);
+      const hit: SubagentCard | undefined = list.find((c: SubagentCard) => c && c.thread_id === tid);
+      if (hit) {
+        card = hit;
+        parentNode = rNode;
+        parent = {
+          key: row.key,
+          number: row.number,
+          title: row.title,
+          workspace: row.workspace ?? '',
+          ...(rNode ? { node: rNode } : {}),
+        };
+        break;
+      }
+    }
+    if (!card) throw new NotFoundException('没有找到这个子 Agent');
+    const syncedAt: string | null = await this.syncedAt(parentNode);
+    const turns: SubagentTurnView[] = asRows<TurnRow>(turnRes)
+      .filter((r: TurnRow) => str(obj(r.data).node) === parentNode)
+      .map((r: TurnRow): SubagentTurnView => {
+        const d: Record<string, unknown> = obj(r.data);
+        return {
+          key: r.key,
+          seq: r.seq,
+          role: r.role,
+          status: r.status,
+          body: r.body,
+          started_at: typeof d.started_at === 'number' ? d.started_at : null,
+          ended_at: typeof d.ended_at === 'number' ? d.ended_at : null,
+          thinking: arr<string>(d.thinking).filter((x: unknown): x is string => typeof x === 'string' && !!x.trim()),
+          tool_calls: arr<SubagentToolCall>(d.tool_calls),
+        };
+      });
+    return { card, parent, turns, synced_at: syncedAt };
+  }
+
+  /**
+   * after：增量取数的起点（seq），只取它之后的和在跑的。since（上一次响应的 cursor）：另外带上这之后改过的轮次，排在在跑那一轮
+   * 前面、后来才补全的那几行（你那一行的图后传上来、编辑并进原消息、答题记上回答）也换成新的，不用刷新页面。每次响应都带 cursor，
+   * 和快照一样是数据库的 now() 往前留 5 秒；since 不合法就当没带。
+   */
+  async turns(key: string, after: number | null, sinceRaw: string | null = null): Promise<TurnsResponse> {
+    const sinceMs: number = sinceRaw ? Date.parse(sinceRaw) : NaN;
+    const since: string | null = Number.isNaN(sinceMs) ? null : new Date(sinceMs).toISOString();
+    const changed = since ? sql` or _updated_at > ${since}::timestamptz` : sql``;
+    const [cursorRes, headRes, turnRes, qRes, outbox] = await Promise.all([
+      this.db.execute(sql`select now() - make_interval(secs => 5) as c`),
       this.db.execute(sql`${SNAP_TOPICS} where t.key = ${key}`),
       after === null
         ? this.db.execute(sql`select * from (select ${TURN_COLS} from turns where topic_key = ${key}
             order by seq desc limit 200) x order by seq asc`)
         : this.db.execute(sql`select ${TURN_COLS} from turns where topic_key = ${key}
-            and (seq > ${after} or status = 'running') order by seq asc limit 500`),
+            and (seq > ${after} or status = 'running'${changed}) order by seq asc limit 500`),
       this.db.execute(sql`select key, topic_key, turn_key, state, data from questions
         where topic_key = ${key} and (state = 'open' or data->>'restorable' = 'true') order by _created_at desc limit 1`),
       this.outboxFor('topic_key', key, 20),
@@ -679,6 +745,7 @@ export class WorkbenchQueryService {
     return {
       topic: { ...this.snapTopic(head), workspace: extra?.workspace ?? '', project_title: extra?.project_title ?? null },
       turns: asRows<TurnRow>(turnRes).map((r: TurnRow) => this.turnView(r)),
+      cursor: new Date(asRows<{ c: string | Date }>(cursorRes)[0]?.c ?? Date.now()).toISOString(),
       question: q ? this.questionView(q) : null,
       outbox,
       ...(collabs.length ? { collabs } : {}),
@@ -687,33 +754,69 @@ export class WorkbenchQueryService {
   }
 
   /** 大厅：管家的对话、各负责人的对话、结论发到私聊的话题轮次，一条时间线（前端按时间排）。
-   * after 省略 = 各取最近一段；after 是上次的 cursor（行的 _updated_at），只取这之后改过的和在跑的 */
-  async room(after: string | null): Promise<RoomResponse> {
+   * after 省略 = 各取最近一段；after 是上次的 cursor（行的 _updated_at），只取这之后改过的和在跑的。
+   * K3（T1082）：不带 after、带 limit 或 before 时按一条时间线分页（roomPage）。
+   * project（T1144）：专项页的负责人对话，只取这个专项的那部分（RoomScope）；分页和增量都只在这部分里算，且始终严格只读主节点数据 */
+  async room(after: string | null, page: PageOptions = {}, project: string | null = null): Promise<RoomResponse> {
     const since = after && !Number.isNaN(Date.parse(after)) ? new Date(after).toISOString() : null;
+    const [butlerRes, scope] = await Promise.all([
+      this.db.execute(sql`select key from topics t
+        where t.data->>'kind' = 'butler' and ${onNode('t', '')} order by t.updated_at desc limit 1`),
+      project ? this.roomScope(project) : Promise.resolve(null),
+    ]);
+    const butler: string | null = asRows<{ key: string }>(butlerRes)[0]?.key ?? null;
+    const paged: boolean = !since && (typeof page.limit === 'number' || typeof page.before === 'number' || !!scope);
+    if (paged) return this.roomPage(butler, page, scope);
     const fresh = since ? sql`and (u._updated_at > ${since}::timestamptz or u.status = 'running')` : sql``;
-    const butlerRow = asRows<{ key: string }>(await this.db.execute(sql`select key from topics
-      where data->>'kind' = 'butler' order by updated_at desc limit 1`))[0];
-    const butler: string | null = butlerRow?.key ?? null;
-    const freshCollab = since ? sql`where _updated_at > ${since}::timestamptz` : sql``;
+    const keys: string[] = scope ? scopeKeys(scope) : [];
+    const collabWhere: Frag[] = [...(since ? [sql`_updated_at > ${since}::timestamptz`] : []), ...(scope ? [collabIn(keys)] : [])];
+    const cols = sql`u.topic_key, u.key, u.seq, u.role, u.status, u.body, u.data, u._updated_at as at`;
+    const butlerTurns = (): Promise<unknown> => {
+      if (!butler || (scope && !scope.lead)) return Promise.resolve([]);
+      // 专项：你说的那句没变、它的回答刚交给这位负责人时，你说的那句也要带上（页面靠回答认出它的去向）
+      if (scope) {
+        return this.db.execute(sql`select ${cols} from ${butlerToLead(butler, scope.lead)}
+          ${since ? sql`where (u._updated_at > ${since}::timestamptz or ans.at > ${since}::timestamptz or u.status = 'running')` : sql``}
+          order by u.seq desc limit ${ROOM_BUTLER}`);
+      }
+      return this.db.execute(sql`select * from (select ${cols} from turns u where u.topic_key = ${butler} and ${onNode('u', '')} ${fresh} order by u.seq desc limit ${ROOM_BUTLER}) x`);
+    };
     const [mine, leads, relayed, outRes, collabRes] = await Promise.all([
-      butler
-        ? this.db.execute(sql`select * from (select u.topic_key, u.key, u.seq, u.role, u.status, u.body, u.data, u._updated_at as at
-            from turns u where u.topic_key = ${butler} ${fresh} order by u.seq desc limit ${ROOM_BUTLER}) x`)
-        : Promise.resolve([]),
-      this.db.execute(sql`select * from (select u.topic_key, u.key, u.seq, u.role, u.status, u.body, u.data, u._updated_at as at,
-          row_number() over (partition by u.topic_key order by u.seq desc) as rn
-          from turns u where u.topic_key in (select key from topics where data->>'kind' = 'lead') ${fresh}) x where x.rn <= ${ROOM_LEAD}`),
-      this.db.execute(sql`select u.topic_key, u.key, u.seq, u.role, u.status, u.body, u.data, u._updated_at as at from turns u
-          where u.data->>'relayed_at' is not null ${fresh} order by (u.data->>'relayed_at')::float desc limit ${ROOM_RELAYED}`),
-      this.db.execute(sql`select seq::int as seq, op_id, kind, topic_key, project_key, payload, state, message, _created_at as created_at
-          from outbox where kind = 'say' and (payload->>'room' = 'true' or topic_key = ${butler ?? ''}) order by seq desc limit 40`),
+      butlerTurns(),
+      scope
+        ? this.db.execute(sql`select ${cols} from turns u where u.topic_key = ${scope.lead} and ${onNode('u', '')} and u.role <> 'event' ${fresh}
+            order by u.seq desc limit ${ROOM_LEAD}`)
+        : this.db.execute(sql`select * from (select ${cols}, row_number() over (partition by u.topic_key order by u.seq desc) as rn
+            from turns u where u.topic_key in (select key from topics t where t.data->>'kind' = 'lead' and ${onNode('t', '')}) and ${onNode('u', '')} ${fresh}) x where x.rn <= ${ROOM_LEAD}`),
+      this.db.execute(sql`select ${cols} from turns u
+          where ${RELAYED} and ${onNode('u', '')}${scope ? sql` and ${inKeys(sql`u.topic_key`, scope.topics)}` : sql``} ${fresh} order by ${RELAYED_AT} desc limit ${ROOM_RELAYED}`),
+      this.db.execute(sql`select seq::int as seq, op_id, kind, topic_key, project_key, ${OUT_PAYLOAD}, state, message, _created_at as created_at
+          from outbox o where o.kind = 'say' and coalesce(o.payload->>'_node', '') = ''
+            and (o.topic_key is null or o.topic_key = '' or not exists (
+              select 1 from topics t where t.key = o.topic_key and coalesce(t.data->>'node', '') <> ''))
+            and (o.payload->>'room' = 'true' or o.topic_key = ${butler ?? ''})${scope ? sql` and ${inKeys(sql`o.topic_key`, keys)}` : sql``}
+          order by o.seq desc limit 40`),
       // v31：最近的协作，和轮次一样按 cursor（行的 _updated_at）增量取
-      this.db.execute(sql`select key, data, _updated_at as at from collabs ${freshCollab} order by updated_at desc limit 40`)
+      this.db.execute(sql`select key, data, _updated_at as at from collabs${collabWhere.length ? sql` where ${sql.join(collabWhere, sql` and `)}` : sql``}
+          order by updated_at desc limit 40`)
         .catch((e: unknown) => { if (missingTable(e)) return []; throw e; }),
     ]);
-    type RoomRow = TurnRow & { topic_key: string; at: string | Date };
     const rows: RoomRow[] = [...asRows<RoomRow>(mine), ...asRows<RoomRow>(leads), ...asRows<RoomRow>(relayed)];
-    let cursor: string | null = since;
+    const { turns, cursor: turnCursor } = this.roomTurns(rows, since);
+    let cursor: string | null = turnCursor;
+    const collabs: CollabView[] = [];
+    for (const r of asRows<{ key: string; data: unknown; at: string | Date }>(collabRes)) {
+      const at: string = new Date(r.at).toISOString();
+      if (!cursor || at > cursor) cursor = at;
+      const c: CollabView | null = collabOf(r.key, r.data);
+      if (c) collabs.push(c);
+    }
+    return { butler_key: butler, turns, outbox: asRows<OutboxView>(outRes), cursor, ...(collabs.length ? { collabs } : {}) };
+  }
+
+  /** 大厅的行 → TurnView（带 topic_key），按 key 去重；cursor 是这些行里最晚的 _updated_at（没有行就是 start） */
+  private roomTurns(rows: RoomRow[], start: string | null): { turns: TurnView[]; cursor: string | null } {
+    let cursor: string | null = start;
     const seen = new Set<string>();
     const turns: TurnView[] = [];
     for (const r of rows) {
@@ -723,14 +826,107 @@ export class WorkbenchQueryService {
       seen.add(r.key);
       turns.push({ ...this.turnView(r), topic_key: r.topic_key });
     }
+    return { turns, cursor };
+  }
+
+  /**
+   * K3：大厅按一条时间线分页。先只取 key 和时刻（三类各取 limit+1 条候选，合起来按时刻倒序取 limit+1），再按 key 取这几行的全部列。
+   * scope（T1144）：专项页的负责人对话，三类都只取这个专项的那部分（仅限主节点），一页 n 条全是它的。
+   */
+  private async roomPage(butler: string | null, page: PageOptions, scope: RoomScope | null = null): Promise<RoomResponse> {
+    const n: number = Math.min(Math.max(Math.floor(page.limit ?? ROOM_PAGE), 1), ROOM_LIMIT_MAX);
+    const before: number | null = typeof page.before === 'number' && Number.isFinite(page.before) && page.before >= 0 && page.before < 1e11 ? page.before : null;
+    const older = before === null ? sql`` : sql` and ${ROOM_AT} < ${before}`;
+    const olderRelayed = before === null ? sql`` : sql` and ${RELAYED_AT} < ${before}`;
+    const pick = (at: Frag, olderThan: Frag, cap: number): Frag => {
+      const parts: Frag[] = [];
+      if (!scope) {
+        parts.push(sql`(select u.key, ${ROOM_AT} as room_at from turns u where u.topic_key = ${butler ?? ''} and ${onNode('u', '')}${olderThan}${at} order by ${ROOM_AT} desc, u.key desc limit ${cap})`);
+        parts.push(sql`(select x.key, x.room_at from (select u.key, ${ROOM_AT} as room_at,
+            row_number() over (partition by u.topic_key order by ${ROOM_AT} desc, u.key desc) as rn
+          from turns u where u.topic_key in (select key from topics t where t.data->>'kind' = 'lead' and ${onNode('t', '')}) and ${onNode('u', '')}${olderThan}${at}) x where x.rn <= ${cap})`);
+      } else {
+        if (butler && scope.lead) {
+          parts.push(sql`(select u.key, ${ROOM_AT} as room_at from ${butlerToLead(butler, scope.lead)} where true${olderThan}${at}
+            order by ${ROOM_AT} desc, u.key desc limit ${cap})`);
+        }
+        parts.push(sql`(select u.key, ${ROOM_AT} as room_at from turns u where u.topic_key = ${scope.lead} and ${onNode('u', '')} and u.role <> 'event'${olderThan}${at}
+          order by ${ROOM_AT} desc, u.key desc limit ${cap})`);
+      }
+      const mine: Frag = scope ? sql` and ${inKeys(sql`u.topic_key`, scope.topics)}` : sql``;
+      parts.push(sql`(select u.key, ${RELAYED_AT} as room_at from turns u where ${RELAYED} and ${onNode('u', '')}${mine}${olderRelayed}${at} order by ${RELAYED_AT} desc, u.key desc limit ${cap})`);
+      return sql`select key, room_at from (${sql.join(parts, sql` union all `)}) z order by room_at desc, key desc`;
+    };
+    const ranked = (rows: { key: string; room_at: number }[]): { key: string; at: number }[] => {
+      const seen = new Set<string>();
+      const out: { key: string; at: number }[] = [];
+      for (const r of rows) {
+        if (seen.has(r.key)) continue;
+        seen.add(r.key);
+        out.push({ key: r.key, at: Number(r.room_at) || 0 });
+      }
+      return out;
+    };
+    const cands = ranked(asRows<{ key: string; room_at: number }>(await this.db.execute(pick(sql``, older, n + 1))));
+    const hasMore: boolean = cands.length > n;
+    let take: string[] = cands.slice(0, n).map((c) => c.key);
+    if (hasMore) {
+      const edge: number = cands[n].at;
+      if (cands[n - 1].at === edge) {
+        take = cands.slice(0, n).filter((c) => c.at !== edge).map((c) => c.key);
+        if (!take.length) {
+          const same = sql` and ${ROOM_AT} = ${edge}`;
+          take = ranked(asRows<{ key: string; room_at: number }>(await this.db.execute(pick(same, older, ROOM_LIMIT_MAX * 2)))).map((c) => c.key);
+        }
+      }
+    }
+    const outOlder = before === null ? sql`` : sql` and o._created_at < to_timestamp(${before})`;
+    const keys: string[] = scope ? scopeKeys(scope) : [];
+    const [rowRes, outRes, collabRes] = await Promise.all([
+      take.length
+        ? this.db.execute(sql`select u.topic_key, u.key, u.seq, u.role, u.status, u.body, u.data, u._updated_at as at from turns u
+            where u.key in (${keyList(take)}) and ${onNode('u', '')}`)
+        : Promise.resolve([]),
+      this.db.execute(sql`select seq::int as seq, op_id, kind, topic_key, project_key, ${OUT_PAYLOAD}, state, message, _created_at as created_at
+          from outbox o where o.kind = 'say' and coalesce(o.payload->>'_node', '') = ''
+            and (o.topic_key is null or o.topic_key = '' or not exists (
+              select 1 from topics t where t.key = o.topic_key and coalesce(t.data->>'node', '') <> ''))
+            and (o.payload->>'room' = 'true' or o.topic_key = ${butler ?? ''})${scope ? sql` and ${inKeys(sql`o.topic_key`, keys)}` : sql``}${outOlder}
+          order by o.seq desc limit ${before === null ? 40 : n}`),
+      before === null
+        ? this.db.execute(sql`select key, data, _updated_at as at from collabs${scope ? sql` where ${collabIn(keys)}` : sql``} order by updated_at desc limit 40`)
+            .catch((e: unknown) => { if (missingTable(e)) return []; throw e; })
+        : Promise.resolve([]),
+    ]);
+    const order = new Map<string, number>(take.map((k: string, i: number) => [k, i]));
+    const rows: RoomRow[] = asRows<RoomRow>(rowRes).sort((a: RoomRow, b: RoomRow) => (order.get(a.key) ?? 0) - (order.get(b.key) ?? 0));
+    const { turns, cursor: turnCursor } = this.roomTurns(rows, null);
+    let cursor: string | null = before === null ? turnCursor : null;
     const collabs: CollabView[] = [];
     for (const r of asRows<{ key: string; data: unknown; at: string | Date }>(collabRes)) {
       const at: string = new Date(r.at).toISOString();
-      if (!cursor || at > cursor) cursor = at;
+      if (before === null && (!cursor || at > cursor)) cursor = at;
       const c: CollabView | null = collabOf(r.key, r.data);
       if (c) collabs.push(c);
     }
-    return { butler_key: butler, turns, outbox: asRows<OutboxView>(outRes), cursor, ...(collabs.length ? { collabs } : {}) };
+    return { butler_key: butler, turns, outbox: asRows<OutboxView>(outRes), cursor, ...(collabs.length ? { collabs } : {}), has_more: hasMore };
+  }
+
+  /** T1144：专项页负责人对话的范围：负责人（专项条目的 lead_topic_key）和专项里的主节点普通话题 */
+  private async roomScope(project: string): Promise<RoomScope> {
+    const row = asRows<{ lead: string | null; topics: unknown }>(await this.db.execute(sql`select
+        (select p.data->>'lead_topic_key' from projects p where p.key = ${project} limit 1) as lead,
+        (select json_agg(t.key) from topics t where t.project_key = ${project}
+          and ${onNode('t', '')}
+          and coalesce(t.data->>'kind', '') not in ('butler', 'lead')) as topics`))[0];
+    const rawLead: string = str(row?.lead);
+    const peerLead = rawLead
+      ? asRows<{ ok: number }>(await this.db.execute(sql`select 1 as ok from topics t where t.key = ${rawLead} and coalesce(t.data->>'node', '') <> '' limit 1`))[0]
+      : undefined;
+    return {
+      lead: peerLead ? '' : rawLead,
+      topics: jsonRows<unknown>(row?.topics).filter((k: unknown): k is string => typeof k === 'string' && k !== ''),
+    };
   }
 
   /** v31：记忆的“查看原文”：一道题（question 是它的 token）或一条消息（message_id）在哪个话题的哪一轮。
@@ -763,22 +959,23 @@ export class WorkbenchQueryService {
   }
 
   /** 看板指标：今天（Asia/Shanghai）的 token、话题共工作时长、平均等你，加最近动态 */
-  async stats(): Promise<StatsResponse> {
+  /** node：只算这台机器的（页面合并各机器的动态） */
+  async stats(node = ''): Promise<StatsResponse> {
     const [turnRes, qRes, evRes, qevRes, openRes, feedRes, weekRes] = await Promise.all([
       this.db.execute(sql`select ${NUMF('u.data', 'started_at')} as s, ${NUMF('u.data', 'ended_at')} as e,
           ${NUMF('u.data', 'seconds')} as sec, ${NUMF("u.data->'usage'", 'total')} as tok, u.status as status
-        from turns u where u.role <> 'owner' and u._updated_at > now() - interval '36 hours' limit 4000`),
+        from turns u where u.role <> 'owner' and u._updated_at > now() - interval '36 hours' and ${onNode('u', node)} limit 4000`),
       this.db.execute(sql`select ${NUMF('q.data', 'asked_at')} as a, ${NUMF('q.data', 'answered_at')} as b
-        from questions q where q._updated_at > now() - interval '36 hours' limit 2000`),
+        from questions q where q._updated_at > now() - interval '36 hours' and ${onNode('q', node)} limit 2000`),
       this.db.execute(sql`select ${NUMF('u.data', 'ended_at')} as at, u.status, t.key as topic_key, t.number, t.title,
           left(u.body || '', 80) as body from turns u join topics t on t.key = u.topic_key
         where u.role <> 'owner' and u.status in ('done', 'failed') and ${NUMF('u.data', 'ended_at')} is not null
-          and coalesce(t.data->>'kind', '') <> 'butler'
+          and coalesce(t.data->>'kind', '') <> 'butler' and ${onNode('t', node)}
         order by ${NUMF('u.data', 'ended_at')} desc limit 12`),
       this.db.execute(sql`select ${NUMF('q.data', 'asked_at')} as a, ${NUMF('q.data', 'answered_at')} as b,
           t.key as topic_key, t.number, t.title from questions q join topics t on t.key = q.topic_key
-        where ${NUMF('q.data', 'asked_at')} is not null order by ${NUMF('q.data', 'asked_at')} desc limit 12`),
-      this.db.execute(sql`select ${NUMF('q.data', 'asked_at')} as a from questions q where q.state = 'open'`),
+        where ${NUMF('q.data', 'asked_at')} is not null and ${onNode('t', node)} order by ${NUMF('q.data', 'asked_at')} desc limit 12`),
+      this.db.execute(sql`select ${NUMF('q.data', 'asked_at')} as a from questions q where q.state = 'open' and ${onNode('q', node)}`),
       // 近 24 小时按话题合并：做完几轮、没做成几轮、问过几次，取最近一次的时间
       this.db.execute(sql`with ev as (
           select u.topic_key, ${NUMF('u.data', 'ended_at')} as at, case when u.status = 'done' then 1 else 0 end as d,
@@ -792,14 +989,14 @@ export class WorkbenchQueryService {
         select t.key as topic_key, t.number, t.title, sum(ev.d)::int as done, sum(ev.f)::int as failed, sum(ev.q)::int as asked,
           max(ev.at) as at
         from ev join topics t on t.key = ev.topic_key
-        where coalesce(t.data->>'kind', '') not in ('butler', 'lead')
+        where coalesce(t.data->>'kind', '') not in ('butler', 'lead') and ${onNode('t', node)}
         group by t.key, t.number, t.title order by max(ev.at) desc limit 12`),
       // 近 7 天每天（北京时间）的 token 和结束的轮数：看板右栏的「本周用量」
       this.db.execute(sql`select floor((x.e + 28800) / 86400)::int as d, coalesce(sum(x.tok), 0)::float8 as tok, count(*)::int as n,
           coalesce(sum(x.inp), 0)::float8 as inp, coalesce(sum(x.cr), 0)::float8 as cr
         from (select ${NUMF('u.data', 'ended_at')} as e, ${NUMF("u.data->'usage'", 'total')} as tok,
             ${NUMF("u.data->'usage'", 'input')} as inp, ${NUMF("u.data->'usage'", 'cache_read')} as cr from turns u
-          where u.role not in ('owner', 'event') and u.status in ('done', 'failed')
+          where u.role not in ('owner', 'event') and u.status in ('done', 'failed') and ${onNode('u', node)}
             and ${NUMF('u.data', 'ended_at')} > extract(epoch from now()) - 8 * 86400) x
         group by 1`),
     ]);
@@ -925,7 +1122,7 @@ export class WorkbenchQueryService {
   }
 
   /** 在话题标题和轮次正文里不分大小写找（用 position 而不是 ILIKE，免得转义 % _） */
-  async search(q: string, limit: number): Promise<SearchHit[]> {
+  async search(q: string, limit: number, node = ''): Promise<SearchHit[]> {
     const needle: string = q.trim().toLowerCase();
     if (!needle) return [];
     const n: number = Math.min(Math.max(Math.floor(limit) || 30, 1), 100);
@@ -937,11 +1134,11 @@ export class WorkbenchQueryService {
             case when jsonb_typeof(u.data->'started_at') = 'number' then (u.data->>'started_at')::float8 end,
             extract(epoch from u._updated_at)) as at
         from turns u join topics t on t.key = u.topic_key
-        where position(${needle} in lower(${SHOWN})) > 0
+        where position(${needle} in lower(${SHOWN})) > 0 and ${onNode('t', node)}
         order by at desc limit ${n}`),
       this.db.execute(sql`select t.key as topic_key, t.number, t.title, coalesce(nullif(t.data->>'kind', ''), 'topic') as kind,
           t.project_key, null::int as seq, null::text as role, null::text as by, t.title as snippet, t.updated_at as at
-        from topics t where position(${needle} in lower(t.title)) > 0
+        from topics t where position(${needle} in lower(t.title)) > 0 and ${onNode('t', node)}
         order by t.updated_at desc limit ${n}`),
     ]);
     // 搜的是 T 号（T514）：那个话题本身排第一；其余按标题命中的话题在前、消息在后，各自按时间新到旧
@@ -951,6 +1148,7 @@ export class WorkbenchQueryService {
           await this.db.execute(sql`select t.key as topic_key, t.number, t.title, coalesce(nullif(t.data->>'kind', ''), 'topic') as kind,
               t.project_key, null::int as seq, null::text as role, t.title as snippet, t.updated_at as at
             from topics t where t.number = ${Number(tNum[1])} and coalesce(nullif(t.data->>'kind', ''), 'topic') = 'topic'
+              and ${onNode('t', node)}
             order by t.updated_at desc limit 1`),
         )
       : [];
@@ -974,12 +1172,16 @@ export class WorkbenchQueryService {
     );
   }
 
-  async addOutbox(req: OutboxRequest): Promise<OutboxResponse> {
+  /** node：页面发给哪台机器（x-covey-node）。对着话题的操作交给话题所在的机器（发件箱按话题认），
+   * 不对着话题的（开新话题、改设置）记在 payload._node，Covey 取走时去掉 */
+  async addOutbox(req: OutboxRequest, waitMs = 0, signal?: AbortSignal, node = ''): Promise<OutboxResponse> {
     const opId: string = str(req?.op_id);
     if (!opId || opId.length > 64) throw new BadRequestException('op_id 不合法');
     if (!isOutboxKind(str(req?.kind))) throw new BadRequestException('kind 不合法');
     const payload: Record<string, unknown> = obj(req.payload);
+    delete payload._node;
     this.checkPayload(req.kind, payload, req);
+    if (node) payload._node = node;
     // v25：开新话题也能带附件，同 say
     if ((req.kind === 'say' || req.kind === 'launch') && payload.files !== undefined) {
       const files: SayFile[] = sayFiles(payload.files);
@@ -999,17 +1201,51 @@ export class WorkbenchQueryService {
     );
     const row = asRows<OutboxResponse>(res)[0];
     if (!row) throw new ConflictException('这个操作已经发过了');
-    return row;
+    this.wake?.notifyInbox();
+    const clampedWait: number = Math.min(Math.max(Math.floor(waitMs) || 0, 0), 10000);
+    if (clampedWait <= 0 || row.state !== 'new') return row;
+    const finished = await this.waitOutboxSettled(opId, clampedWait, signal);
+    return finished ? { seq: row.seq, op_id: row.op_id, state: finished.state, message: finished.message } : row;
   }
 
-  /** 一条发件的结果（不属于话题的动作，如看板的「整理」），页面按 op_id 轮询 */
-  async outboxStatus(opId: string): Promise<OutboxStatus> {
-    const row = asRows<OutboxStatus>(
-      await this.db.execute(sql`select op_id, kind, state, coalesce(message, '') as message, _created_at as created_at
-        from outbox where op_id = ${opId}`),
-    )[0];
+  /** 一条发件的结果（不属于话题的动作，如看板的「整理」或文件预览），页面按 op_id 查询或短挂起等待回执 */
+  async outboxStatus(opId: string, waitMs = 0, signal?: AbortSignal): Promise<OutboxStatus> {
+    const readRow = async (): Promise<OutboxStatus | undefined> =>
+      asRows<OutboxStatus>(
+        await this.db.execute(sql`select op_id, kind, state, coalesce(message, '') as message, _created_at as created_at
+          from outbox where op_id = ${opId}`),
+      )[0];
+    const row = await readRow();
     if (!row) throw new NotFoundException('没有这条发件');
-    return row;
+    const clampedWait: number = Math.min(Math.max(Math.floor(waitMs) || 0, 0), 10000);
+    if (clampedWait <= 0 || row.state !== 'new') return row;
+    const finished = await this.waitOutboxSettled(opId, clampedWait, signal);
+    return finished ? { ...row, state: finished.state, message: finished.message } : ((await readRow()) ?? row);
+  }
+
+  private async waitOutboxSettled(
+    opId: string,
+    waitMs: number,
+    signal?: AbortSignal,
+  ): Promise<{ state: string; message: string } | null> {
+    const deadline: number = Date.now() + waitMs;
+    while (Date.now() < deadline && !signal?.aborted) {
+      const slice: number = Math.min(this.wake ? WAKE_FALLBACK_MS : 250, deadline - Date.now());
+      if (slice <= 0) break;
+      if (this.wake) {
+        // 回执到了 waitForAck 立刻返回；没到挂满 WAKE_FALLBACK_MS 才查一次库兜底，不再每 250ms 空查
+        const mem = await this.wake.waitForAck(opId, slice, signal);
+        if (mem) return mem;
+      } else {
+        await new Promise((r) => setTimeout(r, slice));
+      }
+      if (signal?.aborted) break;
+      const cur = asRows<{ state: string; message: string }>(
+        await this.db.execute(sql`select state, coalesce(message, '') as message from outbox where op_id = ${opId}`),
+      )[0];
+      if (cur && cur.state !== 'new') return cur;
+    }
+    return null;
   }
 
   /** v15：本周用量快照（sync_state name='usage'）的 data；没有是 null */
@@ -1020,12 +1256,32 @@ export class WorkbenchQueryService {
   /** v26：用量页：Covey 推的按天用量；没收到过、或 Covey 还不推按天的是 null */
   async usage(): Promise<UsageResponse | null> {
     const u: Record<string, unknown> | null = await this.usageSnapshot();
-    return u ? usageFromSnapshot(u) : null;
+    const usage = u ? usageFromSnapshot(u) : null;
+    if (usage && u?.resource_quota_enabled === true) {
+      const quota = await this.snapshotData('resource_quota');
+      usage.resourceQuota = (quota?.resources ?? []) as NonNullable<UsageResponse['resourceQuota']>;
+    }
+    return usage;
+  }
+
+  /** 推过数据的别的机器（sync_state 里有 last_sync@<机器名>），最近同步的在前。名字默认“数据机 <机器名>”，
+   * 环境变量 COVEY_WEB_NODE_NAMES（rubrics=数据机 rubrics,spark=…）可以改 */
+  async nodes(): Promise<{ node: string; label: string; at: string }[]> {
+    const res = await this.db.execute(sql`select substr(name, 11) as node, value->>'at' as at from sync_state
+      where name like 'last_sync@%' order by value->>'at' desc`);
+    const names = new Map<string, string>();
+    for (const part of (process.env.COVEY_WEB_NODE_NAMES ?? '').split(',')) {
+      const i: number = part.indexOf('=');
+      if (i > 0) names.set(part.slice(0, i).trim(), part.slice(i + 1).trim());
+    }
+    return asRows<{ node: string; at: string | null }>(res)
+      .filter((r) => nodeName(r.node))
+      .map((r) => ({ node: r.node, label: names.get(r.node) || `数据机 ${r.node}`, at: str(r.at) }));
   }
 
   /** v7：设置快照；没收到过是 null */
-  async settings(): Promise<SettingsResponse | null> {
-    const res = await this.db.execute(sql`select value from sync_state where name = 'settings'`);
+  async settings(node = ''): Promise<SettingsResponse | null> {
+    const res = await this.db.execute(sql`select value from sync_state where name = ${nodeStateName('settings', node)}`);
     const v = asRows<{ value: unknown }>(res)[0]?.value;
     const o: Record<string, unknown> = obj(typeof v === 'string' ? JSON.parse(v) : v);
     if (!o.data) return null;
@@ -1101,10 +1357,37 @@ export class WorkbenchQueryService {
       } else if (op === 'pause' || op === 'resume' || op === 'remove') {
         if (!str(payload.contact) || str(payload.contact).length > 200) throw new BadRequestException(`proxy ${op} 要 contact`);
       }
+    } else if (what === 'probe_model') {
+      if (payload.models !== undefined) {
+        if (!Array.isArray(payload.models) || !payload.models.length || payload.models.length > 8) {
+          throw new BadRequestException('probe_model 的 models 要是 1–8 个模型');
+        }
+        if (!payload.models.every((m: unknown) => typeof m === 'string' && m.trim().length > 0 && m.length <= 200)) {
+          throw new BadRequestException('probe_model 的 models 里有不合法的模型名');
+        }
+      } else {
+        const model: string = str(payload.model).trim();
+        if (!model || model.length > 200) throw new BadRequestException('probe_model 要 model');
+      }
     }
   }
 
   private checkPayload(kind: string, payload: Record<string, unknown>, req: OutboxRequest): void {
+    if (kind === 'edit_resend') {
+      if (!str(req.topic_key) || str(req.project_key)) throw new BadRequestException('edit_resend 要 topic_key、不带 project_key');
+      const seq = payload.seq;
+      if (typeof seq !== 'number' || !Number.isInteger(seq) || seq < 1) throw new BadRequestException('edit_resend 的 seq 要是正整数');
+      const text: string = str(payload.text).trim();
+      if (!text) throw new BadRequestException('修改后的内容不能为空');
+      if (Array.from(text).length > 20000) throw new BadRequestException('话太长（最多 20000 字）');
+      return;
+    }
+    if (kind === 'file_preview' || kind === 'file_open') {
+      if (str(req.topic_key) || str(req.project_key)) throw new BadRequestException(`${kind} 不带 topic_key、project_key`);
+      const p: string = str(payload.path).trim();
+      if (!p || p.length > 1024) throw new BadRequestException(`${kind} 的 path 不合法`);
+      return;
+    }
     if (kind === 'settings') {
       this.checkSettings(payload);
       return;
@@ -1146,9 +1429,62 @@ export class WorkbenchQueryService {
       if (payload.redaction !== 'on' && payload.redaction !== 'off') throw new BadRequestException('switch 的 redaction 要是 on 或 off');
       return;
     }
-    if (kind === 'dismiss') {
-      if (!str(req.topic_key)) throw new BadRequestException('dismiss 要 topic_key');
-      if (Object.keys(payload).length) throw new BadRequestException('dismiss 的 payload 要是空的');
+    if (kind === 'council') {
+      if (!str(req.topic_key) || str(req.project_key)) throw new BadRequestException('council 要 topic_key、不带 project_key');
+      const text: string = str(payload.text).trim();
+      if (!text) throw new BadRequestException('请先写清楚要讨论的问题');
+      if (Array.from(text).length > 20000) throw new BadRequestException('话太长（最多 20000 字）');
+      const models: unknown = payload.models;
+      if (!Array.isArray(models) || !models.length || models.length > 3) {
+        throw new BadRequestException('models 要是 1–3 个模型');
+      }
+      if (!models.every((m: unknown) => typeof m === 'string' && m.trim().length > 0 && m.length <= 200)) {
+        throw new BadRequestException('models 里有不合法的模型名');
+      }
+      if (payload.rounds !== undefined && payload.rounds !== 1 && payload.rounds !== 2) {
+        throw new BadRequestException('rounds 只能是 1 或 2');
+      }
+      if (payload.angle !== undefined && !['balanced', 'critique', 'architecture'].includes(str(payload.angle))) {
+        throw new BadRequestException('angle 不合法');
+      }
+      return;
+    }
+    if (kind === 'council_stop') {
+      if (!str(req.topic_key) || str(req.project_key)) throw new BadRequestException('council_stop 要 topic_key、不带 project_key');
+      if (!isId(payload.council_id)) throw new BadRequestException('council_stop 要 council_id');
+      return;
+    }
+    if (kind === 'queue_edit') {
+      if (!str(req.topic_key) || str(req.project_key)) throw new BadRequestException('queue_edit 要 topic_key、不带 project_key');
+      if (!isId(payload.item_id)) throw new BadRequestException('queue_edit 要 item_id');
+      const txt = str(payload.text).trim();
+      if (!txt) throw new BadRequestException('修改后的内容不能为空');
+      if (txt.length > 20000) throw new BadRequestException('话太长（超过 20000 字）');
+      return;
+    }
+    if (kind === 'queue_remove' || kind === 'queue_steer') {
+      if (!str(req.topic_key) || str(req.project_key)) throw new BadRequestException(`${kind} 要 topic_key、不带 project_key`);
+      if (!isId(payload.item_id)) throw new BadRequestException(`${kind} 要 item_id`);
+      return;
+    }
+    if (kind === 'topic_pin') {
+      const shape = topicPinShape(payload, str(req.topic_key), str(req.project_key));
+      if ('error' in shape) throw new BadRequestException(shape.error);
+      return;
+    }
+    if (kind === 'dismiss' || kind === 'end') {
+      if (!str(req.topic_key)) throw new BadRequestException(`${kind} 要 topic_key`);
+      if (Object.keys(payload).length) throw new BadRequestException(`${kind} 的 payload 要是空的`);
+      return;
+    }
+    if (kind === 'quota_refresh') {
+      const { skip, ...rest } = payload;
+      if (str(req.topic_key) || str(req.project_key) || Object.keys(rest).length) {
+        throw new BadRequestException('额度刷新不带话题、专项，参数只有 skip');
+      }
+      if (skip !== undefined && (!Array.isArray(skip) || skip.length > 20 || !skip.every(isId))) {
+        throw new BadRequestException('skip 要是资源 id 的列表');
+      }
       return;
     }
     if (kind === 'tidy') {
@@ -1191,6 +1527,13 @@ export class WorkbenchQueryService {
       payload.project_key = str(req.project_key);
       return;
     }
+    if (kind === 'project_join') {
+      // v38：把普通话题收进专项，同管家、负责人收话题的 join_topic，归入记录写“主人收进”；能不能收由 Covey 按专项和话题的记录定
+      const bad: string | null = projectJoinShape(payload, str(req.topic_key), str(req.project_key));
+      if (bad) throw new BadRequestException(bad);
+      payload.project_key = str(req.project_key);
+      return;
+    }
     if (kind === 'memory_undo') {
       // v34：撤销刚记下的一条记忆，同答案卡上的「不对」
       const shape = memoryUndoShape(payload, str(req.topic_key), str(req.project_key));
@@ -1216,8 +1559,9 @@ export class WorkbenchQueryService {
     if (!str(req.topic_key)) throw new BadRequestException(`${kind} 要 topic_key`);
     if (kind === 'seen') return;
     if (kind === 'stop') {
-      // v31：带 collab 时只停这次协作排队和在跑的咨询轮
+      // v31：带 collab 时只停这次协作排队和在跑的咨询轮；专项页负责人对话可带 room: true
       if (payload.collab !== undefined && !isId(payload.collab)) throw new BadRequestException('stop 的 collab 不合法');
+      if (payload.room !== undefined && typeof payload.room !== 'boolean') throw new BadRequestException('stop 的 room 要是布尔');
       return;
     }
     if (kind === 'say') {

@@ -26,7 +26,7 @@ from covey.core.butler import butler_topic_id
 from covey.core.history_storage import append_history
 from covey.core.serving import LoopbackServer
 from covey.core.jobs import job_file
-from covey.core.state import epoch_seconds, read_object, write_json
+from covey.core.state import epoch_seconds, read_object, write_json, write_private_text
 from covey.core.topic_seen import read_seen
 from covey.core.topics import context_for_topic, message_topic, remember_topic_message
 from support.fake_backends import codex_context
@@ -123,7 +123,7 @@ class FakeApp:
 
     def event_context(self, base, event):
         topic = message_topic(self.case.state, CHAT, event["message_id"])
-        return SimpleNamespace(topic_id=topic, history_path=self.case.state / "topics" / topic / "history.jsonl")
+        return SimpleNamespace(state_dir=self.case.state, topic_id=topic, history_path=self.case.state / "topics" / topic / "history.jsonl")
 
     def enqueue(self, ctx, content, chat, message, **fields):
         self.queued.append((ctx.topic_id, message, content))
@@ -149,7 +149,8 @@ class WebCase(Case):
         self.runtime = SimpleNamespace(log=self.logs.append, shutdown=threading.Event(), owner_open_id="ou_owner",
                                        access=SimpleNamespace(owner_chat=lambda: CHAT),
                                        jobs=SimpleNamespace(topic_jobs=lambda topic, chat: self.jobs.get(topic, [])))
-        self.env = SimpleNamespace(state_dir=self.state, runtime=self.runtime, topics=SimpleNamespace(target=self.target))
+        self.env = SimpleNamespace(state_dir=self.state, runtime=self.runtime,
+                                   topics=SimpleNamespace(target=self.target, apps={"claude": self.app}))
         self.sync = WebSync(self.runtime, self.env)
         self.sync.client.opener = http_upstream.opener(direct=True)
 
@@ -478,6 +479,24 @@ class PushTest(WebCase):
         self.assertEqual(self.sync.push_once(T0 + 61), 0)
         self.assertGreater(self.sync.push_once(T0 + 86401), 0)
 
+    def test_a_topic_that_left_the_window_before_a_restart_is_deleted_by_the_next_process(self):
+        """T1155 (2026-12-02): 62 month-old topics stayed on the page: their times were put right minutes before a restart, the
+        process that pushed them stopped before its pass ended, and the next one deleted only what it had pushed itself."""
+        self.topic()
+        self.topic(OTHER, number=8, title="对账")
+        self.sync.push_once(T0)
+        self.assertIn(OTHER, {item["key"] for item in self.web.items("topic")})
+        path = job_file(self.state, f"k-{OTHER[:4]}")  # Its only task last moved before the TOPIC_DAYS window.
+        old = datetime.datetime.fromtimestamp(T0 - 31 * 86400, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        write_private_text(path, json.dumps({**json.loads(path.read_text()), "updated_at": old}))
+        again = WebSync(self.runtime, self.env)
+        again.client.opener = http_upstream.opener(direct=True)
+        for step in range(1, 4):
+            again.push_once(T0 + step)
+        deleted = [row for batch in self.web.upserts for row in batch["deleted"]]
+        self.assertIn({"type": "topic", "key": OTHER}, deleted)
+        self.assertNotIn({"type": "topic", "key": TOPIC}, deleted)
+
     def test_a_topic_whose_only_task_never_started_reads_stopped(self):
         """T561, T562 (2026-11-19): their launch cards closed by a stop, nothing ever ran; the page's 全图 listed them under 空闲."""
         self.topic(status="cancelled", lines=(("user", "修专项右栏"),))
@@ -510,6 +529,39 @@ class StuckTest(WebCase):
         self.assertIs(threads[1], threads[2])
         self.assertFalse(threads[0].is_alive())
         self.assertFalse(threads[1].is_alive())
+
+    def test_a_step_waiting_on_the_pages_answer_is_given_the_requests_own_time(self):
+        # T86 体检第 6 条: the quick look's 15 s was shorter than the request's 20 s; a POST left behind at "posting" still went out
+        # and the new thread sent the same batch again (31 "push stuck … at: posting" on the live Bridge).
+        threads, at = [], {"now": ""}
+
+        def step():
+            threads.append(threading.current_thread())
+            if len(threads) == 1:
+                at["now"] = "posting"
+                time.sleep(0.6)  # The page answers after the quick look's limit, before the request's.
+                at["now"] = ""
+            else:
+                self.runtime.shutdown.set()
+        with mock.patch.object(app_web, "POST_STUCK_SECONDS", 3.0, create=True):
+            self.sync.loop("push", step, lambda: 0.01, lambda: None, stuck=0.2, where=lambda: at["now"])
+        self.assertFalse([line for line in self.logs if "web sync push stuck" in line])
+        self.assertIs(threads[0], threads[1])  # No second thread posting the same batch.
+
+    def test_a_step_stuck_elsewhere_is_still_left_behind_at_the_quick_looks_limit(self):
+        release, threads = threading.Event(), []
+
+        def step():
+            threads.append(threading.current_thread())
+            if len(threads) == 1:
+                release.wait(10)
+            else:
+                self.runtime.shutdown.set()
+        with mock.patch.object(app_web, "POST_STUCK_SECONDS", 3.0, create=True):
+            self.sync.loop("push", step, lambda: 0.01, lambda: None, stuck=0.2, where=lambda: "board")
+        release.set()
+        threads[0].join(5)
+        self.assertEqual(len([line for line in self.logs if "web sync push stuck" in line and "at: board" in line]), 1)
 
     def test_no_new_thread_while_too_many_are_still_stuck(self):
         release, starts = threading.Event(), []
@@ -938,17 +990,49 @@ class InboxTest(WebCase):
 
     def test_stop_goes_to_the_task_runner_or_is_stopped_here(self):
         self.topic()
-        job = SimpleNamespace(job_id=4, message_id="om_job", cancel_event=threading.Event(), answer_finalized=False,
-                              backend_control=object(), execution_started=True)
-        self.jobs[TOPIC] = [job]
+        job4 = SimpleNamespace(job_id=4, message_id="om_job", cancel_event=threading.Event(), answer_finalized=False,
+                               backend_control=object(), execution_started=True)
+        job5 = SimpleNamespace(job_id=5, message_id="om_job2", cancel_event=threading.Event(), answer_finalized=False,
+                               backend_control=object(), execution_started=True)
+        self.jobs[TOPIC] = [job4]
         self.web.op("stop", 1, "op-8", TOPIC)
-        self.web.op("stop", 2, "op-9", TOPIC)
-        with mock.patch("covey.app.runner_ipc.forward_card_action", side_effect=[True, False]) as forward:
+        self.web.op("stop", 2, "op-8b", TOPIC)
+        with mock.patch("covey.app.runner_ipc.forward_card_action", return_value=True) as forward:
             self.sync.inbox_once()
-        self.assertEqual(forward.call_count, 2)
+        # Second rapid stop for the same job is deduplicated so it does not spam the runner.
+        self.assertEqual(forward.call_count, 1)
         self.assertEqual([r["state"] for r in self.web.acks], ["done", "done"])
-        self.assertEqual([action["job_id"] for action in self.app.stopped], ["4"])
+        self.assertIn("已在停止中", self.web.acks[1]["message"])
         self.assertEqual(forward.call_args_list[0].args[3]["job_id"], "4")
+        self.jobs[TOPIC] = [job5]
+        self.web.op("stop", 3, "op-9", TOPIC)
+        with mock.patch("covey.app.runner_ipc.forward_card_action", return_value=False) as forward2:
+            self.sync.inbox_once()
+        self.assertEqual(forward2.call_count, 1)
+        self.assertEqual(self.web.acks[-1]["state"], "done")
+        self.assertEqual([action["job_id"] for action in self.app.stopped], ["5"])
+
+    def test_stop_stops_the_task_at_work_not_the_message_queued_behind_it(self):
+        """T1130: 停止 took the newest open task, so with a message queued behind the running one it took that out and the task the owner
+        looked at went on; it is the task at work, as a supplement's target, and the queued one only when none has started."""
+        self.topic()
+        running = SimpleNamespace(job_id=4, message_id="om_run", cancel_event=threading.Event(), answer_finalized=False,
+                                  backend_control=object(), execution_started=True)
+        queued = SimpleNamespace(job_id=5, message_id="om_queued", cancel_event=threading.Event(), answer_finalized=False,
+                                 backend_control=None, execution_started=False)
+        self.jobs[TOPIC] = [running, queued]
+        self.web.op("stop", 1, "op-8", TOPIC)
+        with mock.patch("covey.app.runner_ipc.forward_card_action", return_value=True) as forward:
+            self.sync.inbox_once()
+        self.assertEqual(forward.call_args.args[3]["job_id"], "4")
+        # The page waits for #4 to stop, not for the topic to be idle: the receipt says what runs next all the same.
+        self.assertEqual(self.web.acks[-1]["message"], "已转给任务进程停止 #4；后面还有 1 条排着的消息会接着做")
+        self.jobs[TOPIC] = [queued]
+        self.web.op("stop", 2, "op-9", TOPIC)
+        with mock.patch("covey.app.runner_ipc.forward_card_action", return_value=True) as forward:
+            self.sync.inbox_once()
+        self.assertEqual(forward.call_args.args[3]["job_id"], "5")
+        self.assertEqual(self.web.acks[-1]["message"], "已转给任务进程停止 #5")
 
     def test_a_settings_change_is_pushed_and_acked_before_the_next_one_in_the_batch_runs(self):
         order = []
@@ -978,6 +1062,72 @@ class InboxTest(WebCase):
         self.web.op("stop", 1, "op-10", TOPIC)
         self.sync.inbox_once()
         self.assertEqual(self.web.acks[0]["state"], "failed")
+
+    def test_stop_just_after_turn_ended_returns_idempotent_refresh_and_cancels_pending_auto_retry(self):
+        now = time.time()
+        self.topic()
+        write_job(self.state, f"k-{TOPIC[:4]}", topic_id=TOPIC, chat_id=CHAT, job_id=7, status="done", model="opus",
+                  card_message_id="om_card", timings={"execution_finished": now - 10.0})
+        self.web.op("stop", 1, "op-just-ended", TOPIC)
+        self.sync.inbox_once()
+        self.assertEqual(self.web.acks[-1]["state"], "done")
+        self.assertIn("刚结束", self.web.acks[-1]["message"])
+
+        # Over 60s old -> fails as before (use a newer job_id since timings on a single job record are monotonic)
+        write_job(self.state, f"k-{TOPIC[:4]}-old", topic_id=TOPIC, chat_id=CHAT, job_id=8, status="done", model="opus",
+                  card_message_id="om_card", timings={"execution_finished": now - 120.0})
+        self.web.op("stop", 2, "op-old-ended", TOPIC)
+        self.sync.inbox_once()
+        self.assertEqual(self.web.acks[-1]["state"], "failed")
+
+        # Pending auto_retry -> stop cancels the pending auto_retry!
+        write_job(self.state, f"k-{TOPIC[:4]}-retry", topic_id=TOPIC, chat_id=CHAT, job_id=9, status="failed",
+                  failure_code="server_fault", auto_retry_state="pending", auto_retry_at=now + 60.0,
+                  auto_retry_attempt=1, auto_retry_kind="server_fault",
+                  timings={"execution_finished": now - 120.0})
+        self.web.op("stop", 3, "op-cancel-retry", TOPIC)
+        self.sync.inbox_once()
+        self.assertEqual(self.web.acks[-1]["state"], "done")
+        self.assertIn("自动重试", self.web.acks[-1]["message"])
+        self.assertEqual(read_object(job_file(self.state, f"k-{TOPIC[:4]}-retry"))["auto_retry_state"], "cancelled")
+
+    def test_live_events_tail_truncation_and_subagent_caches(self):
+        from pathlib import Path
+        from covey.app import web_live_events
+        from covey.core import subagents
+
+        # 1) _read_tail_lines truncates >max_bytes cleanly at a line boundary
+        big = self.state / "big_rollout.jsonl"
+        row = json.dumps({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "a" * 200}]}}) + "\n"
+        big.write_text(row * 50, encoding="utf-8")
+        tail = web_live_events._read_tail_lines(big, big.stat().st_size, 1024)
+        self.assertGreater(len(tail), 0)
+        self.assertLess(len(tail), 10)
+        for line in tail:
+            self.assertEqual(json.loads(line)["type"], "response_item")
+
+        # 2) _read_session_meta caches by inode and does not re-open when file grows
+        rollout = self.state / "rollout-sub.jsonl"
+        meta_line = json.dumps({"type": "session_meta", "payload": {"id": "sub-1", "parent_thread_id": "parent-1", "thread_source": "subagent"}}) + "\n"
+        rollout.write_text(meta_line, encoding="utf-8")
+        m1 = subagents._read_session_meta(rollout)
+        self.assertEqual(m1["thread_id"], "sub-1")
+        with rollout.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "event_msg", "payload": {"type": "task_started"}}) + "\n")
+        with mock.patch.object(Path, "open", side_effect=AssertionError("should hit inode cache")):
+            m2 = subagents._read_session_meta(rollout)
+        self.assertEqual(m2["thread_id"], "sub-1")
+
+        # 3) list_persisted caches unchanged JSON files and ignores .turns.json
+        sdir = self.state / "subagents"
+        sdir.mkdir(parents=True, exist_ok=True)
+        write_json(sdir / "sub-1.json", {"thread_id": "sub-1", "topic_id": TOPIC, "started_at": 10})
+        write_json(sdir / "sub-1.turns.json", {"turns": [{"n": 1}]})
+        first = subagents.list_persisted(self.state, TOPIC)
+        self.assertEqual([r["thread_id"] for r in first], ["sub-1"])
+        with mock.patch.object(subagents, "_read_json", side_effect=AssertionError("should hit persisted cache")):
+            second = subagents.list_persisted(self.state, TOPIC)
+        self.assertEqual([r["thread_id"] for r in second], ["sub-1"])
 
     def test_stop_closes_the_question_a_topic_waits_on(self):
         """The page's 停止 on a topic waiting for the owner (no task runs): its question cancelled (web_stop), its waiting turn cancelled."""
@@ -1041,6 +1191,30 @@ class InboxTest(WebCase):
         topic = next(item for item in self.web.items("topic") if item["key"] == TOPIC)["data"]
         self.assertEqual(topic["tone"], "cancelled")
 
+    def test_stopped_turn_without_history_keeps_saved_trace_steps(self):
+        """A cancelled/interrupted turn that ended before writing an assistant history row still includes its saved trace steps."""
+        from covey.core.trace_store import save_trace
+
+        self.topic(status="cancelled", lines=(("user", "跑 val100 补跑"),))
+        key = f"k-{TOPIC[:4]}"
+        write_job(self.state, key, status="cancelled", status_message="用户停止了任务",
+                  timings={"backend_started": T0 - 90, "execution_finished": T0 - 5})
+        save_trace(self.state, key, {
+            "started_at": T0 - 90,
+            "ended_at": T0 - 5,
+            "step_order": ["s1", "s2"],
+            "steps": {
+                "s1": {"title": "执行命令", "detail": "ssh 143187 ls", "started": T0 - 80, "ended": T0 - 70, "status": "done"},
+                "s2": {"title": "执行命令", "detail": "run_v2_side.py --retry-errors", "started": T0 - 65, "ended": T0 - 5, "status": "stopped"},
+            },
+        })
+        self.sync.push_once(T0)
+        turns = [item["data"] for item in self.web.items("turn") if item["data"]["topic_key"] == TOPIC]
+        self.assertEqual(turns[-1]["status"], "stopped")
+        self.assertEqual([step["id"] for step in turns[-1].get("steps", [])], ["s1", "s2"])
+        self.assertEqual(turns[-1]["steps"][0]["status"], "done")
+        self.assertEqual(turns[-1]["steps"][1]["status"], "failed")
+
     def test_reopen_unfolds_a_folded_project_and_refuses_the_rest(self):
         projects.update(self.state, PID, lambda record: record.update(state="paused", state_reason="idle", idle={"at": T0, "days": 7}))
         self.web.op("reopen", 1, "op-11", project=PID)
@@ -1100,13 +1274,64 @@ class InboxTest(WebCase):
         self.assertEqual((seen[0]["state"], seen[0]["seq"]), ("received", 1))
         self.assertEqual(web_sync.Ledger(self.state).get("op-19")["state"], "done")
 
-    def test_after_stays_below_an_operation_whose_ack_did_not_go(self):
-        ledger = web_sync.Ledger(self.state)
-        ledger.take("a", 5)
-        ledger.finish("a", "done", "")
-        self.assertEqual(ledger.after(), 4)
-        ledger.acked(["a"])
-        self.assertEqual(ledger.after(), 5)
+    def test_a_lost_ack_response_is_retried_even_after_the_page_applied_it(self):
+        self.topic()
+        self.web.op('say', 5, 'lost-ack', TOPIC, text='原消息')
+        request = self.sync.client.request
+
+        def lost(method, path, body=None):
+            result = request(method, path, body)
+            if path == '/sync/ack':
+                raise OSError('lost ack response')
+            return result
+
+        with mock.patch.object(self.sync.client, 'request', side_effect=lost), self.assertRaises(OSError):
+            self.sync.inbox_once()
+        again = WebSync(self.runtime, self.env)
+        again.client.opener = http_upstream.opener(direct=True)
+        again.inbox_once()
+        self.assertTrue(again.ledger.get('lost-ack')['acked'])
+        self.assertEqual(len(self.app.queued), 1)
+        self.assertEqual([r['op_id'] for r in self.web.acks], ['lost-ack', 'lost-ack'])
+
+    def test_a_worker_that_exits_before_finishing_returns_an_uncertain_ack(self):
+        self.web.op('settings', 7, 'abandoned')
+        # Leave the operation in flight, then run the worker under our control so its failure has no timing race.
+        pool = self.sync._slow_inbox_pool = mock.Mock()
+        with mock.patch.object(self.sync.ops, 'run', side_effect=OSError('read failed')) as run:
+            self.sync.inbox_once(async_slow=True)
+            self.sync.inbox_once(async_slow=True, wait_ms=8000)
+            self.assertTrue(any('/sync/inbox?after=7&' in path for _, path, _ in self.web.seen))
+            fn, *args = pool.submit.call_args.args
+            fn(*args)
+            self.assertEqual(self.sync.ledger.get('abandoned')['state'], 'received')
+            self.sync.inbox_once(async_slow=True)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(self.web.acks[-1]['state'], 'failed')
+        self.assertIn('没有重发', self.web.acks[-1]['message'])
+
+    def test_fast_priority_does_not_skip_an_earlier_row_after_a_crash(self):
+        self.topic()
+        self.web.op('seen', 3, 'older', TOPIC)
+        self.web.op('file_open', 4, 'later')
+        calls = []
+        def run(row):
+            calls.append(row['op_id'])
+            return 'done', 'ok'
+        request = self.sync.client.request
+        def lost(method, path, body=None):
+            result = request(method, path, body)
+            if path == '/sync/ack':
+                raise OSError('interrupted before the earlier row')
+            return result
+        with mock.patch.object(self.sync.ops, 'run', side_effect=run), mock.patch.object(self.sync.client, 'request', side_effect=lost), self.assertRaises(OSError):
+            self.sync.inbox_once(async_slow=True)
+        fresh = WebSync(self.runtime, self.env)
+        fresh.client.opener = http_upstream.opener(direct=True)
+        with mock.patch.object(fresh.ops, 'run', side_effect=run):
+            fresh.inbox_once(async_slow=True)
+        self.assertEqual(calls, ['later', 'older'])
+        self.assertEqual([r['state'] for r in self.web.outbox], ['done', 'done'])
 
 
 class FilesTest(WebCase):
@@ -1203,14 +1428,21 @@ class ButlerSayTest(WebCase):
         self.sync.inbox_once()
         self.assertEqual([r["state"] for r in self.web.acks], ["failed"] * 3)
 
-    def test_an_answer_to_the_butlers_question_is_left_to_feishu_with_a_reason(self):
-        self.butler_topic()
+    def test_the_butlers_question_can_be_answered_or_dismissed_from_the_web(self):
+        self.butler_topic(status="waiting_user")
         self.question("tok-butler-001", topic_id=BUTLER)
         self.web.op("answer", 1, "op-b5", BUTLER, token="tok-butler-001", answers={"q1": "A"})
         self.sync.inbox_once()
-        self.assertEqual([r["state"] for r in self.web.acks], ["failed"])
-        self.assertIn("飞书", self.web.acks[0]["message"])
-        self.assertEqual(self.app.answers, [])
+        self.assertEqual([r["state"] for r in self.web.acks], ["done"])
+        self.assertEqual(self.app.answers, [(BUTLER, "tok-butler-001", {"option_0": "0", "supplement": ""}, "web-op-b5")])
+        self.question("tok-butler-002", topic_id=BUTLER)
+        self.web.op("answer", 2, "op-b6", BUTLER, token="tok-butler-002", aside=True)
+        self.sync.inbox_once()
+        self.assertEqual(self.web.acks[-1]["state"], "done")
+        self.assertIn("已收掉", self.web.acks[-1]["message"])
+        self.assertEqual(read_object(self.state / "questions" / "tok-butler-002.json")["status"], "cancelled")
+        self.assertEqual(read_object(self.state / "jobs" / "k-butler.json")["status"], "cancelled")
+        self.assertEqual(read_object(self.state / "jobs" / "k-butler.json")["cancel_requested_by"], "web")
 
 
 class NoReplyToTheWebMessageTest(WebCase):
@@ -1269,6 +1501,27 @@ class ButlerWebTest(ButlerUnifiedCase):
         self.assertEqual(state, "failed")
         self.assertIn("管家", message)
         self.assertEqual(self.app.runtime.jobs.topic_jobs(BUTLER, CHAT), [])
+
+    def test_dismissing_the_butlers_question_from_the_web_cancels_question_and_waiting_turn(self):
+        write_topic(self.state, topic_id=BUTLER, chat_id=CHAT, harness_id="claude", main_thread=True,
+                    workspace_name="ws", workdir=str(self.state))
+        write_job(self.state, "answer-0123456789abcdef", topic_id=BUTLER, chat_id=CHAT, job_id=1589,
+                  status="waiting_user", harness_id="claude", backend="claude", model="claude-sonnet-4-6")
+        tok = "1f9c1327428cd051"
+        write_json(self.state / "questions" / f"{tok}.json", {
+            "token": tok, "topic_id": BUTLER, "chat_id": CHAT, "job_id": 1589, "job_key": "answer-0123456789abcdef",
+            "harness_id": "claude", "status": "pending", "created_at": T0,
+            "questions": [{"id": "q1", "question": "放在哪做？", "options": [{"label": "A"}, {"label": "不做了"}]}],
+        })
+        env = SimpleNamespace(runtime=self.app.runtime, state_dir=self.state, topics=self.app.topics)
+        ops = web_ops.Ops(env, self.app.web_message)
+        with mock.patch.object(self.app.runtime.access, "owner_chat", return_value=CHAT):
+            state, msg = ops.run({"kind": "answer", "op_id": "op-e3", "topic_key": BUTLER, "payload": {"token": tok, "aside": True}})
+        self.assertEqual(state, "done")
+        self.assertIn("已收掉", msg)
+        self.assertEqual(read_object(self.state / "questions" / f"{tok}.json")["status"], "cancelled")
+        job = read_object(self.state / "jobs" / "answer-0123456789abcdef.json")
+        self.assertEqual((job["status"], job["cancel_requested_by"]), ("cancelled", "web"))
 
 
 class BoardGroupTest(WebCase):
@@ -1390,9 +1643,9 @@ class SwitchTest(WebCase):
         self.assertEqual(context_for_topic(ctx, {"chat_id": CHAT, "chat_type": "p2p", "message_id": "om_real"}, lambda w: w).reply_to_message_id, "om_real")
         self.assertTrue(web_sync.is_web_message("web-x") and not web_sync.is_web_message("om_web-x"))
 
-    def test_on_there_are_three_threads(self):
-        """The quick looks, the full pass (its own thread since T673: a slow read there holds up no quick look) and the inbox."""
-        self.assertEqual([name for name, _ in self.sync.threads()], ["web-push", "web-pass", "web-inbox"])
+    def test_on_there_are_four_threads(self):
+        """The quick looks, the full pass, the inbox, and the immediate touch thread (T765)."""
+        self.assertEqual([name for name, _ in self.sync.threads()], ["web-push", "web-pass", "web-inbox", "web-touch"])
 
     def test_the_bridge_lists_the_threads_only_with_the_switch(self):
         from covey.app.unified import UnifiedBridgeApp
@@ -1871,6 +2124,21 @@ class LeadTest(WebCase):
         self.sync.inbox_once()
         self.assertEqual((self.app.steered, self.app.queued), ([(4, "web-op-l2", "补一句")], []))
 
+    def test_stopping_the_lead_between_turns_prevents_its_next_wake(self):
+        self.env.topics.apps = {"claude": self.app}
+        stale = self.reload()
+        self.web.op("stop", 1, "op-stop-lead", LEAD)
+        self.sync.inbox_once()
+        self.assertEqual(self.web.acks[-1]["state"], "done")
+        self.assertIn("已暂停负责人自动开轮", self.web.acks[-1]["message"])
+        loop = app_collect.project_loop.ProjectLoop(self.runtime, self.env)
+        with mock.patch.object(loop, "enqueue", return_value=True) as enqueue:
+            loop.wake(stale, T0)
+            enqueue.assert_not_called()
+            app_collect.project_loop.owner_turn(self.state, LEAD, CHAT, "owner-next")
+            loop.wake(self.reload(), T0 + 1)
+            enqueue.assert_called_once()
+
     def test_say_to_the_lead_of_a_finished_project_opens_it_again(self):
         self.env.topics.apps = {"claude": self.app}
         projects.update(self.state, PID, lambda record: record.update(state="done", state_reason="做完了"))
@@ -1940,6 +2208,34 @@ class ProgressAndAnswersTest(WebCase):
         self.sync.collector.touch(TOPIC)
         self.sync.push_once(T0 + 2)
         self.assertNotIn("progress", [item for item in self.web.items("topic") if item["key"] == TOPIC][-1]["data"])
+
+    def test_a_topic_asked_to_stop_says_so_until_its_task_ended(self):
+        """T1130: between the stop asked (cancel_requested) and the task's end, the topic's progress and its running turn say ``stopping``
+        (the page writes 正在停… where it writes 在做); a running one does not, nor one that ended."""
+        self.topic(status="running", lines=(("user", "做一下"),))
+        self.sync.push_once(T0)
+        self.assertNotIn("stopping", self.by()[("topic", TOPIC)]["progress"])
+        write_job(self.state, f"k-{TOPIC[:4]}", status="cancel_requested", cancel_requested_by="web")
+        self.sync.collector.touch(TOPIC)
+        self.sync.push_once(T0 + 1)
+        topic = self.by()[("topic", TOPIC)]
+        self.assertEqual((topic["progress"].get("stopping"), topic["tone"]), (True, "running"))
+        live = [data for (kind, _), data in self.by().items() if kind == "turn" and data.get("status") == "running"]
+        self.assertEqual([turn.get("stopping") for turn in live], [True])
+        write_job(self.state, f"k-{TOPIC[:4]}", status="cancelled")
+        self.sync.collector.touch(TOPIC)
+        self.sync.push_once(T0 + 2)
+        topic = self.by()[("topic", TOPIC)]
+        self.assertNotIn("progress", topic)
+        self.assertNotIn(topic["tone"], ("running", "stuck"))
+
+    def test_a_task_that_ended_in_its_runner_is_pushed_at_once_while_the_page_is_on(self):
+        """T1130: the runner writes the record, which ``heard`` does not hear; app/detached.py release_done tells the touch thread."""
+        for on, calls in ((True, [mock.call([TOPIC])]), (False, [])):
+            with mock.patch.object(self.sync, "touch_soon") as touch, mock.patch("covey.core.web_sync.enabled", return_value=on):
+                self.sync.task_ended(TOPIC)
+                self.sync.task_ended("")
+            self.assertEqual(touch.call_args_list, calls)
 
     def test_the_turn_that_answered_a_question_card_says_what_was_chosen(self):
         self.topic(lines=(("user", "你好"), ("assistant", "选哪个？")))
@@ -2219,6 +2515,49 @@ class RanWithTest(WebCase):
         self.assertEqual(turns[f"{TOPIC}:2"]["ran_with"], {"harness": "Claude Code", "provider": "自带", "model": "Opus 5.5",
                                                          "workspace": "ws1", "redaction": "on"})
         self.assertNotIn("ran_with", turns[f"{TOPIC}:1"])
+
+    def test_actual_model_id_from_trace_snapshot_surfaces_in_ran_with(self):
+        from covey.core.trace import task_trace
+        from covey.core.trace_store import save_trace
+        self.topic()
+        write_topic(self.state, topic_id=TOPIC, chat_id=CHAT, harness_id="claude", topic_number=7, origin={"title": "整理账单"},
+                    workspace_name="ws1", redaction=False)
+        trace = task_trace()
+        trace.accept("token_usage", {"input_tokens": 120, "output_tokens": 45, "model": "claude-opus-4-6-20250514"})
+        save_trace(self.state, f"k-{TOPIC[:4]}", trace.snapshot())
+        with mock.patch.object(app_collect.Collector, "menu", return_value=self.MENU):
+            self.sync.push_once(T0)
+        turns = {item["key"]: item["data"] for item in self.web.items("turn")}
+        self.assertEqual(turns[f"{TOPIC}:2"]["ran_with"]["model"], "Opus 5.5")
+        self.assertEqual(turns[f"{TOPIC}:2"]["ran_with"]["actual_model"], "claude-opus-4-6-20250514")
+        self.assertNotIn("actual_model", turns[f"{TOPIC}:2"])
+
+    def test_claude_live_events_extract_current_turn_thinking_and_text(self):
+        from covey.app import web_live_events
+        from covey.backends.claude.sessions import ClaudeSessionStore
+        workdir = self.state / "ws-claude"
+        workdir.mkdir(exist_ok=True)
+        cfg = self.state / "claude-cfg"
+        sdir = ClaudeSessionStore(cfg / "projects").sessions_dir(workdir)
+        sdir.mkdir(parents=True, exist_ok=True)
+        sid = "claude-live-sid-1"
+        rows = [
+            {"type": "user", "message": {"content": "old question"}},
+            {"type": "assistant", "timestamp": "2026-11-25T08:00:01Z", "message": {"content": [
+                {"type": "thinking", "thinking": "old thought"}, {"type": "text", "text": "old answer"}]}},
+            {"type": "user", "message": {"content": "new question"}},
+            {"type": "assistant", "timestamp": "2026-11-25T08:01:01Z", "message": {"content": [
+                {"type": "thinking", "thinking": "checking codebase"},
+                {"type": "tool_use", "id": "tu1", "name": "Read", "input": {"file_path": "a.py"}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu1", "content": "ok"}]}},
+            {"type": "assistant", "timestamp": "2026-11-25T08:01:03Z", "message": {"content": [
+                {"type": "text", "text": "found the issue"}]}},
+        ]
+        (sdir / f"{sid}.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(cfg)}):
+            events = web_live_events.read_claude_live_events({"session_id": sid, "workdir": str(workdir)})
+        self.assertEqual([(e["kind"], e["text"]) for e in events],
+                         [("reasoning", "checking codebase"), ("content", "found the issue")])
 
 
 class FailureOfTest(unittest.TestCase):
@@ -2539,3 +2878,135 @@ class RoomTest(WebCase):
         self.assertEqual(self.turn(TOPIC, 2)["relayed_at"], int(T0 + 5))
         self.assertNotIn("relayed_at", self.turn(TOPIC, 1))
         self.assertNotIn("relayed_at", self.turn(BUTLER, 2))
+
+    def test_async_slow_inbox_does_not_block_fast_ops(self):
+        import threading
+        self.topic()
+        gate = threading.Event()
+        entered = threading.Event()
+        orig_run = self.sync.ops.run
+
+        def slow_settings_run(row):
+            if row.get("kind") == "settings":
+                entered.set()
+                gate.wait(timeout=3.0)
+                return "done", "已保存"
+            return orig_run(row)
+
+        self.sync.ops.run = slow_settings_run
+        self.web.op("settings", 1, "op-slow-1", section="launch", key="effort", value="high")
+        self.web.op("seen", 2, "op-fast-2", TOPIC)
+        self.assertEqual(self.sync.inbox_once(async_slow=True), 2)
+        self.assertTrue(entered.wait(timeout=1.0))
+        # Fast op (seq=2) is already acked before slow op (seq=1) finishes!
+        self.assertIn("op-fast-2", [a["op_id"] for a in self.web.acks])
+        self.assertNotIn("op-slow-1", [a["op_id"] for a in self.web.acks])
+        # The long poll waits beyond both received rows even while the first ack is outstanding.
+        try:
+            self.assertEqual(self.sync.inbox_once(async_slow=True, wait_ms=8000), 0)
+            self.assertIn(('GET', '/sync/inbox?after=2&limit=100&wait_ms=8000', 'Bearer ' + KEY), self.web.seen)
+            self.web.op('seen', 3, 'next-fast', TOPIC)
+            self.assertEqual(self.sync.inbox_once(async_slow=True, wait_ms=8000), 1)
+            self.assertIn('next-fast', [a['op_id'] for a in self.web.acks])
+        finally:
+            gate.set()
+        if self.sync._slow_inbox_pool is not None:
+            self.sync._slow_inbox_pool.shutdown(wait=True)
+        by_id = {a["op_id"]: a["state"] for a in self.web.acks}
+        self.assertEqual(by_id.get("op-slow-1"), "done")
+        self.assertEqual(by_id.get("op-fast-2"), "done")
+
+    def test_inbox_long_poll_wait_ms_and_fast_file_preview_priority(self):
+        from covey.core import queued_inputs
+        target_file = self.state / "hello.txt"
+        target_file.write_text("line1\nline2\n")
+        order = []
+        orig_run = self.sync.ops.run
+
+        def track_run(row):
+            order.append(row.get("kind"))
+            return orig_run(row)
+
+        self.sync.ops.run = track_run
+        self.web.op("seen", 1, "op-seen-1", TOPIC)
+        self.web.op("file_preview", 2, "op-fp-2", path=str(target_file))
+        self.assertEqual(self.sync.inbox_once(async_slow=True, wait_ms=8000), 2)
+        inbox_paths = [p for cmd, p, _ in self.web.seen if cmd == "GET" and p.startswith("/sync/inbox")]
+        self.assertTrue(inbox_paths[-1].endswith("&wait_ms=8000"), inbox_paths[-1])
+        # file_preview runs and acks ahead of seen even when queued after it in the same batch!
+        self.assertEqual(order, ["file_preview", "seen"])
+        self.assertEqual([a["op_id"] for a in self.web.acks[:2]], ["op-fp-2", "op-seen-1"])
+        # When a topic has queued_inputs waiting to drain, wait_ms is shortened automatically
+        queued_inputs.enqueue_item(self.state, TOPIC, "q-1", "follow up")
+        self.sync.inbox_once(async_slow=True, wait_ms=8000)
+        inbox_paths = [p for cmd, p, _ in self.web.seen if cmd == "GET" and p.startswith("/sync/inbox")]
+        self.assertTrue(inbox_paths[-1].endswith(f"&wait_ms={app_web.INBOX_QUEUE_WAIT_MS}"), inbox_paths[-1])
+
+    def test_https_keepalive_reuses_warm_socket_and_recovers_stale_get(self):
+        import http.client
+        from covey.app import web_push_client
+
+        created = []
+
+        class FakeResp:
+            def __init__(self, status=200, body=b'{"ok":true}', will_close=False, conn_hdr="keep-alive"):
+                self.status = status
+                self._body = body
+                self.will_close = will_close
+                self._conn_hdr = conn_hdr
+
+            def read(self):
+                return self._body
+
+            def getheader(self, name, default=None):
+                return self._conn_hdr if name.lower() == "connection" else default
+
+        class FakeHTTPSConn:
+            def __init__(self, host, port, timeout=20, fail_second=False):
+                self.host, self.port, self.timeout = host, port, timeout
+                self.sock = object()
+                self.calls = []
+                self.closed = False
+                self.fail_second = fail_second
+
+            def request(self, method, target, body=None, headers=None):
+                self.calls.append((method, target, body, dict(headers or {})))
+                if self.fail_second and len(self.calls) == 2:
+                    raise http.client.RemoteDisconnected("peer closed idle socket")
+
+            def getresponse(self):
+                return FakeResp()
+
+            def close(self):
+                self.closed = True
+                self.sock = None
+
+        key_file = self.state / "ka-key.txt"
+        key_file.write_text(KEY + "\n")
+        ka_cfg = self.state / "ka-web.json"
+        write_json(ka_cfg, {"base_url": "https://example.feishuapp.com/openapi", "key_file": str(key_file)})
+
+        with (
+            mock.patch.dict(os.environ, {web_sync.CONFIG_ENV: str(ka_cfg)}),
+            mock.patch.object(web_push_client, "_uses_https_proxy", return_value=False),
+            mock.patch.object(web_push_client, "_socket_eof", return_value=False),
+        ):
+            client = web_push_client.Client()
+            def make_conn(host, port, timeout):
+                conn = FakeHTTPSConn(host, port, timeout, fail_second=(len(created) == 0))
+                created.append(conn)
+                return conn
+            client._https_connection = make_conn
+            # 1st call opens conn #0
+            self.assertEqual(client.request("POST", "/sync/ack", {"results": []}), {"ok": True})
+            self.assertEqual(len(created), 1)
+            # 2nd call (GET) hits RemoteDisconnected on reused conn #0 and seamlessly retries once on conn #1!
+            self.assertEqual(client.request("GET", "/sync/inbox?after=0&limit=100"), {"ok": True})
+            self.assertEqual(len(created), 2)
+            self.assertTrue(created[0].closed)
+            # 3rd call reuses warm conn #1 without creating conn #2!
+            self.assertEqual(client.request("POST", "/sync/upsert", {"items": [], "deleted": []}), {"ok": True})
+            self.assertEqual(len(created), 2)
+            self.assertEqual(len(created[1].calls), 2)
+            client.close()
+            self.assertTrue(created[1].closed)

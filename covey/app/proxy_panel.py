@@ -43,7 +43,7 @@ from covey.cards.proxy_panel import (ADD, ADD_ALL, BUDGET, DISABLE, ENABLE, FIND
                                               MEMBERS, MEMBERS_ADD, MEMBERS_CANCEL, MODEL, PAGE, PAUSE, PROVIDER,
                                               QUERY_LIMIT, REFRESH, REMOVE, RESUME, SOURCE_OPEN, SOURCE_PAUSE,
                                               SOURCE_REMOVE, SOURCE_RESUME, TIER_BUDGET, TIER_MODEL, addable,
-                                              expired_card, folded_card, lookup_of, proxy_panel_card)
+                                              expired_card, folded_card, proxy_panel_card)
 from covey.core import proxy as records
 from covey.core import timing
 from covey.core.state import read_json
@@ -365,24 +365,18 @@ class ProxyPanel:
     @staticmethod
     def spend(view):
         """An add went through: the search result leaves the card, kept only for a click drawn with it."""
-        view.update(spent=lookup_of(view) or view.get('spent'), lookup=None, found=None)
+        view.update(spent=view.get('lookup') or view.get('spent'), lookup=None)
 
     @staticmethod
     def searched(view, value):
         """The search result a click on it names: the one on the card, or the one an add took off it."""
-        return next((lookup for lookup in (lookup_of(view), view.get('spent'))
+        return next((lookup for lookup in (view.get('lookup'), view.get('spent'))
                      if lookup and lookup['id'] and value.get('lookup') == lookup['id']), None)
 
     def candidate(self, view, value, old):
         """The candidate an 添加 names: by its key in the search result it was drawn with."""
-        if 'candidate' not in value:  # A card drawn before several names: the index of its candidate.
-            lookup = lookup_of(view)
-            items = (lookup or {}).get('items') or []
-            found = items[0]['candidates'] if lookup and not lookup['id'] and items else []
-            index = value.get('index')
-            if old or not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(found):
-                raise Refused('这个查找结果已失效，请重新查找。')
-            return found[index]
+        if not value.get('candidate'):
+            raise Refused('这个查找结果已失效，请重新查找。')
         lookup = self.searched(view, value)
         if not lookup:
             raise Refused(REPLACED)
@@ -465,7 +459,7 @@ class ProxyPanel:
     def find(self, ctx, query):
         entries, left = records.first_names(records.parse_names(query))
         items = self.proxy.commands.lookup(self.proxy.settings(ctx)['user_profile'], entries) if entries else []
-        return {'lookup': {'id': uuid.uuid4().hex[:8], 'text': query, 'items': items, 'left': left}, 'found': None,
+        return {'lookup': {'id': uuid.uuid4().hex[:8], 'text': query, 'items': items, 'left': left},
                 'spent': None, 'notice': '' if items else '⚠️ 输入框里没有可以查找的名字。'}
 
     def members(self, ctx, chat_id, name):

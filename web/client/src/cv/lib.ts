@@ -105,12 +105,14 @@ export const STEP_VERB: Record<string, string> = {
   read: '读', search: '搜', edit: '改', command: '跑', subagent: '子代理', think: '思考', web: '查网页', other: '',
 };
 
-/** 一轮的“工具 N · 思考 N” */
+/** 一轮的“工具 N · 思考 N”（忽略 content / reasoning 叙事节点） */
 export function turnStats(t: TurnView): { tools: number; thinks: number; seconds: number | null } | null {
   if (!t.steps || !t.steps.length) return null;
-  const thinks: number = t.steps.filter((s: StepView) => s.kind === 'think').length;
+  const realSteps: StepView[] = t.steps.filter((s: StepView) => s.kind !== 'content' && s.kind !== 'reasoning');
+  if (!realSteps.length) return null;
+  const thinks: number = realSteps.filter((s: StepView) => s.kind === 'think').length;
   const seconds: number | null = t.seconds ?? (t.started_at && t.ended_at ? t.ended_at - t.started_at : null);
-  return { tools: t.steps.length - thinks, thinks, seconds };
+  return { tools: realSteps.length - thinks, thinks, seconds };
 }
 
 export const isLive = (t: SnapshotTopic): boolean => isRunning(t);

@@ -1,6 +1,6 @@
 """Which topics the owner has seen, from Feishu's read receipts: with COVEY_PINNED_TOPICS=1 one more lark-cli
-consumer (im.message.message_read_v1, feishu/events.py SUBSCRIPTIONS) runs in its own worker thread; without it
-there is neither.
+consumer (im.message.message_read_v1, feishu/events.py SUBSCRIPTIONS) runs in its own worker thread. In SDK mode
+this lane also drains the shared connection's receipts when tracking is off.
 
 Feishu sends the receipt when someone reads messages the bot sent in a private chat: the reader, the read time and
 the messages, but no chat. Only the owner's count (Access.is_owner), and each message is looked up among the owner's
@@ -32,8 +32,16 @@ class TopicSeen:
         self.runtime, self.consume = runtime, consume
 
     def threads(self):
-        """Its consumer, only when switched on (app/unified.py worker_targets)."""
-        return (("topic-seen", self.run),) if enabled() else ()
+        """In SDK mode the shared WebSocket also receives receipts when tracking is off."""
+        from covey.feishu.ws_intake import enabled as sdk_events
+        if enabled():
+            return (("topic-seen", self.run),)
+        if sdk_events():
+            return (("topic-seen", self.drain),)
+        return ()
+
+    def drain(self, ctx):
+        self.consume(ctx, READ_EVENT_KEY, lambda event, context: None)
 
     def run(self, ctx):
         self.consume(ctx, READ_EVENT_KEY, self.handle)

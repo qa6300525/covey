@@ -52,7 +52,7 @@
 | 知识条目与历史搜索 | `core/knowledge.py`、`app/knowledge_turn.py`、`app/knowledge_collect.py`、`app/butler_knowledge.py`、`app/prompts.py` 的 `knowledge_block`/`knowledge_rules`、`app/digest.py` 的 `knowledge_view` | [butler.md](docs/butler.md#知识库)、[配置](docs/configuration.md#知识条目与历史搜索) |
 | 记忆（`COVEY_MEMORY=1`） | `core/memory.py`（读口：条目、编号、范围上限）、`core/topic_memory.py`（话题的记忆）、`app/memory_turn.py`（每轮的块、`memory_ids`、纠正规则）、`app/memory_collect.py`（一轮结束后记下 `memory`、作废 `memory_void`，“不对”点击 `undo`）、`app/prompts.py` 的 `memory_block`、`cards/answer_card.py` 的 `memory_element`、`app/answer_cards.py` 的 `put_memory`、设置卡「记忆」`app/memory_panel.py`（常驻：`core/principles.py` 的 `pin`） | [butler.md](docs/butler.md#记忆开关默认关)、[配置](docs/configuration.md#记忆) |
 | 敏感词脱敏 | `core/redaction.py`、`core/redactor.py`、`backends/claude/redaction.py`、`app/redaction_panel.py`（设置卡「脱敏」标签） | [敏感词脱敏](docs/architecture.md#敏感词脱敏) |
-| 官方拒绝与停止 | `app/policy_guard.py`、`core/model_policy.py`、`backends/claude/policy.py`；cyber/bio 拒绝换旧模型重试一次 `app/policy_retry.py` | [policy-stop.md](docs/policy-stop.md) |
+| 官方拒绝与停止 | `app/policy_guard.py`、`core/model_policy.py`、`backends/claude/policy.py`；旧版本待发重试的收尾 `app/policy_retry.py` | [policy-stop.md](docs/policy-stop.md) |
 | 任务进程与 `runs/` 协议 | `app/detached.py`、`app/runner_spawn.py`、`app/runner_ipc.py`、`app/runner.py`、`core/run_dir.py` | [排队与任务进程](docs/architecture.md#排队与任务进程)、[跨版本检查](docs/testing.md#任务进程协议与跨版本检查) |
 | 记录、状态与锁 | `core/jobs.py`、`core/statuses.py`、`core/store.py`、`core/locks.py` | [状态与并发](docs/architecture.md#状态与并发) |
 | Harness 与后端 | `core/harness.py`、`core/roster.py`、`core/providers.py`、`backends/<名字>/bridge.py` | [Harness 接口](docs/architecture.md#harness-接口)、[harnesses.md](docs/harnesses.md) |
@@ -150,7 +150,9 @@
 | `app/memory_panel.py` | The 设置 card's 记忆 tab, shown when COVEY_MEMORY=1 |
 | `app/memory_turn.py` | What a turn reads of the owner's memory, for app/runs.py |
 | `app/menu_panel.py` | A card the bot menu sends to the owner's private chat: no topic, no job, one card a menu click |
+| `app/model_council.py` | 话题内多模型讨论执行引擎（app/model_council.py）：在已有话题中并行邀请 1–3 个只读模型进行 1 轮独立评审或 2 轮交叉互评，并将原始讨论汇总回当前话题主模型继续定稿。 |
 | `app/model_picker.py` | The launch card's choices |
+| `app/model_probe.py` | Lightweight per-model availability probing (gateway HTTP ping or minimal CLI turn) into core/model_health.py |
 | `app/model_usage.py` | What each chat chose on the model selects: the order they list models in, and each model's usual budget |
 | `app/native_questions.py` | A backend's question as it arrives |
 | `app/node_alerts.py` | The nodes' alerts, sent by the Bridge |
@@ -165,11 +167,12 @@
 | `app/patrol_rules.py` | The rules of the first layer |
 | `app/pins.py` | The pinned board: the owner's private chat's topics pinned (Pin 消息) in the order the Bridge keeps, under … |
 | `app/policy_guard.py` | Independent policy stop consumer: covers adopted runners from older releases |
-| `app/policy_retry.py` | One retry on an older model after an official safety refusal |
+| `app/policy_retry.py` | Settle pending safety retries recorded by an older Bridge or an adopted runner |
 | `app/preselection.py` | What the launch card and the 换配置 card preselect when they are drawn: pure functions of what the callers read |
 | `app/project_cards.py` | 专项卡, when COVEY_PROJECTS=1 |
 | `app/project_clicks.py` | What the buttons of a 专项卡 run |
 | `app/project_context.py` | What a project's memory and library do in the Bridge, when COVEY_PROJECTS=1 and COVEY_PROJECT_MEMORY=1 |
+| `app/project_end.py` | How a project ends, in one place |
 | `app/project_facts.py` | What a project's card says, read from the records |
 | `app/project_lead.py` | The lead's runs: what a project's lead topic (the 负责人) reads and how its session lives |
 | `app/project_loop.py` | Continuing runs and guards of a project |
@@ -207,6 +210,7 @@
 | `app/runs.py` | Runs: one job's turn on its Harness's backend |
 | `app/runtime.py` | Process-wide Bridge state, one object passed by reference to every part that needs it |
 | `app/saved_send.py` | A turn's saved reply, paused question or canonical text sent the same way on its first send and on each … |
+| `app/session_recovery.py` | Session recovery, trajectory-rewind digest, and high-water context rollover for topics |
 | `app/sessions.py` | Sessions: one Harness's native-session pointer of a topic |
 | `app/settings_hub.py` | The 设置 card: the bot menu's 设置 (event key MENU_KEY) puts the butler's settings on one page, 配置, the workspace … |
 | `app/source_watch.py` | The owner recalled or edited a message the Bridge acts on |
@@ -251,13 +255,17 @@
 | `app/web_files.py` | 网页上传的附件 (docs/web.md, COVEY_WEB=1 |
 | `app/web_images.py` | The images of a turn on the web page |
 | `app/web_launch.py` | 网页开新话题 (docs/web.md, COVEY_WEB=1 |
+| `app/web_live_events.py` | 在跑轮次的实时思考与输出流提取: reads Agy transcript and Codex rollout events for live Web Workbench turns |
+| `app/web_local_ops.py` | 网页本机文件预览、打开与历史消息编辑重发: local path sandbox, file preview/open, and history rewind-and-resend |
 | `app/web_login.py` | 网页登录确认: the page's `login` operation becomes a card in the owner's private chat, and the owner's click on it … |
 | `app/web_ops.py` | 网页上发来的操作怎么执行: `Ops.run` does one operation of the page's outbox as the owner's own and says (state, message) … |
 | `app/web_pairing.py` | 网页工作台同步里不碰 Collector 缓存的那部分 |
 | `app/web_panels.py` | 网页设置页的设备和代答两页 (docs/web.md, COVEY_WEB=1 |
 | `app/web_push_client.py` | 网页工作台同步的客户端: the page's /openapi over HTTP (`Client`, `WebError`) and the thread a push step runs in, left … |
+| `app/web_quota.py` | Publish the configured Resource Quota collector's display data |
 | `app/web_room.py` | What the web page's room needs beside the butler's and the leads' turns |
 | `app/web_said.py` | Who said a topic's owner line and the words the web page shows for it |
+| `app/web_session.py` | 会话体检 on the web page |
 | `app/web_settings.py` | 网页工作台的设置页 (docs/web.md, COVEY_WEB=1 |
 | `app/web_switch.py` | 网页换配置 (docs/web.md, COVEY_WEB=1 |
 | `app/web_sync.py` | 网页工作台同步: pushes the state of the owner's projects, topics, turns and questions to the web page (网页应用) and … |
@@ -368,6 +376,7 @@
 | `core/env.py` | Environment variable names: `COVEY_<X>` is the name, `LARK_BRIDGE_<X>` the old one that still works |
 | `core/extensions.py` | Optional extension packages: which are enabled, where they are found, the data and features they add |
 | `core/failure.py` | Why a turn did not succeed and what can be done next, in plain words |
+| `core/fast_json.py` | Fast JSON serialization and parsing backed by Rust orjson, falling back to stdlib json when unavailable |
 | `core/file_lock.py` | Explicit host-local lock files |
 | `core/gateways.py` | 模型网关的配置：一个网关是“OpenAI Responses / Anthropic Messages 兼容”的上游，由数据描述，可以有多个。 |
 | `core/groups.py` | The group records: one per group, `<state>/groups/<sha256(chat_id)>.json`, with `chat_id`, `active` … |
@@ -392,6 +401,8 @@
 | `core/menu_choice.py` | A model menu's entries and the choices on them |
 | `core/metrics.py` | Content-free job timings |
 | `core/migrate.py` | One-time migrations of old records, so the code that reads records needs no compat branch for them |
+| `core/model_council.py` | 话题内多模型讨论的数据与存储（<state>/topics/<topic>/councils/<id>.json）：记录一次多模型评审/互评的参与者、各轮发言与状态。 |
+| `core/model_health.py` | Per-model runtime health observations and circuit-breaker cooldowns under <state>/backend-health/ |
 | `core/model_names.py` | How model ids read: a readable name from an id, the budget a preset id ends with, where a budget ranks, and … |
 | `core/model_policy.py` | Bounded model safety metadata and user-facing stop reasons |
 | `core/model_settings.py` | Persisted model defaults with per-job configuration snapshots |
@@ -421,6 +432,7 @@
 | `core/proxy.py` | Proxy replies (代答): the owner's whitelist of chats and each batch of their messages taken in |
 | `core/qr.py` | 二维码：把一段文字（链接）编成 QR，给 ./install 在终端里画、存 PNG（service/installer.py）。 编码用的是 Project Nayuki 的 QR Code generator … |
 | `core/qrcodegen.py` |  |
+| `core/queued_inputs.py` | 话题内可编辑的待发消息队列（<state>/topics/<topic>/queued-inputs.json）：借鉴 Codex 的 Queued Messages， … |
 | `core/quiet_hours.py` | The quiet hours at night, when a card that can wait is held until they are over |
 | `core/recovery.py` | What a failed, interrupted or stopped task's record allows next, decided in one place |
 | `core/redaction.py` | Sensitive-term redaction: the owner's term list, which topics use it and what each turn replaced |
@@ -429,15 +441,19 @@
 | `core/reply_state.py` | The verified reply and the outcome of one turn of Codex, Pi or dsh |
 | `core/result.py` | Validated root reply identity, separate from execution and continuation rights |
 | `core/revisits.py` | 到点回来看: a topic ends its turn with `revisit` in its checkpoint (when, and what to look at) and the Bridge … |
+| `core/role_rules.py` | What the owner adds to a role's rules (我的追加) |
 | `core/roster.py` | The Harness backends the unified bot routes, in one table |
 | `core/run_dir.py` | The run directory of a job handed to a task runner, `<state>/runs/<job>/` |
 | `core/saved_results.py` | Private saved replies |
 | `core/scheduler.py` | Bounded concurrency across topics |
+| `core/search_index.py` | SQLite WAL + FTS5 trigram full-text index for butler_search: sub-millisecond turn and checkpoint lookup |
 | `core/serving.py` | The thread a local HTTP server serves on |
 | `core/session_guard.py` | Block only the affected native identity |
 | `core/session_state.py` | A topic's native session id in its state file, read (read_session_id) and replaced only from the revision it … |
+| `core/slash_catalog.py` | Catalog of slash commands and locally installed skills for the Web Workbench composer |
 | `core/source_book.py` | The owner's messages the Bridge still acts on, kept so a recall or an edit of one is noticed |
 | `core/spaces.py` | Spaces: the chats the Bridge works in, and what each is for |
+| `core/sqlite_cache.py` | SQLite WAL-mode cache for JsonDirectoryStore: single-file C-engine storage and batch reads of JSON records |
 | `core/stale.py` | Which waiting jobs and pending questions waited too long (`stale_records`), and the notes they are closed with |
 | `core/state.py` | Shared local state and workspace helpers for Feishu bridge scripts |
 | `core/status_line.py` | The task card's status line as pure functions of what one TaskMonitor tick saw |
@@ -445,13 +461,16 @@
 | `core/steer.py` | What became of a supplement sent into a running task, and which are urgent |
 | `core/steps.py` | The steps an adapter publishes as `tool` events (a tool call, a command, a compaction) and the words a model … |
 | `core/store.py` | Indexed JSON records with legacy-compatible reads and isolated invalid files |
+| `core/subagents.py` | Persistent subagent tracker for Codex sub-agents (and grandchildren) |
 | `core/switches.py` | The optional switches: what a new service starts with, the 演示套餐, and which a service has set |
 | `core/task_processes.py` | What a task's commands leave running once its Harness has closed, found by the marker its runner puts in its … |
 | `core/text.py` | Text shown on a card from what a task or a tool said: secrets hidden, bounded, escaped |
 | `core/timing.py` | Millisecond timing of the live flows |
 | `core/toml_compat.py` | A TOML reader for Python 3.10, which has no tomllib |
+| `core/topic_first.py` | 话题优先 (COVEY_TOPIC_FIRST=1, off unset |
 | `core/topic_gist.py` | 话题要点: a few lines each topic keeps of what it is about at heart, written by the topic's own model at the end … |
 | `core/topic_memory.py` | The memory of one topic |
+| `core/topic_pins.py` | The topics the owner pinned (置顶) on the web workbench, top of its sidebar |
 | `core/topic_seen.py` | When the owner last saw each topic |
 | `core/topics.py` | Durable, chat-scoped Feishu topic -> Harness session bindings, and the readers and writers of a topic's … |
 | `core/trace.py` | A turn's execution trace as data (ToolTrace) |
@@ -466,6 +485,7 @@
 | `core/updates.py` | Per-task coalesced UI updates, isolated from backend event handling |
 | `core/usage.py` | Numeric-only output throughput |
 | `core/web_backup.py` | 自托管网页的数据库备份与恢复: the page's own PGlite database in the daily backup and back out of it |
+| `core/web_ended.py` | Topics the owner ended (终结) on the web page's 看板: `<state>/web/ended.json` {chat: {topic: {at, job}}} |
 | `core/web_profile.py` | 代答's Feishu web login (its browser profile) |
 | `core/web_sync.py` | 网页工作台同步的数据: the config, the four kinds of items pushed to the web page, and the ledger of the operations … |
 | `core/welcome.py` | The welcome card's record and a new deployment's first answer, as the Bridge and ./install read them |
@@ -524,9 +544,13 @@
 
 | 文件 | 管什么 |
 | --- | --- |
+| `backends/agy/accounts.py` | Several Google accounts for Antigravity on this machine |
 | `backends/agy/bridge.py` | Antigravity (Google's `agy` CLI): Gemini and the other models of the owner's Google account, headless |
-| `backends/agy/home.py` | agy's private home for one turn that takes the Bridge's tools (`options["mcp_config"]`, the butler's) |
+| `backends/agy/consult_hook.py` | agy's PreToolUse command for a 协作 ask's turn: only agy's built-in tools that read and search (`READ`) run |
+| `backends/agy/custom_agents.py` | Antigravity's custom agents, which agy bills at four times the quota of its default agent since 1.5.17 … |
+| `backends/agy/home.py` | agy's private home for one turn that takes a topic's own conversation store, the Bridge's tools … |
 | `backends/agy/judge.py` | One question to Antigravity and nothing else |
+| `backends/agy/trajectory.py` | What an Antigravity (agy) conversation did, read from its local database for a 协作 ask |
 
 ### backends/claude
 
@@ -596,6 +620,13 @@
 | `backends/pi/handoff.py` | A handoff summary from a Pi session the topic is leaving, as backends/claude/handoff.py writes Claude Code's |
 | `backends/pi/home.py` | Pi's private home for one turn, and how its models reach it |
 | `backends/pi/rpc.py` | One Pi turn over `pi --mode rpc`: a process per turn, JSONL both ways |
+
+### extensions/covey_maso
+
+| 文件 | 管什么 |
+| --- | --- |
+| `extensions/covey_maso/bridge.py` | MASO Cowork Desktop sessions used by ordinary Covey topics |
+| `extensions/covey_maso/manifest.py` |  |
 
 ### bin
 

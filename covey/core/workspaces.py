@@ -26,7 +26,7 @@ RUN_MODES = {"direct": "原目录", "worktree": "独立 worktree"}
 
 
 def worktree_root() -> Path:
-    return component_dir("worktrees", preserve_legacy=False)
+    return component_dir("worktrees")
 
 
 def _git(*args, cwd, timeout=300):

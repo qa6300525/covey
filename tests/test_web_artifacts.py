@@ -84,6 +84,8 @@ class ArtifactsTest(WebCase):
         record = self.answered(artifacts=(REPORT,))
         at = epoch_seconds(record["updated_at"])
         self.assertEqual(web_turns.artifacts_of(self.state, record, at + 5), [{"name": "REPORT.md", "uploading": True}])
+        with mock.patch.dict("os.environ", {"COVEY_ARTIFACT_UPLOAD": "0"}):
+            self.assertEqual(web_turns.artifacts_of(self.state, record, at + 5), [{"name": "REPORT.md"}])
         self.assertEqual(web_turns.artifacts_of(self.state, record, at + web_turns.UPLOAD_WAIT + 1), [{"name": "REPORT.md"}])
 
     def test_a_turn_without_artifacts_has_none_and_is_read_once(self):

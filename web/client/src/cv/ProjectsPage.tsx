@@ -3,18 +3,18 @@ import { Link } from 'react-router-dom';
 import { ChevronRight, Sparkles } from 'lucide-react';
 import type { SnapshotProject, SnapshotTopic } from '@shared/api.interface';
 import { useSnapshot, useTidy } from '@client/src/hooks/use-workbench';
-import { Head } from './Shell';
+import { Head } from './Head';
 import { Dot, Pill, useTick } from './ui';
 import { STATES, TONE_KEYS } from './look.gen';
 import { byRecent, fmtDur, isRunningTone, isWaiting, pref, setPref, shortWhen, toneOf, TONE_RANK, type ToneKey } from './lib';
 import { isStopped, listTone } from './topicText';
-import { isHalted, leadOf, projectNote, projectPill, toneCounts } from './projectData';
+import { byProjectStart, isHalted, leadOf, projectNote, projectPill, toneCounts } from './projectData';
 import { TopicBadge } from './RoleAvatar';
 import './projects.css';
 
 /** 专项一览（/projects）：手机底部「专项」标签打开的就是这一页（以前是侧栏抽屉，只有屏幕六成宽、和最近话题混在一起）。
  * 一张卡一个专项：状态胶囊、名字、目标一行、按状态的话题数和最后动静；卡下列出要紧的话题（等你、停住、在做，最多 HOT_SHOWN 个）和
- * 等你回答的负责人，点哪行进哪。要紧的专项排前面（和侧栏、看板一个排法）；安静的（没有要紧的话题，做完、收起或三天没动）收进“更早的专项”。 */
+ * 等你回答的负责人，点哪行进哪。专项按开的时间固定排、新开的在前（和侧栏、看板一个排法，projectData.ts byProjectStart），话题有进展不挪位置；安静的（没有要紧的话题，做完、收起或三天没动）收进“更早的专项”。 */
 
 const HOT_SHOWN = 3;
 const QUIET_DAYS = 3;
@@ -128,13 +128,14 @@ const ProjectsPage: React.FC = () => {
       hot,
       lead,
       last: Math.max(p.updated_at, ...own.map((t: SnapshotTopic) => t.updated_at)),
-      // 护栏停住的专项自己就是一件停住了（要你处理），排最前
+      // 护栏停住的专项自己就是一件停住了（要你处理）；只用来数“N 个要你处理”和判断安不安静，不参与排序
       rank: waitN || isHalted(p) ? 0 : hot.length || leadHot ? 1 : 2,
     };
   });
   const quiet = (x: View): boolean => x.rank === 2 && (['做完', '收起', '已取消'].includes(x.p.status) || now - x.last > QUIET_DAYS * 86400);
-  const live: View[] = views.filter((x: View) => !quiet(x)).sort((a: View, b: View) => a.rank - b.rank || b.last - a.last || a.p.key.localeCompare(b.p.key));
-  const old: View[] = views.filter(quiet).sort((a: View, b: View) => b.last - a.last);
+  const byStart = (a: View, b: View): number => byProjectStart(a.p, b.p);
+  const live: View[] = views.filter((x: View) => !quiet(x)).sort(byStart);
+  const old: View[] = views.filter(quiet).sort(byStart);
   const act: number = live.filter((x: View) => x.rank === 0).length;
   const sub: string = views.length ? `${views.length} 个${act ? ` · ${act} 个要你处理` : ''}` : '';
   const toggleOld = (): void => {

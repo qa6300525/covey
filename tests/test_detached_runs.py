@@ -91,14 +91,13 @@ class TraceStoreTests(unittest.TestCase):
         self.assertLess(len(path.read_text().splitlines()), 15)
         self.assertEqual(trace_store.load_trace(self.state, {"key": "job"})["steps"]["a"]["n"], 39)
 
-    def test_a_record_from_before_the_file_is_read_from_the_file_its_migration_wrote(self):
-        old = snapshot({"a": {"status": "done"}}, started_at=5)
-        record = {"key": "old", "trace_snapshot": old}
-        self.assertIsNone(trace_store.load_trace(self.state, record))  # Only the file is read (core/migrate.py).
-        self.assertTrue(trace_store.save_embedded(self.state, "old", old))
-        self.assertEqual(trace_store.load_trace(self.state, record), {k: v for k, v in old.items() if k != "children"})
-        self.assertFalse(trace_store.save_embedded(self.state, "old", snapshot({"b": {}})))  # A file is never replaced.
-        self.assertIsNone(trace_store.load_trace(self.state, {"key": "none"}))
+    def test_loading_a_trace_uses_the_file_even_if_a_job_retained_an_embedded_snapshot(self):
+        older = snapshot({"a": {"status": "running"}})
+        record = {"key": "old", "trace_snapshot": older}
+        self.assertIsNone(trace_store.load_trace(self.state, record))
+        current = snapshot({"a": {"status": "done"}})
+        trace_store.save_trace(self.state, "old", current)
+        self.assertEqual(trace_store.load_trace(self.state, record)["steps"], current["steps"])
 
 
 class QueuedSaveTests(unittest.TestCase):
@@ -164,7 +163,8 @@ class ReloadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             job.detached_run_dir = Path(tmp)
             target = SimpleNamespace(state_dir=Path(tmp), topic_id="t")
-            with mock.patch.object(runner_ipc, "alive", return_value=True), \
+            with mock.patch.object(runner_ipc, "here", return_value=True), \
+                    mock.patch.object(runner_ipc, "alive", side_effect=AssertionError("runner.json alone asked")), \
                     mock.patch.object(runner_ipc, "write_inbox") as inbox, \
                     mock.patch.object(runner_ipc, "directory_store", side_effect=AssertionError("records read")):
                 self.assertTrue(runner_ipc.forward_card_action(runtime, target, {"chat_id": "chat", "event_id": "e"},
@@ -173,7 +173,8 @@ class ReloadTests(unittest.TestCase):
             # Another topic's or chat's click on that number, or a runner not alive, reads the records as before.
             for event, target_topic, is_alive in (({"chat_id": "other"}, "t", True), ({"chat_id": "chat"}, "u", True),
                                                   ({"chat_id": "chat"}, "t", False)):
-                with mock.patch.object(runner_ipc, "alive", return_value=is_alive), \
+                with mock.patch.object(runner_ipc, "here", return_value=is_alive), \
+                        mock.patch.object(runner_ipc, "alive", return_value=is_alive), \
                         mock.patch.object(runner_ipc, "directory_store") as store:
                     store.return_value.query.return_value = []
                     self.assertFalse(runner_ipc.forward_card_action(
@@ -739,8 +740,9 @@ class BridgeSideTests(UnifiedCase):
                                        lambda j: detached.run_detached(self.app, app, j, app.harness.context), logs.append)
         self.app.runtime.jobs.queue.put(job)
         self.app.runtime.jobs.queue.get_nowait()
+        import errno
         scheduler.active[job.message_id] = ("chat", ctx.topic_id)
-        with mock.patch.object(detached, "start_runner", side_effect=OSError(11, "Resource temporarily unavailable")), \
+        with mock.patch.object(detached, "start_runner", side_effect=OSError(errno.EAGAIN, "Resource temporarily unavailable")), \
                 mock.patch.object(type(app.controls), "show_recovery_card", return_value=True) as recovery:
             scheduler.execute(job)
         self.assertEqual(logs, [])  # Handled, not left to the scheduler's log.
@@ -765,6 +767,23 @@ class BridgeSideTests(UnifiedCase):
         self.assertIn("当前不在运行或队列中", str(app.messenger.send_message.call_args))
         self.assertEqual(find_job_record(ctx.state_dir, "task-7")["status"], "failed")
         self.assertEqual(detached.restart_blockers(ctx.state_dir), [])
+
+    def test_a_runner_that_exited_before_a_look_saw_it_done_still_tells_the_page(self):
+        """T1130: a stopped turn with nothing to upload exits within the 0.5 s between two looks, so the Bridge settles it in
+        finish_detached and never in release_done; the page is told there too, and the index of jobs/ reads its record again first."""
+        app, ctx, directory, _ = self.running_job(runner=False)
+        upsert_job_record(ctx.state_dir, "task-7", status="cancelled")
+        job = BridgeReplyJob(job_id=7, user_text="hi", chat_id="chat", message_id="task-7", timeout=0,
+                             topic_id=ctx.topic_id, harness_id=app.spec.name, reply_to_message_id="task")
+        told, order = [], []
+        sync = SimpleNamespace(task_ended=lambda topic: (told.append(topic), order.append("told")))
+        with mock.patch.object(self.app, "web_sync", sync, create=True), \
+                mock.patch.object(detached, "invalidate_directory", side_effect=lambda path, name: order.append(("again", path.name, name))):
+            detached.finish_detached(self.app, app, job, ctx, directory)
+        self.assertEqual(told, [ctx.topic_id])
+        self.assertEqual(order, [("again", "jobs", "task-7.json"), "told"])
+        with mock.patch.object(self.app, "web_sync", None, create=True):
+            detached.finish_detached(self.app, app, job, ctx, directory)
 
     def test_a_runner_that_cannot_be_started_again_ends_its_job_too(self):
         app, ctx, job = self.unstarted_job()
@@ -798,10 +817,12 @@ class BridgeSideTests(UnifiedCase):
         self.assertFalse(detached.job_done(ctx, job, directory))  # Its record has not ended: still its runner's.
         upsert_job_record(ctx.state_dir, "task-7", status="done")
         self.assertTrue(detached.job_done(ctx, job, directory))
-        returned = threading.Event()
-        threading.Thread(target=lambda: (detached.run_detached(self.app, app, job, ctx), returned.set()),
-                         daemon=True).start()
-        self.assertTrue(returned.wait(5))
+        returned, told = threading.Event(), []
+        with mock.patch.object(self.app, "web_sync", SimpleNamespace(task_ended=told.append), create=True):
+            threading.Thread(target=lambda: (detached.run_detached(self.app, app, job, ctx), returned.set()),
+                             daemon=True).start()
+            self.assertTrue(returned.wait(5))
+        self.assertEqual(told, [job.topic_id])  # The page is told at once (T1130), not at its next quick look.
         self.assertIsNone(stub.process.poll())  # It still uploads.
         self.assertIsNone(app.runtime.jobs.find(7))
         self.assertTrue(app.runtime.jobs.settling("task-7"))
@@ -877,6 +898,59 @@ class BridgeSideTests(UnifiedCase):
             self.assertEqual(rd.live_keys(ctx.state_dir), {"task-7"})
             self.assertEqual(rd.live_dirs(ctx.state_dir), [directory])
 
+    def test_darwin_runner_alive_survives_transient_ps_timeout_and_adopt_heals_false_interrupt(self):
+        from covey.core import procfs
+        app, ctx, directory, stub = self.running_job(status="running")
+        with mock.patch.object(rd.os.path, "isdir", lambda p: False if p == "/proc" else os.path.isdir(p)):
+            rd._VERIFIED_RUNNERS.clear()
+            args_calls = []
+            real_args = procfs.pid_args
+            with mock.patch.object(procfs, "pid_args", side_effect=lambda pid: args_calls.append(pid) or real_args(pid)):
+                self.assertTrue(rd.runner_alive(directory))
+                self.assertTrue(rd.runner_alive(directory))
+                self.assertEqual(args_calls, [stub.process.pid])  # Cached argv verification once identity matches.
+            # Transient ps timeout (process_identity -> None, is_zombie_or_gone -> None) must not kill a verified runner.
+            with mock.patch.object(rd, "process_identity", return_value=None), \
+                    mock.patch.object(procfs, "is_zombie_or_gone", return_value=None):
+                self.assertTrue(rd.runner_alive(directory))
+            # Confirmed zombie/gone must immediately report False.
+            with mock.patch.object(rd, "process_identity", return_value=None), \
+                    mock.patch.object(procfs, "is_zombie_or_gone", return_value=True):
+                self.assertFalse(rd.runner_alive(directory))
+        # Prematurely interrupted record of a live runner is healed on adopt_runners, and can settle to done.
+        upsert_job_record(ctx.state_dir, "task-7", status="interrupted",
+                          status_message="task runner exited before this job reached a terminal state",
+                          interrupted_at="2026-11-28T07:07:16Z")
+        self.assertEqual(find_job_record(ctx.state_dir, "task-7")["status"], "interrupted")
+        adopted = detached.adopt_runners(self.app, self.ctx)
+        self.assertIn("task-7", adopted)
+        healed = find_job_record(ctx.state_dir, "task-7")
+        self.assertEqual((healed["status"], healed["execution_status"]), ("running", "running"))
+        self.assertNotIn("runner_alive_resumed", healed)
+        self.assertTrue(detached.end_path(ctx.state_dir, "task-7").exists())
+        # Even without adopt_runners, a falsely interrupted runner that finishes its turn can record done.
+        upsert_job_record(ctx.state_dir, "task-7", status="interrupted",
+                          status_message="task runner exited before this job reached a terminal state")
+        settled = upsert_job_record(ctx.state_dir, "task-7", status="done", execution_status="done", final_text="ok")
+        self.assertEqual(settled["status"], "done")
+
+    def test_bridge_shutdown_race_never_interrupts_live_runner_without_exit_json(self):
+        # Regression for 2026-11-28 15:07:16: if alive(directory) transiently returns False right as shutdown is set
+        # (and exit.json was not written), watch_until_exit must return False so finish_detached never marks it interrupted.
+        app, ctx, directory, stub = self.running_job(status="running")
+        job = runner_spawn.load_job(json.loads((directory / rd.HANDOFF).read_text())["job"])
+        job.detached_run_dir = directory
+        self.app.runtime.shutdown.set()
+        try:
+            with mock.patch.object(detached, "here", return_value=False), \
+                    mock.patch.object(detached, "alive", return_value=False):
+                self.assertFalse(detached.watch_until_exit(self.app, app, job, ctx, directory, release=True))
+            # Even if finish_detached were entered directly during shutdown, a live runner without exit.json stays running.
+            detached.finish_detached(self.app, app, job, ctx, directory)
+            self.assertEqual(find_job_record(ctx.state_dir, "task-7")["status"], "running")
+        finally:
+            self.app.runtime.shutdown.clear()
+
     def test_a_restart_settles_only_the_answered_questions_their_follow_up_moved_on_from(self):
         # Each answered question was locked and read twice at every start, 12 ms each on NAS for 1400 of them: one already
         # as its follow-up says is left alone, one whose follow-up went on is settled as before.
@@ -917,12 +991,15 @@ class BridgeSideTests(UnifiedCase):
         import os
         from covey.core.maintenance import maintain
         app, ctx, live, _ = self.running_job()
-        old, recent = (run_files(ctx.state_dir, key, exit={}) for key in ("old", "recent"))
         stale = time.time() - 8 * 86400
+        old = run_files(ctx.state_dir, "old", exit={"status": "finished", "finished_at": stale})
+        recent = run_files(ctx.state_dir, "recent", exit={"status": "finished", "finished_at": time.time()})
         os.utime(old / rd.EXIT, (stale, stale))
+        os.utime(old, (stale, stale))
         for path in live.rglob("*"):
             os.utime(path, (stale, stale))
-        self.assertEqual(maintain(ctx.state_dir)["remove_runs"], [str(old)])
+        with mock.patch("covey.core.maintenance_rules.open_paths_under", return_value=set()):
+            self.assertEqual(maintain(ctx.state_dir)["remove_runs"], [str(old.resolve())])
 
     def test_maintenance_drops_unread_fields_only_from_ended_records_without_a_live_runner(self):
         # S41: job records were 26 MB, 40% the history a prompt was built from; a runner's first read parses them all.

@@ -1,14 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { AlertTriangle, Check, ChevronDown, ChevronRight, CornerUpLeft, Handshake, Quote as QuoteIcon, UserPlus, X } from 'lucide-react';
-import type { SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
+import { AlertTriangle, Bot, Check, ChevronDown, ChevronRight, CornerUpLeft, Handshake, Quote as QuoteIcon, X } from 'lucide-react';
+import type { ModelHealthBadge, QuestionView, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
 import { TOPIC } from '@shared/collab';
+import { HealthDot } from './CustomSelect';
 import { Md } from './Md';
 import { hasPicture, RoleAvatar as Picture, TopicBadge } from './RoleAvatar';
 import { AnswerFoot } from './AnswerFoot';
 import { ArtifactFold } from './ArtifactFold';
 import { hhmm } from './lib';
-import { firstParagraph } from './topicText';
+import { askBand, firstParagraph } from './topicText';
 import type { RoomTurn, RouteView } from './room';
 import { knownKey, mentionInfo, type Candidate, type MentionInfo, type Plan, type QuoteRef } from './collab';
 import './room.css';
@@ -19,16 +20,16 @@ function useAway(open: boolean, close: () => void): React.RefObject<HTMLSpanElem
   const box = useRef<HTMLSpanElement>(null);
   useEffect(() => {
     if (!open) return undefined;
-    const away = (e: MouseEvent): void => {
+    const away = (e: PointerEvent): void => {
       if (!box.current?.contains(e.target as Node)) close();
     };
     const esc = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') close();
     };
-    document.addEventListener('mousedown', away);
+    document.addEventListener('pointerdown', away);
     document.addEventListener('keydown', esc);
     return () => {
-      document.removeEventListener('mousedown', away);
+      document.removeEventListener('pointerdown', away);
       document.removeEventListener('keydown', esc);
     };
   }, [open, close]);
@@ -101,61 +102,103 @@ export const RouteChip: React.FC<{
   );
 };
 
-/** 输入框上沿：打 @ 时的候选（每行头像、名字，话题再带标题和状态）、引用哪条；话题页没点人时一个“请人一起看”。
- *  点到的人在正文里是胶囊，由谁汇总在底栏（RouteChip），这里不再有“参与”芯片行和“由谁汇总”整行 */
+export interface ModelMentionCandidate {
+  key: string;
+  label: string;
+  harness_title: string;
+  family: string;
+  health?: ModelHealthBadge;
+  isMain?: boolean;
+}
+
+/** 输入框上沿：大厅打 @ 时的成员候选、话题页打 @ 时的子 Agent 模型候选、引用条。没有候选和引用时整块为空，不占对话高度 */
 export const RouteTop: React.FC<{
   plan: Plan;
   quote: QuoteRef | null;
   found: Candidate[] | null;
+  modelFound?: ModelMentionCandidate[] | null;
+  groupModels?: boolean;
   active: number;
   info: (key: string) => MentionInfo;
   onPick: (key: string) => void;
+  onPickModel?: (item: ModelMentionCandidate) => void;
   onClearQuote: () => void;
-  /** 话题页：没点人时露一个“请人一起看”（在输入框里打一个 @） */
-  onInvite?: () => void;
-  /** 正文里已经有人了 */
-  hasPicks: boolean;
-}> = ({ plan, quote, found, active, info, onPick, onClearQuote, onInvite, hasPicks }) => (
-  <div className="rm-top">
-    {found ? (
-      <div className="rm-picks" role="listbox" aria-label="@ 谁" data-testid="mention-list">
-        {found.length ? found.map((c: Candidate, i: number) => (
-          <button
-            type="button"
-            role="option"
-            aria-selected={i === active}
-            key={c.key}
-            className={`rm-pick${i === active ? ' on' : ''}${c.dim ? ' dim' : ''}`}
-            data-key={c.key}
-            onMouseDown={(e: React.MouseEvent) => {
-              e.preventDefault();
-              onPick(c.key);
-            }}
-          >
-            <Who info={info(c.key)} />
-            {c.role === TOPIC ? <span className="rm-ptitle">{c.title}</span> : <span className="rm-ptitle" />}
-            {c.role === TOPIC && c.state ? <span className="rm-pstate">{c.state}</span> : c.dim ? <span className="t3">收起了</span> : null}
-          </button>
-        )) : <span className="t3 rm-none">没找到：管家、负责人按名字，话题按 T 号或标题找</span>}
-      </div>
-    ) : null}
-    {quote ? (
-      <div className="rm-quote" data-testid="room-quote">
-        <QuoteIcon />
-        <span className="rm-qwho">
-          {quote.collab && plan.collab ? <>回复这次协作 · 由 <Who info={info(plan.owner)} /> 汇总</> : `引用 ${quote.who}`}
-        </span>
-        <span className="rm-qtx">{(quote.text || quote.who).replace(/\s+/gu, ' ')}</span>
-        <button type="button" className="rm-x" onClick={onClearQuote} aria-label="取消引用" title="取消引用"><X /></button>
-      </div>
-    ) : null}
-    {onInvite && !hasPicks && !found && !quote ? (
-      <button type="button" className="rm-invite" onClick={onInvite} title="请别的话题、负责人或管家一起看，这个话题汇总" data-testid="invite">
-        <UserPlus />请人一起看
-      </button>
-    ) : null}
-  </div>
-);
+}> = ({ plan, quote, found, modelFound, groupModels = false, active, info, onPick, onPickModel, onClearQuote }) => {
+  const listRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = listRef.current?.querySelector<HTMLElement>('.rm-pick.on');
+    el?.scrollIntoView({ block: 'nearest' });
+  }, [active, found, modelFound]);
+  let lastFam = '';
+  return (
+    <div className="rm-top">
+      {modelFound ? (
+        <div className="rm-picks rm-mpicks" ref={listRef} role="listbox" aria-label="@ 邀请子 Agent 模型" data-testid="model-mention-list">
+          <div className="rm-mhead">
+            <span>@ 邀请模型（以完整子 Agent 方式运行）</span>
+            <span className="t3">↑↓ 选择 · Enter 插入 · Esc 关闭</span>
+          </div>
+          {modelFound.length ? modelFound.map((m: ModelMentionCandidate, i: number) => {
+            const showGroup: boolean = groupModels && m.family !== lastFam;
+            lastFam = m.family;
+            return (
+              <React.Fragment key={m.key}>
+                {showGroup ? <div className="rm-mgroup" role="presentation">{m.family}</div> : null}
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={i === active}
+                  className={`rm-pick rm-mpick${i === active ? ' on' : ''}`}
+                  data-key={m.key}
+                  onMouseDown={(e: React.MouseEvent) => {
+                    e.preventDefault();
+                    onPickModel?.(m);
+                  }}
+                >
+                  <HealthDot health={m.health} />
+                  <span className="rm-mname">{m.label}</span>
+                  <span className="rm-pstate">{m.harness_title}{m.isMain ? ' · 主模型' : ''}</span>
+                </button>
+              </React.Fragment>
+            );
+          }) : <span className="t3 rm-none">没有匹配的模型：试试输入 gpt、claude、gemini、seed 或模型关键词</span>}
+        </div>
+      ) : null}
+      {found ? (
+        <div className="rm-picks" ref={listRef} role="listbox" aria-label="@ 谁" data-testid="mention-list">
+          {found.length ? found.map((c: Candidate, i: number) => (
+            <button
+              type="button"
+              role="option"
+              aria-selected={i === active}
+              key={c.key}
+              className={`rm-pick${i === active ? ' on' : ''}${c.dim ? ' dim' : ''}`}
+              data-key={c.key}
+              onMouseDown={(e: React.MouseEvent) => {
+                e.preventDefault();
+                onPick(c.key);
+              }}
+            >
+              <Who info={info(c.key)} />
+              {c.role === TOPIC ? <span className="rm-ptitle">{c.title}</span> : <span className="rm-ptitle" />}
+              {c.role === TOPIC && c.state ? <span className="rm-pstate">{c.state}</span> : c.dim ? <span className="t3">收起了</span> : null}
+            </button>
+          )) : <span className="t3 rm-none">没找到：管家、负责人按名字，话题按 T 号或标题找</span>}
+        </div>
+      ) : null}
+      {quote ? (
+        <div className="rm-quote" data-testid="room-quote">
+          <QuoteIcon />
+          <span className="rm-qwho">
+            {quote.collab && plan.collab ? <>回复这次协作 · 由 <Who info={info(plan.owner)} /> 汇总</> : `引用 ${quote.who}`}
+          </span>
+          <span className="rm-qtx">{(quote.text || quote.who).replace(/\s+/gu, ' ')}</span>
+          <button type="button" className="rm-x" onClick={onClearQuote} aria-label="取消引用" title="取消引用"><X /></button>
+        </div>
+      ) : null}
+    </div>
+  );
+};
 
 /** 你说的那句下面的去向：“→ [头像] 汇总 · 协助 [头像][头像]”“→ 管家 → [T12]”；认不全时画文字 */
 export const RouteWho: React.FC<{ t: RoomTurn; snap: SnapshotResponse | undefined; butler: string | null }> = ({ t, snap, butler }) => {
@@ -204,25 +247,66 @@ export const RelayTurn: React.FC<{ t: RoomTurn; topic: SnapshotTopic | undefined
   );
 };
 
-/** 一道等你回答的题：哪个话题在问、问的第一句，去答 */
-export const QuestionRow: React.FC<{ t: RoomTurn; topic: SnapshotTopic | undefined; butler: boolean }> = ({ t, topic, butler }) => (
-  <div className="rm-ask" data-seq={t.seq} data-room-key={t.key}>
-    {butler ? <RoleAvatar who={{ kind: 'butler' }} /> : <TopicBadge number={topic?.number} />}
-    {butler ? <b>管家</b> : topic?.number ? null : <b>话题</b>}
-    <span className="rm-wait">等你</span>
-    <span className="t2">问你：{t.body}</span>
-    <span className="t3 rm-tm">{hhmm(t.room_at)}</span>
-    {butler ? <span className="t3">去飞书答</span> : <Link className="rm-act" to={`/topics/${encodeURIComponent(t.topic_key)}`}>去答 ›</Link>}
-  </div>
-);
+/** 一道等你回答的题：哪个话题在问、问的第一句，去答。onAnswer：题就在这页底下（专项页负责人自己的题，T952），去答是滚过去，不换页 */
+export const QuestionRow = React.memo(function QuestionRow({
+  t,
+  topic,
+  butler,
+  onAnswer,
+}: {
+  t: RoomTurn;
+  topic: SnapshotTopic | undefined;
+  butler: boolean;
+  onAnswer?: () => void;
+}) {
+  return (
+    <div className="rm-ask" data-seq={t.seq} data-room-key={t.key}>
+      {butler ? <RoleAvatar who={{ kind: 'butler' }} /> : <TopicBadge number={topic?.number} />}
+      {butler ? <b>管家</b> : topic?.number ? null : <b>话题</b>}
+      <span className="rm-wait">等你</span>
+      <span className="t2">问你：{t.body}</span>
+      <span className="t3 rm-tm">{hhmm(t.room_at)}</span>
+      {butler ? (
+        <span className="t3">去飞书答</span>
+      ) : onAnswer ? (
+        <button type="button" className="rm-act" onClick={onAnswer}>去答 ›</button>
+      ) : (
+        <Link className="rm-act" to={`/topics/${encodeURIComponent(t.topic_key)}`}>去答 ›</Link>
+      )}
+    </div>
+  );
+});
+
+/** 滚到底下的问题面板（Conversation 的 #a-question） */
+export const toQuestion = (): void => document.getElementById('a-question')?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+
+/** 专项页负责人对话的顶上（T952）：负责人在等你答的题，和话题页总览的“等你 · 要你定”同一条带子；去回答滚到底下的问题面板 */
+export const AskBand: React.FC<{ q: QuestionView }> = ({ q }) => {
+  const { label, head } = askBand(q);
+  return (
+    <div className="a-ovwrap rm-askband">
+      <section className="a-ov ov2" aria-label="等你 · 要你定">
+        <div className="ov2-band">
+          <div className="ov2-l1">{label}</div>
+          <h2 className="ov2-head">{head}</h2>
+          <div className="ov2-act">
+            <button type="button" className="btn pri sm" onClick={toQuestion}>去回答</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+};
 
 /** 专项建好、做完或降级：负责人加入、离开 */
-export const ProjectEvent: React.FC<{ t: RoomTurn }> = ({ t }) => (
-  <div className="rm-event" data-seq={t.seq}>
-    <span>{t.body}</span>
-    <span className="t3">{hhmm(t.room_at)}</span>
-  </div>
-);
+export const ProjectEvent = React.memo(function ProjectEvent({ t }: { t: RoomTurn }) {
+  return (
+    <div className="rm-event" data-seq={t.seq}>
+      <span>{t.body}</span>
+      <span className="t3">{hhmm(t.room_at)}</span>
+    </div>
+  );
+});
 
 /** 回答下面的“引用”（管家、负责人的回答） */
 export const QuoteButton: React.FC<{ onClick: () => void }> = ({ onClick }) => (
@@ -244,7 +328,8 @@ export const SelectionQuote: React.FC<{ at: { x: number; y: number }; onClick: (
 
 /** 大厅说话人的头像，和飞书私聊区一样（T645）：管家是管家那张图，负责人是它专项的固定头像（旧数据没分到时一个“负”字），
  *  话题是它的 T 号（自己的颜色上白色粗体） */
-export const RoleAvatar: React.FC<{ who: { kind: 'butler' | 'lead' | 'topic'; avatar?: string; number?: number | null } }> = ({ who }) => {
+export const RoleAvatar: React.FC<{ who: { kind: 'butler' | 'lead' | 'topic' | 'model'; avatar?: string; number?: number | null } }> = ({ who }) => {
+  if (who.kind === 'model') return <span className="avc rm-av model"><Bot style={{ width: 11, height: 11 }} /></span>;
   if (who.kind === 'topic') return <TopicBadge number={who.number} />;
   const name: string | undefined = who.kind === 'butler' ? 'butler' : who.avatar;
   if (hasPicture(name)) return <span className="rm-pic"><Picture name={name} size={22} /></span>;

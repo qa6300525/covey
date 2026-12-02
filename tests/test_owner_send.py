@@ -294,6 +294,18 @@ class TurnNoteTests(OwnerSendCase):
                                    "ended_at": time.time() - 2 * 24 * 3600, "to_label": "张三", "history": []})
         self.assertEqual(records.turn_lines(self.state, TOPIC), [])
 
+    def test_the_earlier_checkpoint_shown_leaves_out_the_drafts_taken_in(self):
+        # app/runs.py _checkpoint_note calls it on every lead turn: without it each lead turn failed (AttributeError).
+        records.write(self.state, {"id": "a" * 32, "ref": "taken", "topic_id": TOPIC, "status": "drafted", "created_at": 1,
+                                   "history": []})
+        entries = [{"id": "taken", "to": "ou_x", "text": "收下了"}, {"id": "lost", "to": "ou_x", "text": "那一轮失败了"}]
+        prior = {"phase": "等主人", records.FIELD: entries}
+        self.assertEqual(module.untaken(self.jctx, self.job, prior), {"phase": "等主人", records.FIELD: entries[1:]})
+        nested = {"status": "failed", "checkpoint": {"phase": "x", records.FIELD: entries[:1]}}
+        self.assertEqual(module.untaken(self.jctx, self.job, nested), {"status": "failed", "checkpoint": {"phase": "x"}})
+        for same in (None, {"subagents": {}}, {"phase": "x"}, {records.FIELD: entries[1:]}):
+            self.assertIs(module.untaken(self.jctx, self.job, same), same)
+
 
 if __name__ == "__main__":
     unittest.main()

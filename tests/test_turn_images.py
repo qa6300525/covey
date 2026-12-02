@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,10 +44,20 @@ class Case(unittest.TestCase):
         self.addCleanup(sync.stop)
         self.logs = []
 
-    def images(self, topic="t476", message="om_turn"):
+    def images(self, topic="t476", message="om_turn", wall=None):
+        """The sender of a turn; ``wall`` says when its readings are (now, unset)."""
         job = make_job(job_id=3690, message_id=message, chat_id=CHAT, topic_id=topic)
         return TurnImages(self.ctx, job, messenger=self.messenger, voice=mock.Mock(), log=self.logs.append,
-                          link=self.links)
+                          link=self.links, **({"wall": wall} if wall else {}))
+
+    def rewrite(self, data, ago=5.0):
+        """A new picture in the same file (a QR code refreshed), written ``ago`` seconds before now."""
+        self.image.write_bytes(data)
+        at = time.time() - ago
+        os.utime(self.image, (at, at))
+
+    def images_sent(self):
+        return [what for _, what in self.sent() if not what.startswith("note: ")]
 
     def sent(self):
         """(where, what) of each send: where the reply goes ('' the top level), what ("note: …" or the image's name)."""
@@ -110,10 +121,38 @@ class SendTest(Case):
         self.assertEqual(len(record["shown_images"]), 1)
         self.images()(checkpoint)  # A restarted runner: the record says it went.
         self.assertEqual(len(self.sent()), 2)
-        stat = self.image.stat()
-        os.utime(self.image, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10**9))  # A new QR code in the same file.
+        self.rewrite(PNG + b" new")  # A new QR code in the same file.
         sender(checkpoint)
         self.assertEqual(len(self.sent()), 4)
+
+    def test_a_qr_code_refreshed_into_the_same_file_is_sent_with_the_checkpoint_unchanged(self):
+        sender = self.images()
+        sender({FIELD: [str(self.image)], "updated_at": "15:00"})
+        self.rewrite(PNG + b" refreshed")
+        sender({FIELD: [str(self.image)], "updated_at": "15:00"})  # The same checkpoint, read again.
+        sender({FIELD: [str(self.image)], "updated_at": "15:00"})  # The file as the last reading saw it: not again.
+        self.assertEqual(self.images_sent(), ["qr.png", "qr.png"])
+        self.rewrite(PNG + b" refreshed again")
+        sender({FIELD: [str(self.image)], "updated_at": "15:01"})  # Only the time touched.
+        self.assertEqual(len(self.images_sent()), 3)
+        self.assertEqual(len(find_job_record(self.ctx.state_dir, job_key("om_turn", 3690))["shown_images"]), 3)
+
+    def test_a_file_written_just_now_waits_for_the_next_reading_unless_the_turn_ends(self):
+        now = [time.time()]
+        sender = self.images(wall=lambda: now[0])
+        checkpoint = {FIELD: [str(self.image)]}
+        sender(checkpoint)  # A changed checkpoint was written after its images: taken at once.
+        self.assertEqual(len(self.images_sent()), 1)
+        self.rewrite(PNG + b" half", ago=0.2)
+        now[0] = time.time()
+        sender(checkpoint)  # Maybe still being written.
+        self.assertEqual(len(self.images_sent()), 1)
+        sender(checkpoint)  # The same as the reading before: whole.
+        self.assertEqual(len(self.images_sent()), 2)
+        self.rewrite(PNG + b" last", ago=0.2)
+        now[0] = time.time()
+        sender(checkpoint, final=True)  # The reading as the turn ends takes it.
+        self.assertEqual(len(self.images_sent()), 3)
 
     def test_a_failure_never_reaches_the_turn(self):
         self.messenger.send_message.side_effect = RuntimeError("boom")
@@ -122,21 +161,45 @@ class SendTest(Case):
 
 
 class MonitorTest(Case):
-    def test_the_monitor_tells_each_changed_checkpoint_and_once_more_as_it_stops(self):
+    def monitor(self, checkpoint, images):
+        job = make_job(backend_process=SimpleNamespace(poll=lambda: None))
+        return TaskMonitor(job, checkpoint, lambda *_: None, lambda **_: None, lambda *_: True, lambda _: None,
+                           lambda: None, images=images)
+
+    def test_the_monitor_tells_each_reading_changed_or_not_and_once_more_as_it_stops(self):
         checkpoint = self.root / "checkpoint.json"
         seen = []
-        job = make_job(backend_process=SimpleNamespace(poll=lambda: None))
-        monitor = TaskMonitor(job, checkpoint, lambda *_: None, lambda **_: None, lambda *_: True, lambda _: None,
-                              lambda: None, images=seen.append)
-        monitor.tick()
+        monitor = self.monitor(checkpoint, lambda cp, final=False: seen.append((cp.get("phase"), final)))
         write_json(checkpoint, {"phase": "等扫码", FIELD: [str(self.image)]})
         monitor.tick()
-        monitor.tick()  # Unchanged: not told again.
-        self.assertEqual([cp.get("phase") for cp in seen], ["等扫码"])
+        monitor.tick()  # Unchanged: told again, its file may have been written again.
+        self.assertEqual(seen, [("等扫码", False), ("等扫码", False)])
         write_json(checkpoint, {"phase": "已发二维码", FIELD: [str(self.image)]})  # Written after the last tick.
         monitor.thread.start()
         monitor.stop()
-        self.assertEqual(seen[-1]["phase"], "已发二维码")
+        self.assertEqual(seen[-1], ("已发二维码", True))
+
+    def test_each_qr_code_refreshed_into_the_same_file_reaches_the_owner_once(self):
+        """T1124: the model listed one file, refreshed the code into it again and again and touched nothing of the
+        checkpoint, or only its time; the monitor told the sender of a changed checkpoint only, and one code went."""
+        checkpoint = self.root / "checkpoint.json"
+        monitor = self.monitor(checkpoint, self.images())
+        write_json(checkpoint, {"phase": "等你扫码", "updated_at": "14:57", FIELD: [
+            {"path": str(self.image), "note": "扫码登录", "urgent": True}]})
+        monitor.tick()
+        self.assertEqual(self.images_sent(), ["qr.png", "qr.png"])  # The topic's thread and the chat.
+        self.rewrite(PNG + b" 14:58")
+        monitor.tick()
+        monitor.tick()
+        self.assertEqual(len(self.images_sent()), 4)
+        self.rewrite(PNG + b" 14:59")
+        write_json(checkpoint, {"phase": "等你扫码", "updated_at": "14:59", FIELD: [
+            {"path": str(self.image), "note": "扫码登录", "urgent": True}]})
+        monitor.tick()
+        self.assertEqual(len(self.images_sent()), 6)
+        monitor.thread.start()
+        monitor.stop()
+        self.assertEqual(len(self.images_sent()), 6)  # Nothing sent twice as it stops.
 
 
 class MessengerTest(unittest.TestCase):

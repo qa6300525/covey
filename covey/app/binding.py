@@ -22,7 +22,7 @@ from covey.core.redaction import TOPIC_KEY as REDACTION_KEY
 from covey.core.state import read_json, write_json
 from covey.core.session_state import capture_session_state, compare_and_set_session
 from covey.core.store import directory_store, transition_question
-from covey.core.locks import LOCK, topic_lock
+from covey.core.locks import LOCK, resource_lock, topic_lock
 from covey.core.topics import read_topic
 from covey.core.workspaces import touch_workspace, worktree_root
 
@@ -217,22 +217,38 @@ OPEN_FOR_THE_OWNER = frozenset({"pending", "set_aside"})
 
 
 def retire_open_questions(topics, old_app, ctx, chat, *, reason="switched", message="话题已更换配置，由新模型接着处理",
-                          job_status="continued", by=""):
-    """Questions of the old binding (or of a turn ↩️ 回退 dropped, ``reason`` "rewound") are void: cancel them
-    (OPEN_FOR_THE_OWNER) and end the jobs waiting on them (``job_status``: "continued", the turn goes on elsewhere; "cancelled" when it is stopped,
-    as a project's lead does for the owner). ``by``: who stopped them (core/jobs.py STOP_SOURCES), the cancelled jobs'
-    ``cancel_requested_by``: core/look.py says 已停止 for the owner's own stop, 停住了 for any other."""
-    for path, record in directory_store(ctx.state_dir / "questions").query(topic_id=ctx.topic_id, chat_id=chat):
-        if record.get("status") not in OPEN_FOR_THE_OWNER:
+                          job_status="continued", by="", tokens=None, note=""):
+    """Questions of the old binding (or of a turn ↩️ 回退 dropped, ``reason`` "rewound"; of an ended project's lead,
+    app/project_end.py) are void: cancel them (OPEN_FOR_THE_OWNER) and end the jobs waiting on them (``job_status``:
+    "continued", the turn goes on elsewhere; "cancelled" when it is stopped, as a project's lead does for the owner). ``by``:
+    who stopped them (core/jobs.py STOP_SOURCES), the cancelled jobs' ``cancel_requested_by``: core/look.py says 已停止 for
+    the owner's own stop, 停住了 for any other. ``tokens``: only those questions (a lead's project_ask_close), and only the
+    jobs that wait on no other question then; ``note``: a line kept as the record's ``cancel_note`` (its card says it after
+    the reason). Each record moves and its card is redrawn under the card's lock; ``old_app`` None: the records alone."""
+    store = directory_store(ctx.state_dir / "questions")
+    wanted = None if tokens is None else set(tokens)
+    extra = {"cancel_note": " ".join(str(note).split())[:120]} if note else {}
+    retired = []
+    for path, record in store.query(topic_id=ctx.topic_id, chat_id=chat):
+        if record.get("status") not in OPEN_FOR_THE_OWNER or (wanted is not None and record.get("token") not in wanted):
             continue
-        updated = transition_question(path, OPEN_FOR_THE_OWNER, status="cancelled", cancel_reason=reason)
+        with resource_lock("question-card", str(Path(path).absolute())):
+            updated = transition_question(path, OPEN_FOR_THE_OWNER, status="cancelled", cancel_reason=reason,
+                                          cancelled_at=time.time(), **extra)
+            if updated and old_app is not None:
+                try:
+                    old_app.questions.paint_question_state(ctx, updated)
+                except Exception as exc:  # noqa: BLE001 - the switch already happened
+                    topics.runtime.log(f"switch question repaint failed: {type(exc).__name__}")
         if updated:
-            try:
-                old_app.questions.paint_question_state(ctx, updated)
-            except Exception as exc:  # noqa: BLE001 - the switch already happened
-                topics.runtime.log(f"switch question repaint failed: {type(exc).__name__}")
+            retired.append(updated)
+    ended = {row.get("job_key") for row in retired}
+    still = set() if wanted is None else {row.get("job_key") for _, row in store.query(topic_id=ctx.topic_id, chat_id=chat)
+                                          if row.get("status") in OPEN_FOR_THE_OWNER}
     for _, record in directory_store(ctx.state_dir / "jobs").query(topic_id=ctx.topic_id, chat_id=chat):
         if record.get("status") != "waiting_user" or not record.get("key"):
+            continue
+        if wanted is not None and (record["key"] not in ended or record["key"] in still):
             continue
         stopper = {"cancel_requested_by": by} if by and job_status == "cancelled" else {}
         upsert_job_record(ctx.state_dir, record["key"], status=job_status, status_message=message, **stopper)
@@ -241,3 +257,4 @@ def retire_open_questions(topics, old_app, ctx, chat, *, reason="switched", mess
                 release_user_wait(Path(record["checkpoint_path"]))
             except (OSError, ValueError):
                 pass
+    return retired

@@ -31,16 +31,16 @@
 部署换的是 Bridge，已经在跑的任务进程用启动它的旧 release 跑完；回滚时反过来。所以新旧版本要互相认得：
 
 - **`runs/<任务键>/`**：Bridge 和任务进程之间的协议目录，新旧 release 双向兼容；文件名和读写规则在 `core/run_dir.py`，跨版本检查见[测试 · 任务进程协议与跨版本检查](testing.md#任务进程协议与跨版本检查)。
-- **`harnesses.json` 和旧命令行**：现网写着的选项都还能解析，删掉的功能留下它的选项名，值被忽略（如 `--claude-transport stream-json`，见[已下线的功能](legacy.md#已下线的功能)）。
+- **`harnesses.json` 和旧命令行**：`--claude-transport stream-json` 仍可显式指定。升级前运行 `scripts/compat_report.py` 检查服务命令、配置和已保存的记录，先用上一个版本完成报告命中的迁移。
 - **旧记录**：Bridge 启动时和 `covey_maintenance.py --apply` 先跑一次旧记录迁移（`core/migrate.py`），做完记进状态目录的 `migrations.json`；读记录的代码因此不需要兼容分支。
 - **已发出的卡片**：旧卡上的按钮 kind 点了不崩溃、不悄悄开工，只回一句它已失效或挪到了哪里（见[使用参考 · 已下线的功能](reference.md#已下线的功能)）。
 - **轮次来源**：任务的 `turn_source` 只在有值时写；认识它的版本对不认识、不支持的来源一律不跑（记 `cancelled`），更早的版本不认识它、会照主人的消息跑。所以开过[多参与者协作](architecture.md#多参与者协作开发中默认关)的部署，回滚目标不得早于兼容基线，先照那里“开关、兼容与回退”的三步做。
 
-兼容旧记录、旧任务进程和旧卡片的代码都带 `# compat(<提交>): …; retire when …` 注释。`scripts/compat_report.py --state <状态目录> --harness-config <Harness 配置>` 按这些注释数出本数据根里还有多少东西要它。它只读运行者自己的数据根，所以删掉一处兼容之前，要每个部署者各跑一次，那一项在所有部署里都是 0（“可删”）才能删；“不知道”不算 0。
+兼容旧记录、旧任务进程和旧卡片的代码都带 `# compat(<提交>): …; retire when …` 注释。`scripts/compat_report.py --state <状态目录> --harness-config <Harness 配置>` 按这些注释数出本数据根里还有多少东西要它。它只读运行者自己的数据根，所以删掉一处兼容之前，要每个部署者各跑一次，那一项在所有部署里都是 0（“可删”）才能删；“不知道”不算 0。已退役项继续纳入报告，发现旧数据或读不到配置时退出码为 1。缺少独立过程文件的旧部署先用上一版本迁移内嵌快照，再升级。
 
 ## 旧安装
 
-- **`.local-state` 目录**：代码目录下已有 `.local-state/<组件名>` 时，按组件解析的默认路径继续用它，优先于 `COVEY_DATA_HOME`；显式 `--state-dir` 仍然最优先，bootstrap 不看它。解析到它时 stderr 记一行 `warning: legacy .local-state path resolved: …`。请把它移到数据根下，后续版本不再读取。`python3 -B bin/covey_paths.py <组件名>` 只读显示解析结果，`--new` 忽略 `.local-state`。
+- **组件目录**：`python3 -B bin/covey_paths.py <组件名>` 输出数据根下的组件目录。旧部署如有 `.local-state/<组件名>`，升级前先迁移，或显式指定其状态目录。bootstrap 的 `--new` 参数继续兼容。
 - **单后端机器人的旧状态目录**（`codex-lark-bridge/`、`claude-lark-bridge/` 等）留在原位，统一机器人不读也不删。要继续旧工作，在统一机器人里新开话题交接。
 - **同一应用升级为统一机器人**：先停掉旧服务，避免同一应用有两套消费者；再显式用原目录作 `--state-dir`。旧话题默认归属 Codex。换新应用时必须用新的状态目录和 owner。
 - **没有自动迁移**：任务、检查点和后端原生记录里有绝对路径。要搬状态目录时先停服务和任务，保留备份和旧路径，验证后再切换。

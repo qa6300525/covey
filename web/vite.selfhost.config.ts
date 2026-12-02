@@ -3,6 +3,7 @@
 import path from 'path';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
+import { webBuildMeta } from './vite-web-build';
 
 const shim = (name: string): string => path.resolve(__dirname, 'client/src/selfhost', name);
 
@@ -10,7 +11,7 @@ export default defineConfig({
   root: path.resolve(__dirname, 'client/selfhost'),
   publicDir: path.resolve(__dirname, 'client/public'),
   base: '/',
-  plugins: [react()],
+  plugins: [react(), webBuildMeta()],
   define: {
     __SELFHOST__: 'true',
     'process.env.CLIENT_BASE_PATH': JSON.stringify('/'),

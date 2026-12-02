@@ -179,16 +179,34 @@ test('点开一轮让内容变长：不在底部附近就停止跟随', () => {
 });
 
 test('Conversation.tsx 接法：用 scrollFollow，不再自己按 800ms 窗口判断收起，也没有旧的 atBottom', () => {
-  const src = readFileSync(join(CV, 'Conversation.tsx'), 'utf8');
-  assert.match(src, /from '\.\/scrollFollow'/u);
-  assert.doesNotMatch(src, /atBottom/u);
-  assert.match(src, /F\.pulled\(/u, '程序拉到底要记进 ownTop');
-  assert.match(src, /onWheel=\{onWheel\}/u);
-  assert.match(src, /回到最新/u);
+  const conv = readFileSync(join(CV, 'Conversation.tsx'), 'utf8');
+  const hook = readFileSync(join(CV, 'useScrollFollow.ts'), 'utf8');
+  assert.match(conv, /from '\.\/useScrollFollow'/u);
+  assert.match(hook, /from '\.\/scrollFollow'/u);
+  assert.doesNotMatch(`${conv}\n${hook}`, /atBottom/u);
+  assert.match(hook, /F\.pulled\(/u, '程序拉到底要记进 ownTop');
+  assert.match(conv, /onWheel=\{onWheel\}/u);
+  assert.match(conv, /回到最新/u);
   // 全站：别处不能再写“设 scrollTop 到 scrollHeight”的自动贴底
   for (const name of ['TopicPage.tsx', 'ButlerPage.tsx', 'ProjectPage.tsx', 'Timeline.tsx', 'Waterfall.tsx', 'TopicOverview.tsx']) {
     assert.doesNotMatch(readFileSync(join(CV, name), 'utf8'), /scrollTop\s*=\s*[^=;]*scrollHeight/u, `${name} 自己贴底`);
   }
+});
+
+test('上翻看旧消息后发出新消息：立即恢复跟随并拉到最新，后续流式输出继续贴底', () => {
+  const f = new Feed({ height: 3000, client: 500 });
+  f.wheel(-1200);
+  assert.equal(f.s.follow, false);
+  assert.ok(F.showLatest(f.s, f.m));
+  // 用户在输入框发出一句新话：恢复跟随并拉到底
+  f.s = F.sent(f.s);
+  assert.equal(f.s.follow, true);
+  assert.equal(f.s.homing, false);
+  f.grow(80); // 新消息气泡挂载
+  assert.equal(f.distance, 0, '发出新消息后立即贴到最底');
+  assert.equal(F.showLatest(f.s, f.m), false, '「回到最新」按钮随之收起');
+  f.grow(140); // 模型开始流式回复
+  assert.equal(f.distance, 0, '后续模型回复继续自动贴底');
 });
 
 test('键盘方向', () => {
@@ -196,4 +214,22 @@ test('键盘方向', () => {
   assert.equal(F.keyDir(' ', true), 'up');
   assert.equal(F.keyDir(' '), 'down');
   assert.equal(F.keyDir('a'), null);
+});
+
+test('后退回到离开时的位置：离底部远不跟随（刷新不把你拉走、给「回到最新」），离底部近照常跟随', () => {
+  // 回到中间：程序设的 scrollTop 认成自己的，不当成你在滚
+  const mid = { top: 1200, height: 3000, client: 500 };
+  let s = F.restored(mid.top, mid);
+  assert.equal(s.follow, false);
+  assert.equal(s.ownTop, 1200);
+  assert.ok(F.showLatest(s, mid));
+  const step = F.scrolled(s, mid, false);
+  assert.equal(step.cause, 'own');
+  assert.equal(step.overview, null);
+  assert.equal(step.s.follow, false);
+  // 回到底部附近：接着跟随
+  const low = { top: 2460, height: 3000, client: 500 };
+  s = F.restored(low.top, low);
+  assert.equal(s.follow, true);
+  assert.equal(F.showLatest(s, low), false);
 });

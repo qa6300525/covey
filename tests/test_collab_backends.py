@@ -224,8 +224,9 @@ class CodexReadingTest(unittest.TestCase):
                 self.assertEqual(pairs.get(key), "false", (limit, key))
             self.assertEqual(pairs.get("features.default_mode_request_user_input"), "true")  # Its question, as before.
             self.assertNotIn("web_search", pairs)
-        self.assertEqual(appserver.server_flags(self.ctx(**{TOOL_LIMIT: PROXY})),
-                         ["-c", "features.default_mode_request_user_input=true"])  # A 代答 turn as before.
+        proxy = appserver.server_flags(self.ctx(**{TOOL_LIMIT: PROXY}))  # A 代答 turn: its question, no memories.
+        self.assertEqual(proxy[:2], ["-c", "features.default_mode_request_user_input=true"])
+        self.assertNotIn("features.apps=false", proxy)  # Its lark-cli and the rest as before (tests/test_native_memory.py).
 
     def test_the_reading_home_links_all_but_rules_hooks_plugins_and_memories_and_keeps_the_owners_config(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -272,8 +273,10 @@ class CodexReadingTest(unittest.TestCase):
         self.assertFalse(list((state / "tmp").glob("codex-read-*")))
 
 class CapabilityTest(unittest.TestCase):
-    def test_claude_and_codex_declare_it_on_this_machine_and_not_on_a_device(self):
-        for backend in (ClaudeBackend(), CodexBackend()):
+    def test_claude_codex_and_antigravity_declare_it_on_this_machine_and_not_on_a_device(self):
+        from covey.backends.agy.bridge import AntigravityBackend
+
+        for backend in (ClaudeBackend(), CodexBackend(), AntigravityBackend()):
             local = backend_capabilities(backend, make_context(Path("/x")))
             self.assertTrue(local.collab and local.read_only, type(backend).__name__)
             remote = backend_capabilities(backend, make_context(Path("/x"), device="gpu1", remote_workdir="/p"))
@@ -346,6 +349,231 @@ class ForkPlanTest(unittest.TestCase):
         # Any other topic: as it came.
         other = make_context(Path("/work"), state_dir=self.state, topic_id="b2" * 16)
         self.assertEqual(collab_channel.fork_start(self.harness, lambda _: None, other, job, ["h"]), (other, ["h"]))
+
+
+def varint(value: int) -> bytes:
+    out = b""
+    while True:
+        byte, value = value & 0x7F, value >> 7
+        out += bytes([byte | (0x80 if value else 0)])
+        if not value:
+            return out
+
+
+def field(number: int, data) -> bytes:
+    """One length-delimited protobuf field (a text or a nested message)."""
+    data = data.encode() if isinstance(data, str) else data
+    return varint(number << 3 | 2) + varint(len(data)) + data
+
+
+def conversation(path: Path, rows) -> None:
+    """An agy conversation database as 1.5.21 keeps one: table steps (idx, step_type, step_payload), WAL."""
+    import contextlib
+    import sqlite3
+
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA journal_mode=wal")
+        db.execute("CREATE TABLE steps (idx integer, step_type integer NOT NULL DEFAULT 0, step_payload blob, "
+                   "PRIMARY KEY (idx))")
+        db.executemany("INSERT INTO steps VALUES (?, ?, ?)", rows)
+
+
+def step(*texts) -> bytes:
+    """A payload: a number, then a nested message holding ``texts`` and the ids agy keeps beside them."""
+    inner = b"".join(field(n + 1, text) for n, text in enumerate(texts))
+    return varint(1 << 3) + varint(14) + field(5, field(2, "0f6ceb42-0be3-4a5e-9c1d-1234567890ab") + inner
+                                              + field(9, "call_11653030846679463939"))
+
+
+class TrajectoryTest(unittest.TestCase):
+    """backends/agy/trajectory.py: an agy conversation read only off its database, for a consult of its topic."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name).resolve() / "11111111-2222-4333-8444-555555555555.db"
+
+    def test_the_text_of_each_step_in_order_ids_left_out(self):
+        from covey.backends.agy import trajectory
+
+        conversation(self.path, [(0, trajectory.INPUT, step("请把 RLAC 的 Wiki 收口")),
+                                 (1, trajectory.ANSWER, step("先看 T518 的初稿")),
+                                 (2, trajectory.TOOL, step('{"Path":"/work/wiki.md"}', "Showing lines 1-3 of 3"))])
+        found = trajectory.steps(self.path)
+        self.assertEqual([(idx, kind) for idx, kind, _ in found], [(0, 14), (1, 15), (2, 132)])
+        self.assertEqual(found[0][2], ["请把 RLAC 的 Wiki 收口"])
+        text = trajectory.digest(self.path)
+        self.assertTrue(text.startswith("原会话的轨迹（共 3 步"))
+        self.assertLess(text.index("收到：请把 RLAC 的 Wiki 收口"), text.index("回复：先看 T518 的初稿"))
+        self.assertIn('工具：{"Path":"/work/wiki.md"} ‖ Showing lines 1-3 of 3', text)
+        self.assertNotIn("0f6ceb42", text)
+        self.assertNotIn("call_", text)
+
+    def test_the_latest_steps_and_the_earlier_messages_fit_the_limit(self):
+        from covey.backends.agy import trajectory
+
+        rows = [(n, trajectory.INPUT if n % 10 == 0 else trajectory.TOOL, step(f"第 {n} 步做的事 " + "字" * 400))
+                for n in range(200)]
+        conversation(self.path, rows)
+        text = trajectory.digest(self.path, 6000)
+        self.assertLessEqual(len(text), 6000)
+        self.assertTrue(text.endswith("…"))
+        self.assertIn("[199] 工具：第 199 步做的事", text.splitlines()[-1])
+        earlier, _latest = text.split("最近的步骤：")
+        self.assertIn("更早收到的消息：", earlier)
+        kept = [line for line in earlier.splitlines() if line.startswith("[")]
+        self.assertTrue(kept and all("] 收到：" in line for line in kept))
+        self.assertNotIn("[1] 工具", text)
+
+    def test_a_turn_writing_beside_the_reader_is_not_held_up_and_what_it_has_not_committed_is_not_read(self):
+        import sqlite3
+        from covey.backends.agy import trajectory
+
+        conversation(self.path, [(0, trajectory.INPUT, step("开始"))])
+        writer = sqlite3.connect(self.path, isolation_level=None)
+        self.addCleanup(writer.close)
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("INSERT INTO steps VALUES (1, 15, ?)", (step("写到一半"),))
+        self.assertEqual([idx for idx, _, _ in trajectory.steps(self.path)], [0])
+        writer.execute("COMMIT")
+        self.assertEqual([idx for idx, _, _ in trajectory.steps(self.path)], [0, 1])
+
+    def test_what_cannot_be_read_gives_nothing(self):
+        from covey.backends.agy import trajectory
+
+        self.assertEqual(trajectory.digest(self.path), "")
+        self.path.write_bytes(b"not a database")
+        self.assertEqual(trajectory.digest(self.path), "")
+        self.assertEqual(trajectory.texts(b"\xff\xff\xff"), [])
+        self.assertEqual(trajectory.texts(None), [])
+
+
+class AntigravityConsultTest(unittest.TestCase):
+    """An ask's turn on Antigravity: a scratch home with the allow list as its one hook, no automatic approval, the deny
+    rules and reading outside the workspace, never a conversation of before."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.real = self.root / "home"
+        cli = self.real / ".gemini" / "antigravity-cli"
+        cli.mkdir(parents=True)
+        (cli / "antigravity-oauth-token").write_text("fake-token")
+        (cli / "conversations").mkdir()
+        config = self.real / ".gemini" / "config"
+        config.mkdir()
+        (config / "mcp_config.json").write_text('{"mcpServers": {"mine": {"command": "x"}}}')
+        (config / "hooks.json").write_text('{"mine": {}}')
+
+    def ctx(self, **options):
+        return make_context(self.root / "work", backend_cmd=["agy"], state_dir=self.root / "state",
+                            topic_id=collab.channel_id("c" * 24, "a1" * 16), options=options)
+
+    def test_its_command_line_asks_for_no_approval_resumes_nothing_and_reads_outside_the_workspace(self):
+        import json
+        from covey.backends.agy.bridge import READ_ONLY_SETTINGS, AntigravityBackend
+
+        backend = AntigravityBackend()
+        with mock.patch.object(backend, "levels", return_value=None):
+            argv = backend.argv(self.ctx(**{TOOL_LIMIT: CONSULT}), "22222222-2222-4333-8444-555555555555")
+            self.assertNotIn("--dangerously-skip-permissions", argv)
+            self.assertNotIn("--conversation", argv)
+            settings = json.loads(argv[argv.index("--settings") + 1])
+            self.assertEqual(settings["permissions"], READ_ONLY_SETTINGS["permissions"])
+            self.assertIs(settings["allowNonWorkspaceAccess"], True)
+            lead = backend.argv(self.ctx(**{TOOL_LIMIT: LEAD}), "22222222-2222-4333-8444-555555555555")
+            self.assertIn("--dangerously-skip-permissions", lead)
+            self.assertIn("--conversation", lead)
+            self.assertEqual(json.loads(lead[lead.index("--settings") + 1]), READ_ONLY_SETTINGS)
+        self.assertIn("只读咨询", backend.prompt_runtime_note(self.ctx(**{TOOL_LIMIT: CONSULT})))
+        self.assertEqual(backend.prompt_notes(self.ctx(**{TOOL_LIMIT: CONSULT})), ())
+
+    def test_its_home_has_the_login_and_the_allow_list_and_none_of_the_owners_servers_hooks_or_conversations(self):
+        import json
+        from covey.backends.agy import home as agy_home
+        from covey.backends.agy.bridge import Homes
+
+        homes = Homes(self.ctx(**{TOOL_LIMIT: CONSULT}), rules="规则", conversation="22222222-2222-4333-8444-555555555555")
+        env = homes.env({"HOME": str(self.real), "PATH": "/bin"})
+        home = Path(env["HOME"])
+        self.assertNotEqual(home, self.real)
+        cli = home / ".gemini" / "antigravity-cli"
+        self.assertEqual((cli / "antigravity-oauth-token").read_text(), "fake-token")
+        self.assertFalse((cli / "conversations").exists())
+        config = home / ".gemini" / "config"
+        self.assertFalse((config / "mcp_config.json").exists())
+        self.assertFalse((home / ".gemini" / "GEMINI.md").exists())
+        hooks = json.loads((config / "hooks.json").read_text())
+        self.assertEqual(list(hooks), [agy_home.CONSULT_NAME])
+        command = hooks[agy_home.CONSULT_NAME]["PreToolUse"][0]["hooks"][0]["command"]
+        self.assertIn(str(agy_home.CONSULT_HOOK), command)
+        homes.check("22222222-2222-4333-8444-555555555555")
+        homes.close()
+        self.assertFalse(home.exists())
+
+    def test_it_never_runs_without_its_hook(self):
+        from covey.backends.agy.bridge import Homes
+
+        homes = Homes(self.ctx(**{TOOL_LIMIT: CONSULT}))
+        with mock.patch("covey.backends.agy.bridge.write_consult_hooks", side_effect=OSError("disk")):
+            with self.assertRaisesRegex(RuntimeError, "工具守卫"):
+                homes.env({"HOME": str(self.real)})
+        self.assertEqual(list((self.root / "state" / "tmp").iterdir()), [])
+
+    def test_the_hook_lets_reading_tools_through_and_refuses_the_rest_and_what_it_cannot_read(self):
+        import json
+        from covey.backends.agy import consult_hook
+
+        for tool in ("read_file", "view_file", "grep_search", "find_by_name", "list_dir"):
+            self.assertEqual(consult_hook.decide({"toolCall": {"name": tool}}), consult_hook.PASS, tool)
+        for tool in ("write_file", "edit_file", "run_command", "search_web", "read_url_content", "invoke_subagent",
+                     "schedule", "mcp_bridge_topics_list", ""):
+            self.assertEqual(consult_hook.decide({"toolCall": {"name": tool}})["decision"], "deny", tool)
+        self.assertEqual(consult_hook.decide(None)["decision"], "deny")
+        for stdin, decision in (('{"toolCall": {"name": "read_file"}}', "ask"),
+                                ('{"toolCall": {"name": "run_command"}}', "deny"),
+                                ("not json", "deny")):
+            done = subprocess.run([sys.executable, "-I", "-B", str(consult_hook.__file__)], input=stdin,
+                                  capture_output=True, text=True, timeout=30, check=True)
+            self.assertEqual(json.loads(done.stdout)["decision"], decision, stdin)
+
+    def test_a_channels_turn_from_a_helper_on_antigravity_has_its_conversation_after_the_record(self):
+        if not hasattr(collab_channel, "record_note") or not hasattr(collab, "TRAIL"):
+            self.skipTest("collab_channel.record_note / collab.TRAIL merged in Workstream 1")
+        from covey.core.jobs import upsert_job_record
+
+        state, helper = self.root / "state", "a1" * 16
+        channel = collab.channel_id("c" * 24, helper)
+        write_json(state / "topics" / helper / "topic.json", {"topic_id": helper, "chat_id": "oc_1", "workdir": "/work",
+                                                              "harness_id": "agy"})
+        (state / "topics" / helper / "agy_session_id").write_text("11111111-2222-4333-8444-555555555555")
+        write_json(state / "topics" / channel / "topic.json",
+                   {"topic_id": channel, "chat_id": "oc_1", "workdir": "/work", "harness_id": "agy",
+                    collab_channel.FIELD: {"helper": helper, "collab": "c" * 24}})
+        digest = mock.Mock(return_value="原会话的轨迹（共 3 步）\n[2] 工具：读了 wiki.md")
+        harness = SimpleNamespace(spec=SimpleNamespace(session_filename="agy_session_id",
+                                                       session_pattern=__import__("re").compile(r"[0-9a-f-]{36}")),
+                                  store=SimpleNamespace(transcript=lambda workdir, sid: None),
+                                  backend=SimpleNamespace(session_digest=digest,
+                                                          capabilities=lambda ctx: HarnessCapabilities(collab=True,
+                                                                                                       read_only=True)))
+        ctx = make_context(Path("/work"), state_dir=state, topic_id=channel,
+                           history_path=state / "topics" / channel / "history.jsonl", options={TOOL_LIMIT: CONSULT})
+        job = make_job(job_id=3, message_id="collab-x-1", chat_id="oc_1", topic_id=channel)
+        upsert_job_record(state, job.message_id, job_id=3, topic_id=channel, chat_id="oc_1", status="running")
+        found, _ = collab_channel.fork_start(harness, lambda _: None, ctx, job, [])
+        digest.assert_called_once_with(ctx, "11111111-2222-4333-8444-555555555555")
+        self.assertEqual(find_job_record(state, job.message_id)[collab_channel.EVIDENCE]["level"], collab.TRAIL)
+        note = collab_channel.record_note(found)
+        self.assertIn("只读读出的原会话轨迹", note)
+        self.assertIn("[2] 工具：读了 wiki.md", note)
+        self.assertNotIn(collab_channel.RECORD_NOTE, note)
+        digest.side_effect = ValueError("locked")
+        found, _ = collab_channel.fork_start(harness, lambda _: None, ctx, job, [])
+        self.assertEqual(find_job_record(state, job.message_id)[collab_channel.EVIDENCE]["level"], collab.RECORD)
+        self.assertEqual(collab_channel.record_note(found), "\n\n" + collab_channel.RECORD_NOTE)
+        self.assertEqual(collab_channel.record_note(make_context(Path("/work"))), "")
 
 
 if __name__ == "__main__":

@@ -52,18 +52,10 @@ test('都传好了：标题是个数和第一个文件，“等”只在不止�
   assert.deepEqual(artifactFold([up('REPORT.md')]), { title: '产物 1 个 · REPORT.md', bad: '', open: false });
 });
 
-test('还在传：标题写上传中，不提没传上的', () => {
-  const f = artifactFold([up('a.md'), { name: 'b.zip', uploading: true }]);
-  assert.deepEqual(f, { title: '产物 2 个 · 上传中', bad: '', open: false });
-});
-
-test('有传不上的：标题后面写几个未上传，默认展开（和飞书答案卡一样）', () => {
-  const f = artifactFold([up('a.md'), { name: 'big.bin', error: '仅支持非空且不超过 200 MB 的文件' }]);
-  assert.deepEqual(f, { title: '产物 2 个 · a.md 等', bad: '1 个未上传', open: true });
-});
-
-test('从没传过的旧产物：写未上传，但不自己展开', () => {
-  assert.deepEqual(artifactFold([{ name: 'old.md' }]), { title: '产物 1 个 · old.md', bad: '1 个未上传', open: false });
+test('还在传或未上传飞书云盘时：默认一律收起，支持本地预览，不展示云盘“上传中/未上传”干扰', () => {
+  assert.deepEqual(artifactFold([up('a.md'), { name: 'b.zip', uploading: true }]), { title: '产物 2 个 · a.md 等', bad: '', open: false });
+  assert.deepEqual(artifactFold([up('a.md'), { name: 'big.bin', error: '仅支持非空且不超过 200 MB 的文件' }]), { title: '产物 2 个 · a.md 等', bad: '', open: false });
+  assert.deepEqual(artifactFold([{ name: 'old.md' }]), { title: '产物 1 个 · old.md', bad: '', open: false });
 });
 
 test('第一个文件名太长时截断', () => {

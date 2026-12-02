@@ -165,7 +165,7 @@ class HarnessSwitch(CardActionQueue):
     def lead_context(self, ctx, topic_id, chat, project):
         """(app, context, topic.json) of project ``project``'s lead ``topic_id`` in ``chat`` (app/lead_harness.py ``target``:
         the context that of the 专项卡's message); Nones when it is not that project's lead in this chat."""
-        found = lead_harness.target(self.topics, ctx.state_dir, topic_id, chat, str(project))
+        found = lead_harness.target(self.topics, ctx.state_dir, topic_id, chat, str(project), allow_alias=True)
         return found[:3] if found else (None, None, None)
 
     @staticmethod
@@ -194,8 +194,9 @@ class HarnessSwitch(CardActionQueue):
         kind = raw.get("kind")
         if kind == OPEN:
             if not self.submit("switch card not opened", self.open, ctx, event, raw):
+                project = str(raw.get(LEAD) or projects.lead_record(ctx.state_dir, raw.get("topic_id"), chat).get("id") or "")
                 self.dropped(ctx, event, raw.get("topic_id"), "换配置卡片暂时没有打开（处理队列已满），请稍后再点一次“换配置”。",
-                             bool(raw.get(RELAY)), str(raw.get(LEAD) or ""))
+                             bool(raw.get(RELAY)), project)
             return
         token = raw.get("token")
         if not valid_token(token):
@@ -320,17 +321,21 @@ class HarnessSwitch(CardActionQueue):
 
     def open(self, ctx, event, raw):
         chat, click = str(event.get("chat_id") or ""), str(event.get("event_id") or event.get("message_id") or "")
-        project = str(raw.get(LEAD) or "")  # A 专项卡's 换配置: its project's lead, as it is now (no binding to check).
+        from_project_card = bool(raw.get(LEAD))
+        # A 专项卡's 换配置 names ``LEAD``; a lead's failed recovery card only carries ``topic_id`` + ``binding_revision``.
+        project = str(raw.get(LEAD) or projects.lead_record(ctx.state_dir, raw.get("topic_id"), chat).get("id") or "")
         app, target, topic = self.topic_context(ctx, raw.get("topic_id"), chat, project)
         if app is None:
             if project:  # Not this chat's lead, projects off, no card, or the lead's Harness is not enabled here.
                 self.topics.runtime.log(f"lead switch not opened project={project[:8]}: no lead to switch here")
             return
+        if project and not target.reply_to_message_id and event.get("message_id"):
+            target = dataclasses.replace(target, reply_to_message_id=str(event.get("message_id") or ""))
         top = bool(raw.get(RELAY))  # A relay card's, at the private chat's top level: answered there.
         if project and not self.topics.runtime.access.is_owner(str(event.get("operator_id") or "")):
             self.tell(app, target, chat, "只有主人能换专项负责人的配置。", "owner", click)
             return
-        if not project and not current_binding_card(ctx.state_dir, topic, raw, chat):
+        if not from_project_card and not current_binding_card(ctx.state_dir, topic, raw, chat):
             # A 停住了 relay's 换个模型 says so on its own card, redrawn (as its 检查并继续, app/card_routing.py job_route).
             if not (top and self.relay_redrawn(ctx, app, raw, chat)):
                 self.tell(app, target, chat, STALE_CARD, "stale", click, top)
@@ -464,9 +469,9 @@ class HarnessSwitch(CardActionQueue):
                     # The topic's own model and budget, untouched: kept exactly (a budget preset, a native default).
                     model, effort = str(topic.get("model") or ""), str(topic.get("effort") or "")
                 was = topic.get(REDACTION_KEY) is True
-                # compat(ecb0458): a card from before its 敏感词脱敏 select leaves the topic's choice as it is; retire
-                # when no switch-forms record lacks the select's field (compat_report: switch-form-fields)
-                redaction = record["selected_redaction"] == "on" if "selected_redaction" in record else was
+                if record.get("selected_redaction") not in ("off", "on") or "selected_workspace" not in record:
+                    raise ValueError("配置卡信息不完整，请重新打开换配置")
+                redaction = record["selected_redaction"] == "on"
                 if redaction and not choice.get("redaction"):
                     raise ValueError(REDACTION_ONLY)
                 if lead_of(record) and not lead_harness.can_lead(choice):
@@ -494,6 +499,10 @@ class HarnessSwitch(CardActionQueue):
                 self.refuse(ctx, path, record, app, target, chat, click, reason)
                 return
             if switched is not None:
+                if lead_of(record):
+                    from covey.app import project_loop
+
+                    project_loop.resume_lead_wakes(ctx.state_dir, lead_of(record))
                 try:
                     model_usage.record(ctx.state_dir, chat, record["selected_model"], record.get("selected_effort") or "",
                                        mode, "switch", form=path.stem)

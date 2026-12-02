@@ -118,17 +118,46 @@ export function listIndent(value: string, start: number, end: number, outdent: b
   return { value: v, start: s, end: start === end ? s : Math.max(s, end + total) };
 }
 
-/** 发送键的说法：Mac 上是 ⌘，别处是 Ctrl */
+/** 组合回车键的说法：Mac 上是 ⌘+Enter，别处是 Ctrl+Enter */
 export function sendKey(platform: string): string {
   return /Mac|iPhone|iPad|iPod/u.test(platform) ? '⌘+Enter' : 'Ctrl+Enter';
 }
 
-/** 这台机器上的发送键（提示行、问题面板、发送钮的说明共用） */
-export const SEND_KEY: string = sendKey(typeof navigator === 'undefined' ? '' : navigator.platform || navigator.userAgent || '');
+/** 换行快捷键（⌘+Enter / Ctrl+Enter） */
+export const NEWLINE_KEY: string = sendKey(typeof navigator === 'undefined' ? '' : navigator.platform || navigator.userAgent || '');
+
+/** 发送快捷键：Enter */
+export const SEND_KEY = 'Enter';
+
+/** 纯触屏设备（无精细指针）上回车保留给软键盘换行，点发送按钮发出 */
+export function isTouchOnly(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return window.matchMedia('(pointer: coarse)').matches && !window.matchMedia('(pointer: fine)').matches;
+}
 
 /** 文件大小：12 KB、3.4 MB */
 export function fmtSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
   return `${(bytes / 1024 / 1024).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MB`;
+}
+
+export interface SlashTrigger {
+  prefix: '/' | '$';
+  query: string;
+  from: number;
+  to: number;
+}
+
+const SLASH_AT = /(?:^|[\s\u3000])([/$])([A-Za-z0-9_.-]*)$/u;
+
+/** 检测光标前是否正在输入 /命令 或 $skill（行首或空白之后才触发，避免 URL 里的斜杠误弹） */
+export function slashAt(text: string, caret: number): SlashTrigger | null {
+  const before: string = text.slice(0, caret);
+  const m: RegExpExecArray | null = SLASH_AT.exec(before);
+  if (!m) return null;
+  const prefix = m[1] as '/' | '$';
+  const query: string = m[2];
+  const from: number = caret - query.length - 1;
+  return { prefix, query, from, to: caret };
 }

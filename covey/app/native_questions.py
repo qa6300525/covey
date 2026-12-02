@@ -5,6 +5,7 @@ is registered here too (``defer_question``); checkpoint_questions.py shows it af
 
 from __future__ import annotations
 
+import logging
 import hashlib
 import json
 import time
@@ -113,6 +114,8 @@ class NativeQuestions:
             if rpc is not None:
                 rpc.reject_question(data["request_id"], "Secret or empty questions cannot be collected in Feishu")
             return None
+        cp = read_checkpoint(Path(job.checkpoint_path)) if job.checkpoint_path else {}
+        origin = str(data.get("origin") or (cp.get("origin") if defer_question else "") or "").strip()
         token = hashlib.sha256(f"{job.message_id}-{data['request_id']}".encode()).hexdigest()[:16]
         record = {
             "token": token,
@@ -124,12 +127,12 @@ class NativeQuestions:
             "binding_revision": ctx.options.get("binding_revision", 1),
             "card_id": job.progress.card_id if job.progress else "",
             "questions": data["questions"],
-            "blocking": data.get("isBlocking", True)
-            or read_checkpoint(Path(job.checkpoint_path)).get("requires_user") is True,
+            "blocking": data.get("isBlocking", True) or cp.get("requires_user") is True,
             "request_id": data["request_id"],
             "backend_session_id": getattr(rpc, "session_id", "") or getattr(rpc, "thread_id", ""),
             "status": "pending",
             "created_at": time.time(),
+            **({"origin": origin} if origin else {}),
         }
         pause_question = (not defer_question and record["blocking"] and rpc is not None
             and not getattr(rpc, "native_blocking_questions", False)
@@ -250,5 +253,6 @@ class NativeQuestions:
                     self.questions.display.commit_display(ctx, path, True)
             upsert_job_record(ctx.state_dir, job.message_id, question_delivery_ok=True)
             return "原生问题控件已重新投递；仍由原任务等待回答，没有重新执行。"
-        except Exception:
+        except Exception as exc:  # Unconfirmed delivery: leave the question pending and never submit an answer here.
+            logging.getLogger(__name__).warning("native question retry failed: %s", type(exc).__name__)
             return "原生问题已失效或投递状态未确认；没有发送答案或重新执行任务。"

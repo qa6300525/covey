@@ -20,6 +20,7 @@ ended task cards (and ↩️ 回退 beside it on a finished one, app/rewind.py).
 """
 from __future__ import annotations
 
+import logging
 import dataclasses
 import json
 import time
@@ -137,8 +138,8 @@ def _say(note, text):
         return
     try:
         note(text)
-    except Exception:  # noqa: BLE001 - only the card line failed
-        pass
+    except Exception as exc:  # only the card line failed
+        logging.getLogger(__name__).warning("handoff progress callback failed: %s", type(exc).__name__)
 
 
 def _show(show, element):
@@ -147,8 +148,8 @@ def _show(show, element):
         return
     try:
         show(element)
-    except Exception:  # noqa: BLE001 - only the block failed
-        pass
+    except Exception as exc:  # only the block failed
+        logging.getLogger(__name__).warning("handoff card callback failed: %s", type(exc).__name__)
 
 
 def capped(rows, limit=MESSAGE_CHARS):
@@ -173,8 +174,10 @@ def settled(ctx, revision):
     if marker.exists():
         return True
     try:
+        # A stopped or rate-limited turn that kept its session (``session_kept``, app/sessions.py keeps) counts too.
         found = any(int(r.get("binding_revision") or 0) == revision and r.get("session_id")
-                    and r.get("native_resume_allowed") is True for r in topic_job_records(ctx.state_dir, ctx.topic_id))
+                    and (r.get("native_resume_allowed") is True or r.get("session_kept") is True)
+                    for r in topic_job_records(ctx.state_dir, ctx.topic_id))
     except (OSError, ValueError, TypeError):
         return False
     if found:

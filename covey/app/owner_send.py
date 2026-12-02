@@ -79,8 +79,31 @@ def turn_note(ctx, job) -> str:
             return ""
         lines = records.turn_lines(ctx.state_dir, topic)
         return "\n\n" + records.RULE + ("\n之前的代发草稿：\n" + "\n".join(lines) if lines else "")
-    except Exception:  # noqa: BLE001 - a turn never fails for its note
+    except (OSError, ValueError):  # a turn never fails for its note
         return ""
+
+
+def untaken(ctx, job, prior):
+    """``prior``, the earlier checkpoint a turn is shown (app/runs.py _checkpoint_note), without the ``send_as_owner``
+    entries the Bridge took in already (a record of that id in the topic): where they stand is in ``turn_note``, and a
+    turn that copies them back as they were only makes a card it never meant (T825). Those never taken in (their turn
+    failed) stay. ``prior`` itself when there is nothing to leave out; never raises. Read only: a task runner calls it."""
+    try:
+        topic = str(getattr(job, "topic_id", "") or getattr(ctx, "topic_id", "") or "")
+        nested = isinstance(prior, dict) and isinstance(prior.get("checkpoint"), dict)
+        checkpoint = prior.get("checkpoint") if nested else prior
+        entries = checkpoint.get(records.FIELD) if isinstance(checkpoint, dict) else None
+        if not topic or not isinstance(entries, list) or not entries:
+            return prior
+        taken = {record.get("ref") for record in records.topic_records(ctx.state_dir, topic)}
+        left = [entry for entry in entries if not (isinstance(entry, dict) and str(entry.get("id") or "").strip()
+                                                   and " ".join(str(entry["id"]).split())[:records.REF_CHARS] in taken)]
+        if len(left) == len(entries):
+            return prior
+        checkpoint = {k: v for k, v in checkpoint.items() if k != records.FIELD} | ({records.FIELD: left} if left else {})
+        return {**prior, "checkpoint": checkpoint} if nested else checkpoint
+    except Exception:  # noqa: BLE001 - the note goes on as it was
+        return prior
 
 
 def ask_message(record, words) -> str:

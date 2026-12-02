@@ -1,0 +1,599 @@
+/* ==========================================================================
+   Covey 主题配色体系、低饱和微彩 T 号、三栏自适应与统一轻工具条（叠在 craft.css 之后）
+   ========================================================================== */
+
+/* ---------- 1. 六套精选主题配色方案 ---------- */
+
+/* 1) 晨雾微光（Mist · 默认浅色：珠光雾白画布让纯白卡片自然悬浮） */
+.cv.pal-mist {
+  --bg: #f6f8fb;
+  --side: #eef1f6;
+  --s1: #ffffff;
+  --s2: #f3f5f9;
+  --s3: #eaeef5;
+  --s4: #dfe5ef;
+  --line: rgb(15 23 42 / 7%);
+  --line2: rgb(15 23 42 / 12.5%);
+  --hi: inset 0 1px 0 rgb(255 255 255 / 92%);
+  --t1: #121621;
+  --t2: #434b5c;
+  --t3: #6e778a;
+  --t4: #98a1b3;
+  --read: #1e2432;
+  --hover: rgb(15 23 42 / 4.2%);
+  --sel: rgb(75 86 210 / 8%);
+  --a1: #4b56d2;
+  --a2: #636ef0;
+  --accent-t: #3f49be;
+  --said-bg: #eef1f8;
+  --said-line: rgb(75 86 210 / 12%);
+  --craft-hd-bg: rgb(246 248 251 / 86%);
+  --craft-card-shadow: 0 1px 2px rgb(15 23 42 / 3.5%), 0 6px 20px -10px rgb(15 23 42 / 7%);
+  --band-bg: linear-gradient(135deg, rgb(75 86 210 / 8%), rgb(99 110 240 / 2.5%) 68%), #ffffff;
+  --band-edge: inset 0 0 0 1px rgb(75 86 210 / 14%), 0 2px 10px -4px rgb(15 23 42 / 5%);
+  --band-grid: rgb(75 86 210 / 5.5%);
+  --num-grad: linear-gradient(180deg, #2d3699 15%, #4b56d2 95%);
+}
+
+/* 2) 宣纸暖陶（Paper · Claude 温润暖白风） */
+.cv.pal-paper {
+  --bg: #faf8f3;
+  --side: #f2eee6;
+  --s1: #ffffff;
+  --s2: #f5f2eb;
+  --s3: #ece7dd;
+  --s4: #e1dbd0;
+  --line: rgb(42 33 24 / 7.5%);
+  --line2: rgb(42 33 24 / 13.5%);
+  --hi: inset 0 1px 0 rgb(255 255 255 / 92%);
+  --t1: #1f1c18;
+  --t2: #4f483f;
+  --t3: #7c7367;
+  --t4: #a39a8e;
+  --read: #29241f;
+  --hover: rgb(42 33 24 / 4.5%);
+  --sel: rgb(191 91 61 / 9%);
+  --a1: #bf5b3d;
+  --a2: #d67252;
+  --accent-t: #a94b2f;
+  --said-bg: #f3eee5;
+  --said-line: rgb(191 91 61 / 14%);
+  --craft-hd-bg: rgb(250 248 243 / 86%);
+  --craft-card-shadow: 0 1px 2px rgb(42 33 24 / 4%), 0 6px 20px -10px rgb(42 33 24 / 8%);
+  --band-bg: linear-gradient(135deg, rgb(191 91 61 / 9%), rgb(214 114 82 / 2.5%) 68%), #ffffff;
+  --band-edge: inset 0 0 0 1px rgb(191 91 61 / 16%), 0 2px 10px -4px rgb(42 33 24 / 5%);
+  --band-grid: rgb(191 91 61 / 6%);
+  --num-grad: linear-gradient(180deg, #873820 15%, #bf5b3d 95%);
+}
+
+/* 3) 竹青松石（Sage · 自然护眼绿调） */
+.cv.pal-sage {
+  --bg: #f4f8f5;
+  --side: #ebf1ed;
+  --s1: #ffffff;
+  --s2: #eef4f0;
+  --s3: #e3ece6;
+  --s4: #d5e2da;
+  --line: rgb(18 40 30 / 7.5%);
+  --line2: rgb(18 40 30 / 13%);
+  --hi: inset 0 1px 0 rgb(255 255 255 / 92%);
+  --t1: #13211a;
+  --t2: #3d5147;
+  --t3: #687d72;
+  --t4: #92a69b;
+  --read: #1b2c24;
+  --hover: rgb(18 40 30 / 4.2%);
+  --sel: rgb(33 120 90 / 9%);
+  --a1: #21785a;
+  --a2: #2d9471;
+  --accent-t: #1a664c;
+  --said-bg: #e9f2ed;
+  --said-line: rgb(33 120 90 / 14%);
+  --craft-hd-bg: rgb(244 248 245 / 86%);
+  --craft-card-shadow: 0 1px 2px rgb(18 40 30 / 3.5%), 0 6px 20px -10px rgb(18 40 30 / 7%);
+  --band-bg: linear-gradient(135deg, rgb(33 120 90 / 8.5%), rgb(45 148 113 / 2.5%) 68%), #ffffff;
+  --band-edge: inset 0 0 0 1px rgb(33 120 90 / 16%), 0 2px 10px -4px rgb(18 40 30 / 5%);
+  --band-grid: rgb(33 120 90 / 5.5%);
+  --num-grad: linear-gradient(180deg, #15533d 15%, #21785a 95%);
+}
+
+/* 4) 烟粉石英（Rose · 温婉石英粉紫） */
+.cv.pal-rose {
+  --bg: #faf6f8;
+  --side: #f3ecef;
+  --s1: #ffffff;
+  --s2: #f6eff2;
+  --s3: #eee5ea;
+  --s4: #e3d7de;
+  --line: rgb(45 20 35 / 7.5%);
+  --line2: rgb(45 20 35 / 13%);
+  --hi: inset 0 1px 0 rgb(255 255 255 / 92%);
+  --t1: #22161d;
+  --t2: #54414c;
+  --t3: #806c77;
+  --t4: #a896a0;
+  --read: #2d1e27;
+  --hover: rgb(45 20 35 / 4.2%);
+  --sel: rgb(155 63 107 / 9%);
+  --a1: #9b3f6b;
+  --a2: #b85283;
+  --accent-t: #86325a;
+  --said-bg: #f4ebf0;
+  --said-line: rgb(155 63 107 / 14%);
+  --craft-hd-bg: rgb(250 246 248 / 86%);
+  --craft-card-shadow: 0 1px 2px rgb(45 20 35 / 3.5%), 0 6px 20px -10px rgb(45 20 35 / 7%);
+  --band-bg: linear-gradient(135deg, rgb(155 63 107 / 8.5%), rgb(184 82 131 / 2.5%) 68%), #ffffff;
+  --band-edge: inset 0 0 0 1px rgb(155 63 107 / 16%), 0 2px 10px -4px rgb(45 20 35 / 5%);
+  --band-grid: rgb(155 63 107 / 5.5%);
+  --num-grad: linear-gradient(180deg, #6e2649 15%, #9b3f6b 95%);
+}
+
+/* 5) 曜石深空（Obsidian · 极客深色） */
+.cv.pal-obsidian {
+  --bg: #0c0e13;
+  --side: #11141b;
+  --s1: #161a23;
+  --s2: #1c212c;
+  --s3: #232937;
+  --s4: #2b3344;
+  --line: rgb(255 255 255 / 7%);
+  --line2: rgb(255 255 255 / 13%);
+  --t1: #f2f4f8;
+  --t2: #b5bcc9;
+  --t3: #7e8696;
+  --t4: #565d6c;
+  --read: #dde2eb;
+  --hover: rgb(255 255 255 / 5%);
+  --sel: rgb(110 123 242 / 14%);
+  --a1: #6e7bf2;
+  --a2: #8b7cf6;
+  --accent-t: #9aa5ff;
+  --said-bg: #1b202c;
+  --said-line: rgb(255 255 255 / 9%);
+  --craft-hd-bg: rgb(12 14 19 / 84%);
+  --band-bg: linear-gradient(135deg, rgb(110 123 242 / 16%), rgb(110 123 242 / 4%) 70%), #161a23;
+  --band-edge: inset 0 0 0 1px rgb(110 123 242 / 22%), inset 0 1px 0 rgb(190 198 255 / 18%);
+  --band-grid: rgb(110 123 242 / 9%);
+  --num-grad: linear-gradient(180deg, #ffffff 20%, #a9b2ff 95%);
+}
+
+/* 6) 极夜冰川（Nord · 北欧深蓝灰护眼夜间） */
+.cv.pal-nord {
+  --bg: #101620;
+  --side: #141c28;
+  --s1: #192231;
+  --s2: #1f2a3c;
+  --s3: #263348;
+  --s4: #2f3e57;
+  --line: rgb(226 238 255 / 7.5%);
+  --line2: rgb(226 238 255 / 13.5%);
+  --t1: #ecf2fa;
+  --t2: #b4c2d6;
+  --t3: #7e90a8;
+  --t4: #56677e;
+  --read: #d9e3f0;
+  --hover: rgb(226 238 255 / 5%);
+  --sel: rgb(56 189 248 / 13%);
+  --a1: #38bdf8;
+  --a2: #60a5fa;
+  --accent-t: #7dd3fc;
+  --said-bg: #1d283a;
+  --said-line: rgb(125 211 252 / 12%);
+  --craft-hd-bg: rgb(16 22 32 / 84%);
+  --band-bg: linear-gradient(135deg, rgb(56 189 248 / 15%), rgb(96 165 250 / 4%) 70%), #192231;
+  --band-edge: inset 0 0 0 1px rgb(56 189 248 / 22%), inset 0 1px 0 rgb(186 230 253 / 16%);
+  --band-grid: rgb(56 189 248 / 8.5%);
+  --num-grad: linear-gradient(180deg, #f0f9ff 20%, #7dd3fc 95%);
+}
+
+/* 让浅色主题下的输入框焦点环、主按钮、侧栏选中态全部跟随当前主题色 --a1，不再写死紫蓝 */
+.cv.light .a-side .a-tp.on,
+.cv.light .a-side .a-nav.on,
+.cv.light .row.on {
+  background: var(--s1);
+  color: var(--t1);
+  box-shadow: 0 1px 3px rgb(15 23 42 / 6%), 0 0 0 1px var(--line);
+}
+
+.cv.light .wfc {
+  background: var(--s1);
+}
+
+.cv.light .composer {
+  background: var(--s1);
+  border: 1px solid var(--line2);
+  box-shadow: 0 2px 6px rgb(15 23 42 / 3.5%), 0 12px 30px -10px rgb(15 23 42 / 9%);
+}
+
+.cv.light .composer:focus-within {
+  border-color: color-mix(in srgb, var(--a1) 46%, var(--line2));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--a1) 11%, transparent), 0 12px 30px -10px rgb(15 23 42 / 11%);
+}
+
+.cv .btn.pri {
+  background: var(--a1);
+  border-color: color-mix(in srgb, var(--a1) 85%, #000);
+  color: #ffffff;
+}
+
+.cv.pal-nord .btn.pri {
+  color: #09111a;
+  font-weight: 600;
+}
+
+.cv.light .send {
+  background: var(--a1);
+  color: #ffffff;
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--a1) 32%, transparent);
+}
+
+/* ---------- 2. T 号徽标三种风格（默认：bmode-soft 低饱和微彩） ---------- */
+
+/* 默认：低饱和微彩（极浅矿物色淡底 + 高对比深色字，对比度 > 8:1，清晰柔和） */
+.cv.bmode-soft .a-tbadge:not(.none),
+.cv.bmode-soft :is(.msg .who, .mtop h1) .a-tbadge:not(.none) {
+  background: color-mix(in srgb, var(--tb-c, var(--a1)) 13%, #ffffff);
+  color: color-mix(in srgb, var(--tb-c, var(--a1)) 72%, #0f172a);
+  text-shadow: none;
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tb-c, var(--a1)) 24%, transparent);
+}
+
+.cv:not(.light).bmode-soft .a-tbadge:not(.none),
+.cv:not(.light).bmode-soft :is(.msg .who, .mtop h1) .a-tbadge:not(.none) {
+  background: color-mix(in srgb, var(--tb-c, var(--a1)) 22%, var(--s2));
+  color: color-mix(in srgb, var(--tb-c, var(--a1)) 42%, #ffffff);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tb-c, var(--a1)) 36%, transparent);
+}
+
+/* 极简单色 */
+.cv.bmode-mono .a-tbadge:not(.none),
+.cv.bmode-mono :is(.msg .who, .mtop h1) .a-tbadge:not(.none) {
+  background: var(--s2);
+  color: var(--t1);
+  text-shadow: none;
+  font-family: var(--mono);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--line2);
+}
+
+/* 经典醒目 */
+.cv.bmode-vivid .a-tbadge:not(.none),
+.cv.bmode-vivid :is(.msg .who, .mtop h1) .a-tbadge:not(.none) {
+  background: var(--tb-c, var(--a1));
+  color: #ffffff;
+}
+
+/* ---------- 3. 看板三栏自适应（彻底消除右侧栏裁切）与卡片精修 ---------- */
+
+/* 侧栏宽度不在这里定：真侧栏是行内宽度（拖过的宽度或 240px），骨架也照它（Shell.tsx savedSideW）；以前这里的 248px 让首屏跳 8px（T86 体检 S-5） */
+
+.cv .a-center {
+  flex: 1;
+  min-width: 0;
+}
+
+.cv .nb-scroll {
+  min-width: 0;
+  overflow-x: hidden;
+}
+
+.cv .nb-actgrid {
+  grid-template-columns: repeat(auto-fill, minmax(264px, 1fr));
+}
+
+.cv .nb-rail {
+  width: clamp(252px, 21vw, 300px);
+  flex-shrink: 0;
+  background: color-mix(in srgb, var(--side) 55%, var(--bg));
+  padding: 20px 18px;
+}
+
+.cv .nb-usage .nb-meta {
+  white-space: normal;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.cv .nb-rail .a-feed li,
+.cv .nb-rail .a-feed a {
+  min-width: 0;
+}
+
+.cv .nb-rail .a-ft2,
+.cv .nb-rail .a-fl1 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 1280px) {
+  .cv .nb-rail {
+    width: 248px;
+    padding: 18px 14px;
+  }
+}
+
+/* 看板结论带适度收敛字号，更精致透气 */
+.cv .nb-band {
+  padding: 20px 24px 18px;
+  border-radius: 14px;
+}
+
+.cv .nb-n {
+  font-size: 52px;
+  line-height: 54px;
+}
+
+.cv .nb-w {
+  font-size: 22px;
+  line-height: 30px;
+}
+
+/* 看板停住卡右上角「× 终结」轻量次级动作 */
+.cv .nb-acth-right {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cv .nb-end-slot .end-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  font-size: 11.5px;
+  color: var(--t3);
+  transition: background .12s, color .12s, border-color .12s;
+}
+
+@media (hover:hover){.cv .nb-end-slot .end-link:hover:not(:disabled){background:color-mix(in srgb, var(--fail) 9%, transparent);border-color:color-mix(in srgb, var(--fail) 26%, transparent);color:var(--fail)}}
+
+/* ---------- 4. 话题输入框顶栏与底栏和谐化 ---------- */
+
+.cv .mc-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding-bottom: 2px;
+}
+
+.cv .rm-invite,
+.cv .mc-invite {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--t1) 3.5%, transparent);
+  color: var(--t3);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  align-self: center;
+  white-space: nowrap;
+  transition: background .12s, border-color .12s, color .12s;
+}
+
+.cv .rm-invite svg,
+.cv .mc-invite svg {
+  width: 12.5px;
+  height: 12.5px;
+  flex: none;
+}
+
+@media (hover:hover){.cv .rm-invite:hover,.cv .mc-invite:hover{background:var(--hover);border-color:var(--line);color:var(--t1)}}
+
+.cv .mc-invite.open {
+  background: color-mix(in srgb, var(--a1) 10%, var(--s1));
+  border-color: color-mix(in srgb, var(--a1) 35%, var(--line));
+  color: var(--accent-t);
+}
+
+/* 弱化底栏低频源码/放大图标，减少杂乱感 */
+.cv .composer .bar .cp-ic {
+  opacity: .68;
+  transition: opacity .12s, background .12s, color .12s;
+}
+
+.cv .composer .bar .cp-ic:hover,
+.cv .composer .bar .cp-ic.on {
+  opacity: 1;
+}
+
+/* ---------- 5. 设置页「外观」色卡网格 & 侧栏底栏快捷调色浮层 ---------- */
+
+.st-pal-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(196px, 1fr));
+  gap: 10px;
+  padding: 12px;
+}
+
+.st-pal-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--s1);
+  color: var(--t1);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color .14s, box-shadow .14s, transform .12s;
+}
+
+.st-pal-card:hover {
+  border-color: var(--line2);
+  transform: translateY(-1px);
+}
+
+.st-pal-card.on {
+  border-color: var(--a1);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--a1) 20%, transparent);
+}
+
+.st-pal-preview {
+  display: flex;
+  height: 38px;
+  border-radius: 7px;
+  overflow: hidden;
+  border: 1px solid rgb(128 128 128 / 18%);
+}
+
+.st-pal-side {
+  width: 28%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 5px;
+}
+
+.st-pal-side i {
+  display: block;
+  height: 4px;
+  border-radius: 2px;
+  opacity: .55;
+}
+
+.st-pal-canvas {
+  flex: 1;
+  padding: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.st-pal-mini-card {
+  flex: 1;
+  height: 24px;
+  border-radius: 5px;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 8%);
+}
+
+.st-pal-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  flex: none;
+}
+
+.st-pal-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.st-pal-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.st-pal-desc {
+  font-size: 11.5px;
+  color: var(--t3);
+  line-height: 1.35;
+}
+
+/* 侧栏底栏快捷配色按钮与浮层 */
+.sf-theme-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.sf-theme-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--t3);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background .12s, color .12s, border-color .12s;
+}
+
+.sf-theme-btn.on {
+  background: var(--hover);
+  border-color: var(--line);
+  color: var(--t1);
+}
+@media (hover:hover){.sf-theme-btn:hover{background:var(--hover);border-color:var(--line);color:var(--t1)}}
+
+.sf-theme-btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+.sf-theme-pop {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 60;
+  width: 248px;
+  padding: 10px;
+  border-radius: 12px;
+  border: 1px solid var(--line2);
+  background: var(--s1);
+  box-shadow: var(--craft-pop-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sf-theme-hd {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--t3);
+  padding: 0 2px;
+}
+
+.sf-swatches {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+}
+
+.sf-swatch {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--s2);
+  color: var(--t1);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+@media (hover:hover){.sf-swatch:hover{border-color:var(--line2)}}
+
+.sf-swatch.on {
+  border-color: var(--a1);
+  background: color-mix(in srgb, var(--a1) 10%, var(--s1));
+  font-weight: 600;
+}
+
+.sf-ring {
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  flex: none;
+  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 15%);
+}

@@ -101,6 +101,8 @@ def find_leftovers(run_dir: Path, *, root: int | None = None, search=SEARCH_TOOL
     """This user's live processes whose environment names ``run_dir``, started after ``root`` (this process by default)
     and not under it: those under it are its own work (card writes, uploads) or a Harness that has not closed."""
     root = os.getpid() if root is None else root
+    if not os.path.isdir("/proc"):
+        return []
     own = _stat(root)
     if own is None:
         return []

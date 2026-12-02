@@ -1,19 +1,23 @@
 """The daily backup of a state directory: what it holds, writing and verifying one, restoring it, and which old ones go.
 
 A backup copies with no lock held (core/maintenance.py says why that is safe); ``back_up`` is today's alone,
-jobs running or not."""
+jobs running or not. A SQLite database goes in as a consistent copy (its backup API), never as its file and WAL read
+one after the other; the record stores' caches go in not at all (``CACHE_DBS``), nor does a key file."""
 
 from __future__ import annotations
 
 import hashlib
 import io
 import os
+import sqlite3
 import stat
 import tarfile
+import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 
-from covey.core import web_backup
+from covey.core import search_index, sqlite_cache, web_backup
 from covey.core.state import DAY, read_json, read_object, write_json
 
 
@@ -51,11 +55,15 @@ BACKUP_DIRS = {
     # 专项 (core/projects.py) and 整理专项's decisions (projects/tidy/); of a project's folder its memory, index and inbox,
     # not the files its library copied (BACKUP_SKIP).
     "projects",
+    "rules",  # What the owner added to the butler's and the lead's rules (core/role_rules.py).
     "knowledge",  # 知识条目 (core/knowledge.py): what the owner asked to be remembered.
     "status-cards",  # 手上的事's topic cards it pinned: Feishu lists no pins of a private chat (app/pins.py).
-    # 网页工作台 (core/web_sync.py): the ledger of the page's operations, so a restore does none of them twice; its key
-    # is in the config's key_file, outside the state directory.
+    # 网页工作台 (core/web_sync.py): the ledger of the page's operations, so a restore does none of them twice. Not its key
+    # (web-openapi.key, CREDENTIALS) nor the 妙搭 deploy's mirror of the app's repository (repo/, BACKUP_SKIP).
     "web",
+    # @模型 子 Agent (core/subagents.py): their cards and turns, the page's record of them, and whether each was handed
+    # over (a restore hands nothing over twice); not each run's scratch folder runs/ (BACKUP_SKIP).
+    "subagents",
 }
 
 
@@ -77,7 +85,26 @@ BACKUP_FILES = {"workspace-config.json", "session_index.jsonl", "bot-identity.js
 
 # Folders under a backed-up directory that a backup leaves out, by the directory: a project's library/ holds copies of
 # the files the owner gave it, up to core/project_library.py PROJECT_LIMIT a project; its index library.json goes.
-BACKUP_SKIP = {"projects": frozenset({"library"})}
+BACKUP_SKIP = {"projects": frozenset({"library"}),
+               # The 妙搭 deploy's checkout of the app's repository with its node_modules (web/deploy/miaoda/deploy.py): some
+               # 96,000 files, 92% of a backup, that pushed the backups past BACKUP_BYTES (two days kept of seven; T86 体检第 1 条).
+               # The next deploy makes it again.
+               "web": frozenset({"repo"}),
+               "subagents": frozenset({"runs"})}
+
+
+# A file of these never goes into a backup, in whatever directory: a credential (the page's open-interface key
+# web/web-openapi.key was in every backup before T86 体检第 1 条, against core/web_backup.py's word).
+CREDENTIALS = (".key", ".pem")
+
+
+# SQLite databases a backup leaves out: the record stores' caches (core/sqlite_cache.py; a cached record counts only while
+# its file's inode, mtime and size are the same, which no restored file's are) and the search index (core/search_index.py,
+# built again from the turns and checkpoints). A database's -wal, -shm and -journal never go in: what it holds goes in
+# whole, from its backup API (``_sqlite_bytes``).
+CACHE_DBS = frozenset({sqlite_cache.DB_FILENAME, search_index.DB_FILENAME})
+SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
+SQLITE_MAGIC = b"SQLite format 3\x00"
 
 
 # What a backup leaves out of a state directory, and why. With BACKUP_DIRS and BACKUP_FILES it decides every entry
@@ -86,6 +113,7 @@ BACKUP_SKIP = {"projects": frozenset({"library"})}
 # part (proxy/, redaction/) is decided by its parts in the two lists.
 NOT_BACKED_UP = {
     "bridge.pid": "the running Bridge's process number",
+    ".search-fts.sqlite3*": "the search index of turns and checkpoints (core/search_index.py), built again from them",
     "bridge.log*": "logs",
     "bridge-console.log*": "logs",
     "maintenance-status.json": "what the last maintenance of this directory did",
@@ -139,8 +167,32 @@ NOT_BACKED_UP = {
 }
 
 
+def backed_up_name(name, folder):
+    """Whether a file named ``name`` in a backed-up directory goes into a backup: not a writer's temporary file, a
+    credential (CREDENTIALS), a cache database (CACHE_DBS) or a database's WAL, shared memory or journal."""
+    if name.startswith(".") and name.endswith(".tmp"):
+        return False
+    if name.endswith(CREDENTIALS) or name in CACHE_DBS:
+        return False
+    for side in SQLITE_SIDECARS:
+        if name.endswith(side):
+            base = name[:-len(side)]
+            if base in CACHE_DBS or base.lower().endswith(('.sqlite3', '.sqlite', '.db')):
+                return False
+            # An extensionless database has sidecars too. Ordinary attachments can also end in '-journal'.
+            sibling = Path(folder) / base
+            try:
+                if sibling.is_file() and not sibling.is_symlink() and not base.endswith(CREDENTIALS):
+                    with sibling.open('rb') as source:
+                        return source.read(len(SQLITE_MAGIC)) != SQLITE_MAGIC
+            except FileNotFoundError:
+                pass
+    return True
+
+
 def backup_paths(state):
-    """The files a backup holds: no lock files, writers' temporary files, symlinked folders or ``BACKUP_SKIP``."""
+    """The files a backup holds: no lock files, writers' temporary files, symlinked folders, ``BACKUP_SKIP`` or what
+    ``backed_up_name`` leaves out."""
     paths = [state / name for name in sorted(BACKUP_FILES)]
     for name in sorted(BACKUP_DIRS):
         if (state / name).is_symlink():
@@ -148,8 +200,25 @@ def backup_paths(state):
         skipped = BACKUP_SKIP.get(name, frozenset())
         for folder, dirs, files in os.walk(state / name):
             dirs[:] = sorted(d for d in dirs if d != ".locks" and d not in skipped)
-            paths += [Path(folder) / f for f in sorted(files) if not (f.startswith(".") and f.endswith(".tmp"))]
+            paths += [Path(folder) / f for f in sorted(files) if backed_up_name(f, folder)]
     return paths
+
+
+def _sqlite_bytes(path):
+    """Snapshot committed pages, including WAL. Fail the backup if a stable copy cannot be obtained."""
+    deadline = time.monotonic() + 60
+
+    def check_deadline(status, remaining, total):
+        if remaining or status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f'SQLite backup timed out: {path.name}')
+
+    with tempfile.TemporaryDirectory() as folder:
+        copy = Path(folder) / 'copy.sqlite3'
+        with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True)) as source, \
+                closing(sqlite3.connect(copy)) as target:
+            source.backup(target, pages=256, progress=check_deadline, sleep=0.05)
+        return copy.read_bytes()
 
 
 def _backup_bytes(path):
@@ -160,7 +229,11 @@ def _backup_bytes(path):
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode):
             return None
-        data = path.read_bytes()
+        with path.open('rb') as handle:
+            prefix = handle.read(len(SQLITE_MAGIC))
+            if prefix == SQLITE_MAGIC:
+                return _sqlite_bytes(path)
+            data = prefix + handle.read()
     except FileNotFoundError:
         return None
     return data[:data.rfind(b"\n") + 1] if path.suffix == ".jsonl" else data

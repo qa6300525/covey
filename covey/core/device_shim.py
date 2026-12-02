@@ -251,14 +251,18 @@ def group_members(pgid):
                     found.append(int(entry))
         return sorted(found)
     try:
-        out = subprocess.run(["ps", "-A", "-o", "pid=,pgid=,state="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             timeout=10).stdout.decode("utf-8", "replace")
+        proc = subprocess.Popen(["ps", "-A", "-o", "pid=,pgid=,state="], stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL)
+        ps_pid = proc.pid
+        out = proc.communicate(timeout=10)[0].decode("utf-8", "replace")
     except (OSError, subprocess.SubprocessError):
         return []
     for line in out.splitlines():
         parts = line.split()
         if len(parts) == 3 and parts[1] == str(pgid) and parts[2][:1] not in "ZX":
-            found.append(int(parts[0]))
+            pid = int(parts[0])
+            if pid != ps_pid:
+                found.append(pid)
     return sorted(found)
 
 
@@ -996,21 +1000,33 @@ def wait_for(predicate, timeout, step=0.1):
 
 def owns_group(state, tdir, members):
     """Whether the live members of the recorded group are this task's, so a recycled group id is never killed:
-    the supervisor or the Agent by pid and start time, or (Linux) a member whose environment names the task."""
+    the supervisor or the Agent by pid and start time, or a member whose environment names the task."""
     if state.get("boot") != boot_id():
         return False
     if state.get("pid") in members and process_alive(state["pid"], state.get("start")):
         return True
     if state.get("child") in members and state.get("child_start") and process_alive(state["child"], state["child_start"]):
         return True
-    marker = b"COVEY_TASK_DIR=" + tdir.encode("utf-8", "surrogateescape")
+    marker = "COVEY_TASK_DIR=" + tdir
+    if os.path.isdir("/proc/self"):
+        marker_b = marker.encode("utf-8", "surrogateescape")
+        for pid in members:
+            try:
+                with open("/proc/%d/environ" % pid, "rb") as handle:
+                    if marker_b in handle.read().split(b"\0"):
+                        return True
+            except OSError:
+                continue
+        return False
+    pattern = re.compile(r"(?:^|\s)" + re.escape(marker) + r"(?:\s|$)")
     for pid in members:
         try:
-            with open("/proc/%d/environ" % pid, "rb") as handle:
-                if marker in handle.read().split(b"\0"):
-                    return True
-        except OSError:
+            out = subprocess.run(["ps", "eww", "-p", str(pid), "-o", "command="], stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, timeout=5).stdout.decode("utf-8", "replace")
+        except (OSError, subprocess.SubprocessError):
             continue
+        if pattern.search(out):
+            return True
     return False
 
 

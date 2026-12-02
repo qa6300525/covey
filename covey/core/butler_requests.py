@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import socket
 import time
 import uuid
 from pathlib import Path
@@ -22,9 +23,20 @@ from covey.core.butler_tool_specs import current_name
 from covey.core.state import atomic_write_bytes
 
 DIR = Path("main-thread") / "requests"
+SOCK_REL = Path("main-thread") / "t.sock"
 STALE = 600.0
 UNCERTAIN = {"ok": False, "text": "Bridge 在执行这次调用时重启了，结果不确定：先用 topics_list 或 topic_read 核对，别直接重做。",
              "data": {"uncertain": True}}
+
+
+def sock_path(state_dir) -> Path:
+    base = Path(state_dir) / SOCK_REL.parent
+    base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return Path(state_dir) / SOCK_REL
+
+
+def can_bind_socket(path: Path) -> bool:
+    return hasattr(socket, "AF_UNIX") and len(os.fsencode(path)) <= 100
 
 
 @dataclasses.dataclass(frozen=True)
@@ -72,6 +84,32 @@ def _remove(*paths: Path) -> None:
             pass
 
 
+def _notify_and_wait(state_dir, request_id: str, answer_path: Path, deadline: float):
+    """Connect to ButlerTools' local Unix socket so it executes immediately and signals completion without sleep polling."""
+    spath = sock_path(state_dir)
+    if not can_bind_socket(spath) or not spath.exists():
+        return None
+    rem = deadline - time.time()
+    if rem <= 0:
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(min(1.0, rem))
+            s.connect(str(spath))
+            s.sendall(request_id.encode("ascii", "ignore") + b"\n")
+            s.settimeout(max(0.05, deadline - time.time()))
+            while time.time() < deadline:
+                chunk = s.recv(64)
+                if not chunk:
+                    break
+                answer = _read(answer_path)
+                if isinstance(answer, dict):
+                    return answer
+        return _read(answer_path)
+    except OSError:
+        return None
+
+
 def submit(state_dir, tool: str, args: dict, *, job_key: str, timeout: float = 120.0, poll: float = 0.25,
            clock=time.time, sleep=time.sleep) -> dict:
     """The server's side: one call, its answer ({"ok", "text", "data"}). When no answer comes in ``timeout``
@@ -82,12 +120,21 @@ def submit(state_dir, tool: str, args: dict, *, job_key: str, timeout: float = 1
     request, taken, answer_path = base / f"{request_id}.json", base / f"{request_id}.taken", base / f"{request_id}.answer.json"
     _write(request, {"id": request_id, "tool": tool, "args": args, "job_key": job_key, "created_at": clock()})
     deadline = clock() + timeout
+    if clock is time.time and sleep is time.sleep:
+        fast = _notify_and_wait(state_dir, request_id, answer_path, deadline)
+        if isinstance(fast, dict):
+            _remove(request, taken, answer_path)
+            return fast
+    step = 0
+    fast_polls = (0.015, 0.03, 0.06, 0.12)
     while clock() < deadline:
         answer = _read(answer_path)
         if isinstance(answer, dict):
             _remove(request, taken, answer_path)
             return answer
-        sleep(poll)
+        wait_s = fast_polls[step] if (sleep is time.sleep and poll >= 0.15 and step < len(fast_polls)) else poll
+        step += 1
+        sleep(wait_s)
     if taken.exists():
         return {"ok": False, "text": f"Bridge 已开始执行 {tool}，{int(timeout)} 秒内没有结果：先用 topics_list 或 topic_read 核对，别直接重做。",
                 "data": {"uncertain": True}}

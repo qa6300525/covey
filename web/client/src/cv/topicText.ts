@@ -1,6 +1,7 @@
 /* 话题页（样张 A）用的纯函数：把轮次分成“你问 → 结论”，取结论第一段、第一句，概括主人那句话。 */
-import type { SnapshotTopic, TopicProgress, TurnAnswer, TurnFailure, TurnView } from '@shared/api.interface';
-import { isRunningTone, toneOf, toneWord, waitText, type ToneKey } from './lib';
+import type { SnapshotTopic, TopicProgress, TurnFailure, TurnView } from '@shared/api.interface';
+import { isRunningTone, toneOf, waitText, type ToneKey } from './lib';
+import { STOPPING_WORD } from './opWords';
 
 /** 一轮：主人的几句话 + Covey 的回答（还没回答时 agent 为 null）；event 行单独成一组 */
 export interface Round {
@@ -69,9 +70,6 @@ export function firstSentence(md: string, max = 120): string {
 /** v7：一轮给人看的正文（Covey 去掉了内部前缀），旧数据没有 display 时是原文 */
 export const shownText = (t: TurnView): string => t.display ?? t.body;
 
-/** v7：谁说的那几个字：你、负责人、管家（专项负责人、管家转来你的原话仍是你） */
-export const BY_WORD: Record<string, string> = { owner: '你', lead: '负责人', butler: '管家' };
-export const byWord = (t: TurnView | undefined): string => BY_WORD[t?.by ?? 'owner'] ?? '你';
 /** 展开后那一块的标题：你说 / 负责人说 / 管家说；答题的是“你的回答 / 负责人替你答 / 管家替你答” */
 export function saidLabel(t: TurnView, answer: boolean): string {
   const by: string = t.by ?? 'owner';
@@ -81,57 +79,9 @@ export function saidLabel(t: TurnView, answer: boolean): string {
   return t.via === 'lead' ? '你说（负责人转来）' : t.via === 'butler' ? '你说（管家转来）' : '你说';
 }
 
-export const ANSWER_HEAD = '用户补充回答：';
+const ANSWER_HEAD = '用户补充回答：';
 /** 旧数据：主人回答问题卡那一轮的正文（没有 answers 字段时） */
 export const isAnswerBody = (body: string): boolean => (body || '').trimStart().startsWith(ANSWER_HEAD) || (body || '').trimStart().startsWith('用户对当前提问的反馈');
-
-/** 这一轮的回答（问题 → 选择）：先看 agent 轮，再看主人那几句 */
-export function roundAnswers(r: Round): TurnAnswer[] | null {
-  if (r.agent?.answers?.length) return r.agent.answers;
-  for (const o of r.owner) if (o.answers?.length) return o.answers;
-  return null;
-}
-
-const SKIP: readonly string[] = ['没答', '跳过', '不回答', ''];
-/** 左边“你”那一格：主人那句话的一行摘要 */
-/** 左边“你”那一格摘要的是哪一句：有回答问题卡的那句就是它，否则是最后一句（v7 说话人跟着这一句走） */
-export function summaryTurn(r: Round): TurnView | undefined {
-  return r.owner.find((o: TurnView) => !!o.answers?.length || isAnswerBody(o.body)) ?? r.owner[r.owner.length - 1];
-}
-
-export function ownerSummary(r: Round): string {
-  const shown: TurnView | undefined = summaryTurn(r);
-  if (shown?.display) {
-    // v7：Covey 已经写好给人看的一句（“答了 2 题：B；没答”“没答，补充：…”“撤回了…”）
-    const s: string = flat(shown.display.replace(MD_NOISE, ' '));
-    return s.length > 160 ? `${s.slice(0, 160)}…` : s;
-  }
-  const ans: TurnAnswer[] | null = roundAnswers(r);
-  if (ans) {
-    const given: string[] = ans.map((a: TurnAnswer) => a.choice).filter((c: string) => !SKIP.includes(c.trim()));
-    return `答了 ${ans.length} 题${given.length ? `：${given.join('；')}` : '（都没答）'}`;
-  }
-  const said: string[] = r.owner.map(shownText).filter((b: string) => b.trim());
-  if (!said.length) return '';
-  const last: string = said[said.length - 1];
-  if (isAnswerBody(last)) {
-    // 旧数据只取个大概：“用户补充回答：”之后，问题和回答各占一行
-    const lines: string[] = last.split('\n\n')[0].split('\n').slice(1).map((l: string) => l.trim()).filter(Boolean);
-    const picks: string[] = lines.length % 2 === 0 ? lines.filter((_: string, i: number) => i % 2 === 1) : [];
-    return picks.length ? `答了 ${picks.length} 题：${picks.join('；')}` : '回答了问题卡';
-  }
-  const s: string = flat(said.join(' ').replace(MD_NOISE, ' '));
-  return s.length > 160 ? `${s.slice(0, 160)}…` : s;
-}
-
-/** 右边“结论”那一格（不含失败，失败另画） */
-export function conclusion(r: Round): string {
-  const a: TurnView | null = r.agent;
-  if (!a) return '';
-  return firstSentence(a.body);
-}
-
-export const isFailed = (t: TurnView | null | undefined): boolean => t?.status === 'failed';
 
 /** v31：协助方答咨询的那几行（collab.role = helper）不是这个话题自己的工作：最近一轮、最新结论都不算它们 */
 export const isHelperTurn = (t: TurnView): boolean => t.collab?.role === 'helper';
@@ -163,6 +113,8 @@ export const FALLBACK_FAILURE: TurnFailure = { title: '上一轮没做完', acti
  * 都没有是空串。stuck：这句说的是可能卡住（橙色） */
 export function progressNote(p: TopicProgress | undefined, now: number): { text: string; stuck: boolean } {
   if (!p) return { text: '', stuck: false };
+  // 已请求停止、还没停下（v58，T1130）：别的都不说了，只说在停
+  if (p.stopping) return { text: STOPPING_WORD, stuck: false };
   const since = (at: number | null | undefined, secs: number): number => (at ? Math.max(secs, now - at) : secs);
   if (p.command) return { text: `在等一条命令跑完 · 已 ${waitText(since(p.command.since, p.command.seconds))}`, stuck: false };
   if (p.maybe_stuck) {
@@ -175,11 +127,6 @@ export function progressNote(p: TopicProgress | undefined, now: number): { text:
     return { text: `第 ${s.number} 步已做 ${waitText(since(s.since, s.seconds))}${usual}`, stuck: false };
   }
   return { text: '', stuck: false };
-}
-
-/** 页面上的状态字：look 的词表（等你、停住了、可能卡住、有结果、在做……） */
-export function stateWord(t: Pick<SnapshotTopic, 'state' | 'unseen' | 'tone'>): string {
-  return toneWord(toneOf(t));
 }
 
 /** “3 分钟前”“2 小时前” */
@@ -215,7 +162,7 @@ export function isStopped(t: SnapshotTopic, now: number): boolean {
   if (t.kind !== 'topic') return false;
   if (typeof t.board === 'string') return t.board === 'stopped';
   const k = toneOf(t);
-  if (isRunningTone(k) || k === 'waiting') return false;
+  if (isRunningTone(k) || k === 'waiting' || k === 'cancelled') return false;
   return (k === 'stopped' || t.latest_status === 'failed') && now - t.updated_at < STOP_WINDOW;
 }
 
@@ -239,4 +186,10 @@ export function splitTitle(title: string): [string, string] {
 /** 停住的话题还算不算“要你处理”：跟看板分组走（v6 board）；没有 board 的旧数据照旧算 */
 export function stopPressing(t: Pick<SnapshotTopic, 'board'>): boolean {
   return typeof t.board === 'string' ? t.board === 'stopped' : true;
+}
+
+/** “等你 · 要你定”那条带子的两行：话题页的总览和专项页负责人对话的顶上（T952）是同一条，一处写 */
+export function askBand(q: { questions: { question?: string }[] }): { label: string; head: string } {
+  const n: number = q.questions.length;
+  return { label: `等你 · 要你定${n > 1 ? `（共 ${n} 题）` : ''}`, head: q.questions[0]?.question || '在等你的回答' };
 }

@@ -7,6 +7,7 @@ directory protocol is in core/run_dir.py, app/runner_spawn.py and app/runner_ipc
 """
 from __future__ import annotations
 
+import logging
 import argparse
 import dataclasses
 import os
@@ -25,8 +26,8 @@ from covey.core.background import CARD_CLOSE, CARD_UPDATES, RECORDS, RELAY, UPLO
 from covey.core.harness import backend_capabilities
 from covey.core.jobs import context_for_job, jobs_dir
 from covey.core.locks import configure_card_locks
-from covey.core.run_dir import HANDOFF, mark_done, mark_exit
-from covey.core.state import read_json
+from covey.app.runtime import print_log
+from covey.core.run_dir import HANDOFF, hold_run_lock, mark_done, mark_exit, read_steady, release_run_lock
 from covey.core.store import directory_store
 from covey.core.task_processes import TASK_DIR_ENV
 from covey.feishu.transport import configure_receipts
@@ -47,8 +48,8 @@ def warm_records(state_dir):
         try:
             for folder in (jobs_dir(state_dir), state_dir / "questions"):
                 directory_store(folder).catch_up()
-        except Exception:  # noqa: BLE001 - only a head start
-            pass
+        except Exception as exc:  # A later foreground query can warm the store again.
+            logging.getLogger(__name__).warning("runner record warmup failed: %s", type(exc).__name__)
     thread = threading.Thread(target=warm, daemon=True, name=RECORDS)
     try:
         thread.start()
@@ -68,8 +69,8 @@ def warm_parts(gateway, stop, delay=PARTS_DELAY):
         return
     try:
         gateway.menu  # Any part: the first use builds them all.
-    except Exception:  # noqa: BLE001 - only a head start
-        pass
+    except Exception as exc:  # A forwarded click can still build the components on demand.
+        logging.getLogger(__name__).warning("runner component warmup failed: %s", type(exc).__name__)
 
 
 def _background(before: set) -> list:
@@ -143,17 +144,35 @@ def runner_main(argv=None) -> int:
     handoff, early = _await(args, directory)
     if handoff is None:
         return 0  # No job came: nothing ran and nothing is left behind.
-    setup = _build(handoff, early, directory)
-    inbox = _serve(setup, directory)
-    status = "finished"
+    if not _locked(handoff, directory):
+        return 0  # Another runner runs this job: nothing ran here and nothing of its run directory changed.
     try:
-        setup.gateway.process_reply_job(setup.job, setup.ctx)
-    except BaseException as exc:  # noqa: BLE001 - always leave an exit record
-        status = "error:" + type(exc).__name__
-        setup.gateway.runtime.log(f"task runner failed: {type(exc).__name__}")
+        setup = _build(handoff, early, directory)
+        inbox = _serve(setup, directory)
+        status = "finished"
+        try:
+            setup.gateway.process_reply_job(setup.job, setup.ctx)
+        except BaseException as exc:  # noqa: BLE001 - always leave an exit record
+            status = "error:" + type(exc).__name__
+            setup.gateway.runtime.log(f"task runner failed: {type(exc).__name__}")
+        finally:
+            _finish(setup, directory, inbox, status)
     finally:
-        _finish(setup, directory, inbox, status)
+        release_run_lock(directory)
     return 0
+
+
+def _locked(handoff, directory) -> bool:
+    """This runner holds its run directory's lock (core/run_dir.py hold_run_lock), before it writes anything there: False
+    when another process kept it the whole RUN_LOCK_WAIT, a runner of the same job that runs it, so this one leaves (T814:
+    a Bridge that took a live runner for gone started a second one, and both wrote the job's card). A lock that cannot be
+    taken at all leaves the runner as runners were before it."""
+    held, job = hold_run_lock(directory), f"job=#{handoff['job']['fields'].get('job_id')} pid={os.getpid()}"
+    if held is None:
+        print_log(f"task runner {job} runs without a run lock: it could not be taken")
+    elif held is False:
+        print_log(f"task runner {job} ran nothing: another task runner holds its run directory")
+    return held is not False
 
 
 def _await(args, directory):
@@ -161,7 +180,7 @@ def _await(args, directory):
     builds its Bridge while the Bridge writes the job's card and record, then waits; the handoff is None when no
     job came. Otherwise the handoff is already in the run directory."""
     if not args.await_handoff:
-        return read_json(directory / HANDOFF), None
+        return read_steady(directory / HANDOFF), None  # Written by the Bridge just before it started this process.
     # Started while the bridge writes the job's card and record: this runner's slow start (its
     # imports, the records, its Bridge) is done by the time the job is handed to it.
     warm_records(directory.parents[1])  # run_dir: <state>/runs/<job>/
@@ -174,9 +193,13 @@ def _build(handoff, early, directory) -> _Setup:
     """The handed-off job ready to run here: this runner registered first, its Bridge (the early one when it runs
     the same script), timing, the context, the job loaded and registered, SIGTERM interrupting it."""
     fields = handoff["job"]["fields"]
-    # First, before anything slow: a bridge stopped mid-handoff still finds this runner alive.
-    runner_spawn.register_runner(directory, os.getpid(), Path(__file__).resolve().parents[2], fields.get("job_id"),
-                    fields.get("message_id", ""), handoff["harness"])
+    me = (directory, os.getpid(), Path(__file__).resolve().parents[2], fields.get("job_id"), fields.get("message_id", ""),
+          handoff["harness"])
+    # First, before anything slow: a bridge stopped mid-handoff still finds this runner alive. Not when runner.json says
+    # so already, as the Bridge writes it before a prestarted runner's handoff: the two replacing it at once made the
+    # Bridge's read of it fail on ByteFuse, and the Bridge took this runner for dead (T740).
+    if not runner_spawn.registered(*me):
+        runner_spawn.register_runner(*me)
     if early is None:
         warm_records(directory.parents[1])
     if early is not None and early[0] == handoff["script_path"]:

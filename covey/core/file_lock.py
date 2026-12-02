@@ -63,7 +63,7 @@ def open_lock(path, *, create=True):
         return os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | (os.O_CREAT if create else 0), 0o600)
     if not create and not stat.S_ISDIR(path.parent.stat().st_mode):
         raise NotADirectoryError(str(path.parent))
-    name = hashlib.sha256(os.fsencode(path.resolve())).hexdigest() + ".lock"
+    name = _runtime_name(path)
     root = _open_root()
     try:
         flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
@@ -79,6 +79,19 @@ def open_lock(path, *, create=True):
             raise
     finally:
         os.close(root)
+
+
+def _runtime_name(path) -> str:
+    return hashlib.sha256(os.fsencode(Path(path).resolve())).hexdigest() + ".lock"
+
+
+def runtime_path(path):
+    """The lock file of ``path`` in COVEY_LOCK_ROOT, made now as ``open_lock`` makes it; None without runtime locks. For
+    a process that imports nothing of the package (backends/agy/budget_hook.py): it opens and locks that file itself."""
+    if not runtime_locks_enabled():
+        return None
+    os.close(open_lock(path))
+    return Path(cenv.get(LOCK_ROOT_ENV)) / _runtime_name(path)
 
 
 @contextmanager

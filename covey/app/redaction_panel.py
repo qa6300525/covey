@@ -20,6 +20,7 @@ name no term, and a list that cannot be read is UNREADABLE, since its error may 
 """
 from __future__ import annotations
 
+import logging
 import dataclasses
 import functools
 import hashlib
@@ -448,7 +449,8 @@ class RedactionPanel:
                 result['value'] = self.detect()
             except (Unavailable, ValueError) as exc:
                 result['error'] = str(exc)
-            except Exception as exc:  # noqa: BLE001 - reported by type only: it may carry what the wrapper printed.
+            except Exception as exc:  # reported by type only: it may carry what the wrapper printed.
+                logging.getLogger(__name__).warning("detector worker failed: %s", type(exc).__name__)
                 result['error'] = f'探测失败（{type(exc).__name__}）'
             finally:
                 self.detecting.release()

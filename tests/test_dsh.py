@@ -13,7 +13,7 @@ from unittest import mock
 from support import FIXTURES
 from covey.app.availability import local_check
 from covey.app.unified import UnifiedBridgeApp
-from covey.backends.dsh.bridge import DshEventAdapter, route_patch
+from covey.backends.dsh.bridge import CONTEXT_FILE, HEADLESS_PERSONA, DshEventAdapter, route_patch
 from covey.backends.gateway import connection
 from support import acme as acme_gateway
 from covey.core.harness import LEAD, LOOK, TOOL_LIMIT, RunCallbacks, RunInputs, RunRequest
@@ -52,14 +52,14 @@ class DshTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"updated_at": time.time(), "rows": catalog_rows()}))
 
-    def run_dsh(self, scenario, session=None, cancel=None, options=None):
+    def run_dsh(self, scenario, session=None, cancel=None, options=None, **rules):
         os.environ["FAKE_DSH_SCENARIO"] = scenario
         if options is not None:
             self.ctx = dataclasses.replace(self.ctx, options={**self.ctx.options, **options})
         events, replies, sessions = [], [], []
         result = self.backend.run(RunRequest(self.ctx, "做个任务", session_id=session, callbacks=RunCallbacks(
             event=lambda kind, data, control: events.append((kind, data)), session=sessions.append,
-            verified_reply=replies.append), inputs=RunInputs(cancel or threading.Event(), run_id=RUN)))
+            verified_reply=replies.append), inputs=RunInputs(cancel or threading.Event(), run_id=RUN), **rules))
         record = json.loads((self.root / "record.json").read_text()) if (self.root / "record.json").exists() else {}
         return result, events, [r for r in replies if r is not None], sessions, record
 
@@ -113,6 +113,28 @@ class DshTests(unittest.TestCase):
 
     BRIDGE_TOOLS = {"mcpServers": {"bridge": {"command": "/abs/python3", "args": ["/abs/mcp.py", "--state", "/abs/state"],
                                               "env": {"COVEY_X": "1", "COVEY_Y": "2"}}}}
+
+    def test_a_rules_session_puts_them_in_the_system_prompt_and_sends_the_owners_words(self):
+        # app/runs.py: an ordinary topic's session with the rules at system level. Each turn is a process: the patch
+        # gives the rules as the persona suffix every turn (dsh adds nothing to the session while they stay the same),
+        # keeping the headless profile's persona prefix that the row's config replaces.
+        context_file = self.ctx.session_path.parent / CONTEXT_FILE
+        _r, _e, _rep, _s, plain = self.run_dsh("ok")
+        for session in (None, SID):
+            with self.subTest(resumed=bool(session)):
+                result, _e, _rep, _s, record = self.run_dsh("ok", session=session, instructions="RULES",
+                                                            user_message="主人的原话")
+                self.assertFalse(result.is_error, result.text)
+                self.assertEqual(record["patch"][:3], plain["patch"])
+                row = record["patch"][3]
+                self.assertEqual((row["id"], row["config"]["personaPrefix"]), ("system-prompt", HEADLESS_PERSONA))
+                self.assertTrue(row["config"]["personaSuffix"].startswith("RULES\n\n"))
+                self.assertIn(str(context_file), row["config"]["personaSuffix"])
+                self.assertEqual(record["stdin"], "主人的原话")
+                self.assertEqual(context_file.read_text(), "做个任务")
+        self.assertTrue(self.backend.capabilities(self.ctx).system_instructions)
+        self.assertEqual(len(plain["patch"]), 3)  # Without rules at system level: no row of them, the whole prompt.
+        self.assertEqual(plain["stdin"], "做个任务")
 
     def test_bridge_tools_become_an_insert_of_mcp_client_rows(self):
         self.assertTrue(self.backend.capabilities(self.ctx).bridge_tools)

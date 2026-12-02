@@ -90,12 +90,17 @@ from __future__ import annotations
 import argparse
 import ast
 import contextlib
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import hashlib
 import importlib
 import inspect
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -203,6 +208,10 @@ JOBS = min(8, os.cpu_count() or 1)
 MODULE_TIMEOUT = 600  # Seconds per test module in run and build (the slowest takes ~60 s alone, ~185 s on an NFS stall).
 TIMES = "test-map-times.json"  # Next to the ledger: each module's last seconds, longest started first.
 LIST_KINDS = ("failures", "errors", "skipped", "expectedFailures", "unexpectedSuccesses")  # unittest.TestResult's.
+TEST_RUN_ENV = "TEST_MAP_RUN"  # Unique token per run_modules/prove invocation; catches detached (setsid) strays.
+TEST_SCOPE_ENV = "TEST_MAP_SCOPE"  # Per-module token for immediate reaping on module timeout/crash.
+HEAVY_RUN_MODULES = 30  # Full runs (or >= this many modules) serialize across checkouts on this host.
+LOCK_ENV = "TEST_MAP_LOCK"  # Override heavy-run lock path, or "none" to bypass serialization.
 
 
 class Change(NamedTuple):
@@ -362,7 +371,9 @@ def build(args) -> int:
 
     entry = ledger_entry(args, "build", sorted(wanted) or "build", slow=True)
     picked = [name for name in suites if not wanted or name in wanted]
-    with test_temp(args.test_tmpdir) as temp:
+    heavy = not wanted or len(picked) >= HEAVY_RUN_MODULES
+    lock_info = {"command": "build", "modules": len(picked), "jobs": args.jobs, "why": args.why}
+    with heavy_run_lock(heavy, lock_info), test_temp(args.test_tmpdir) as temp:
         hooks = Path(tempfile.mkdtemp(prefix="test_map-"))
         (hooks / "sitecustomize.py").write_text(CHILD_HOOK)
         os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(hooks), os.environ.get("PYTHONPATH"))))
@@ -1070,9 +1081,12 @@ def run(args) -> int:
         print(f"skipped, this tree already passed: {json.dumps(hit, ensure_ascii=False)} (--force runs anyway)")
         append(entry, {"start": stamp(time.time()), **entry, "result": "skipped", "covered_by": hit["start"]})
         return 0
-    start = time.time()
-    with test_temp(args.test_tmpdir) as temp:
-        result, _ = run_modules(list(suites) if picked is None else picked, args.jobs, entry, temp)
+    selected = list(suites) if picked is None else picked
+    heavy = picked is None or len(selected) >= HEAVY_RUN_MODULES
+    lock_info = {"command": "run", "modules": len(selected), "jobs": args.jobs, "why": args.why}
+    with heavy_run_lock(heavy, lock_info), test_temp(args.test_tmpdir) as temp:
+        start = time.time()
+        result, _ = run_modules(selected, args.jobs, entry, temp)
     return finish(args, entry, result, start)
 
 
@@ -1093,7 +1107,7 @@ def run_modules(names, jobs, entry, temp, hooks=None) -> tuple[unittest.TestResu
     (TIMES next to the ledger; unknown ones in name order after them); with ``hooks`` (build) each records what it ran. -> the
     children's results merged as one unittest result (failures and errors printed as unittest does), and per
     module its report (see run_module). A module that crashes, fails to start or exceeds MODULE_TIMEOUT is an
-    error of its own; an interrupt or SIGTERM kills every child's process group."""
+    error of its own; an interrupt or SIGTERM kills every child's process group and any detached descendants."""
     times_path = entry["ledger"].parent / TIMES if entry["ledger"] else None
     try:
         times = json.loads(times_path.read_text()) if times_path and times_path.exists() else {}
@@ -1102,12 +1116,16 @@ def run_modules(names, jobs, entry, temp, hooks=None) -> tuple[unittest.TestResu
     counts = {name: index for index, name in enumerate(test_modules())}
     order = sorted(names, key=lambda name: (-times.get(name, 0), counts.get(name, 0)))
     work = Path(tempfile.mkdtemp(prefix="test_map-jobs-"))  # Under the test temp dir: removed with it.
+    run_token = f"test-map-{os.getpid()}-{secrets.token_hex(8)}"
+    run_markers = [f"{TEST_RUN_ENV}={run_token}"]
+    if temp:
+        run_markers.extend(dict.fromkeys((str(temp), str(temp.resolve()))))
     live, lock, stop = set(), threading.Lock(), threading.Event()
     reports: dict[str, dict] = {}
     previous = signal.signal(signal.SIGTERM, interrupted) if threading.current_thread() is threading.main_thread() else None
     pool = ThreadPoolExecutor(max(1, jobs))
     try:
-        futures = {pool.submit(run_module, name, work, temp, hooks, (live, lock, stop)): name for name in order}
+        futures = {pool.submit(run_module, name, work, temp, hooks, (live, lock, stop, run_token)): name for name in order}
         for future in as_completed(futures):
             reports[futures[future]] = future.result()
     except BaseException:
@@ -1119,6 +1137,9 @@ def run_modules(names, jobs, entry, temp, hooks=None) -> tuple[unittest.TestResu
         raise
     finally:
         pool.shutdown()
+        strays = reap_markers(run_markers)
+        if strays:
+            note(f"reaped {len(strays)} detached test process(es): {' '.join(map(str, strays))}")
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
         shutil.rmtree(work, ignore_errors=True)
@@ -1147,17 +1168,80 @@ def kill_group(child) -> None:
         os.killpg(child.pid, signal.SIGKILL)
 
 
+def find_marked_pids(markers) -> list[int]:
+    """Live non-zombie PIDs whose command line or environment carries any non-empty marker string."""
+    needles = tuple(m for m in dict.fromkeys(markers) if m)
+    if not needles:
+        return []
+    exclude = {os.getpid(), os.getppid()}
+    found = []
+    if Path("/proc").is_dir():
+        needles_b = tuple(m.encode("utf-8", "surrogateescape") for m in needles)
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid in exclude:
+                continue
+            try:
+                state = (entry / "stat").read_text().rsplit(")", 1)[1].split()[0]
+                if state in "ZX":
+                    continue
+                blob = (entry / "cmdline").read_bytes() + b"\0" + (entry / "environ").read_bytes()
+            except (OSError, IndexError):
+                continue
+            if any(needle in blob for needle in needles_b):
+                found.append(pid)
+        return sorted(found)
+    try:
+        out = subprocess.run(["ps", "eww", "-ax", "-o", "pid=,state=,command="], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    for line in out.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3 or not parts[0].isdigit():
+            continue
+        pid, state, cmd = int(parts[0]), parts[1], parts[2]
+        if pid in exclude or state.startswith(("Z", "X")):
+            continue
+        if any(needle in cmd for needle in needles):
+            found.append(pid)
+    return sorted(found)
+
+
+def reap_markers(markers) -> list[int]:
+    """SIGKILL any detached descendants matching ``markers`` (surviving os.setsid / double-fork)."""
+    killed = set()
+    for _ in range(3):
+        pids = find_marked_pids(markers)
+        if not pids:
+            break
+        for pid in pids:
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+                killed.add(pid)
+        time.sleep(0.05)
+    return sorted(killed)
+
+
 def run_module(name, work, temp, hooks, control) -> dict:
     """One test module in a child -> {"ran": tests started, "lists": unittest result lists (kind -> [(Ran,
     text)], unexpectedSuccesses [Ran]), "seconds": its time (None when it did not finish), "coverage": with
     hooks the lines "path<TAB>qualname" it recorded}. A child that ends without its report (a crash, a kill,
     MODULE_TIMEOUT) adds an error naming the test it was in and its output's tail."""
-    live, lock, stop = control
+    live, lock, stop, run_token = control
     out, log = work / f"{name}.jsonl", work / f"{name}.log"
+    scope_token = f"{run_token}:{name}"
     env = {key: value for key, value in os.environ.items() if key != "TEST_MAP_CHILD"}  # Its own hook stays off.
+    env[TEST_RUN_ENV] = run_token
+    env[TEST_SCOPE_ENV] = scope_token
+    mod_markers = [f"{TEST_SCOPE_ENV}={scope_token}"]
     if temp:  # Test temp files per module: no two modules share a TMPDIR.
-        (temp / name).mkdir(exist_ok=True)
-        env["TMPDIR"] = str(temp / name)
+        mod_dir = temp / name
+        mod_dir.mkdir(exist_ok=True)
+        env["TMPDIR"] = str(mod_dir)
+        mod_markers.extend(dict.fromkeys((str(mod_dir), str(mod_dir.resolve()))))
     command = [sys.executable, "-B", str(Path(__file__).resolve()), "child", name, str(out)]
     if hooks:
         (hooks / name).mkdir(exist_ok=True)
@@ -1184,6 +1268,8 @@ def run_module(name, work, temp, hooks, control) -> dict:
             child.wait()
             with lock:
                 live.discard(child)
+        if problem or stop.is_set():
+            reap_markers(mod_markers)
     lists, ran, running, seconds, coverage = {kind: [] for kind in LIST_KINDS}, 0, None, None, []
     for line in out.read_text(errors="replace").splitlines() if out.exists() else ():
         try:
@@ -1289,6 +1375,74 @@ def tmpfs(path) -> bool:
         return any(line.split()[1:3] == [str(path), "tmpfs"] for line in Path("/proc/mounts").read_text().splitlines())
     except OSError:
         return False
+
+
+def heavy_lock_path() -> Path | None:
+    """Host-wide per-user advisory lock for heavy runs (survives across repo checkouts/worktrees); None when disabled."""
+    value = os.environ.get(LOCK_ENV, "").strip()
+    if value.lower() in ("none", "0", "false"):
+        return None
+    if value:
+        return Path(value)
+    base = Path(os.environ["XDG_RUNTIME_DIR"]) if os.environ.get("XDG_RUNTIME_DIR") else Path("/tmp")
+    return base / f"covey-test-map-heavy-{os.getuid()}.lock"
+
+
+def describe_lock_holder(fd: int) -> str:
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        raw = os.read(fd, 8192).decode("utf-8", "replace").strip()
+        info = json.loads(raw) if raw else {}
+    except (OSError, ValueError):
+        return "holder unknown"
+    if not isinstance(info, dict) or not info:
+        return "holder unknown"
+    parts = [f"{k}={info[k]}" for k in ("pid", "command", "modules", "jobs", "repo", "why", "started") if info.get(k) not in (None, "")]
+    return ", ".join(parts) or "holder unknown"
+
+
+@contextlib.contextmanager
+def heavy_run_lock(enabled: bool, info: dict):
+    """Serialize heavy runs (full suite / build / >= HEAVY_RUN_MODULES) on the same host via kernel flock."""
+    if not enabled or fcntl is None:
+        yield
+        return
+    path = heavy_lock_path()
+    if path is None:
+        yield
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as exc:
+        note(f"heavy-run lock unavailable at {path}: {exc}")
+        yield
+        return
+    locked = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except BlockingIOError:
+            waited_start = time.monotonic()
+            note(f"waiting for another heavy test_map run to finish ({describe_lock_holder(fd)}); "
+                 f"set {LOCK_ENV}=none to bypass")
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+            note(f"acquired heavy test_map lock after {time.monotonic() - waited_start:.1f} s")
+        payload = json.dumps({"pid": os.getpid(), "repo": str(REPO), **info, "started": stamp(time.time())},
+                             ensure_ascii=False) + "\n"
+        with contextlib.suppress(OSError):
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.ftruncate(fd, 0)
+            os.write(fd, payload.encode("utf-8"))
+        yield
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 @contextlib.contextmanager
@@ -1680,21 +1834,40 @@ def proof_tree(rev, target) -> None:
         subprocess.run(["git", *identity, *command], cwd=target, capture_output=True, check=True)
 
 
-def prove_module(target, module, wanted) -> dict[str, tuple[str, str]]:
+def prove_module(target, module, wanted, temp=None, run_token=None) -> dict[str, tuple[str, str]]:
     """Test id -> (fail, pass, skip or missing; first line) for the ``wanted`` methods of one module in ``target``."""
     out, log = target / f"prove-{module}.json", target / f"prove-{module}.log"
-    env = {**os.environ, "PYTHONPATH": str(target)}
+    run_token = run_token or f"test-map-prove-{os.getpid()}-{secrets.token_hex(8)}"
+    scope_token = f"{run_token}:{module}"
+    env = {**os.environ, "PYTHONPATH": str(target), TEST_RUN_ENV: run_token, TEST_SCOPE_ENV: scope_token}
+    mod_markers = [f"{TEST_SCOPE_ENV}={scope_token}"]
+    if temp:
+        mod_dir = temp / module
+        mod_dir.mkdir(exist_ok=True)
+        env["TMPDIR"] = str(mod_dir)
+        mod_markers.extend(dict.fromkeys((str(mod_dir), str(mod_dir.resolve()))))
+    child = None
+    timed_out = False
     try:
         with log.open("w") as sink:
-            subprocess.run([sys.executable, "-B", "-c", PROVE_CHILD, module, str(out), *wanted], cwd=target / "tests",
-                           env=env, stdout=sink, stderr=subprocess.STDOUT, timeout=PROVE_TIMEOUT)
+            child = subprocess.Popen([sys.executable, "-B", "-c", PROVE_CHILD, module, str(out), *wanted],
+                                     cwd=target / "tests", env=env, stdin=subprocess.DEVNULL, stdout=sink,
+                                     stderr=subprocess.STDOUT, start_new_session=True)
+            child.wait(timeout=PROVE_TIMEOUT)
         report = json.loads(out.read_text())
     except subprocess.TimeoutExpired:
+        timed_out = True
         return {f"{module}.{name}": ("fail", f"timed out after {PROVE_TIMEOUT} s") for name in wanted}
     except (OSError, ValueError):
         tail = log.read_text(errors="replace").strip().splitlines()[-1:] if log.exists() else []
         return {f"{module}.{name}": ("fail", f"no report from the child: {tail[0] if tail else '?'}")
                 for name in wanted}
+    finally:
+        if child:
+            kill_group(child)
+            child.wait()
+        if timed_out:
+            reap_markers(mod_markers)
     if "import" in report:
         return {f"{module}.{name}": ("fail", first_line(report["import"])) for name in wanted}
     fixture = first_line(report["fixtures"][0][1]) if report["fixtures"] else ""
@@ -1726,13 +1899,20 @@ def prove(args) -> int:
         print(f"prove: no test added or changed since {base}" + (f" among {' '.join(args.tests)}" if args.tests else ""))
         return 2
     target = Path(tempfile.mkdtemp(prefix="bridge-prove-"))
+    run_token = f"test-map-prove-{os.getpid()}-{secrets.token_hex(8)}"
+    run_markers = [f"{TEST_RUN_ENV}={run_token}", *dict.fromkeys((str(target), str(target.resolve())))]
     try:
         proof_tree(args.base, target)
         print(f"prove: {count} tests added or changed since {base} in {len(picked)} modules, on {base}'s "
               f"covey/ and bin/ in {target}", flush=True)
-        with test_temp(args.test_tmpdir), ThreadPoolExecutor(max(1, args.jobs)) as pool:
-            reports = list(pool.map(lambda item: prove_module(target, *item), picked.items()))
+        with test_temp(args.test_tmpdir) as temp, ThreadPoolExecutor(max(1, args.jobs)) as pool:
+            if temp:
+                run_markers.extend(dict.fromkeys((str(temp), str(temp.resolve()))))
+            reports = list(pool.map(lambda item: prove_module(target, *item, temp=temp, run_token=run_token), picked.items()))
     finally:
+        strays = reap_markers(run_markers)
+        if strays:
+            note(f"reaped {len(strays)} detached prove process(es): {' '.join(map(str, strays))}")
         if not args.keep:
             shutil.rmtree(target, ignore_errors=True)
     results = {test: outcome for report in reports for test, outcome in report.items()}

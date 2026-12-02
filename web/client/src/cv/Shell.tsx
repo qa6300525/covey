@@ -1,27 +1,42 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, Outlet, useLocation, useNavigate, useMatch } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, ChevronDown, ChevronRight, FolderOpen, LayoutDashboard, ListTree, Menu, PanelLeft, Plus, Search, Settings, Share2, Sparkles } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, FolderOpen, LayoutDashboard, ListTree, Palette, PanelLeft, Pencil, Plus, Search, Settings, Share2, Sparkles } from 'lucide-react';
+import { toast } from 'sonner';
 import { Skeleton } from '@/components/ui/skeleton';
 import type { SnapshotProject, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { prefetchTurns, useSettings, useSnapshot, useWarmup } from '@client/src/hooks/use-workbench';
-import { ageMs, errorText } from '@client/src/lib/workbench-format';
-import { byRecent, isRunning, isWaiting, pref, setPref, toneOf, toneWord, topicNumberOf, type ToneKey } from './lib';
+import { prefetchRoom, prefetchTurns, useArchiveTopic, useMe, usePeerSettings, useRenameTopic, useSettings, useSnapshot, useWarmup } from '@client/src/hooks/use-workbench';
+import { mergeLaunchWorkspaces } from '@client/src/api/peer';
+import { errorText } from '@client/src/lib/workbench-format';
+import { byRecent, hhmm, isRunning, isWaiting, pref, setPref, staleWords, toneOf, toneWord, topicNumberOf, type ToneKey } from './lib';
 import { Avatar, Dot, useTick } from './ui';
 import { RoleAvatar, TopicBadge } from './RoleAvatar';
-import { setCollapsed, setMenu, useUi } from './store';
+import { MarqueeTitle } from './MarqueeTitle';
+import { FilePreviewDrawer } from './FilePreviewDrawer';
+// 页面头 Head 在 ./Head（T86 体检 #21a：各页引它不再拖上整个外壳）
+import { SyncDot } from './Head';
+import { themeClass } from './ThemeLayer';
+import { setBadgeStyle, setCollapsed, setMenu, setPalette, useUi, type UiState } from './store';
+import { notePath } from './navBack';
+import { BADGE_STYLES, PALETTES, paletteMeta } from './palettes';
 import { listTone } from './topicText';
-import { askNumbers, asks, askSum, haltWords, isHalted, stoppedSet, type Asks } from './projectData';
+import { askNumbers, asks, askSum, byProjectStart, haltWords, isHalted, stoppedSet, type Asks } from './projectData';
+import { TopicDragOn, topicDragProps, useJoinDrop } from './ProjectJoin';
+import { joinable } from './joinPlan';
+import { canDo } from './v34';
+import { useStaleReload } from './staleReload';
+import { canPinTopic, PinButton, usePinIntents } from './PinBits';
+import { useFlip } from './flip';
+import { isPinned, pinnedTopics, pinsShown, withPinIntents, type PinIntent } from '@client/src/data/topicPins';
 import './covey.css';
-import './layout-a.css';
-import './night.css';
-import './reading.css';
-import './v2.css';
 import './tags.css';
-import './sidebar.css';
 import './unify.css';
+import './craft.css';
+import './themes.css';
+import './mobile-native.css';
+// 侧栏底下的设置链接（.sidelink）的样式在 settings.css：以前设置页、换配置面板顺带引进来；按路由拆包后落在看板时它没到，外壳自己引
+import './settings.css';
 
 
 /** 侧栏话题行右下角画状态点的状态：要你处理、告诉你一声和在做的；做完、空闲、排队、已停止不画（灰点不带信息） */
@@ -39,10 +54,49 @@ const TopicLogo: React.FC<{ n: number | null; tone: ToneKey }> = ({ n, tone }) =
 const LogoSpace: React.FC = () => <span className="a-tlogo a-tspace" aria-hidden="true"><span className="a-tbadge" /></span>;
 
 /** 侧栏里一个话题：一行一条。最近话题能有几百行、快照两秒一刷：没变的话题（快照里同一个对象）不重画 */
-const TopicRow = React.memo(function TopicRow({ t, active, stopped, mini }: { t: SnapshotTopic; active: boolean; stopped?: boolean; mini?: boolean }) {
+/** pin：行尾悬停（或键盘停到）露出图钉，置顶、取消置顶（v59，PinBits.tsx）；bright：置顶区里的行，静着、做完的也不发灰（长期话题静着是常态） */
+const TopicRow = React.memo(function TopicRow({
+  t, active, stopped, mini, pin, bright, onArchive, onRename,
+}: {
+  t: SnapshotTopic; active: boolean; stopped?: boolean; mini?: boolean; pin?: boolean; bright?: boolean;
+  onArchive?: (t: SnapshotTopic, archived: boolean) => void;
+  onRename?: (t: SnapshotTopic, title: string) => void;
+}) {
   const qc = useQueryClient();
+  const loc = useLocation();
+  const dragOn: boolean = React.useContext(TopicDragOn);
   const tn: ToneKey = stopped ? 'stopped' : listTone(t);
   const name: string = `${t.number ? `T${t.number} ` : ''}${t.title}`;
+  const subs = t.subagents ?? [];
+  const activeSubId: string = subs.find((s) => loc.pathname === `/subagents/${encodeURIComponent(s.thread_id)}`)?.thread_id ?? '';
+  const [subOpen, setSubOpen] = useState<boolean>(!!activeSubId);
+  const [subWas, setSubWas] = useState<string>(activeSubId);
+  const [editing, setEditing] = useState<boolean>(false);
+  const [draft, setDraft] = useState<string>(t.title);
+  const editRef = React.useRef<HTMLInputElement>(null);
+  if (activeSubId !== subWas) {
+    setSubWas(activeSubId);
+    if (activeSubId && !subOpen) setSubOpen(true);
+  }
+  useEffect(() => {
+    if (editing) {
+      const inp = editRef.current;
+      if (inp) {
+        inp.focus();
+        inp.select();
+      }
+    }
+  }, [editing]);
+  const beginRename = (): void => {
+    setDraft(t.title);
+    setEditing(true);
+  };
+  const commitRename = (): void => {
+    setEditing(false);
+    const next: string = draft.replace(/\s+/gu, ' ').trim();
+    if (!next || next === t.title) return;
+    onRename?.(t, next);
+  };
   if (mini) {
     return (
       <Link to={`/topics/${encodeURIComponent(t.key)}`} className={`row ${active ? 'on' : ''}`} title={name} aria-label={name}>
@@ -50,22 +104,172 @@ const TopicRow = React.memo(function TopicRow({ t, active, stopped, mini }: { t:
       </Link>
     );
   }
+  const archived: boolean = !!t.archived;
+  const subLive: number = subs.filter((s) => s.status === 'preparing' || s.status === 'running' || s.status === 'waiting').length;
   return (
-    <Link
-      to={`/topics/${encodeURIComponent(t.key)}`}
-      className={`a-tp${active ? ' on' : ''}${t.unseen ? ' unseen' : ''}${tn === 'cancelled' || tn === 'idle' ? ' dim' : ''}`}
-      title={name}
-      aria-label={t.unseen ? `${name}（做完还没看）` : name}
-      onMouseEnter={() => prefetchTurns(qc, t.key)}
-      onTouchStart={() => prefetchTurns(qc, t.key)}
-    >
-      {/* 夜航 v2：一行一条不折行；T645：行首是话题头像（彩色 T 号，状态点在它右下角），标题左对齐成一条线，行尾不再写 T 号 */}
-      <TopicLogo n={t.number} tone={tn} />
-      <span className="a-tt">{t.title}</span>
-      {t.unseen ? <i className="a-blue" aria-label="做完还没看" /> : null}
-    </Link>
+    <div className={`a-tpwrap a-tpw${isPinned(t) ? ' pinned' : ''}`}>
+      <div className={`a-tprow${active ? ' on' : ''}`}>
+        {editing ? (
+          <div className={`a-tp a-tp-edit${active ? ' on' : ''}`}>
+            <TopicLogo n={t.number} tone={tn} />
+            <input
+              ref={editRef}
+              className="a-tp-inp"
+              value={draft}
+              maxLength={120}
+              aria-label="重命名会话"
+              onChange={(e: React.ChangeEvent<HTMLInputElement>) => setDraft(e.target.value)}
+              onBlur={commitRename}
+              onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => {
+                if (e.nativeEvent.isComposing) return;
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  commitRename();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setEditing(false);
+                }
+              }}
+            />
+          </div>
+        ) : (
+          <>
+            <Link
+              to={`/topics/${encodeURIComponent(t.key)}`}
+              className={`a-tp${active ? ' on' : ''}${t.unseen ? ' unseen' : ''}${(!bright && (tn === 'cancelled' || tn === 'idle')) || archived ? ' dim' : ''}`}
+              title={name}
+              aria-label={t.unseen ? `${name}（做完还没看）` : name}
+              onMouseEnter={() => prefetchTurns(qc, t.key)}
+              onTouchStart={() => prefetchTurns(qc, t.key)}
+              {...(dragOn && joinable(t) ? topicDragProps(t) : {})}
+            >
+              {/* 夜航 v2：一行一条不折行；T645：行首是话题头像（彩色 T 号，状态点在它右下角），标题左对齐成一条线，行尾不再写 T 号 */}
+              <TopicLogo n={t.number} tone={tn} />
+              <MarqueeTitle text={t.title} className="a-tt" />
+              {t.unseen ? <i className="a-blue" aria-label="做完还没看" /> : null}
+            </Link>
+            {subs.length ? (
+              <button
+                type="button"
+                className={`a-tpsub${subOpen ? ' open' : ''}${subLive ? ' live' : ''}`}
+                aria-expanded={subOpen}
+                title={subOpen ? '收起子 Agent' : `展开 ${subs.length} 个子 Agent`}
+                onClick={() => setSubOpen(!subOpen)}
+              >
+                <Bot />
+                <span>{subs.length}</span>
+              </button>
+            ) : null}
+            {onRename ? (
+              <button
+                type="button"
+                className="a-tparch a-tpedit"
+                title="重命名会话"
+                aria-label={`重命名 ${name}`}
+                onClick={beginRename}
+              >
+                <Pencil />
+              </button>
+            ) : null}
+            {onArchive ? (
+              <button
+                type="button"
+                className={`a-tparch${archived ? ' show' : ''}`}
+                title={archived ? '取消归档，恢复到原位置' : '归档会话'}
+                aria-label={archived ? `取消归档 ${name}` : `归档 ${name}`}
+                onClick={() => onArchive(t, !archived)}
+              >
+                {archived ? <ArchiveRestore /> : <Archive />}
+              </button>
+            ) : null}
+            {pin && t.kind === 'topic' && !archived ? <PinButton t={t} className="a-pinb" /> : null}
+          </>
+        )}
+      </div>
+      {subOpen && subs.length ? (
+        <div className="a-sublist">
+          {subs.map((s) => {
+            const onSub: boolean = loc.pathname === `/subagents/${encodeURIComponent(s.thread_id)}`;
+            const isLive: boolean = s.status === 'preparing' || s.status === 'running' || s.status === 'waiting';
+            return (
+              <Link
+                key={s.thread_id}
+                to={`/subagents/${encodeURIComponent(s.thread_id)}`}
+                className={`a-subitem${onSub ? ' on' : ''}${isLive ? ' live' : ''}`}
+                title={`${s.name} · ${s.task || s.thread_id}`}
+              >
+                <i className={`a-subdot st-${s.status}`} />
+                <MarqueeTitle text={s.name} className="a-subnm" />
+                {s.model_name ? <span className="a-submd">{s.model_name}</span> : null}
+              </Link>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
   );
 });
+
+/** 侧栏最上面的「置顶」（v59，T1173；主人定的：在要你处理/专项上面，一行一条）：按置顶先后，超过 PIN_SHOWN 个时其余折成“其余 N 个置顶”，
+ *  展开与否记在这台浏览器上。没有置顶的话题时整块不画 */
+const PinnedGroup: React.FC<{
+  pins: SnapshotTopic[];
+  isOn: (t: SnapshotTopic) => boolean;
+  stoppedKeys: ReadonlySet<string>;
+  canPinFor: (t: SnapshotTopic) => boolean;
+}> = ({ pins, isOn, stoppedKeys, canPinFor }) => {
+  const [open, setOpen] = useState<boolean>(() => pref('grp.pinned', '0') === '1');
+  const n: number = pinsShown(pins.length, open);
+  const toggle = (): void => {
+    setPref('grp.pinned', open ? '0' : '1');
+    setOpen(!open);
+  };
+  return (
+    <div className="a-pins" aria-label="置顶">
+      <div className="sec ss-h">
+        <span>置顶</span>
+        <b>{pins.length}</b>
+      </div>
+      {pins.slice(0, n).map((t: SnapshotTopic) => (
+        <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} pin={canPinFor(t) || isPinned(t)} bright />
+      ))}
+      {pins.length > n ? (
+        <button type="button" className="ss-more" aria-expanded={false} onClick={toggle}>
+          <span>其余 {pins.length - n} 个置顶</span>
+          <span className="ss-ids">{pins.slice(n).map((t: SnapshotTopic) => (t.number ? `T${t.number}` : t.title)).join('、')}</span>
+          <ChevronRight aria-hidden="true" />
+        </button>
+      ) : open && pinsShown(pins.length, false) < pins.length ? (
+        <button type="button" className="ss-more" aria-expanded onClick={toggle}>收起</button>
+      ) : null}
+    </div>
+  );
+};
+
+/** 收起的窄条侧栏：先是等你、在做这些（最多 12 个），一条细线，再是其余置顶的话题（置顶区本身最多 10 个，已在上面的不重画） */
+const MiniTopics: React.FC<{
+  hotOnes: SnapshotTopic[];
+  pins: SnapshotTopic[];
+  isOn: (t: SnapshotTopic) => boolean;
+  stoppedKeys: ReadonlySet<string>;
+}> = ({ hotOnes, pins, isOn, stoppedKeys }) => {
+  const hotKeys = new Set<string>(hotOnes.map((t: SnapshotTopic) => t.key));
+  const rest: SnapshotTopic[] = pins.filter((t: SnapshotTopic) => !hotKeys.has(t.key));
+  return (
+    <>
+      {hotOnes.map((t: SnapshotTopic) => <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} mini />)}
+      {rest.length && hotOnes.length ? <i className="a-minisep" aria-hidden="true" /> : null}
+      {rest.map((t: SnapshotTopic) => <TopicRow key={`pin-${t.key}`} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} mini />)}
+    </>
+  );
+};
+
+/** 快照叠上还作数的置顶点击（PinBits.tsx）：抽屉关着或刚点完时，自己刚点的也马上画出来 */
+function withPins(snap: SnapshotResponse | undefined, intents: ReadonlyMap<string, PinIntent>): SnapshotResponse | undefined {
+  if (!snap || !intents.size) return snap;
+  const topics = withPinIntents(snap.topics, intents, Date.now());
+  return topics === snap.topics ? snap : { ...snap, topics: topics as SnapshotTopic[] };
+}
 
 interface SideProject {
   p: SnapshotProject;
@@ -78,8 +282,107 @@ interface SideProject {
 
 /** 组里先列要紧的（等你、停住、在做），再补最近的，凑到 SHOW_IN_GROUP 个；其余收成“其余 N 个话题” */
 const SHOW_IN_GROUP = 3;
+/** 工作区分组里默认先展开的活跃会话条数（超过 QUIET_DAYS 天未动且无未看结果的闲置会话默认收起） */
+const WS_SHOW = 6;
 
-const ProjectGroup: React.FC<{ x: SideProject; snap: SnapshotResponse; stoppedKeys: ReadonlySet<string> }> = ({ x, snap, stoppedKeys }) => {
+interface SideWorkspace {
+  name: string;
+  topics: SnapshotTopic[];
+  waiting: number;
+  stopped: number;
+  running: number;
+  last: number;
+}
+
+const WorkspaceGroup: React.FC<{
+  x: SideWorkspace;
+  now: number;
+  defaultOpen: boolean;
+  stoppedKeys: ReadonlySet<string>;
+  launchOn: boolean;
+  canPinFor: (t: SnapshotTopic) => boolean;
+  onArchive: (t: SnapshotTopic, archived: boolean) => void;
+  onRename: (t: SnapshotTopic, title: string) => void;
+}> = ({ x, now, defaultOpen, stoppedKeys, launchOn, canPinFor, onArchive, onRename }) => {
+  const loc = useLocation();
+  const activeTopic: SnapshotTopic | undefined = x.topics.find((t: SnapshotTopic) => loc.pathname === `/topics/${encodeURIComponent(t.key)}`);
+  const attention: boolean = x.waiting > 0 || x.stopped > 0 || x.running > 0;
+  const saved: string = pref(`ws.${x.name}`, '');
+  const [open, setOpen] = useState<boolean>(saved ? saved === '1' : (attention || defaultOpen));
+  const [all, setAll] = useState<boolean>(false);
+  const here: string = activeTopic ? activeTopic.key : '';
+  const [was, setWas] = useState<string>('');
+  if (here !== was) {
+    setWas(here);
+    if (here && !open) setOpen(true);
+  }
+  const hot = (t: SnapshotTopic): boolean => isWaiting(t) || isRunning(t) || stoppedKeys.has(t.key);
+  const idle = (t: SnapshotTopic): boolean => !hot(t) && !t.unseen && now - t.updated_at > QUIET_DAYS * 86400;
+  const activeList: SnapshotTopic[] = x.topics.filter((t: SnapshotTopic) => !idle(t));
+  const idleList: SnapshotTopic[] = x.topics.filter(idle);
+  const ordered: SnapshotTopic[] = [...x.topics.filter(hot), ...activeList.filter((t: SnapshotTopic) => !hot(t)), ...idleList];
+  const n: number = activeList.length
+    ? Math.min(activeList.length, Math.max(WS_SHOW, x.topics.filter(hot).length))
+    : Math.min(ordered.length, 3);
+  let list: SnapshotTopic[] = all ? ordered : ordered.slice(0, n);
+  if (activeTopic && !list.includes(activeTopic)) list = [...list, activeTopic];
+  const hiddenCount: number = Math.max(0, ordered.length - list.length);
+  const allHiddenIdle: boolean = hiddenCount > 0 && ordered.filter((t: SnapshotTopic) => !list.includes(t)).every(idle);
+  const cnt: React.ReactNode = x.waiting || x.stopped
+    ? <em className="a-cnt wait" title={`${x.waiting} 等你 · ${x.stopped} 停住了`}>{x.waiting + x.stopped}</em>
+    : x.running ? <em className="a-cnt run" title={`${x.running} 在做`}>{x.running}</em>
+    : <em className="a-cnt">{x.topics.length}</em>;
+  const toggle = (): void => {
+    setPref(`ws.${x.name}`, open ? '0' : '1');
+    setOpen(!open);
+  };
+  return (
+    <div className={`a-grp a-wsgrp${open ? ' open' : ''}`}>
+      <div className="a-grph">
+        <button type="button" className="a-chev" aria-label={open ? `收起 ${x.name}` : `展开 ${x.name}`} aria-expanded={open} onClick={toggle}>
+          <ChevronRight />
+        </button>
+        <button type="button" className="a-gname a-wsname" onClick={toggle} title={x.name}>
+          <FolderOpen className="a-wsic" aria-hidden="true" />
+          <MarqueeTitle text={x.name} className="a-gtitle" />
+        </button>
+        {launchOn && x.name !== '未分组' ? (
+          <Link
+            to={`/new?workspace=${encodeURIComponent(x.name)}`}
+            className="a-wsadd"
+            title={`在 ${x.name} 新建会话`}
+            aria-label={`在 ${x.name} 新建会话`}
+          >
+            <Plus />
+          </Link>
+        ) : null}
+        {cnt}
+      </div>
+      {open ? (
+        <div className="a-grpb a-wsb">
+          {list.map((t: SnapshotTopic) => (
+            <TopicRow key={t.key} t={t} active={t === activeTopic} stopped={stoppedKeys.has(t.key)} pin={canPinFor(t) || isPinned(t)} onArchive={onArchive} onRename={onRename} />
+          ))}
+          {hiddenCount > 0 || all ? (
+            <button type="button" className="a-more" onClick={() => setAll(!all)}>
+              <LogoSpace />
+              {all ? '收起' : allHiddenIdle ? `闲置会话 · ${hiddenCount}` : `其余 ${hiddenCount} 个会话`}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+};
+
+const ProjectGroup: React.FC<{
+  x: SideProject;
+  snap: SnapshotResponse;
+  stoppedKeys: ReadonlySet<string>;
+  canPinFor: (t: SnapshotTopic) => boolean;
+  onArchive: (t: SnapshotTopic, archived: boolean) => void;
+  onRename: (t: SnapshotTopic, title: string) => void;
+}> = ({ x, snap, stoppedKeys, canPinFor, onArchive, onRename }) => {
   const loc = useLocation();
   const { p } = x;
   const base: string = `/projects/${encodeURIComponent(p.key)}`;
@@ -115,8 +418,10 @@ const ProjectGroup: React.FC<{ x: SideProject; snap: SnapshotResponse; stoppedKe
   };
   // 头像和专项名共用一个入口；状态点仍表示负责人在做或等你。
   const leadBusy: boolean = !!lead && (isRunning(lead) || isWaiting(lead));
+  // 从侧栏拖来的话题放在这一组上就收进这个专项（v38 project_join）；收进了就展开，看得到它（不记成偏好）
+  const drop = useJoinDrop(p, snap.projects, () => setOpen(true));
   return (
-    <div className={`a-grp${show ? ' open' : ''}`}>
+    <div className={`a-grp${show ? ' open' : ''}${drop.cls}`} {...drop.props}>
       <div className={`a-grph${onProject ? ' on' : ''}`}>
         <button type="button" className="a-chev" aria-label={show ? `收起 ${p.title}` : `展开 ${p.title}`} aria-expanded={show} onClick={toggle}>
           <ChevronRight />
@@ -126,14 +431,15 @@ const ProjectGroup: React.FC<{ x: SideProject; snap: SnapshotResponse; stoppedKe
             <RoleAvatar name={p.avatar} />
             {leadBusy && lead ? <i className={`tone-${toneOf(lead)}`} /> : null}
           </span>
-          <span className="a-gtitle">{p.title}</span>
+          <MarqueeTitle text={p.title} className="a-gtitle" />
         </Link>
         {cnt}
       </div>
+      {drop.hint}
       {show ? (
         <div className="a-grpb">
           {list.map((t: SnapshotTopic) => (
-            <TopicRow key={t.key} t={t} active={t === activeTopic} stopped={stoppedKeys.has(t.key)} />
+            <TopicRow key={t.key} t={t} active={t === activeTopic} stopped={stoppedKeys.has(t.key)} pin={canPinFor(t) || isPinned(t)} onArchive={onArchive} onRename={onRename} />
           ))}
           {ordered.length > list.length || all ? (
             <button type="button" className="a-more" onClick={() => setAll(!all)}>
@@ -187,21 +493,29 @@ const SideSearch: React.FC<{ mini: boolean }> = ({ mini }) => {
   const ref = React.useRef<HTMLInputElement>(null);
   const [value, setValue] = useState<string>('');
   const { data } = useSnapshot();
-  // 输入的是 T 号、快照里有这个话题：回车直接打开它
+  // 输入的是 T 号、快照里唯一命中这个话题时回车直达；多机同号时交给搜索页挑
   const direct = (): SnapshotTopic | undefined => {
     const n: number | null = topicNumberOf(value);
-    return n === null ? undefined : data?.topics.find((t: SnapshotTopic) => t.kind === 'topic' && t.number === n);
+    if (n === null) return undefined;
+    const hits: SnapshotTopic[] = (data?.topics ?? []).filter((t: SnapshotTopic) => t.kind === 'topic' && t.number === n);
+    return hits.length === 1 ? hits[0] : undefined;
   };
   useEffect(() => {
     const on = (e: KeyboardEvent): void => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        ref.current?.focus();
+        if (mini) {
+          setCollapsed(false);
+          window.setTimeout(() => ref.current?.focus(), 40);
+        } else {
+          ref.current?.focus();
+          ref.current?.select();
+        }
       }
     };
     window.addEventListener('keydown', on);
     return () => window.removeEventListener('keydown', on);
-  }, []);
+  }, [mini]);
   useEffect(() => {
     const q: string = value.trim();
     const id: number = window.setTimeout(() => {
@@ -225,6 +539,11 @@ const SideSearch: React.FC<{ mini: boolean }> = ({ mini }) => {
         value={value}
         onChange={(e: React.ChangeEvent<HTMLInputElement>) => setValue(e.target.value)}
         onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => {
+          if (e.key === 'Escape') {
+            setValue('');
+            e.currentTarget.blur();
+            return;
+          }
           if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
           const t: SnapshotTopic | undefined = direct();
           if (t) {
@@ -242,29 +561,133 @@ const SideSearch: React.FC<{ mini: boolean }> = ({ mini }) => {
   );
 };
 
-export const SyncDot: React.FC<{ at: string | null | undefined }> = ({ at }) => {
-  useTick(15000);
-  const age: number | null = ageMs(at);
-  const fresh: boolean = age !== null && age <= 180000;
-  return <i className="sync" title={at ? `最后同步 ${at}` : '还没同步'} style={fresh ? undefined : { background: 'var(--stop)', animation: 'none' }} />;
+const SIDE_MIN = 196;
+const SIDE_MAX = 480;
+const SIDE_DEF = 240;
+const clampSide = (w: number): number => Math.max(SIDE_MIN, Math.min(SIDE_MAX, Math.round(w)));
+/** 侧栏宽度：主人拖过就是拖到的宽度，没拖过是 SIDE_DEF。真侧栏和冷启动骨架都用它（T86 体检 S-5：骨架以前没写宽度，
+ * 落到样式表里的 248px，真侧栏一出来是 240px，首屏跳 8px） */
+const savedSideW = (): number => {
+  const raw: number = Number(pref('side_width', String(SIDE_DEF)));
+  return Number.isFinite(raw) && raw >= SIDE_MIN ? clampSide(raw) : SIDE_DEF;
 };
 
-const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }) => {
-  const { data } = useSnapshot();
+/** 侧栏本体。快照从外面给：手机抽屉关着时外面一直给同一份，这里整块不重画 */
+const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open = true }: { data: SnapshotResponse; mini: boolean; drawer?: boolean; open?: boolean }) {
   const ui = useUi();
   const loc = useLocation();
   const now: number = useTick(60000);
   const [shown, setShown] = useState<number>(LOOSE_PAGE);
   const scroller = React.useRef<HTMLDivElement>(null);
-  const launchOn: boolean = !!useSettings().data?.data?.launch;
+  const flipRef = useFlip<HTMLDivElement>('.a-tpwrap, .a-grp, .sec, .ss-more', !mini);
+  const setScrollRef = useCallback((el: HTMLDivElement | null) => {
+    (scroller as React.MutableRefObject<HTMLDivElement | null>).current = el;
+    flipRef(el);
+  }, [flipRef]);
+  const [sideW, setSideW] = useState<number>(savedSideW);
+  const [resizing, setResizing] = useState<boolean>(false);
+  const startResize = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (mini || drawer) return;
+    e.preventDefault();
+    const startX: number = e.clientX;
+    const startW: number = sideW;
+    let latestW: number = startW;
+    setResizing(true);
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    const onMove = (ev: PointerEvent): void => {
+      latestW = clampSide(startW + (ev.clientX - startX));
+      setSideW(latestW);
+    };
+    const onUp = (): void => {
+      setResizing(false);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      setPref('side_width', String(latestW));
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+  const resetSideWidth = (): void => {
+    setSideW(SIDE_DEF);
+    setPref('side_width', String(SIDE_DEF));
+  };
+  const settingsQuery = useSettings();
+  const peerSettingsQuery = usePeerSettings();
+  const meQuery = useMe();
+  const localOps: readonly string[] | undefined = settingsQuery.data?.data?.ops;
+  const peerOps: readonly string[] | undefined = peerSettingsQuery.data?.data?.ops;
+  const canPinFor = useCallback((t: SnapshotTopic): boolean => canPinTopic(t, localOps, peerOps), [localOps, peerOps]);
+  // 桌面上展开的侧栏里，普通话题能拖到专项上（v38，Covey 认 project_join 才开）；手机抽屉不开，不和滑动、侧栏手势抢
+  const dragOn: boolean = !mini && !drawer && canDo(settingsQuery.data?.data?.ops, 'project_join');
+  const launchData = settingsQuery.data?.data?.launch;
+  const peerLaunchData = peerSettingsQuery.data?.data?.launch;
+  const launchOn: boolean = !!launchData || !!peerLaunchData;
   const [unOpen, setUnOpen] = useState<boolean>(false);
   const [oldOpen, setOldOpen] = useState<boolean>(() => pref('grp.old', '0') === '1');
   const [oldWas, setOldWas] = useState<string>('');
+  const [topicMode, setTopicMode] = useState<'ws' | 'time'>(() => (pref('side.topicMode', 'ws') === 'time' ? 'time' : 'ws'));
+  const [emptyWsOpen, setEmptyWsOpen] = useState<boolean>(() => pref('ws.__empty__', '0') === '1');
+  const [archOpen, setArchOpen] = useState<boolean>(() => pref('ws.__archived__', '0') === '1');
+  const [archWas, setArchWas] = useState<string>('');
+  const [idleOpen, setIdleOpen] = useState<boolean>(() => pref('ws.__idle__', '0') === '1');
+  const [idleWas, setIdleWas] = useState<string>('');
+  // 这两个回调要一直是同一个函数：话题行按入参判断要不要重画（TopicRow 的 React.memo），每次都给新函数就等于每行每次都重画
+  const { mutate: renameTopic } = useRenameTopic();
+  const { mutate: archiveTopic } = useArchiveTopic();
+  const handleRename = useCallback((t: SnapshotTopic, title: string): void => {
+    renameTopic(
+      { key: t.key, title },
+      {
+        onSuccess: () => toast.message(`已重命名为「${title}」`),
+        onError: (err: Error) => toast.error(errorText(err)),
+      },
+    );
+  }, [renameTopic]);
+  const handleArchive = useCallback((t: SnapshotTopic, archived: boolean): void => {
+    const label: string = `${t.number ? `T${t.number} ` : ''}${t.title}`;
+    archiveTopic(
+      { key: t.key, archived },
+      {
+        onSuccess: () => {
+          toast.message(archived ? `已归档「${label}」` : `已恢复「${label}」`, {
+            action: {
+              label: '撤销',
+              onClick: () => archiveTopic({ key: t.key, archived: !archived }),
+            },
+          });
+        },
+        onError: (err: Error) => toast.error(errorText(err)),
+      },
+    );
+  }, [archiveTopic]);
+  const toggleTopicMode = (): void => {
+    const next: 'ws' | 'time' = topicMode === 'ws' ? 'time' : 'ws';
+    setPref('side.topicMode', next);
+    setTopicMode(next);
+  };
+  const toggleEmptyWs = (): void => {
+    setPref('ws.__empty__', emptyWsOpen ? '0' : '1');
+    setEmptyWsOpen(!emptyWsOpen);
+  };
+  const toggleArch = (): void => {
+    setPref('ws.__archived__', archOpen ? '0' : '1');
+    setArchOpen(!archOpen);
+  };
+  const toggleIdle = (): void => {
+    setPref('ws.__idle__', idleOpen ? '0' : '1');
+    setIdleOpen(!idleOpen);
+  };
+  const touchRef = React.useRef<{ x: number; y: number; t0: number; active: boolean; locked: boolean }>({ x: 0, y: 0, t0: 0, active: false, locked: false });
   useEffect(() => {
-    if (drawer && ui.focus) document.getElementById(`side-${ui.focus}`)?.scrollIntoView({ block: 'start' });
-  }, [drawer, ui.focus]);
-  if (!data) return null;
+    if (drawer && open && ui.focus) document.getElementById(`side-${ui.focus}`)?.scrollIntoView({ block: 'start' });
+  }, [drawer, open, ui.focus]);
   const topics: SnapshotTopic[] = data.topics.filter((t: SnapshotTopic) => t.kind === 'topic');
+  const pins: SnapshotTopic[] = pinnedTopics(topics.filter((t: SnapshotTopic) => !t.archived));
   // 话题头像一样宽（按最长的号码，至少 T 加三位）：一列标题对成一条线，T7 和 T645 不会让标题错开
   const logoChars: number = topics.reduce((most: number, t: SnapshotTopic) => Math.max(most, t.number ? String(t.number).length + 1 : 0), 4);
   const qKeys = new Set<string>(data.questions.map((q) => q.topic_key));
@@ -276,7 +699,7 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }
   const running: number = topics.filter((t: SnapshotTopic) => toneOf(t) === 'running').length;
   const ids = new Set<string>(data.projects.map((p: SnapshotProject) => p.key));
   const groups: SideProject[] = data.projects.map((p: SnapshotProject): SideProject => {
-    const own: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key).sort(byRecent);
+    const own: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key && !t.archived).sort(byRecent);
     return {
       p,
       topics: own,
@@ -288,16 +711,33 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }
   });
   const quiet = (x: SideProject): boolean =>
     !x.waiting && !x.stopped && !x.running && !isHalted(x.p) && p2done(x.p.status, now - x.last > QUIET_DAYS * 86400);
-  const rank = (x: SideProject): number => (x.waiting || x.stopped || isHalted(x.p) ? 0 : x.running ? 1 : 2);
-  const live: SideProject[] = groups.filter((x: SideProject) => !quiet(x)).sort((a: SideProject, b: SideProject) => rank(a) - rank(b) || b.last - a.last || a.p.key.localeCompare(b.p.key));
-  const old: SideProject[] = groups.filter(quiet).sort((a: SideProject, b: SideProject) => b.last - a.last);
+  // 专项按开的时间固定排，话题有进展不挪位置（byProjectStart）；专项里的话题照旧按动静排（ProjectGroup）
+  const byStart = (a: SideProject, b: SideProject): number => byProjectStart(a.p, b.p);
+  const live: SideProject[] = groups.filter((x: SideProject) => !quiet(x)).sort(byStart);
+  const old: SideProject[] = groups.filter(quiet).sort(byStart);
   const hot = (t: SnapshotTopic): boolean => isWaiting(t) || isRunning(t) || qKeys.has(t.key) || stoppedKeys.has(t.key);
   const loose: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => !t.project_key || !ids.has(t.project_key)).sort(byRecent);
-  const looseHot: SnapshotTopic[] = loose.filter(hot);
-  const numbered: SnapshotTopic[] = [...looseHot, ...loose.filter((t: SnapshotTopic) => !hot(t) && !!t.number)];
-  const unnumbered: SnapshotTopic[] = loose.filter((t: SnapshotTopic) => !hot(t) && !t.number);
+  const archivedTopics: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => !!t.archived).sort(byRecent);
+  const activeLoose: SnapshotTopic[] = loose.filter((t: SnapshotTopic) => !t.archived);
+  const looseHot: SnapshotTopic[] = activeLoose.filter(hot);
+  const numbered: SnapshotTopic[] = [...looseHot, ...activeLoose.filter((t: SnapshotTopic) => !hot(t) && !!t.number)];
+  const unnumbered: SnapshotTopic[] = activeLoose.filter((t: SnapshotTopic) => !hot(t) && !t.number);
+  const isIdleTopic = (t: SnapshotTopic): boolean => !hot(t) && !t.unseen && now - t.updated_at > QUIET_DAYS * 86400;
+  const freshNumbered: SnapshotTopic[] = numbered.filter((t: SnapshotTopic) => !isIdleTopic(t));
+  const recentNumbered: SnapshotTopic[] = freshNumbered.length ? freshNumbered : numbered.slice(0, 5);
+  const idleNumbered: SnapshotTopic[] = numbered.filter((t: SnapshotTopic) => !recentNumbered.includes(t));
   const shownN: number = Math.max(shown, looseHot.length);
   const isOn = (t: SnapshotTopic): boolean => loc.pathname === `/topics/${encodeURIComponent(t.key)}`;
+  const idleHere: string = idleNumbered.find(isOn)?.key ?? '';
+  if (idleHere !== idleWas) {
+    setIdleWas(idleHere);
+    if (idleHere && !idleOpen) setIdleOpen(true);
+  }
+  const archHere: string = archivedTopics.find(isOn)?.key ?? '';
+  if (archHere !== archWas) {
+    setArchWas(archHere);
+    if (archHere && !archOpen) setArchOpen(true);
+  }
   // 走进一个更早的专项（它的页或它的话题）时把“更早的专项”打开，侧栏里看得到自己在哪；不记成偏好
   const inProject = (x: SideProject): boolean => {
     const base: string = `/projects/${encodeURIComponent(x.p.key)}`;
@@ -312,12 +752,82 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }
     setPref('grp.old', oldOpen ? '0' : '1');
     setOldOpen(!oldOpen);
   };
+  // 按工作区把未归入专项的会话分组（类似 Codex 桌面端的「工作区 + 会话」视图）
+  const wsMap = new Map<string, SnapshotTopic[]>();
+  for (const t of numbered) {
+    const key: string = (t.workspace || t.config?.workspace || '').trim() || '未分组';
+    const arr: SnapshotTopic[] = wsMap.get(key) ?? [];
+    arr.push(t);
+    wsMap.set(key, arr);
+  }
+  const wsGroups: SideWorkspace[] = [...wsMap.entries()].map(([name, list]: [string, SnapshotTopic[]]): SideWorkspace => ({
+    name,
+    topics: [...list].sort(byRecent),
+    waiting: list.filter((t: SnapshotTopic) => isWaiting(t) || qKeys.has(t.key)).length,
+    stopped: list.filter((t: SnapshotTopic) => stoppedKeys.has(t.key)).length,
+    running: list.filter(isRunning).length,
+    last: Math.max(0, ...list.map((t: SnapshotTopic) => t.updated_at)),
+  })).sort((x: SideWorkspace, y: SideWorkspace) => {
+    const rx: number = x.waiting || x.stopped ? 0 : x.running ? 1 : 2;
+    const ry: number = y.waiting || y.stopped ? 0 : y.running ? 1 : 2;
+    return rx - ry || y.last - x.last || x.name.localeCompare(y.name);
+  });
+  const configuredWs: string[] = mergeLaunchWorkspaces(launchData, peerLaunchData, meQuery.data?.peer)
+    .map((w) => w.name)
+    .filter((name: string) => !!name && !wsMap.has(name));
   // 手机抽屉：点了链接才收起（换页本来也会收）；展开收起专项、点“还有 N 个”、点搜索框都不收
   const go = (e: React.MouseEvent): void => {
     if (drawer && e.target instanceof Element && e.target.closest('a')) setMenu(false);
   };
+  // 手机抽屉左滑关闭手势：拖够 72px 或快速轻扫都收起
+  const onDrawerTouchStart = (e: React.TouchEvent<HTMLElement>): void => {
+    if (!drawer || e.touches.length !== 1) return;
+    touchRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, t0: performance.now(), active: true, locked: false };
+  };
+  const onDrawerTouchMove = (e: React.TouchEvent<HTMLElement>): void => {
+    const st = touchRef.current;
+    if (!drawer || !st.active || e.touches.length !== 1) return;
+    const dx: number = e.touches[0].clientX - st.x;
+    const dy: number = e.touches[0].clientY - st.y;
+    if (!st.locked) {
+      if (Math.abs(dy) > Math.abs(dx) && Math.abs(dy) > 8) {
+        st.active = false;
+        return;
+      }
+      if (dx < -10 && Math.abs(dx) > Math.abs(dy)) st.locked = true;
+    }
+    // 跟手位移直接写到 DOM：走 state 的话每次 touchmove 都要把整个侧栏的分组排序重算一遍
+    if (st.locked) {
+      e.currentTarget.classList.add('dragging');
+      e.currentTarget.style.transform = `translate3d(${Math.min(0, dx)}px, 0, 0)`;
+    }
+  };
+  const onDrawerTouchEnd = (e: React.TouchEvent<HTMLElement>): void => {
+    const st = touchRef.current;
+    if (!drawer) return;
+    const dx: number = e.type === 'touchend' ? e.changedTouches[0].clientX - st.x : 0;
+    const vx: number = dx / Math.max(1, performance.now() - st.t0);
+    const shouldClose: boolean = st.locked && (dx < -72 || (dx < -24 && vx < -0.4));
+    touchRef.current = { x: 0, y: 0, t0: 0, active: false, locked: false };
+    e.currentTarget.classList.remove('dragging');
+    e.currentTarget.style.removeProperty('transform');
+    if (shouldClose) setMenu(false);
+  };
   return (
-    <aside className={`side a-side${mini ? ' mini' : ''}${drawer ? ' drawer-side' : ''}`} onClick={go} style={{ '--tw': logoChars } as React.CSSProperties}>
+    <TopicDragOn.Provider value={dragOn}>
+    <aside
+      className={`side a-side${mini ? ' mini' : ''}${drawer ? ` drawer-side${open ? ' open' : ''}` : ''}${resizing ? ' resizing' : ''}`}
+      aria-hidden={drawer && !open ? true : undefined}
+      onClick={go}
+      onTouchStart={drawer ? onDrawerTouchStart : undefined}
+      onTouchMove={drawer ? onDrawerTouchMove : undefined}
+      onTouchEnd={drawer ? onDrawerTouchEnd : undefined}
+      onTouchCancel={drawer ? onDrawerTouchEnd : undefined}
+      style={{
+        '--tw': logoChars,
+        ...(mini || drawer ? {} : { width: sideW }),
+      } as React.CSSProperties}
+    >
       <div className="brand">
         <div className="logo">C</div>
         {mini ? null : (
@@ -334,7 +844,7 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }
         )}
       </div>
       <SideSearch mini={mini} />
-      <div ref={scroller} style={{ overflowY: 'auto', flex: 1, minHeight: 0 }} onClick={(e: React.MouseEvent) => e.stopPropagation()}>
+      <div ref={setScrollRef} className="side-scroll" style={{ overflowY: 'auto', flex: 1, minHeight: 0 }} onClick={(e: React.MouseEvent) => e.stopPropagation()}>
         <div onClick={go}>
           {launchOn ? (
             <Link to="/new" className={`row a-nav ${loc.pathname === '/new' ? 'on' : ''}`} title="新话题">
@@ -359,9 +869,10 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }
             )}
           </Link>
           {mini ? (
-            topics.filter(hot).slice(0, 12).map((t: SnapshotTopic) => <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} mini />)
+            <MiniTopics hotOnes={topics.filter((t: SnapshotTopic) => !t.archived && hot(t)).slice(0, 12)} pins={pins} isOn={isOn} stoppedKeys={stoppedKeys} />
           ) : (
             <>
+              {pins.length ? <PinnedGroup pins={pins} isOn={isOn} stoppedKeys={stoppedKeys} canPinFor={canPinFor} /> : null}
               {groups.length ? (
                 <div className="sec" id="side-projects">
                   <span>专项</span>
@@ -369,7 +880,7 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }
                 </div>
               ) : null}
               {live.map((x: SideProject) => (
-                <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} />
+                <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} canPinFor={canPinFor} onArchive={handleArchive} onRename={handleRename} />
               ))}
               {old.length ? (
                 <section className={`a-archive${oldOpen ? ' open' : ''}`} aria-label="更早的专项">
@@ -382,20 +893,99 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }
                   {oldOpen ? (
                     <div className="a-archive-list" id={`${drawer ? 'drawer' : 'side'}-earlier-projects`}>
                       {old.map((x: SideProject) => (
-                        <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} />
+                        <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} canPinFor={canPinFor} onArchive={handleArchive} onRename={handleRename} />
                       ))}
                     </div>
                   ) : null}
                 </section>
               ) : null}
               <div className="sec a-sech" id="side-topics" title={groups.length ? '不属于专项的话题' : undefined}>
-                <span>最近话题 <b className="a-secn">{numbered.length}</b></span>
+                <span>{topicMode === 'ws' ? '工作区与会话' : '最近话题'} <b className="a-secn">{numbered.length}</b></span>
+                <button
+                  type="button"
+                  className="a-modebtn"
+                  onClick={toggleTopicMode}
+                  title={topicMode === 'ws' ? '切换为按最近时间平铺' : '切换为按工作区分组'}
+                >
+                  {topicMode === 'ws' ? '按时间' : '按工作区'}
+                </button>
               </div>
-              {numbered.slice(0, shownN).map((t: SnapshotTopic) => (
-                <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} />
-              ))}
-              {numbered.length > shownN ? (
-                <LoadMore root={scroller} at={shownN} left={numbered.length - shownN} onMore={() => setShown(shownN + LOOSE_PAGE)} />
+              {topicMode === 'ws' ? (
+                <>
+                  {wsGroups.map((x: SideWorkspace, idx: number) => (
+                    <WorkspaceGroup key={x.name} x={x} now={now} defaultOpen={idx < 5} stoppedKeys={stoppedKeys} launchOn={launchOn} canPinFor={canPinFor} onArchive={handleArchive} onRename={handleRename} />
+                  ))}
+                  {configuredWs.length ? (
+                    <section className={`a-archive a-ws-empty${emptyWsOpen ? ' open' : ''}`} aria-label="其他工作区">
+                      <button type="button" className="a-archive-toggle" aria-expanded={emptyWsOpen} onClick={toggleEmptyWs}>
+                        <span>其他工作区（暂无会话）</span>
+                        <span className="a-archive-count">{configuredWs.length}</span>
+                        <ChevronRight aria-hidden="true" />
+                      </button>
+                      {emptyWsOpen ? (
+                        <div className="a-archive-list">
+                          {configuredWs.map((wsName: string) => (
+                            <div key={wsName} className="a-ws-idle">
+                              <FolderOpen className="a-wsic" aria-hidden="true" />
+                              <span className="a-gtitle" title={wsName}>{wsName}</span>
+                              {launchOn ? (
+                                <Link
+                                  to={`/new?workspace=${encodeURIComponent(wsName)}`}
+                                  className="a-wsadd show"
+                                  title={`在 ${wsName} 新建会话`}
+                                  aria-label={`在 ${wsName} 新建会话`}
+                                >
+                                  <Plus />
+                                </Link>
+                              ) : null}
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+                    </section>
+                  ) : null}
+                </>
+              ) : (
+                <>
+                  {recentNumbered.slice(0, shownN).map((t: SnapshotTopic) => (
+                    <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} pin={canPinFor(t) || isPinned(t)} onArchive={handleArchive} onRename={handleRename} />
+                  ))}
+                  {recentNumbered.length > shownN ? (
+                    <LoadMore root={scroller} at={shownN} left={recentNumbered.length - shownN} onMore={() => setShown(shownN + LOOSE_PAGE)} />
+                  ) : null}
+                  {idleNumbered.length ? (
+                    <section className={`a-archive a-tp-idle${idleOpen ? ' open' : ''}`} aria-label="闲置会话">
+                      <button type="button" className="a-archive-toggle" aria-expanded={idleOpen} onClick={toggleIdle}>
+                        <span>闲置会话</span>
+                        <span className="a-archive-count">{idleNumbered.length}</span>
+                        <ChevronRight aria-hidden="true" />
+                      </button>
+                      {idleOpen ? (
+                        <div className="a-archive-list">
+                          {idleNumbered.map((t: SnapshotTopic) => (
+                            <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} pin={canPinFor(t) || isPinned(t)} onArchive={handleArchive} onRename={handleRename} />
+                          ))}
+                        </div>
+                      ) : null}
+                    </section>
+                  ) : null}
+                </>
+              )}
+              {archivedTopics.length ? (
+                <section className={`a-archive a-tp-archived${archOpen ? ' open' : ''}`} aria-label="已归档会话">
+                  <button type="button" className="a-archive-toggle" aria-expanded={archOpen} onClick={toggleArch}>
+                    <span>已归档会话</span>
+                    <span className="a-archive-count">{archivedTopics.length}</span>
+                    <ChevronRight aria-hidden="true" />
+                  </button>
+                  {archOpen ? (
+                    <div className="a-archive-list">
+                      {archivedTopics.map((t: SnapshotTopic) => (
+                        <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} onArchive={handleArchive} onRename={handleRename} />
+                      ))}
+                    </div>
+                  ) : null}
+                </section>
               ) : null}
               {unnumbered.length ? (
                 <>
@@ -409,7 +999,7 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }
                     </div>
                     {unOpen ? (
                       <div className="a-grpb">
-                        {unnumbered.map((t: SnapshotTopic) => <TopicRow key={t.key} t={t} active={isOn(t)} />)}
+                        {unnumbered.map((t: SnapshotTopic) => <TopicRow key={t.key} t={t} active={isOn(t)} pin={canPinFor(t) || isPinned(t)} onRename={handleRename} />)}
                       </div>
                     ) : null}
                   </div>
@@ -424,10 +1014,36 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean }> = ({ mini, drawer }
           <Settings />
           {mini ? null : <span>设置</span>}
         </Link>
+        {mini ? null : <QuickThemePicker />}
         {mini ? null : <Avatar />}
       </div>
+      {!mini && !drawer ? (
+        <div
+          className="a-sresizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="拖动调整侧边栏宽度"
+          title="拖动调整宽度 · 双击重置"
+          onPointerDown={startResize}
+          onDoubleClick={resetSideWidth}
+        />
+      ) : null}
     </aside>
+    </TopicDragOn.Provider>
   );
+});
+
+/** 侧栏：电脑上常驻，跟着快照走；手机上是抽屉，关着时留着关上那一刻的快照（不跟着每秒的刷新重排分组），打开时换成最新的 */
+const Sidebar: React.FC<{ mini: boolean; drawer?: boolean; open?: boolean }> = ({ mini, drawer, open = true }) => {
+  const { data } = useSnapshot();
+  const intents = usePinIntents();
+  const [held, setHeld] = useState<SnapshotResponse | undefined>(data);
+  // 只有抽屉用得着留一份：开着时跟着换，关着时不动（还没有留过就先留下第一份）
+  if (drawer && (open || !held) && held !== data) setHeld(data);
+  const raw: SnapshotResponse | undefined = !drawer || open ? data : held ?? data;
+  const shown: SnapshotResponse | undefined = useMemo(() => withPins(raw, intents), [raw, intents]);
+  if (!shown) return null;
+  return <SidebarBody data={shown} mini={mini} drawer={drawer} open={open} />;
 };
 
 /** 妙搭平台在右下角悬浮的“妙搭生成”（@lark-apaas/client-toolkit 的 Watermark，挂在 #root 下、不在 .cv 里）。
@@ -467,124 +1083,317 @@ function usePlatformBadgeGap(): number {
   return gap;
 }
 
-/** 手机（<768px）底部标签栏：看板、大厅、专项、话题、设置。专项是专项一览页（/projects）；话题打开侧栏抽屉并滚到最近话题 */
+/** 手机（<768px）底部标签栏：话题（左侧，从左往右呼出抽屉）、看板、大厅、专项、设置。直接切换路由并配合后台预热实现「先切再加载」 */
 const TabBar: React.FC = () => {
   const gap: number = usePlatformBadgeGap();
+  const qc = useQueryClient();
   const loc = useLocation();
+  const nav = useNavigate();
   const ui = useUi();
   const { data } = useSnapshot();
   const now: number = useTick(60000);
   // 和看板、侧栏同一个数（projectData.ts asks）
   const act: number = data ? askSum(askNumbers(asks(data, now), data.asks)) : 0;
-  const on = (focus: 'topics'): boolean => ui.menu && ui.focus === focus;
+  const goTab = (to: string): void => {
+    if (ui.menu) setMenu(false);
+    if (loc.pathname === to) return;
+    nav(to);
+  };
+  const onTopics: boolean = (ui.menu && ui.focus === 'topics') || (loc.pathname.startsWith('/topics/') && !ui.menu);
   return (
     <nav className="nb-tabs" aria-label="主导航" style={gap ? { paddingRight: gap } : undefined}>
-      <Link to="/" className={loc.pathname === '/' && !ui.menu ? 'on' : ''}>
-        <LayoutDashboard />
-        <span>看板</span>
-        {act ? <em>{act}</em> : null}
-      </Link>
-      <Link to="/butler" className={loc.pathname === '/butler' && !ui.menu ? 'on' : ''}>
-        <Sparkles />
-        <span>大厅</span>
-      </Link>
-      <Link to="/projects" className={(loc.pathname === '/projects' || loc.pathname.startsWith('/projects/')) && !ui.menu ? 'on' : ''}>
-        <FolderOpen />
-        <span>专项</span>
-      </Link>
-      <button type="button" className={on('topics') || (loc.pathname.startsWith('/topics/') && !ui.menu) ? 'on' : ''} onClick={() => setMenu(true, 'topics')}>
+      <button
+        type="button"
+        className={onTopics ? 'on' : ''}
+        onClick={() => setMenu(!ui.menu, 'topics')}
+      >
         <ListTree />
         <span>话题</span>
       </button>
-      <Link to="/settings" className={loc.pathname.startsWith('/settings') && !ui.menu ? 'on' : ''}>
+      <button type="button" className={loc.pathname === '/' && !ui.menu ? 'on' : ''} onClick={() => goTab('/')}>
+        <LayoutDashboard />
+        <span>看板</span>
+        {act ? <em>{act}</em> : null}
+      </button>
+      <button
+        type="button"
+        className={loc.pathname === '/butler' && !ui.menu ? 'on' : ''}
+        onTouchStart={() => prefetchRoom(qc)}
+        onClick={() => goTab('/butler')}
+      >
+        <Sparkles />
+        <span>大厅</span>
+      </button>
+      <button type="button" className={(loc.pathname === '/projects' || loc.pathname.startsWith('/projects/')) && !ui.menu ? 'on' : ''} onClick={() => goTab('/projects')}>
+        <FolderOpen />
+        <span>专项</span>
+      </button>
+      <button type="button" className={loc.pathname.startsWith('/settings') && !ui.menu ? 'on' : ''} onClick={() => goTab('/settings')}>
         <Settings />
         <span>设置</span>
-      </Link>
+      </button>
     </nav>
   );
 };
 
-/** 页面头：电脑一行标题；手机是顶栏（汉堡或返回）。expand：手机上点标题区把副标题（专项的目标）展开成几行，再点收起 */
-export const Head: React.FC<{
-  title: React.ReactNode;
-  sub?: React.ReactNode;
-  badge?: React.ReactNode;
-  right?: React.ReactNode;
-  back?: string;
-  tags?: React.ReactNode;
-  expand?: boolean;
-}> = ({ title, sub, badge, right, back, tags, expand }) => {
-  const desktop: boolean = useIsDesktop();
-  const nav = useNavigate();
-  const [full, setFull] = useState<boolean>(false);
-  if (desktop) {
-    return (
-      <div className="hd">
-        <div className="ttl">
-          <div className="l1">
-            {tags}
-            <h1>{title}</h1>
-            {badge}
-          </div>
-          {sub ? <div className="goal">{sub}</div> : null}
-        </div>
-        <span className="sp" />
-        {right}
-      </div>
-    );
-  }
-  const canExpand: boolean = !!expand && !!sub;
+/** 侧栏底栏快捷配色按钮：不跳页即可实时切换 6 套精选配色与 3 种 T 号风格 */
+const QuickThemePicker: React.FC = () => {
+  const ui = useUi();
+  const [open, setOpen] = useState<boolean>(false);
+  const wrapRef = React.useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!open) return undefined;
+    const onDown = (e: PointerEvent): void => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('pointerdown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+  const cur = paletteMeta(ui.palette);
   return (
-    <div className={`mtop${canExpand && full ? ' open' : ''}`}>
-      {back ? (
-        <a className="ib" role="button" aria-label="返回" onClick={() => nav(back)}>
-          <ArrowLeft />
-        </a>
-      ) : (
-        <a className="ib" role="button" aria-label="菜单" onClick={() => setMenu(true)}>
-          <Menu />
-        </a>
-      )}
-      <div
-        className={`tt${canExpand ? ' tap' : ''}`}
-        role={canExpand ? 'button' : undefined}
-        aria-expanded={canExpand ? full : undefined}
-        onClick={canExpand ? () => setFull(!full) : undefined}
+    <span className="sf-theme-wrap" ref={wrapRef}>
+      <button
+        type="button"
+        className={`sf-theme-btn${open ? ' on' : ''}`}
+        onClick={() => setOpen(!open)}
+        title={`切换配色（当前：${cur.name}）`}
+        aria-label="切换配色"
       >
-        <h1>{title}</h1>
-        {sub ? (
-          <span className="ms">
-            <span className="mst">{sub}</span>
-            {canExpand ? <ChevronDown className="msc" /> : null}
-          </span>
-        ) : null}
-      </div>
-      {badge}
-      {right}
-    </div>
+        <Palette />
+        <span>配色</span>
+      </button>
+      {open ? (
+        <div className="sf-theme-pop" role="dialog" aria-label="快捷切换外观配色">
+          <div className="sf-theme-hd">主题配色</div>
+          <div className="sf-swatches">
+            {PALETTES.map((p) => (
+              <button
+                key={p.key}
+                type="button"
+                className={`sf-swatch${ui.palette === p.key ? ' on' : ''}`}
+                onClick={() => setPalette(p.key)}
+                title={p.desc}
+              >
+                <span className="sf-ring" style={{ background: `linear-gradient(135deg, ${p.swatches.bg} 45%, ${p.swatches.accent} 45%)` }} />
+                <span>{p.name}</span>
+              </button>
+            ))}
+          </div>
+          <div className="sf-theme-hd" style={{ marginTop: 2 }}>T 号风格</div>
+          <div className="mc-seg" role="group" aria-label="T 号风格" style={{ width: '100%' }}>
+            {BADGE_STYLES.map((b) => (
+              <button
+                key={b.key}
+                type="button"
+                style={{ flex: 1 }}
+                className={ui.badgeStyle === b.key ? 'on' : undefined}
+                title={b.desc}
+                onClick={() => setBadgeStyle(b.key)}
+              >
+                {b.name === '低饱和微彩' ? '微彩' : b.name === '极简单色' ? '单色' : '醒目'}
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : null}
+    </span>
   );
 };
+
+function isEditableEl(el: EventTarget | null): boolean {
+  if (!(el instanceof HTMLElement)) return false;
+  if (el.isContentEditable) return true;
+  const tag: string = el.tagName;
+  if (tag === 'TEXTAREA') return true;
+  if (tag === 'INPUT') {
+    const type: string = (el as HTMLInputElement).type;
+    return !['button', 'checkbox', 'radio', 'submit', 'reset', 'file', 'range', 'color'].includes(type);
+  }
+  return false;
+}
+
+/** 同步 Chrome/PWA theme-color、底色，并在移动端检测飞书容器与软键盘状态 */
+function useMobileNativeShell(desktop: boolean, palette: UiState['palette'], light: boolean): { inFeishu: boolean; kbOpen: boolean } {
+  const [inFeishu] = useState<boolean>(() => typeof navigator !== 'undefined' && /Lark|Feishu/i.test(navigator.userAgent));
+  const [kbOpen, setKbOpen] = useState<boolean>(false);
+
+  useEffect(() => {
+    const bg: string = paletteMeta(palette).swatches.bg;
+    document.documentElement.style.backgroundColor = bg;
+    document.body.style.backgroundColor = bg;
+    let themeMeta: HTMLMetaElement | null = document.querySelector('meta[name="theme-color"]');
+    if (!themeMeta) {
+      themeMeta = document.createElement('meta');
+      themeMeta.name = 'theme-color';
+      document.head.appendChild(themeMeta);
+    }
+    themeMeta.content = bg;
+    const statusMeta: HTMLMetaElement | null = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+    if (statusMeta) statusMeta.content = light ? 'default' : 'black-translucent';
+  }, [palette, light]);
+
+  useEffect(() => {
+    if (desktop) {
+      setKbOpen(false);
+      document.documentElement.style.removeProperty('--vvh');
+      document.documentElement.style.removeProperty('--vvt');
+      return undefined;
+    }
+    let maxH: number = window.visualViewport?.height ?? window.innerHeight;
+    let lastOrient: boolean = window.innerWidth > window.innerHeight;
+    let focusOn = false;
+    let blurTimer = 0;
+    // 焦点还在输入框、键盘却已经收了（Android 按返回键收键盘不会让输入框失焦）：
+    // 这次聚焦期间量到过可视区变矮、现在又回来了，就算键盘收了，标签栏回来。再点输入框键盘弹出，可视区又变矮，照常收起
+    let sawShrunk = false;
+    let folded = false;
+
+    const sync = (): void => {
+      const vv: VisualViewport | null = window.visualViewport;
+      const curH: number = vv ? vv.height : window.innerHeight;
+      const orient: boolean = window.innerWidth > window.innerHeight;
+      const turned: boolean = orient !== lastOrient;
+      if (turned) {
+        lastOrient = orient;
+        maxH = curH;
+      } else if (curH > maxH) {
+        maxH = curH;
+      }
+      const shrunk: boolean = maxH - curH > 130;
+      if (shrunk) {
+        sawShrunk = true;
+        folded = false;
+      } else if (focusOn && sawShrunk && !turned) {
+        folded = true;
+      }
+      setKbOpen(shrunk || (focusOn && !folded));
+      if (vv && shrunk) {
+        document.documentElement.style.setProperty('--vvh', `${Math.round(curH)}px`);
+        document.documentElement.style.setProperty('--vvt', `${Math.max(0, Math.round(vv.offsetTop))}px`);
+      } else {
+        document.documentElement.style.removeProperty('--vvh');
+        document.documentElement.style.removeProperty('--vvt');
+      }
+    };
+    const onFocusIn = (e: FocusEvent): void => {
+      if (!isEditableEl(e.target)) return;
+      window.clearTimeout(blurTimer);
+      focusOn = true;
+      sawShrunk = false;
+      folded = false;
+      sync();
+    };
+    const onFocusOut = (): void => {
+      window.clearTimeout(blurTimer);
+      blurTimer = window.setTimeout(() => {
+        focusOn = isEditableEl(document.activeElement);
+        sync();
+      }, 120);
+    };
+    const vv: VisualViewport | null = window.visualViewport;
+    // iOS 弹出键盘后会再把可视区往下平移（只发 scroll、不发 resize），不跟着更新的话整页框停在原处，输入框被顶到屏幕最上面
+    vv?.addEventListener('resize', sync);
+    vv?.addEventListener('scroll', sync);
+    window.addEventListener('resize', sync);
+    document.addEventListener('focusin', onFocusIn);
+    document.addEventListener('focusout', onFocusOut);
+    sync();
+    return () => {
+      window.clearTimeout(blurTimer);
+      vv?.removeEventListener('resize', sync);
+      vv?.removeEventListener('scroll', sync);
+      window.removeEventListener('resize', sync);
+      document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('focusout', onFocusOut);
+      document.documentElement.style.removeProperty('--vvh');
+      document.documentElement.style.removeProperty('--vvt');
+    };
+  }, [desktop]);
+
+  return { inFeishu, kbOpen };
+}
+
+/**
+ * 同步停了（超过 3 分钟没收到 Covey 的推送）或连不上服务器时，每一页顶上都说一句：现在看到的是旧数据。
+ * 以前只有侧栏的小点（手机上在抽屉里）和看板页头说，别的页看不出来。灰字，不用橙色（docs/ui.md 第 7 节）
+ */
+const StaleBar: React.FC<{ words: string; onRetry: () => void }> = ({ words, onRetry }) => (
+  <div className="stale-bar" role="status">
+    <span>{words}</span>
+    <button type="button" onClick={onRetry}>刷新</button>
+  </div>
+);
 
 const Shell: React.FC = () => {
   const desktop: boolean = useIsDesktop();
   const ui = useUi();
-  const { isLoading, isError, error, refetch, data } = useSnapshot();
+  useStaleReload();
+  const { inFeishu, kbOpen } = useMobileNativeShell(desktop, ui.palette, ui.light);
+  const { isLoading, isError, error, refetch, data, fetchStatus } = useSnapshot();
   const loc = useLocation();
+  const staleNow: number = useTick(15000);
+  // 没网时请求是挂起的（不算出错）；有旧数据就接着显示，顶上说明
+  const down: boolean = !!data && (isError || fetchStatus === 'paused');
+  const behind: string = data?.synced_at ? staleWords(data.synced_at, staleNow * 1000) : '';
+  const shownAt: string = data?.synced_at ? hhmm(Date.parse(data.synced_at) / 1000) : '';
+  // 看板页头自己写着“N 分钟没同步”，那一页只在连不上时出这一条
+  const staleWordsLine: string = down
+    ? `连不上服务器，显示的是${shownAt ? ` ${shownAt} 的` : '旧'}数据`
+    : behind && loc.pathname !== '/' ? `Covey ${behind}，显示的是${shownAt ? ` ${shownAt} 的` : '旧'}数据` : '';
+  const [drawerReady, setDrawerReady] = useState<boolean>(false);
   useWarmup();
   useEffect(() => setMenu(false), [loc.pathname]);
+  useEffect(() => notePath(loc.pathname), [loc.pathname]);
+  useEffect(() => {
+    if (desktop) return undefined;
+    if (ui.menu) {
+      setDrawerReady(true);
+      return undefined;
+    }
+    const id: number = window.setTimeout(() => setDrawerReady(true), 400);
+    return () => window.clearTimeout(id);
+  }, [desktop, ui.menu]);
   useMatch('/');
-  const cls: string = `cv${ui.light ? ' light' : ''}${desktop ? '' : ' m'}`;
-  if (isLoading) {
+  const cls: string = `${themeClass(ui)}${desktop ? '' : ' m'}${inFeishu ? ' in-feishu' : ''}${kbOpen ? ' kb-open' : ''}${staleWordsLine ? ' has-stale' : ''}`;
+  // 数据还没到：在取，或没网时请求挂着（这时不算“在载入”，以前会落到各页自己的空白上）
+  if (isLoading || (!data && !isError)) {
     return (
       <div className={cls} data-testid="first-load">
         <div className="app">
-          <div className="side" style={{ gap: 12, paddingTop: 16 }}>
-            <Skeleton className="h-6 w-24" />
-            <Skeleton className="h-8 w-full" />
-            <Skeleton className="h-7 w-full" />
-            <Skeleton className="h-7 w-3/4" />
-          </div>
-          <div className="main" />
+          {desktop ? (
+            <>
+              {ui.collapsed ? (
+                <div className="side mini" style={{ gap: 12, paddingTop: 16 }}>
+                  <Skeleton className="h-8 w-8" />
+                </div>
+              ) : (
+                <div className="side" style={{ gap: 12, paddingTop: 16, width: savedSideW() }}>
+                  <Skeleton className="h-6 w-24" />
+                  <Skeleton className="h-8 w-full" />
+                  <Skeleton className="h-7 w-full" />
+                  <Skeleton className="h-7 w-3/4" />
+                </div>
+              )}
+              <div className="main" />
+            </>
+          ) : (
+            // 手机没有侧栏：骨架也是单栏（顶栏一行、几行内容），载入后不整页换版式
+            <div className="main" style={{ padding: '14px 14px 0', display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <Skeleton className="h-7 w-32" />
+              <Skeleton className="h-24 w-full" />
+              <Skeleton className="h-10 w-full" />
+              <Skeleton className="h-10 w-full" />
+              <Skeleton className="h-10 w-3/4" />
+            </div>
+          )}
+          {fetchStatus === 'paused' ? <p className="first-note" role="status">没有网络，连上后会自动载入。</p> : null}
         </div>
       </div>
     );
@@ -594,9 +1403,10 @@ const Shell: React.FC = () => {
       <div className={cls}>
         <div style={{ display: 'grid', placeItems: 'center', height: '100dvh', gap: 12, textAlign: 'center' }}>
           <p style={{ color: 'var(--fail)' }}>{errorText(error)}</p>
-          <Button variant="outline" size="sm" onClick={() => refetch()}>
+          {/* 原生按钮加站里的 .btn：全站只有这一处用 ui/button，它把 radix 的 Slot 和 cva 带进了首屏包（T86 体检第 13 条） */}
+          <button type="button" className="btn sm" onClick={() => void refetch()}>
             重试
-          </Button>
+          </button>
         </div>
       </div>
     );
@@ -606,19 +1416,22 @@ const Shell: React.FC = () => {
       <div className="app">
         {desktop ? <Sidebar mini={ui.collapsed} /> : null}
         <main className="main">
+          {staleWordsLine ? <StaleBar words={staleWordsLine} onRetry={() => void refetch()} /> : null}
           <Outlet />
         </main>
-        {!desktop && ui.menu ? (
+        {!desktop && (drawerReady || ui.menu) ? (
           <>
-            <div className="scrim" onClick={() => setMenu(false)} />
-            <Sidebar mini={false} drawer />
+            <div className={`scrim${ui.menu ? ' open' : ''}`} onClick={() => setMenu(false)} />
+            <Sidebar mini={false} drawer open={ui.menu} />
           </>
         ) : null}
         {desktop ? null : <TabBar />}
       </div>
+      <FilePreviewDrawer />
     </div>
   );
 };
 
 export default Shell;
 export { Plus };
+

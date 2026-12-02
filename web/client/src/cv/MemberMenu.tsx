@@ -28,17 +28,19 @@ export const MemberMenu: React.FC = () => {
   }, []);
   useEffect(() => {
     if (!open) return undefined;
-    field.current?.focus();
-    const away = (e: MouseEvent): void => {
+    if (typeof window.matchMedia === 'function' && !window.matchMedia('(pointer: coarse)').matches) {
+      field.current?.focus();
+    }
+    const away = (e: PointerEvent): void => {
       if (!box.current?.contains(e.target as Node)) close();
     };
     const esc = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') close();
     };
-    document.addEventListener('mousedown', away);
+    document.addEventListener('pointerdown', away);
     document.addEventListener('keydown', esc);
     return () => {
-      document.removeEventListener('mousedown', away);
+      document.removeEventListener('pointerdown', away);
       document.removeEventListener('keydown', esc);
     };
   }, [open, close]);

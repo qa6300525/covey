@@ -94,9 +94,19 @@ for line in sys.stdin:
             json.dump(sys.argv, handle)
         with open("compact-command.txt", "w") as handle:
             handle.write(row["message"]["content"][0]["text"])
+        with open("compact-attempts.txt", "a") as handle:  # One line per /compact, across processes.
+            handle.write("1\n")
         emit({"type": "system", "subtype": "init", "session_id": SID, "model": "fixture-model"})
         emit({"type": "system", "subtype": "status", "status": "compacting", "session_id": SID})
-        if scenario == "compact-error":
+        # ``compact-error-once`` / ``compact-exit-once``: the first /compact fails (reported, or the process ends
+        # before any result), the next one compacts.
+        once = scenario in {"compact-error-once", "compact-exit-once"} and not os.path.exists("compact-failed-once")
+        if once:
+            open("compact-failed-once", "w").close()
+        if once and scenario == "compact-exit-once":
+            sys.stdout.flush()
+            os._exit(1)
+        if scenario == "compact-error" or (once and scenario == "compact-error-once"):
             emit({"type": "system", "subtype": "status", "status": None, "compact_result": "failed", "session_id": SID})
             emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "session_id": SID,
                   "uuid": "compact-result", "result": "", "num_turns": 0, "local_command": "compact"})

@@ -245,15 +245,19 @@ def ask_url(state_dir, record, *, topic_id="", at=(), profile=None, fetch=None, 
     say = log or (lambda line: None)
     job = f"#{_get(record, 'job_id') or '?'}"
     if topic and not is_butler_topic(topic, chat):
-        url, how = topic_thread_link(state_dir, topic, at=[*at, *turn_messages(record)], profile=profile, fetch=fetch)
+        turns = turn_messages(record)
+        candidates = [*at, *turns]
+        url, how = topic_thread_link(state_dir, topic, at=candidates, profile=profile, fetch=fetch)
         if how == "chat":
             say(f"ask link fell back to the chat job={job} topic={topic[:12]}: its root's thread could not be read")
         elif not url:
-            say(f"ask link missing job={job} topic={topic[:12]}: neither its thread nor its root could be read")
+            root_id = str(read_object(Path(state_dir) / "topics" / topic / "topic.json").get("root_id") or "")
+            if root_id.startswith("om_") or any(str(m or "").startswith("om_") for m in candidates):
+                say(f"ask link missing job={job} topic={topic[:12]}: neither its thread nor its root could be read")
         return url
     message = owner_message(state_dir, record)
     url = ask_link(state_dir, chat, topic, message, profile, fetch, chat_place=True) if message else ""
-    if not url:
+    if not url and str(message or "").startswith("om_"):
         say(f"ask link missing job={job} main thread message={message[-10:] or '-'}: its place could not be read")
     return url
 
@@ -372,10 +376,7 @@ def asked_questions(state_dir, message_id) -> list:
     token = message_id.removeprefix("answer-") if message_id.startswith("answer-") else ""
     if not token or "/" in token or token.startswith("."):
         return []
-    try:
-        questions = read_object(Path(state_dir) / "questions" / (token + ".json")).get("questions")
-    except Exception:  # noqa: BLE001 - read back from the words alone
-        return []
+    questions = read_object(Path(state_dir) / "questions" / (token + ".json")).get("questions")
     return [str(q.get("question") or "") for q in questions if isinstance(q, dict)] if isinstance(questions, list) else []
 
 

@@ -1,37 +1,50 @@
-import { Body, Controller, ForbiddenException, Get, NotFoundException, Param, Post, Query, Req, Res } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, NotFoundException, Param, Post, Query, Req, Res } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { NeedLogin } from '@lark-apaas/fullstack-nestjs-core';
-import type {
-  HomeResponse,
-  LocateResponse,
-  OutboxRequest,
-  OutboxResponse,
-  OutboxStatus,
-  ProjectDetailResponse,
-  ReportResponse,
-  SearchHit,
-  SettingsResponse,
-  TidyResponse,
-  StatsResponse,
-  UsageResponse,
-  SnapshotResponse,
-  TurnsResponse,
-  RoomResponse,
-  TopicDetailResponse,
-  UploadDoneResponse,
-  UploadPartRequest,
-  UploadStartRequest,
-  UploadStartResponse,
+import {
+  ROOM_LIMIT_MAX,
+  type ArchiveTopicRequest,
+  type ArchiveTopicResponse,
+  type RenameTopicRequest,
+  type RenameTopicResponse,
+  type LocateResponse,
+  type OutboxRequest,
+  type OutboxResponse,
+  type OutboxStatus,
+  type ReportResponse,
+  type SearchHit,
+  type SettingsResponse,
+  type TidyResponse,
+  type StatsResponse,
+  type UsageResponse,
+  type SnapshotResponse,
+  type SubagentDetailResponse,
+  type TurnsResponse,
+  type RoomResponse,
+  type UploadDoneResponse,
+  type UploadPartRequest,
+  type UploadStartRequest,
+  type UploadStartResponse,
 } from '@shared/api.interface';
 import { WorkbenchImagesService } from './workbench.images.service';
 import { WorkbenchQueryService } from './workbench.query.service';
 import { WorkbenchUploadsService } from './workbench.uploads.service';
+import { servedBuild, stampBuild } from './workbench.webbuild';
+import { WEB_BUILD_HEADER, staleRefusal } from '@shared/webBuild';
+import { intParam, NODE_HEADER, nodeName, numParam } from './workbench.util';
 
 /** 主人的妙搭 user_id 放环境变量 COVEY_OWNER_USER_ID；没配就谁都不放行 */
 function mustBeOwner(req: Request): void {
   const owner: string = process.env.COVEY_OWNER_USER_ID ?? '';
   const uid: string = String(req.userContext?.userId ?? '');
   if (!owner || uid !== owner) throw new ForbiddenException('只有主人能用');
+}
+
+/** 页面读哪台机器的数据（请求头 x-covey-node，docs/web.md 多台机器）；没带是主节点 '' */
+function nodeOf(req: Request): string {
+  const node: string | null = nodeName(req.headers?.[NODE_HEADER]);
+  if (node === null) throw new BadRequestException('x-covey-node 不合法');
+  return node;
 }
 
 /** 把服务端耗时放进 Server-Timing，浏览器的 performance 条目里能读到 */
@@ -53,19 +66,22 @@ export class WorkbenchController {
     private readonly uploads: WorkbenchUploadsService,
   ) {}
 
-  /** 当前登录的人：页面左下角头像用。没有名字就是 null，页面画中性图标 */
+  /** 当前登录的人：页面左下角头像用。没有名字就是 null，页面画中性图标。
+   * peer：推过数据的另一台机器（最近同步的那台；页面目前只并一台），url 写成 node:<机器名>，页面读它时带 x-covey-node */
   @Get('me')
-  me(@Req() req: Request): { name: string | null } {
+  async me(@Req() req: Request): Promise<{ name: string | null; peer?: { label: string; url: string } }> {
     mustBeOwner(req);
     const name: string = String(req.userContext?.userName ?? '').trim();
-    return { name: name || null };
+    const nodes = await this.svc.nodes();
+    const first = nodes[0];
+    return first ? { name: name || null, peer: { label: first.label, url: `node:${first.node}` } } : { name: name || null };
   }
 
   /** v7：设置页的快照；Covey 还没推过就是 null */
   @Get('settings')
   settings(@Req() req: Request): Promise<SettingsResponse | null> {
     mustBeOwner(req);
-    return this.svc.settings();
+    return this.svc.settings(nodeOf(req));
   }
 
   /** v16：整理专项的建议；Covey 还没推过就是 null */
@@ -78,7 +94,10 @@ export class WorkbenchController {
   @Get('snapshot')
   snapshot(@Req() req: Request, @Res({ passthrough: true }) res: Response): Promise<SnapshotResponse> {
     mustBeOwner(req);
-    return timed(res, () => this.svc.snapshot());
+    const node: string = nodeOf(req);
+    // 这一版网页的构建时刻：页面每几秒取一次快照，拿它认出自己是不是发版前打开、没刷新的旧页面（shared/webBuild.ts）
+    stampBuild(res);
+    return timed(res, () => this.svc.snapshot(node));
   }
 
   @Get('topics/:key/turns')
@@ -87,22 +106,66 @@ export class WorkbenchController {
     @Res({ passthrough: true }) res: Response,
     @Param('key') key: string,
     @Query('after') after?: string,
+    @Query('since') since?: string,
   ): Promise<TurnsResponse> {
     mustBeOwner(req);
     const n: number = after === undefined || after === '' ? NaN : Number(after);
-    return timed(res, () => this.svc.turns(key, Number.isFinite(n) ? n : null));
+    return timed(res, () => this.svc.turns(key, Number.isFinite(n) ? n : null, since ? String(since) : null));
   }
 
-  @Get('room')
-  room(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Query('after') after?: string): Promise<RoomResponse> {
+  @Get('subagents/:threadId')
+  subagent(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+    @Param('threadId') threadId: string,
+  ): Promise<SubagentDetailResponse> {
     mustBeOwner(req);
-    return timed(res, () => this.svc.room(after ? String(after) : null));
+    return timed(res, () => this.svc.subagent(threadId));
+  }
+
+  @Post('topics/:key/archive')
+  archiveTopic(
+    @Req() req: Request,
+    @Param('key') key: string,
+    @Body() body: ArchiveTopicRequest,
+  ): Promise<ArchiveTopicResponse> {
+    mustBeOwner(req);
+    return this.svc.setTopicArchived(key, body?.archived !== false);
+  }
+
+  @Post('topics/:key/title')
+  renameTopic(
+    @Req() req: Request,
+    @Param('key') key: string,
+    @Body() body: RenameTopicRequest,
+  ): Promise<RenameTopicResponse> {
+    mustBeOwner(req);
+    return this.svc.setTopicTitle(key, body?.title ?? '');
+  }
+
+  /** K3（T1082）：不带 after 时 limit（1..200）按一条时间线取最新几条、before（秒）往前翻，响应带 has_more。
+   * project（T1144）：专项页的负责人对话，只取这个专项的那部分（增量和分页都是） */
+  @Get('room')
+  room(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+    @Query('after') after?: string,
+    @Query('limit') limit?: string,
+    @Query('before') before?: string,
+    @Query('project') project?: string,
+  ): Promise<RoomResponse> {
+    mustBeOwner(req);
+    const b: number | null = numParam(before);
+    const page = { limit: intParam(limit, 1, ROOM_LIMIT_MAX), before: b !== null && b >= 0 && b < 1e11 ? b : null };
+    if (project !== undefined && (typeof project !== 'string' || !project || project.length > 128)) throw new BadRequestException('project 不对');
+    return timed(res, () => this.svc.room(after ? String(after) : null, page, project ?? null));
   }
 
   @Get('stats')
   stats(@Req() req: Request, @Res({ passthrough: true }) res: Response): Promise<StatsResponse> {
     mustBeOwner(req);
-    return timed(res, () => this.svc.stats());
+    const node: string = nodeOf(req);
+    return timed(res, () => this.svc.stats(node));
   }
 
   /** v26：用量页的按天用量；Covey 还没推过是 null */
@@ -126,7 +189,8 @@ export class WorkbenchController {
     @Query('limit') limit?: string,
   ): Promise<SearchHit[]> {
     mustBeOwner(req);
-    return timed(res, () => this.svc.search(q ?? '', Number(limit) || 30));
+    const node: string = nodeOf(req);
+    return timed(res, () => this.svc.search(q ?? '', Number(limit) || 30, node));
   }
 
   /** v31：记忆的“查看原文”：那道题或那条消息在哪个话题的哪一轮 */
@@ -137,24 +201,6 @@ export class WorkbenchController {
     const q: string = String(question ?? '').slice(0, 160);
     if (!mid && !q) throw new NotFoundException('要 message_id 或 question');
     return this.svc.locate(mid, q);
-  }
-
-  @Get('home')
-  home(@Req() req: Request): Promise<HomeResponse> {
-    mustBeOwner(req);
-    return this.svc.home();
-  }
-
-  @Get('projects/:key')
-  project(@Req() req: Request, @Param('key') key: string): Promise<ProjectDetailResponse> {
-    mustBeOwner(req);
-    return this.svc.project(key);
-  }
-
-  @Get('topics/:key')
-  topic(@Req() req: Request, @Param('key') key: string): Promise<TopicDetailResponse> {
-    mustBeOwner(req);
-    return this.svc.topic(key);
   }
 
   /** v19：一轮的图片。只有主人；浏览器只在本机缓存（private），id 是内容哈希所以不变（immutable）；没有或过期了 404 */
@@ -194,14 +240,41 @@ export class WorkbenchController {
   }
 
   @Get('outbox/:opId')
-  outboxStatus(@Req() req: Request, @Param('opId') opId: string): Promise<OutboxStatus> {
+  outboxStatus(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+    @Param('opId') opId: string,
+    @Query('wait_ms') waitMs?: string,
+  ): Promise<OutboxStatus> {
     mustBeOwner(req);
-    return this.svc.outboxStatus(opId);
+    const w: number = Number(waitMs ?? 0) || 0;
+    if (w <= 0) return this.svc.outboxStatus(opId);
+    const ctrl = new AbortController();
+    res.once('close', () => {
+      if (!res.writableEnded) ctrl.abort();
+    });
+    return this.svc.outboxStatus(opId, w, ctrl.signal);
   }
 
   @Post('outbox')
-  outbox(@Req() req: Request, @Body() body: OutboxRequest): Promise<OutboxResponse> {
+  outbox(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+    @Body() body: OutboxRequest,
+    @Query('wait_ms') waitMs?: string,
+  ): Promise<OutboxResponse> {
     mustBeOwner(req);
-    return this.svc.addOutbox(body);
+    stampBuild(res);
+    // 没刷新的旧页面发来的话不收：它按旧的规则算交给谁，修过的串台会再出现（12-01 飞书工作台标签开了一整天，对负责人说的话又交给了管家）
+    const stale: string = body?.kind === 'say' ? staleRefusal(req.headers[WEB_BUILD_HEADER.toLowerCase()], servedBuild()) : '';
+    if (stale) throw new ConflictException(stale);
+    const node: string = nodeOf(req);
+    const w: number = Number(waitMs ?? 0) || 0;
+    if (w <= 0) return this.svc.addOutbox(body, 0, undefined, node);
+    const ctrl = new AbortController();
+    res.once('close', () => {
+      if (!res.writableEnded) ctrl.abort();
+    });
+    return this.svc.addOutbox(body, w, ctrl.signal, node);
   }
 }

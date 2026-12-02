@@ -31,7 +31,7 @@ from pathlib import Path
 from covey.app.butler_env import reply
 from covey.app.butler_tools import label, title, when
 from covey.core.board_read import job_number
-from covey.core import butler, collab
+from covey.core import butler, collab, search_index
 from covey.core.checkpoint import read_checkpoint
 from covey.core.jobs import jobs_dir
 from covey.core.store import directory_store
@@ -182,10 +182,22 @@ def turns_of(env, chat):
 
 
 def search(env, chat, clues):
-    """The turns that have any of ``clues``, ranked, and how many turns each clue is in."""
+    """The turns that have any of ``clues``, ranked, and how many turns each clue is in.
+    Uses SQLite WAL + FTS5 trigram index to narrow ended turns in sub-millisecond C queries before exact scoring."""
     seen, counts, hits = [False] * len(clues), [0] * len(clues), []
     had = [set() for _ in clues]  # Per clue: the topics with a turn that had it in its result or checkpoint.
-    for record in turns_of(env, chat):
+    all_turns = turns_of(env, chat)
+    candidates, hydrated = search_index.query_candidate_keys(
+        env.state_dir, chat, all_turns, clues, _checkpoints, fields, checkpoint_of, token_prefix_len=PREFIX
+    )
+    if hydrated:
+        _checkpoints.update(hydrated)
+    scan_turns = (
+        all_turns
+        if candidates is None
+        else [r for r in all_turns if r.get("status") not in ENDED or search_index.doc_key_of(r) in candidates]
+    )
+    for record in scan_turns:
         topic_id = record["topic_id"]
         texts = [(where, text, text.lower(), made) for where, text, made in fields(record)]
         found = []
@@ -287,9 +299,22 @@ class ButlerSearch:
         self.env.runtime.shutdown.wait()  # Once: a target that returns is run again (core/loops.py supervised).
 
     def warm(self):
-        """Read every checkpoint of the owner's turns not kept yet; how many checkpoints are kept."""
+        """Hydrate ended-turn checkpoints from SQLite WAL + FTS5 index, indexing only new ended turns from disk."""
         chat = self.env.chat()
-        for record in turns_of(self.env, chat) if chat else ():
+        turns = turns_of(self.env, chat) if chat else []
+        if chat and turns:
+            if search_index.sync_ended_turns(
+                self.env.state_dir,
+                chat,
+                turns,
+                _checkpoints,
+                fields,
+                checkpoint_of,
+                load_checkpoints=True,
+                shutdown=self.env.runtime.shutdown,
+            ):
+                return len(_checkpoints)
+        for record in turns:
             if self.env.runtime.shutdown.is_set():
                 break
             checkpoint_of(record)

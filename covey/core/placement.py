@@ -16,11 +16,19 @@ Standard library and core only: cards/streaming.py may read it.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 
-from covey.core import butler, projects, web_sync
+from covey.core import butler, env as cenv, projects, state, web_sync
 from covey.core.jobs import job_field
 from covey.core.butler import Traits
+
+FEISHU_QUIET_ENV = "COVEY_FEISHU_QUIET"  # 1: strict actionable-only Feishu mode (questions, terminal stops, Feishu-initiated replies, approvals).
+
+
+def feishu_quiet() -> bool:
+    """Whether actionable-only Feishu quiet mode (COVEY_FEISHU_QUIET=1) is enabled."""
+    return str(cenv.get(FEISHU_QUIET_ENV, "")).strip() == "1"
 
 TOP, THREAD, CARD, NONE = "top", "thread", "card", ""
 AREA, TOPICS = "area", "topics"  # The layouts.
@@ -132,7 +140,50 @@ def plan(state_dir, of) -> Placement:
     role = ROLES.get(traits.name, TOPIC_ROLE)
     if role == TOPIC_ROLE and state_dir and projects.enabled() and projects.is_member_topic(state_dir, _topic_of(of)):
         role = MEMBER_ROLE
-    return Placement(traits, where, role, TABLE[(where, role)])
+    row = TABLE[(where, role)]
+    if feishu_quiet():
+        if role in (TOPIC_ROLE, MEMBER_ROLE):
+            # Actionable-only quiet mode: no streaming task cards, no done/stop relay duplicates (TurnDelivery handles terminal failure).
+            row = replace(row, task_card=NONE, conclusion=NONE, stop=NONE, quiet=True)
+        elif _has_turn_message(of) and not feishu_owner_turn(state_dir, of):
+            # Butler / Lead turns started from Web, auto-wake, or background tools never reveal streaming task cards in Feishu.
+            row = replace(row, task_card=NONE, conclusion=NONE, stop=NONE, quiet=True)
+    return Placement(traits, where, role, row)
+
+
+def _has_turn_message(of) -> bool:
+    if isinstance(of, Traits):
+        return False
+    return bool(job_field(of, "message_id") or job_field(of, "reaction_message"))
+
+
+def feishu_owner_turn(state_dir, job) -> bool:
+    """Whether ``job`` directly answers a message the owner sent inside Feishu (``om_...``), or a Butler/Lead question
+    continuation whose original turn started from ``om_...`` in Feishu."""
+    mid = owner_message(job)
+    if mid.startswith("om_"):
+        return True
+    if mid.startswith(CONTINUATION) and state_dir:
+        token = mid.removeprefix(CONTINUATION)
+        if token and "/" not in token and not token.startswith("."):
+            try:
+                traits = butler.traits_of(job)
+                if ROLES.get(traits.name, TOPIC_ROLE) in (BUTLER_ROLE, LEAD_ROLE):
+                    q = state.read_object(Path(state_dir) / "questions" / f"{token}.json")
+                    return str(q.get("job_key") or "").startswith("om_")
+            except Exception:  # noqa: BLE001
+                return False
+    return False
+
+
+def quiet_topic(state_dir, job) -> bool:
+    """Whether ``job`` belongs to a topic/member suppressed from routine Feishu done/stop replies under COVEY_FEISHU_QUIET=1."""
+    if not feishu_quiet():
+        return False
+    try:
+        return plan(state_dir, job).role in (TOPIC_ROLE, MEMBER_ROLE)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 # An answer's continuation: the turn the owner's answer to a question card queues (app/questions.py

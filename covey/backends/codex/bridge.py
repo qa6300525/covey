@@ -8,7 +8,6 @@ only describes the Codex Harness: every turn runs over ``codex app-server --stdi
 
 from __future__ import annotations
 
-import argparse
 import dataclasses
 import shlex
 from typing import Any
@@ -69,17 +68,7 @@ class CodexBackend(BackendRuntime):
         )
         parser.add_argument("--model", default=DEFAULT_MODEL)
         parser.add_argument("--reasoning-effort", default=DEFAULT_REASONING_EFFORT)
-        # compat(ab0ce25): the exec transport is gone; the option stays, accepting app-server only, so a
-        # service command line written before (Codex is the default Harness: harnesses.json's "codex" entry is
-        # never read) and the task runners' handoff argv copied from it still parse; retire when no service
-        # command and no live runner's handoff passes it (compat_report: codex-transport)
-        parser.add_argument("--codex-transport", choices=["app-server"], default="app-server")
         parser.add_argument("--codex-cmd", default=DEFAULT_CODEX_CMD, help="codex executable / wrapper command")
-        # compat(58800eb): the Magpie provider was removed; its option stays,
-        # unlisted and ignored, so a service command line written before and the runners' handoff argv copied from
-        # it still parse, and a value set gets one line at the start; retire when no service command and no live
-        # runner's handoff passes it (compat_report: codex-magpie-url)
-        parser.add_argument("--codex-magpie-url", default="", help=argparse.SUPPRESS)
 
     def build_config(self, args: Any) -> BackendConfig:
         return BackendConfig(
@@ -88,8 +77,7 @@ class CodexBackend(BackendRuntime):
             timeout=args.codex_timeout,
             backend_cmd=shlex.split(args.codex_cmd),
             skip_permissions=True,
-            options={"sandbox": args.sandbox, "transport": args.codex_transport,
-                     **({"ignored_magpie_url": True} if getattr(args, "codex_magpie_url", "") else {})},
+            options={"sandbox": args.sandbox, "transport": "app-server"},
         )
 
     def sandbox(self, ctx: BridgeContext) -> str:
@@ -99,9 +87,11 @@ class CodexBackend(BackendRuntime):
         # collab: a 协作 ask held to CONSULT in a private CODEX_HOME (backends/codex/consult.py; C8 on the installed CLI:
         # tests/test_collab_c8.py, the exec-policy, apps, network and memory checks). rate_limit_retry, fault_retry: what
         # backends/codex/turn.py codex_failure_code tells apart. ask_once: backends/codex/judge.py.
+        # system_instructions: an ordinary topic's rules as the thread's developer instructions, the turn's context in a
+        # file of the topic and the owner's words alone as the message (app/runs.py, backends/codex/appserver.py).
         return for_device(HarnessCapabilities(questions=True, steering=True, native_fork=True, turn_export=True,
                                               bridge_tools=True, read_only=True, collab=True, rate_limit_retry=True,
-                                              fault_retry=True, ask_once=True), ctx)
+                                              fault_retry=True, ask_once=True, system_instructions=True), ctx)
 
     def ask_once(self, ctx, system, data, *, heavy=False, limit, cwd=None):
         """One question to Codex and nothing else (backends/codex/judge.py): the answer's text, or AskFailed."""
@@ -201,8 +191,7 @@ class CodexBackend(BackendRuntime):
         return [
             f"codex_cmd={ctx.backend_cmd} model={ctx.model} "
             f"reasoning_effort={ctx.effort} sandbox={self.sandbox(ctx)}"
-        ] + (["--codex-magpie-url is no longer used (the Magpie provider was removed); its value is ignored"]
-             if ctx.options.get("ignored_magpie_url") else [])
+        ]
 
     def on_startup(self, ctx: BridgeContext) -> None:
         ensure_private_dir(ctx.state_dir / "tmp")

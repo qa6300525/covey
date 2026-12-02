@@ -24,7 +24,7 @@ from covey.core import gateways
 from covey.backends.pi import home
 from covey.backends.pi.rpc import run_rpc
 from covey.core.harness import (BackendConfig, BackendRuntime, HarnessCapabilities, HARNESS_REGISTRY,
-                                         HarnessSpec, LEAD, RunRequest, TOOL_LIMIT, UUID_RE)
+                                         HarnessSpec, LEAD, RunRequest, TOOL_LIMIT, UUID_RE, split_turn)
 from covey.core.attachments import MAX_IMAGE_BYTES
 from covey.core.paths import component_dir
 from covey.core.process_env import child_process_env
@@ -35,6 +35,8 @@ DEFAULT_MODEL = "gpt-6-astra"
 # A lead's turn: pi's read-only built-ins and the MCP tools (``pi --tools``, an allowlist; pi 1.6.0 drops the MCP tools
 # from it unless an entry names them, whatever its docs say: measured, T700), so no bash, edit or write.
 LEAD_TOOLS = "read,grep,find,ls,mcp__*"
+# A session with the rules at system level gets the turn's context in this file of its topic (core/harness.py split_turn).
+CONTEXT_FILE = "pi-turn.md"
 DEFAULT_EFFORT = "high"
 SESSIONS = "pi-sessions"
 
@@ -128,8 +130,11 @@ class PiBackend(BackendRuntime):
     def capabilities(self, ctx):
         # rate_limit_retry, fault_retry: what backends/pi/events.py failure_code tells apart. bridge_tools: the butler's
         # and a lead's tools through pi's MCP (backends/pi/home.py mcp_config), a lead held to LEAD_TOOLS.
+        # system_instructions: an ordinary topic's rules through --append-system-prompt on each turn's process, the
+        # turn's context in a file of the topic and the owner's words alone as the message (core/harness.py split_turn).
         return HarnessCapabilities(image_bytes=MAX_IMAGE_BYTES, steering=True, native_fork=True, model_requests=True,
-                                   steer_reads=True, rate_limit_retry=True, fault_retry=True, bridge_tools=True)
+                                   steer_reads=True, rate_limit_retry=True, fault_retry=True, bridge_tools=True,
+                                   system_instructions=True)
 
     def model_catalog(self, ctx):
         return {**account_catalog(), **gateway_models(ctx, connection.cached_catalog)}
@@ -177,7 +182,9 @@ class PiBackend(BackendRuntime):
         ctx = request.context
         account = account_catalog()
         self.check(ctx, account)
-        argv = self.argv(ctx, request.session_id)
+        system, message = split_turn(request, CONTEXT_FILE)
+        argv = [*self.argv(ctx, request.session_id), *(["--append-system-prompt", system] if system else [])]
+        request = dataclasses.replace(request, prompt=message)
         gateway = gateways.for_model("pi", ctx.model)
         if gateway is None:
             try:

@@ -24,16 +24,30 @@
 
 /* ---------- 看板右栏：本周用量 ---------- */
 .nb-ph .nb-more{margin-left:auto;font-size:12px;font-weight:400;letter-spacing:0;color:var(--t3)}
-.nb-ph .nb-more:hover{color:var(--t1)}
+@media (hover:hover){.nb-ph .nb-more:hover{color:var(--t1)}}
 .nb-usage .ub{margin-top:10px}
 
 /* ---------- 用量页 ---------- */
 .us-page{display:flex;flex-direction:column;flex:1;min-height:0}
 .us-col{max-width:880px;margin:0 auto;padding:16px 24px 48px}
+.us-quota{margin-bottom:24px}
+.us-quota-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.us-quota-head h2{font-size:15px;font-weight:600}
+.us-quota-head button{padding:4px 10px;border:1px solid var(--line2);border-radius:6px;font-size:12px;color:var(--t1)}
+.us-quota-head button:disabled{opacity:.55}
+.us-quota-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:10px;margin-top:10px}
+.us-quota-grid article{padding:10px 12px;border:1px solid var(--line2);border-radius:8px}
+.us-quota-grid h3{margin:0 0 6px;font-size:13px;font-weight:600}
+.us-quota-title{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.us-quota-title button,.us-quota-off button{padding:0;border:0;background:none;font-size:12px;color:var(--t3);cursor:pointer}
+.us-quota-off button{margin-right:10px}
+@media (hover:hover){.us-quota-title button:hover,.us-quota-off button:hover{color:var(--t1)}}
+.us-quota-window{display:grid;grid-template-columns:1fr auto;gap:2px 8px;padding:4px 0;font-size:12px}
+.us-quota-window small{grid-column:1/-1;color:var(--t3)}
 .us-ranges{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:18px}
 .us-seg{display:inline-flex;border:1px solid var(--line2);border-radius:8px;padding:2px;gap:2px}
 .us-seg button{border:0;background:transparent;color:var(--t3);font:inherit;font-size:12.5px;padding:3px 12px;border-radius:6px;cursor:pointer}
-.us-seg button:hover{color:var(--t1)}
+@media (hover:hover){.us-seg button:hover{color:var(--t1)}}
 .us-seg button[aria-pressed="true"]{background:var(--s3);color:var(--t1);font-weight:500}
 .us-when{font-size:12px;color:var(--t3);font-variant-numeric:tabular-nums}
 .us-sum{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}

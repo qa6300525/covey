@@ -155,6 +155,12 @@ class AutoRetryTest(UnifiedCase):
         [job] = self.queued()
         self.assertEqual((job.auto_retry, job.auto_continue, job.auto_fault), (1, 0, 0))
 
+    def test_a_pending_retry_without_a_known_kind_is_cancelled_without_queuing(self):
+        record = self.failed_job()
+        upsert_job_record(self.ctx.state_dir, record['key'], auto_retry_kind='')
+        self.assertEqual(self.tick(record)['auto_retry_state'], 'cancelled')
+        self.assertEqual(self.queued(), [])
+
     def test_the_due_retry_is_queued_once_as_the_button_does(self):
         record = self.failed_job()
         self.assertEqual(self.tick(record, after=-1)['auto_retry_state'], 'pending')  # Not due yet.
@@ -295,8 +301,10 @@ class AutoRetryTest(UnifiedCase):
                  ('serverOverloaded', 'PRIVATE', 'server_fault'),
                  ({'responseStreamDisconnected': {'httpStatusCode': None}}, 'PRIVATE', 'server_fault'),
                  # Never retried: each fails as what it is, not as an error of the Bridge's.
-                 ('unauthorized', 'PRIVATE', 'authentication_error'), ('modelNotFound', 'PRIVATE', 'root_failed'),
-                 ('badRequest', 'PRIVATE', 'root_failed'), ('cyberPolicy', 'PRIVATE', 'root_failed'),
+                 ('unauthorized', 'PRIVATE', 'authentication_error'), ('modelNotFound', 'PRIVATE', 'model_unavailable'),
+                 ('badRequest', 'PRIVATE', 'root_failed'), ('cyberPolicy', 'PRIVATE', 'policy_refusal'),
+                 ('other', 'Invalid prompt: your prompt was flagged as potentially violating our usage policy.',
+                  'policy_refusal'),
                  ('usageLimitExceeded', 'Quota exceeded. Check your plan and billing details.', 'quota_exhausted'),
                  ({'httpConnectionFailed': {'httpStatusCode': 400}}, 'PRIVATE', 'transport_error'))
         for number, (info, message, code) in enumerate(cases):
@@ -308,6 +316,33 @@ class AutoRetryTest(UnifiedCase):
                 else:
                     self.assertNotIn('auto_retry_state', record)
                 self.assertNotIn('PRIVATE', record.get('final_text') or '')
+
+    def test_a_turn_its_backend_refuses_before_it_starts_fails_as_that_and_is_never_retried(self):
+        """BackendRuntime.start_refusal (app/runs.py, T872/T1153): a model the account lost, or its quota held until
+        days later, fails the turn before the backend runs, in the backend's words, with no automatic retry."""
+        import inspect
+        cases = [
+            ("model_unavailable", "Antigravity 的模型列表里已经没有 gemini-4-neon", 0.0),
+            ("quota_exhausted", "额度用完了，北京时间 12-03 21:23 恢复", time.time() + 157 * 3600),
+        ]
+        if "(3, 4)" in inspect.getsource(self.claude.runs._backend_refusal):
+            cases.append(("quota_exhausted", "3 个号的 Gemini 额度都用完了，最早 12-03 21:23 恢复",
+                          time.time() + 157 * 3600, {"group": "gemini"}))
+        for code, words, reset, *more in cases:
+            with self.subTest(code=code, more=more):
+                backend = Failing()
+                backend.start_refusal = lambda ctx, found=(code, words, reset, *more): found
+                self.claude.harness.backend = backend
+                record = self.failed_job(f'refused-{code}-{len(more)}')
+                self.assertEqual(backend.calls, [])
+                self.assertEqual((record['status'], record['failure_code'], record['failure_detail']),
+                                 ('failed', code, words))
+                self.assertNotIn('auto_retry_state', record)
+        backend = Failing()
+        backend.start_refusal = mock.Mock(side_effect=RuntimeError('broken'))
+        self.claude.harness.backend = backend
+        self.failed_job('refused-broken')
+        self.assertEqual(len(backend.calls), 1)
 
     def test_a_turn_whose_answer_was_withdrawn_is_retried(self):
         """Claude answered, a background task woke it, then it was rate-limited or ended incomplete: the
@@ -565,7 +600,7 @@ class AutoRetryCardTest(unittest.TestCase):
     def test_a_pending_retry_shows_its_time_and_a_stop_button(self):
         due = time.time() + 60
         elements = auto_retry.result_elements('topic', 7, {'auto_retry_state': 'pending', 'auto_retry_at': due,
-                                                            'auto_retry_attempt': 1})
+                                                            'auto_retry_attempt': 1, 'auto_retry_kind': 'rate_limited'})
         self.assertEqual([e['element_id'] for e in elements], ['auto_retry_status', 'result_actions', 'result_actions_note'])
         self.assertIn(auto_retry.status_line(due, 1), elements[0]['content'])
         kinds = [c['elements'][0]['value']['kind'] for c in elements[1]['columns']]
@@ -635,7 +670,8 @@ class AutoRetryCardTest(unittest.TestCase):
         app = build_claude_app()
         job = SimpleNamespace(message_id='m', topic_id='topic', job_id=7,
                               progress=SimpleNamespace(card_id='card', element_id='answer', sequence=1))
-        record = {'auto_retry_state': 'pending', 'auto_retry_at': time.time() + 60, 'auto_retry_attempt': 1}
+        record = {'auto_retry_state': 'pending', 'auto_retry_at': time.time() + 60, 'auto_retry_attempt': 1,
+                  'auto_retry_kind': 'rate_limited'}
         app.messenger.write_card = mock.Mock(return_value={'ok': True})
         with mock.patch('covey.app.cards.find_job_record', return_value=record), \
                 mock.patch('covey.app.auto_retry.retry_label', return_value='检查并继续'):

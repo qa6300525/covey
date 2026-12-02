@@ -655,6 +655,12 @@ class Installer:
             if proc.poll() is None:
                 proc.kill()
 
+    @staticmethod
+    def open_qr(path: Path) -> None:
+        if platform.system() == "Darwin":
+            with contextlib.suppress(OSError):
+                subprocess.Popen(["open", str(path)])
+
     def by_phone(self, title, link, after="做完这一步后这里会自动继续"):
         """One step for the phone: the title, the link, its QR on the terminal and as a PNG (named by the step)."""
         self.phone_step += 1
@@ -666,9 +672,8 @@ class Installer:
             path.write_bytes(qr.png(qr.matrix(link)))
             os.chmod(path, 0o600)
             self.say(f"    扫不了时打开图片：{path}")
-            if platform.system() == "Darwin":
-                with contextlib.suppress(OSError):
-                    subprocess.Popen(["open", str(path)])
+            if self.interactive:
+                self.open_qr(path)
         self.say(f"    {after}")
 
     def feishu_app(self):
@@ -1150,7 +1155,7 @@ class Installer:
         try:
             written = butler_settings.preset_harness(self.service_state(), name)
         except OSError as exc:
-            self.note(f"没能把管家设成 {title}（{exc.strerror or type(exc).__name__}）：装好后在飞书「设置」→「配置」的管家一段换")
+            self.note(f"没能把管家设成 {title}（{exc.strerror or str(exc) or type(exc).__name__}）：装好后在飞书「设置」→「配置」的管家一段换")
             return
         self.note((f"Claude Code 没调通：管家用 {title}" if written else "Claude Code 没调通：管家的 Harness 选过了，照旧")
                   + f"；专项、整理专项照常开，负责人和小模型判断也用 {title}")

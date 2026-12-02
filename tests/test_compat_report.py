@@ -96,7 +96,7 @@ class ReportTests(unittest.TestCase):
         code, rows = self.run_report()
         self.assertEqual(code, 0)
         self.assertEqual({name: row["verdict"] for name, row in rows.items()},
-                         {**{c.name: "可删" for c in compat.CHECKS}, "lock-recheck": "已删"})
+                         {**{c.name: "可删" for c in compat.CHECKS}, **{c.name: "已删" for c, _ in compat.REMOVED}})
 
     def test_a_harness_config_it_cannot_read_leaves_its_checks_unknown(self):
         # The service's --harness-config can be anywhere: none next to the state directory is not none at all.
@@ -106,8 +106,8 @@ class ReportTests(unittest.TestCase):
                          {"removed-options": ("不知道", None), "local-state": ("不知道", None)})
         config = self.write("../elsewhere/bridge.json", {"claude": ["--traex-site", "i18n-tt"]})
         _, rows = self.run_report("--harness-config", str(config))
-        self.assertEqual((rows["removed-options"]["verdict"], rows["removed-options"]["count"]), ("还要留", 1))
-        self.assertEqual(rows["local-state"]["verdict"], "可删")
+        self.assertEqual((rows["removed-options"]["verdict"], rows["removed-options"]["count"]), ("已删但还有数据要它", 1))
+        self.assertEqual(rows["local-state"]["verdict"], "已删")
 
     def test_codex_transport_is_counted_where_codex_options_are_parsed(self):
         # Codex is the default Harness: its options come from the service's command line, copied into each task
@@ -117,7 +117,7 @@ class ReportTests(unittest.TestCase):
         self.assertEqual((row["verdict"], row["count"]), ("不知道", None))
         self.register(["/absolute/python3", "/absolute/bin/lark_bridge.py"])
         row = self.run_report()[1]["codex-transport"]
-        self.assertEqual((row["verdict"], row["count"]), ("可删", 0))
+        self.assertEqual((row["verdict"], row["count"]), ("已删", 0))
         self.register(["/absolute/python3", "/absolute/bin/lark_bridge.py", "--codex-transport=app-server"])
         self.write("runs/old/handoff.json", {"argv": ["--codex-transport", "app-server", "--state-dir", "/absolute/state"]})
         self.write("runs/old/runner.json", {"release": "/absolute/releases/old"})
@@ -126,7 +126,7 @@ class ReportTests(unittest.TestCase):
         self.write("runs/ended/handoff.json", {"argv": ["--codex-transport", "app-server"]})
         self.alive = {"old", "new"}
         row = self.run_report()[1]["codex-transport"]
-        self.assertEqual((row["verdict"], row["count"], row["detail"]), ("还要留", 2, "服务命令行、任务进程 old"))
+        self.assertEqual((row["verdict"], row["count"], row["detail"]), ("已删但还有数据要它", 2, "服务命令行、任务进程 old"))
 
     def test_each_check_counts_the_records_that_need_it(self):
         self.write("topics/t1/topic.json", {"harness_id": "neeko"})
@@ -174,24 +174,24 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(counts["retired-harness"], ("还要留", 3))
         self.assertEqual(rows["retired-harness"]["detail"], "codex-w 1、doubao 1、neeko 1")
         self.assertEqual(counts["retired-launch-form"], ("还要留", 2))
-        self.assertEqual(counts["embedded-trace"], ("还要留", 1))
+        self.assertEqual(counts["embedded-trace"], ("已删但还有数据要它", 1))
         self.assertEqual(rows["embedded-trace"]["detail"], "最新一条 2026-10-19")
         self.assertEqual(counts["card-sequence-floor"], ("还要留", 1))
-        self.assertEqual(counts["local-state"], ("还要留", 1))
-        self.assertEqual(counts["panel-lookup"], ("还要留", 1))
+        self.assertEqual(counts["local-state"], ("已删但还有数据要它", 1))
+        self.assertEqual(counts["panel-lookup"], ("已删但还有数据要它", 1))
         self.assertEqual(rows["panel-lookup"]["detail"], "old.json")
-        self.assertEqual(counts["trace-pages"], ("还要留", 3))  # d and e have no created_at: older.
+        self.assertEqual(counts["trace-pages"], ("已删但还有数据要它", 3))  # d and e have no created_at: older.
         self.assertEqual(rows["trace-pages"]["detail"], "最新一条 2026-11-03")
         self.assertEqual(counts["retired-provider"], ("还要留", 3))
         self.assertEqual(rows["retired-provider"]["detail"], "话题 1、启动默认 1、最近选择 1")
         # Claude's options of removed code still passed: its transport's (ab0ce25) and the TRAE provider's; the
         # "codex" entry is never read, so it is not counted.
-        self.assertEqual(counts["removed-options"], ("还要留", 3))
-        self.assertEqual(rows["removed-options"]["detail"], "harnesses.json 里 --claude-transport 1、--traex-* 2")
-        self.assertEqual(counts["doubao-jobs"], ("还要留", 1))
-        self.assertEqual(counts["auto-retry-kind"], ("还要留", 1))
-        self.assertEqual(counts["fat-diff-index"], ("还要留", 1))
-        self.assertEqual(counts["switch-form-fields"], ("还要留", 1))
+        self.assertEqual(counts["removed-options"], ("已删但还有数据要它", 2))
+        self.assertEqual(rows["removed-options"]["detail"], "harnesses.json 里 --traex-* 2")
+        self.assertEqual(counts["doubao-jobs"], ("已删但还有数据要它", 1))
+        self.assertEqual(counts["auto-retry-kind"], ("已删但还有数据要它", 1))
+        self.assertEqual(counts["fat-diff-index"], ("已删但还有数据要它", 1))
+        self.assertEqual(counts["switch-form-fields"], ("已删但还有数据要它", 1))
         self.assertEqual(rows["switch-form-fields"]["detail"], "old.json")
 
     def test_a_live_runner_of_a_release_before_a_commit_keeps_its_code(self):
@@ -237,7 +237,23 @@ class ReportTests(unittest.TestCase):
         self.write("runs/ended/handoff.json", {"harness": "neeko"})
         self.alive = {"gone", "here"}
         row = self.run_report()[1]["removed-harness-runners"]
-        self.assertEqual((row["verdict"], row["count"], row["detail"]), ("还要留", 1, "gone"))
+        self.assertEqual((row["verdict"], row["count"], row["detail"]), ("已删但还有数据要它", 1, "gone"))
+
+    def test_a_retired_option_reappearing_or_an_unreadable_manifest_blocks_the_report(self):
+        self.write("../harnesses.json", {"claude": ["--claude-transport", "stream-json"]})
+        self.register(["/absolute/bin/covey_bridge.py"])
+        self.assertEqual(self.run_report()[0], 0)
+        self.register(["/absolute/bin/covey_bridge.py", "--codex-magpie-url=example"])
+        self.assertEqual(self.run_report()[0], 1)
+        code, rows = self.run_report("--service-root", str(self.state / "missing"))
+        self.assertEqual((code, rows["codex-transport"]["verdict"]), (1, "不知道"))
+
+    def test_a_retired_whitelist_candidate_index_has_no_effect(self):
+        from covey.app.proxy_panel import ProxyPanel, Refused
+        saved = {'found': {'query': 'test', 'candidates': [{'key': 'p2p:ou_test'}]}}
+        panel = object.__new__(ProxyPanel)
+        with self.assertRaises(Refused):
+            panel.candidate(saved, {'index': 0}, False)
 
     def test_a_runner_without_the_lock_recheck_fails_the_report(self):
         # The condition the lock re-check's removal rests on (repo review R2): no such runner alive.

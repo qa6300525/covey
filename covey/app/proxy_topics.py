@@ -16,7 +16,7 @@ from covey.cards.elements import notice_card
 from covey.core import proxy as records
 from covey.core.locks import LOCK
 from covey.core.state import read_object, write_json
-from covey.core.topics import context_for_topic, read_topic
+from covey.core.topics import context_for_topic, read_topic, topic_files
 
 
 class ProxyTopics:
@@ -118,7 +118,7 @@ class ProxyTopics:
         """The root message of the topic contact ``key`` had in proxy group ``group`` before it left the
         whitelist (the newest, by its topic.json), '' when it never had one."""
         found = []
-        for path in (ctx.state_dir / "topics").glob("*/topic.json"):
+        for path in topic_files(ctx.state_dir):
             data = read_object(path)
             proxy = data.get("proxy")
             root = isinstance(proxy, dict) and proxy.get("contact") == key and (proxy.get("root_id") or data.get("root_id"))

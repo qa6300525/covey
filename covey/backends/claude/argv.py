@@ -14,6 +14,13 @@ NO_MCP = ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
 # A READ, CONSULT or LEAD turn's tools (core/harness.py): a project lead's (app/project_lead.py) keeps its Bridge tools.
 READ_TOOLS = ("Read", "Grep", "Glob")
 FILE_TOOLS = ("Edit", "Write", "NotebookEdit")  # What a LOOK turn goes without: Claude Code's tools that change files.
+NO_AUTO_MEMORY = "CLAUDE_CODE_DISABLE_AUTO_MEMORY"  # Claude Code's auto memory off for the one process (turn_env).
+# Claude Code's own scheduled tasks (CronCreate) off for every turn (turn_env): a durable one goes into the working
+# directory's .claude/scheduled_tasks.json under that directory's one scheduler lock, which the next Claude Code started in
+# the directory takes over once its holder is gone (2.1.331: "recovering stale scheduler lock"); a turn's process is gone
+# when the turn ends, and the topics, the butler and the leads share their directories: another turn would run a task one
+# made, with its own tools and limits (T1167). Covey has its own (到点回来看, 周期任务).
+NO_CRON = "CLAUDE_CODE_DISABLE_CRON"
 
 
 def stream_argv(backend, ctx, session_id=None, *, catalog=False, instructions=""):
@@ -118,7 +125,9 @@ def turn_env(ctx, env):
     arguments and was refused (the first call of topic_start and of topic_send). Its subagents' model as
     backends/claude/subagents.py says."""
     child = {**subagents.turn_env(ctx, env), "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS": "1",
-             "CLAUDE_CODE_SDK_READS_SESSION_STATE": "1"}
+             "CLAUDE_CODE_SDK_READS_SESSION_STATE": "1", NO_CRON: "1"}
     if ctx.options.get("mcp_config") and ctx.options.get(TOOL_LIMIT) != CONSULT:
         child["ENABLE_TOOL_SEARCH"] = "false"
+    if ctx.options.get(TOOL_LIMIT) == PROXY:
+        child[NO_AUTO_MEMORY] = "1"
     return child

@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -108,7 +109,7 @@ def switch(env, op_id, chat, topic_id, payload) -> str:
     from covey.core.menu_choice import chosen_work_mode
     from covey.core.topics import topic_label
     state = Path(env.state_dir)
-    lead = lead_harness.target(env.topics, state, str(topic_id or ""), chat)  # A project's lead (v36), else None.
+    lead = lead_harness.target(env.topics, state, str(topic_id or ""), chat, allow_alias=True)  # A project's lead (v36), else None.
     found = lead[:3] if lead else env.topics.target(state, str(topic_id or ""), chat)
     if found is None:
         raise ValueError("这个话题不认识，或不在你的私聊里，或已经结束")
@@ -151,16 +152,28 @@ def switch(env, op_id, chat, topic_id, payload) -> str:
               **({"lead": lead_harness.named(lead[3])} if lead else {})}
     switched = switch_topic(env.topics, target, chat, form, harness, model, effort, work_mode, place=place, redaction=redaction)
     if switched is not None:
+        if lead:
+            from covey.app import project_loop
+
+            project_loop.resume_lead_wakes(state, lead[3]["id"])
         try:
             model_usage.record(state, chat, key, budget, work_mode, "switch", form="web-" + str(op_id))
         except OSError as exc:
             env.runtime.log(f"model usage save failed: {type(exc).__name__}; the switch is done")
     text = done_text(record, choice, effort, work_mode, place, redaction, was, switched)
+    from covey.core import placement, projects
     now = env.topics.apps.get(harness, app)
-    try:  # Feishu's thread says it too; the switch is done whether this goes out or not.
-        now.messenger.reply(target, chat, text, now.key("switch-web", str(op_id)), voice=now.voice)
-    except Exception as exc:  # noqa: BLE001 - the page has its receipt
-        env.runtime.log(f"web switch note not sent topic={str(topic_id)[:12]}: {type(exc).__name__}")
+    has_card = bool(projects.card_message(lead[3])) if lead else True
+    if not placement.feishu_quiet() and has_card:
+        def _notify_feishu() -> None:
+            try:  # Feishu's thread says it too; run asynchronously so the web ack returns immediately.
+                now.messenger.reply(target, chat, text, now.key("switch-web", str(op_id)), voice=now.voice)
+            except Exception as exc:  # noqa: BLE001 - the page already has its receipt
+                env.runtime.log(f"web switch note not sent topic={str(topic_id)[:12]}: {type(exc).__name__}")
+
+        t = threading.Thread(target=_notify_feishu, name=f"switch-note-{str(op_id)[:8]}", daemon=True)
+        t.start()
+        t.join(timeout=0.02)
     if switched is None:
         return "已打开脱敏，会话不变" if redaction else "已关闭脱敏，会话不变"
     return _receipt(env.topics.apps, *switched, redaction, was, lead=bool(lead))

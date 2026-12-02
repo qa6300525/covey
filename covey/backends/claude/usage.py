@@ -211,6 +211,11 @@ class ClaudeSubtaskUsage:
                     self.count(agent, row["message"], recorded=True)
 
 
+def _real_model(value) -> str:
+    text = value.strip() if isinstance(value, str) else ""
+    return text if text and not text.startswith("<") else ""
+
+
 class ClaudeTurnUsage:
     """The turn's main-task requests, each once, and the context of the latest: its input (uncached,
     cache read and cache write) and output, against the window the result row gives its model."""
@@ -221,7 +226,7 @@ class ClaudeTurnUsage:
         self.messages = {}
         self.ttft = FirstToken(emit, 'claude_delta')
         self.last = None
-        self.context = self.window = self.model = None
+        self.context = self.window = self.model = self.init_model = None
         self.outside = set()  # Requests before the turn (a compaction): counted, but not generation or context.
 
     def arm(self, now):
@@ -278,8 +283,12 @@ class ClaudeTurnUsage:
             return
         kind = row.get('type')
         message = row.get('message') or {}
-        if kind == 'system' and row.get('subtype') == 'init' and isinstance(row.get('model'), str):
-            self.model = row['model']
+        if kind == 'system' and row.get('subtype') == 'init':
+            init_m = _real_model(row.get('model'))
+            if init_m:
+                self.init_model = init_m
+                if not self.model:
+                    self.model = init_m
         elif kind == 'result':
             self.read_window(row, now)
         if kind == 'stream_event':
@@ -287,6 +296,9 @@ class ClaudeTurnUsage:
             if event.get('type') == 'message_start':
                 message = event.get('message') or {}
                 self.message_id = message.get('id')
+                actual = _real_model(message.get('model'))
+                if actual:
+                    self.model = actual
                 if self.clock is not None:
                     self.clock.unblock('idle', now)
                 self.update(self.message_id, message.get('usage'), now)
@@ -299,7 +311,13 @@ class ClaudeTurnUsage:
             elif event.get('type') == 'content_block_start' and (event.get('content_block') or {}).get('type') in TOOL_BLOCKS:
                 self.ttft.skip()  # A tool call came first: no TTFT, not one that counts the tool's run.
         if kind == 'assistant':
+            if row.get('is_api_error_message') is not True:
+                actual = _real_model(message.get('model'))
+                if actual:
+                    self.model = actual
             self.update(message.get('id'), message.get('usage'), now)
+            if self.model and self.last is not None and self.last.get('model') != self.model:
+                self.publish(now)
             content = message.get('content') if isinstance(message.get('content'), list) else []
             if any(isinstance(block, dict) and block.get('type') in TOOL_BLOCKS for block in content):
                 self.ttft.skip()
@@ -322,7 +340,8 @@ class ClaudeTurnUsage:
         models = models if isinstance(models, dict) else {}
         windows = {name: entry.get('contextWindow') for name, entry in models.items() if isinstance(entry, dict)}
         window = windows.get(self.model) if self.model in windows else (
-            next(iter(windows.values())) if len(windows) == 1 else None)
+            windows.get(self.init_model) if self.init_model in windows else (
+                next(iter(windows.values())) if len(windows) == 1 else None))
         if type(window) is int and window > 0 and window != self.window:
             self.window = window
             self.publish(now)

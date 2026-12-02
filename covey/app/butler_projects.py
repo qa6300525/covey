@@ -115,16 +115,23 @@ def lead_target(env, record):
     return app, app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": alias})
 
 
-def lead_prompt(name, text, owner) -> str:
+def lead_prompt(name, text, owner, items=()) -> str:
     """What the lead's model gets when the butler hands it the owner's words (the Bridge's note, the butler's task text, the
-    owner's own words quoted): a turn the owner started, not a wake-up."""
-    from covey.app.butler_handoff import NOTE
+    owner's own words quoted, and any attachments carried): a turn the owner started, not a wake-up."""
+    from covey.app.butler_handoff import NOTE, ONLY_THIS, quote_lines, summary
+    from covey.core.attachments import attachment_block
 
     parts = [f"{NOTE} 主人在私聊里对专项「{name}」说了话，由管家转给你；这是主人触发的一轮，不是自动唤醒，你的回复会由 Bridge "
-             "发给主人。按他的意思调整专项：开话题、给话题加话、记决定或改风格就用 project_* 工具。",
+             "发给主人：回复先用一两句写结论、你做了什么调整，不要展开推理。"
+             f"按他的意思调整专项：开话题、给话题加话、记决定或改风格就用 project_* 工具。{ONLY_THIS}",
              "管家整理的说明：\n" + text]
-    if owner.words:
-        parts.append("主人原话：\n" + "\n".join("> " + line for line in owner.words.split("\n")))
+    if owner.words or items:
+        quoted = quote_lines(owner)
+        if items:
+            quoted.append(f"附件：{summary(items)}（见下方“收到的附件”；转给专项的话题时填 project_topic_start / project_topic_send 的 attachments）")
+        parts.append("\n".join(quoted))
+    if items:
+        parts.append("\n".join(attachment_block(items)))
     return "\n\n".join(parts)
 
 
@@ -132,6 +139,7 @@ def project_send(env, request):
     """Hand the owner's words to a project's lead: a supplement to the turn it is in, else its next turn (message id
     "main-<token>": the owner's, not a wake-up). Once a request."""
     from covey.app import butler_handoff, butler_topics
+    from covey.core import topic_first
     from covey.core.history_storage import append_history
     from covey.core.steer import SteerRefused, SteerUncertain
 
@@ -144,6 +152,11 @@ def project_send(env, request):
     text = arg_text(request.args.get("text"))
     if not text:
         return reply(False, "text 不能为空：写这次交给负责人的事。")
+    if butler_handoff.choice_error(request.args.get("attachments")):
+        return reply(False, butler_handoff.choice_error(request.args.get("attachments")))
+    turn_owner = butler_handoff.asked(state, request.job_key)
+    if butler_handoff.message_error(request.args.get("message"), turn_owner):
+        return reply(False, butler_handoff.message_error(request.args.get("message"), turn_owner))
     path, token = butler_opened.record_path(state, request), butler_opened.request_token(request)
     saved = read_object(path)
     if saved.get("answer"):
@@ -163,16 +176,18 @@ def project_send(env, request):
         except (KeyError, ValueError, OSError):
             return reply(False, f"专项「{name}」已收尾，重开没有成功，这次没有转。")
     joined, unjoined = take_topics(env, chat, record, request.args.get("topics"))
+    msg_num = butler_handoff.message_number(request.args.get("message"))
     # No ``topic_id``: the readers of main-thread/opened (core/butler_opened.py) take a record with one for a topic the request handed
     # on to, and the lead is not one (it is not relayed, has no T number and no thread of its own).
     note = {"request": request.id, "job_key": request.job_key, "chat_id": chat, "lead_topic_id": lead, "project_id": record["id"],
-            "at": time.time()}
+            "at": time.time(), **({"message": msg_num} if topic_first.enabled() and msg_num is not None else {})}
     butler_opened.save(path, note)
-    owner = butler_handoff.asked(state, request.job_key)
-    sent = lead_prompt(name, text, owner)
+    owner, picked = butler_handoff.chosen(turn_owner, request.args.get("message"), request.args.get("attachments"))
+    items = butler_handoff.carry(picked, butler_topics.media_dir(ctx), turn_owner.roots) if picked else []
+    sent = lead_prompt(name, text, owner, items)
     taken = (f"收进专项的话题：{'、'.join(joined)}（不打断它们）。" if joined else "") + (
         f"没收进：{'；'.join(unjoined)}。把这些告诉主人。" if unjoined else "")
-    shown = owner.words or text
+    shown = butler_handoff.shown(owner, text, items)
     data = {"project_id": record["id"], "lead_topic_id": lead}
     job = butler_topics.live_turn(app, ctx, chat)
     if job is not None:

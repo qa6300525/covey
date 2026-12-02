@@ -16,6 +16,7 @@ The stops route's 看原因 (a turn that ended) is the same kind of read-only lo
 """
 from __future__ import annotations
 
+import logging
 import json
 import os
 import threading
@@ -48,23 +49,22 @@ SYSTEM = (
 
 
 def _ticks(pid):
-    """utime + stime of ``pid`` in clock ticks (fields 14 and 15 of /proc/<pid>/stat), None when it is gone."""
-    try:
-        raw = (Path("/proc") / str(pid) / "stat").read_text()
-        fields = raw[raw.rindex(")") + 1:].split()
-        return int(fields[11]) + int(fields[12])
-    except (OSError, ValueError, IndexError):
-        return None
+    """Cumulative CPU time of ``pid`` (ticks on /proc, milliseconds on Darwin), None when gone."""
+    if os.path.isdir("/proc"):
+        try:
+            raw = (Path("/proc") / str(pid) / "stat").read_text()
+            fields = raw[raw.rindex(")") + 1:].split()
+            return int(fields[11]) + int(fields[12])
+        except (OSError, ValueError, IndexError):
+            return None
+    return procfs.cpu_time_ms(pid)
 
 
 def descendants(root):
     """[(pid, depth from ``root``)] of the processes under ``root``, from one scan of /proc's stat files."""
     parents = {}
-    for entry in os.scandir("/proc"):
-        if entry.name.isdigit():
-            stat = procfs.stat(int(entry.name))
-            if stat is not None:
-                parents.setdefault(stat.ppid, []).append(int(entry.name))
+    for pid, ppid in procfs.all_ppids().items():
+        parents.setdefault(ppid, []).append(pid)
     found, level = [], [root]
     for depth in range(1, 16):
         level = [child for pid in level for child in parents.get(pid, ())]
@@ -264,8 +264,8 @@ class StuckCheck:
             self.runtime.log(f"stuck look failed job=#{record.get('job_id')}: {type(exc).__name__}")
             try:
                 self.reply(ctx, chat, "这次没看成（读进程或记录时出错），任务本身没有动。", "stuck-look-failed", event_id)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # The failure receipt is best effort. Always release the look slot below.
+                logging.getLogger(__name__).warning("stuck check receipt failed: %s", type(exc).__name__)
         finally:
             with self.lock:
                 self.looking.discard(key)

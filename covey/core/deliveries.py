@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from covey.core.locks import resource_lock
@@ -91,6 +92,23 @@ def update_delivery(path, **changes):
 
 # How far a record's mtime may lag the turn's start (the state directory can be on a NAS with its own clock).
 CLOCK_SLACK = 600
+STAT_THREADS = 8  # As core/store.py's SCAN_THREADS: one stat on the network disk at a time cost 1 s for 776 records (T1130).
+
+
+def written_since(state_dir, since) -> list[Path]:
+    """The records of interaction-deliveries/ last written at ``since`` or after (mtime), in name order: their stats side by side
+    (STAT_THREADS), as a turn's end reads them (``end_unread``, app/butler_reply.py ``supplements``). One gone meanwhile is left out."""
+    paths = sorted((Path(state_dir) / "interaction-deliveries").glob("*.json"))
+
+    def fresh(path):
+        try:
+            return path.stat().st_mtime >= since
+        except OSError:
+            return False
+    if len(paths) <= STAT_THREADS:
+        return [path for path in paths if fresh(path)]
+    with ThreadPoolExecutor(STAT_THREADS, thread_name_prefix="delivery-stat") as pool:
+        return [path for path, ok in zip(paths, pool.map(fresh, paths)) if ok]
 
 
 def end_unread(state_dir, job_key, since=0.0):
@@ -103,12 +121,7 @@ def end_unread(state_dir, job_key, since=0.0):
                 and not record.get("merged") and not record.get("target_ended"))
     ended = []
     since = float(since or 0) - CLOCK_SLACK
-    for path in sorted((Path(state_dir) / "interaction-deliveries").glob("*.json")):
-        try:
-            if path.stat().st_mtime < since:
-                continue
-        except OSError:
-            continue
+    for path in written_since(state_dir, since):
         if not unread(read_delivery(path)):
             continue  # Checked again under the lock: only this task's records are locked.
         with resource_lock("question", path):

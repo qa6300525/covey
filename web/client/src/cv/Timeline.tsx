@@ -1,5 +1,5 @@
 import React from 'react';
-import { AlertTriangle } from 'lucide-react';
+import { AlertTriangle, RotateCcw } from 'lucide-react';
 import type { TurnFailure, TurnView } from '@shared/api.interface';
 import { DismissButton, RecoverActions, useBoardOn, useRecentSaid } from './RecoverBits';
 import { OLD_FAILURE_TITLE } from './recover';
@@ -41,9 +41,10 @@ export const FailBox: React.FC<{
     );
   }
   const [head, rest] = splitTitle(failure.title);
+  const autoPending: boolean = failure.auto_retry?.state === 'pending';
   return (
-    <div className="a-fail" role="note">
-      <AlertTriangle className="a-fic" />
+    <div className={`a-fail${autoPending ? ' a-retrying' : ''}`} role={autoPending ? 'status' : 'note'}>
+      {autoPending ? <RotateCcw className="a-fic a-spin" /> : <AlertTriangle className="a-fic" />}
       <div className="a-ft">
         <b>{head}</b>
         {rest ? <span className="a-frest">{rest}</span> : null}

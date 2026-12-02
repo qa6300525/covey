@@ -62,6 +62,27 @@ class ArchiveTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 restore_backup(archive, restored)
 
+    def test_compressing_a_checkpoint_keeps_the_jobs_updated_at(self):
+        # 2026-12-02 T1155: the compression stamped updated_at, and 84 month-old topics came back on the web page.
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            checkpoint = state / "checkpoints" / "old.json"
+            checkpoint.parent.mkdir()
+            checkpoint.write_text('{"phase":"done"}')
+            os.utime(checkpoint, (1, 1))
+            write_job(state, "old", job_id=1, topic_id="topic", status="done", checkpoint_path=str(checkpoint))
+            path = state / "jobs" / "old.json"
+            # Ended a month ago (write_job stamps now).
+            path.write_text(json.dumps({**json.loads(path.read_text()), "updated_at": "2026-10-29T14:32:29Z",
+                                        "revision": 7}))
+            maintain(state, apply=True)
+            record = json.loads(path.read_text())
+            self.assertTrue(record["checkpoint_path"].endswith(".json.gz"))
+            self.assertFalse(checkpoint.exists())
+            self.assertEqual(read_checkpoint(Path(record["checkpoint_path"]))["phase"], "done")
+            self.assertEqual(record["updated_at"], "2026-10-29T14:32:29Z")
+            self.assertEqual(record["revision"], 8)
+
     def test_active_topics_are_not_archived(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
@@ -172,7 +193,8 @@ class StorageMaintenanceTest(unittest.TestCase):
         new_sent = self.write("proxy/batches/new-sent.json", json.dumps({"id": "new-sent", "status": "sent"}))
         later = time.time() + 31 * DAY
         os.utime(new_sent, (later, later))
-        plan = maintain(self.state, apply=True, now=later)
+        with mock.patch('covey.core.maintenance_rules.open_paths_under', return_value=set()):
+            plan = maintain(self.state, apply=True, now=later)
         self.assertEqual(plan["remove_proxy_batches"], [str(old_sent)])
         self.assertIn(str(shot), plan["remove_temporary"])
         self.assertFalse(old_sent.exists() or shot.exists())
@@ -199,17 +221,73 @@ class StorageMaintenanceTest(unittest.TestCase):
         self.assertFalse(old.parent.parent.exists() or seen.exists() or told.exists() or spooled.exists())
         self.assertTrue(held.exists() and fresh.exists())
 
+    def test_node_cache_leaves_subagent_scratch_and_index_writers_age_separately(self):
+        import time
+        from covey.core import maintenance_rules as rules
+        old = self.write('tmp/node-compile-cache/v22.16.0-arm64-9e3ad1fa-501/abcde001', 'cache')
+        fresh = self.write(str(old.parent.relative_to(self.state) / 'abcde002'), 'fresh')
+        later = time.time() + 8 * DAY
+        os.utime(fresh, (later, later))
+        scratch = self.write('subagents/runs/at-ended/history.jsonl', 'scratch').parent
+        self.write('subagents/at-ended.json', json.dumps(dict(thread_id='at-ended', status='completed',
+                                                             source='invited', ended_at=later - 8 * DAY)))
+        self.write('subagents/runs/at-live/file', 'x')
+        self.write('subagents/at-live.json', json.dumps(dict(thread_id='at-live', status='running', source='invited')))
+        index_tmp = self.write('jobs/.index.ab12cd34.tmp', 'x')
+        keep = [self.write(f, '{}') for f in ('jobs/.index', 'jobs/.other.ab12cd34.tmp',
+                'delivery-receipts/one.json', 'native-session-guards/one.json')]
+        run = rules.Run(self.state, later, 30)
+        with mock.patch.object(rules, 'open_paths_under', return_value=set()):
+            plan = rules.TEMPORARY.select(run)
+        self.assertEqual(set(plan), set(map(str, (old, scratch, index_tmp))))
+        # A task resumed since the preview. Its directory stays along with the durable records.
+        self.write('subagents/at-ended.json', json.dumps(dict(thread_id='at-ended', status='running', source='invited')))
+        os.utime(index_tmp, (later, later))
+        with mock.patch.object(rules, 'open_paths_under', return_value=set()):
+            rules.TEMPORARY.apply(run, {'remove_temporary': plan})
+        self.assertFalse(old.exists())
+        self.assertTrue(all(p.exists() for p in (fresh, scratch, index_tmp, *keep)))
+
+    def test_run_selection_uses_exit_evidence_and_rechecks_when_applying(self):
+        import time
+        from covey.core import maintenance_rules as rules
+        later = time.time() + 8 * DAY
+        ended = self.write('runs/ended/exit.json', json.dumps(dict(status='finished', finished_at=later - 8 * DAY)))
+        self.write('runs/incomplete/runner.json', '{}')
+        run = rules.Run(self.state, later, 30)
+        with mock.patch.object(rules, 'open_paths_under', return_value=set()), \
+                mock.patch.object(Path, 'rglob', side_effect=AssertionError('recursive runner scan')):
+            planned = rules.RUNS_DIRS.select(run)
+        self.assertEqual(planned, [str(ended.parent)])
+        os.utime(ended, (later, later))
+        with mock.patch.object(rules, 'open_paths_under', return_value=set()):
+            rules.RUNS_DIRS.apply(run, {'remove_runs': planned})
+        self.assertTrue(ended.exists())
+
+    def test_unknown_process_usage_keeps_expired_scratch(self):
+        import subprocess
+        import time
+        from covey.core import maintenance_rules as rules, process
+        path = self.write('tmp/old/file', 'x').parent
+        run = rules.Run(self.state, time.time() + 8 * DAY, 30)
+        real_isdir = os.path.isdir
+        with mock.patch.object(process.os.path, 'isdir', side_effect=lambda p: str(p) != '/proc' and real_isdir(p)), \
+                mock.patch.object(subprocess, 'run', side_effect=OSError('occupancy check unavailable')):
+            self.assertEqual(rules.TEMPORARY.select(run), [])
+            rules.TEMPORARY.apply(run, {'remove_temporary': [str(path)]})
+        self.assertTrue(path.exists())
+
     def test_each_diff_is_kept_once_and_job_diffs_stay_bounded(self):
         from covey.core import maintenance_rules
-        fat = {"files": [{"path": "a.py", "status": "M", "diff_text": "+x" * 100, "additions": 1, "deletions": 0,
-                          "inline_text": ""}], "summary": {"file_count": 1}}
-        index = self.write("job-diffs/new/diff.json", json.dumps(fat, indent=2))
+        data = {"files": [{"path": "a.py", "status": "M", "additions": 1, "deletions": 0}]}
+        index = self.write("job-diffs/new/diff.json", json.dumps(data))
         self.write("job-diffs/new/diff.md", "+x" * 100)
         gone = self.write("job-diffs/old/diff.md", "+y")
         now = __import__("time").time()
         os.utime(gone, (now - 31 * DAY, now - 31 * DAY))
         plan = maintain(self.state, apply=True, now=now)
-        self.assertEqual((plan["remove_diffs"], plan["slim_diffs"]), ([str(gone.parent)], [str(index)]))
+        self.assertEqual(plan["remove_diffs"], [str(gone.parent)])
+        self.assertNotIn("slim_diffs", plan)
         self.assertFalse(gone.parent.exists())
         self.assertEqual(json.loads(index.read_text())["files"],
                          [{"path": "a.py", "status": "M", "additions": 1, "deletions": 0}])
@@ -567,6 +645,7 @@ class StorageMaintenanceTest(unittest.TestCase):
         self.write("traces/done.jsonl", '{"v": 1, "set": [], "full": true}\n')
         self.write("tmp/cache/file", "x" * 10)
         self.write("runs/ended/runner.log", "log")
+        self.write("runs/ended/exit.json", json.dumps({"finished_at": later - 31 * DAY, "status": "finished"}))
         self.write("job-diffs/gone/diff.md", "+x")
         for n in range(8):
             self.write(f"backups/bridge-{n + 10}.tar.gz", "x" * 3)
@@ -665,6 +744,87 @@ class BackupListTest(unittest.TestCase):
         missing = {name: where for name, where in found.items()
                    if name not in ELSEWHERE and not any(fnmatch.fnmatch(name, entry) for entry in listed)}
         self.assertEqual(missing, {}, "name it in docs/operations.md 状态目录 and decide its backup (core/backup.py)")
+
+    def test_a_name_kept_in_a_constant_is_listed_too(self):
+        # The search index's file name is a module constant (core/search_index.py DB_FILENAME): the scan of
+        # ``state / "name"`` never saw it, so it was in no list (T86 体检第 7 条).
+        from covey.core import backup, search_index
+        listed = listed_entries()
+        for name in (search_index.DB_FILENAME,):
+            self.assertTrue(any(fnmatch.fnmatch(name, entry) for entry in listed), name)
+            self.assertTrue(self.decided(name) or any(fnmatch.fnmatch(name, entry) for entry in backup.NOT_BACKED_UP), name)
+
+    def test_a_backup_holds_no_key_no_deploy_mirror_and_no_live_database_files(self):
+        # T86 体检第 1 条: web/repo/ (the 妙搭 deploy's checkout, node_modules and all: 92% of a backup), the page's key
+        # web/web-openapi.key and the record caches' SQLite file, WAL and shared memory, read one after the other, were
+        # in every backup; 7 days of backups no longer fitted in BACKUP_BYTES.
+        import sqlite3
+        from covey.core import backup
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            kept = ["web/inbox.json", "web/launches/op1/a.txt", "subagents/at-op-1.json", "subagents/at-op-1.turns.json",
+                    "jobs/k-1.json"]
+            left = ["web/repo/app_x/node_modules/react/index.js", "web/repo/app_x/package.json", "web/web-openapi.key",
+                    "subagents/runs/at-op-1/history.jsonl", "jobs/.store.sqlite3", "jobs/.store.sqlite3-wal",
+                    "jobs/.store.sqlite3-shm", "questions/.store.sqlite3", "knowledge/notes.sqlite3-wal",
+                    "knowledge/notes.sqlite3-shm", "proxy/contacts/tls.pem"]
+            for name in kept + left:
+                (state / name).parent.mkdir(parents=True, exist_ok=True)
+                (state / name).write_text("{}", encoding="utf-8")
+            # A database in a backed-up directory, its last rows still in the WAL (a writer holds it open).
+            for name in ("knowledge/notes.sqlite3-wal", "knowledge/notes.sqlite3-shm"):
+                (state / name).unlink()
+            writer = sqlite3.connect(state / "knowledge" / "notes.sqlite3")
+            self.addCleanup(writer.close)
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("CREATE TABLE notes (text TEXT)")
+            writer.executemany("INSERT INTO notes VALUES (?)", [(f"n{i}",) for i in range(50)])
+            writer.commit()
+            self.assertGreater((state / "knowledge" / "notes.sqlite3-wal").stat().st_size, 0)
+            archive = backup.create_backup(state)
+            held = set(verify_backup(archive))
+            self.assertEqual(sorted(set(kept) - held), [])
+            self.assertEqual(sorted(name for name in held if name.startswith("web/repo/") or name.endswith((".key", ".pem"))
+                                    or ".store.sqlite3" in name or name.endswith(("-wal", "-shm"))), [])
+            restore_backup(archive, state / "restored")
+            restored = sqlite3.connect(state / "restored" / "knowledge" / "notes.sqlite3")
+            self.addCleanup(restored.close)
+            self.assertEqual(restored.execute("SELECT count(*) FROM notes").fetchone()[0], 50)
+
+    def test_bad_database_aborts_backup_without_rotating_the_last_good_copy(self):
+        import sqlite3
+        from covey.core import backup
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            (state / 'knowledge').mkdir()
+            good = backup.back_up(state, keep=1, now=1)
+            (state / 'knowledge' / 'notes.sqlite3').write_bytes(b'SQLite format 3\0' + b'X' * 512)
+            with self.assertRaises(sqlite3.DatabaseError):
+                backup.back_up(state, keep=1, now=2)
+            self.assertEqual(list(good.parent.glob('*.tar.gz')), [good])
+            self.assertEqual(backup.last_backup(json.loads((state / 'maintenance-status.json').read_text())), 1)
+
+    def test_extensionless_database_and_uri_characters_use_the_committed_wal(self):
+        import sqlite3
+        from contextlib import closing
+        from covey.core import backup
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder) / 'state'
+            (state / 'knowledge').mkdir(parents=True)
+            (state / 'knowledge' / 'travel-journal').write_text('note')
+            db = state / 'knowledge' / 'notes?#1'
+            with closing(sqlite3.connect(db)) as writer:
+                writer.execute('PRAGMA journal_mode=WAL')
+                writer.execute('CREATE TABLE records(n)')
+                writer.execute('INSERT INTO records VALUES (42)')
+                writer.commit()
+                archive = backup.create_backup(state)
+            self.assertEqual(set(backup.verify_backup(archive)), {'knowledge/notes?#1', 'knowledge/travel-journal'})
+            restored = Path(folder) / 'restore'
+            backup.restore_backup(archive, restored)
+            with closing(sqlite3.connect(restored / 'knowledge' / db.name)) as reader:
+                self.assertEqual(reader.execute('SELECT n FROM records').fetchall(), [(42,)])
 
     def test_the_owners_records_go_into_a_backup_and_a_projects_library_files_do_not(self):
         from covey.core import backup

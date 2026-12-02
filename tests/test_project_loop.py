@@ -736,6 +736,31 @@ class ReceiptTest(Case):
         [item] = project_loop.unread(self.state, PID)
         self.assertIn("已停止", item["text"])
 
+    def test_owner_stopped_member_turn_marks_receipt_and_does_not_autowake_lead(self):
+        from covey.app import web_turns
+
+        self.thread(THREAD, "迁移", 41)
+        self.after(self.job(THREAD, status="cancelled", cancel_requested_by="web",
+                            final_text="任务 #41 已停止。已保存的结果和记录保留在本话题。"))
+        [item] = project_loop.unread(self.state, PID)
+        self.assertTrue(item.get("owner_stopped"))
+        self.assertIn("主人通过网页手动停止", item["text"])
+        self.assertIn("不要自动重开", item["text"])
+        self.assertEqual(web_turns.event_words(item["text"]), "T41 停住了")
+        with mock.patch.dict(os.environ, {"COVEY_PROJECT_AUTOWAKE": "1"}):
+            self.assertFalse(project_loop.autowake_due([item]))
+        self.assertFalse(project_loop.movable(self.state, [LEAD, THREAD], [item]))
+
+    def test_non_owner_stopped_member_turn_still_autowakes_with_source_wording(self):
+        self.thread(THREAD, "迁移", 41)
+        self.after(self.job(THREAD, status="cancelled", cancel_requested_by="guard",
+                            final_text="任务 #41 已停止。"))
+        [item] = project_loop.unread(self.state, PID)
+        self.assertNotIn("owner_stopped", item)
+        self.assertIn("专项护栏停了它", item["text"])
+        with mock.patch.dict(os.environ, {"COVEY_PROJECT_AUTOWAKE": "1"}):
+            self.assertTrue(project_loop.autowake_due([item]))
+
     def test_a_turn_waiting_for_the_owner_counts_its_tokens_but_leaves_no_receipt(self):
         self.thread(THREAD, "迁移", 41)
         self.after(self.job(THREAD, status="waiting_user"))
@@ -938,7 +963,7 @@ class SilentTest(DeliverCase):
         controls.record_job_state = mock.Mock()
         record = {"key": job_key("main-send1", 7), "job_id": 7, "message_id": "main-send1", "chat_id": BUTLER_CHAT,
                   "topic_id": self.lead_topic, "reply_to_message_id": "", "user_text": "接着迁", "status": "failed",
-                  "card_message_id": "om_old_card"}
+                  "card_message_id": "om_old_card", "auto_retry_kind": "rate_limited"}
         with mock.patch("covey.app.task_controls.strict_recorded_model_settings", return_value=("m", "")), \
                 mock.patch("covey.app.task_controls.recovery_card", return_value={"body": {"elements": []}}):
             controls.requeue(dataclasses.replace(self.ctx, topic_id=self.lead_topic, reply_to_message_id=""), BUTLER_CHAT,

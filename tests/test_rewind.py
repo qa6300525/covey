@@ -198,6 +198,36 @@ class TurnTest(unittest.TestCase):
 
 
 class HistoryTest(unittest.TestCase):
+    def test_cut_keeps_the_prefix_byte_for_byte(self):
+        from covey.core.history_storage import cut_history
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'history.jsonl'
+            prefix = b'{"note":"a"}\r\n\xff\n'
+            path.write_bytes(prefix + b'{"role":"user","content":"edit"}\n')
+            cut_history(path, 1, role='user')
+            self.assertEqual(path.read_bytes(), prefix)
+
+    def test_runner_append_waits_for_the_bridge_history_write_lock(self):
+        import sys
+        from covey.core import history_storage
+        from covey.core.locks import shared_file_lock
+        from support import REPO
+        code = ('import sys, fcntl\nfrom pathlib import Path\nfrom covey.core.file_lock import file_lock\n'
+                'try:\n with file_lock(Path(sys.argv[1]), operation=fcntl.LOCK_EX|fcntl.LOCK_NB): pass\n'
+                'except BlockingIOError:\n print("held")\nelse:\n print("free")')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'history.jsonl'
+            lock = shared_file_lock(path)
+            with lock:  # Create the sidecar even for the implementation that never takes it.
+                pass
+            def lock_state(*args):
+                probe = subprocess.run([sys.executable, '-B', '-c', code, str(lock.path)], cwd=REPO,
+                                       capture_output=True, text=True, check=True, timeout=15)
+                self.assertEqual(probe.stdout.strip(), 'held')
+            # Observe the lock while the runner is actually writing; process startup time cannot decide the result.
+            with mock.patch.object(history_storage, 'append_private_text', side_effect=lock_state):
+                append_history(path, 'assistant', 'done')
+
     def test_the_last_round_leaves_the_history_and_comes_back(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "history.jsonl"
