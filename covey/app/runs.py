@@ -31,11 +31,12 @@ from covey.app.recovery_cards import paint_answered
 from covey.app.switch_handoff import capped
 from covey.cards.trace_view import BRIDGE_NOTE
 from covey.core.attachments import encoded_size, fit_images, native_image_attachments
-from covey.core import criteria, devices, model_health, subagents as core_subagents, turn_source, turn_words
+from covey.core import criteria, devices, model_health, projects, subagents as core_subagents, topic_first, turn_source, turn_words
 from covey.core import env as cenv
-from covey.core.checkpoint import (audit_recovery, checkpoint_note, checkpoint_rules, gist_note, images_note,
-                                            read_checkpoint, release_user_wait)
-from covey.core.harness import (CONSULT, TOOL_LIMIT, BridgeContext, JobCancelled, RunCallbacks, RunInputs, RunRequest, RunResult,
+from covey.core.checkpoint import (LEAD_RULE, audit_recovery, checkpoint_note, checkpoint_rules, gist_note, images_note,
+                                            needs_owner, normalize_questions, question_summary, read_checkpoint,
+                                            release_user_wait)
+from covey.core.harness import (CONSULT, LEAD, TOOL_LIMIT, BridgeContext, JobCancelled, RunCallbacks, RunInputs, RunRequest, RunResult,
                                          backend_capabilities, normalize_run_result)
 from covey.core.jobs import BridgeReplyJob as ReplyJob
 from covey.core.jobs import job_key, topic_job_records, upsert_job_record
@@ -269,19 +270,27 @@ class Runs:
         checkpoint contract has no steps, delivery or images (``checkpoint_rules``). No job: a topic's."""
         return job is not None and traits(job.topic_id or ctx.topic_id, job.chat_id).own_turn
 
+    @staticmethod
+    def lead_turn(ctx: BridgeContext, job: ReplyJob | None) -> bool:
+        if ctx.options.get(TOOL_LIMIT) == LEAD:
+            return True
+        return job is not None and is_lead(job.topic_id or ctx.topic_id, job.chat_id)
+
     def checkpoint_rules(self, ctx: BridgeContext, job: ReplyJob | None, *, resumed: bool = False) -> str:
         """The checkpoint contract of ``job``'s turn (core/checkpoint.py checkpoint_rules, 5.9 row 7): the part every turn
-        uses for a ``slim`` one; all of it at the head of a topic's new session, which may run long, change code or
-        show an image. A topic's ``resumed`` turn, whose session read that, is reminded of the part every turn uses and
-        of what the topic uses (``_used``)."""
+        uses for a ``slim`` one; LEAD_RULE for a project's lead; all of it at the head of a topic's new session. A topic's
+        ``resumed`` turn is reminded of the part every turn uses and of what the topic uses (``_used``)."""
         if ctx.options.get(TOOL_LIMIT) == CONSULT:
             return collab_channel.RULES  # A 协作 ask: no checkpoint at all (app/tool_limits.py CONSULT).
+        if self.lead_turn(ctx, job):
+            return LEAD_RULE
         if self.slim(ctx, job):
             return checkpoint_rules(steps=False, delivery=False, images=False)
+        first = topic_first.enabled()
         if not resumed or job is None:
-            return checkpoint_rules()
+            return checkpoint_rules(topic_first=first)
         steps, delivery, images = self._used(ctx, job)
-        return checkpoint_rules(steps=steps, delivery=delivery, images=images)
+        return checkpoint_rules(steps=steps, delivery=delivery, images=images, topic_first=first)
 
     def _used(self, ctx: BridgeContext, job: ReplyJob) -> tuple[bool, bool, bool]:
         """(steps, delivery, images): whether a turn of the topic before ``job`` listed steps (a long task), whether one
@@ -853,9 +862,13 @@ class Runs:
 
     def _checkpoint_note(self, ctx: BridgeContext, job: ReplyJob) -> str:
         """The checkpoint file and the previous status; continuing an answered task closes its card. None in a 代答
-        topic: its turns never wait for the owner and write no checkpoint (app/prompts.py proxy_constraints)."""
+        topic; a project's lead gets only what an answered question continuation left to check (never its checkpoint path)."""
         if not job.checkpoint_path or proxy_topic(ctx):
             return ""
+        if self.lead_turn(ctx, job):
+            prior = owner_send.untaken(ctx, job, job.recovery_context)
+            told = checkpoint_note(Path(job.checkpoint_path), prior).partition("\n")[2] if prior else ""
+            return "\n\n" + told if told else ""
         prior = job.recovery_context
         if prior is None:
             prior = self._continue_previous(ctx, job)
@@ -937,11 +950,11 @@ class Runs:
 
     @staticmethod
     def _revisit_note(ctx: BridgeContext, job: ReplyJob) -> str:
-        """到点回来看's rule (COVEY_REVISIT=1, an ordinary topic: app/revisits.py ordinary), '' otherwise."""
+        """到点回来看's rule (COVEY_REVISIT=1, a topic that may ask for one: app/revisits.py may_revisit), '' otherwise."""
         from covey.app import revisits
 
         topic = job.topic_id or ctx.topic_id
-        if not revisits.records.enabled() or not revisits.ordinary(ctx.state_dir, topic, job.chat_id):
+        if not revisits.records.enabled() or not revisits.may_revisit(ctx.state_dir, topic, job.chat_id):
             return ""
         return "\n\n" + revisits.REVISIT_RULE
 
@@ -969,7 +982,7 @@ class Runs:
         """A task of the topic waiting for answers when ``job`` starts without being one: it becomes continued and
         its card says its questions went unanswered. Its checkpoint, which ``job`` goes on from; None without one. A turn whose
         source may not answer a waiting question (core/turn_source.py answers_questions: a 协作 turn) leaves it waiting."""
-        if not turn_source.behavior(job).answers_questions:
+        if not turn_source.behavior(job).answers_questions or projects.is_wake(job.message_id):
             return None
         previous = next((r for r in self.harness.topic_records(ctx,job.chat_id)
                          if r.get("status") == "waiting_user" and r.get("checkpoint_path")), None)
@@ -1033,13 +1046,12 @@ class Runs:
             self.runtime.log(f"proxy job=#{job.job_id} checkpoint question dropped")
             return
         question_allowed = result.outcome is None or (result.outcome.status == "completed" and result.outcome.resume_allowed)
-        asks = question_allowed and not result.is_error and cp.get("requires_user") is True and bool(cp.get("question"))
+        asks = question_allowed and not result.is_error and needs_owner(cp)
         # Only a native question still waiting holds the checkpoint's back; answered ones do not.
         if asks and self.questions.has_open_native_questions(ctx, job.job_id):
             self.runtime.log(f"checkpoint question skipped job=#{job.job_id}: native question still open")
             asks = False
         if asks:
-            questions = cp.get("questions") or [{"id": "answer", "header": "补充信息", "question": cp["question"]}]
             # Registration is delivery bookkeeping, not a second model result.
             # Preserve a successful backend reply even if question storage fails.
             job.checkpoint_question_deferred = True
@@ -1048,7 +1060,9 @@ class Runs:
                 upsert_job_record(ctx.state_dir, job.message_id, final_text=result.text,
                                   execution_status="waiting_user", delivery_ok=False,
                                   checkpoint_question_deferred=True, checkpoint_question_registration_pending=True)
-                self.questions.defer_checkpoint_question(ctx, job, questions)
+                questions = normalize_questions(cp.get("questions"), question_summary(cp))
+                origin = "project_ask" if cp.get("origin") == "project_ask" and self.lead_turn(ctx, job) else ""
+                self.questions.defer_checkpoint_question(ctx, job, questions, origin=origin)
                 upsert_job_record(ctx.state_dir, job.message_id, checkpoint_question_registration_pending=False)
                 job.checkpoint_question_registration_pending = False
             except Exception as exc:

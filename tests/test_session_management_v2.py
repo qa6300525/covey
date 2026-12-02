@@ -97,14 +97,14 @@ class LeadSessionThresholdTests(unittest.TestCase):
             chat_id=self.chat,
             status="done",
             model="ny-claude/claude/claude-opus-5-5",
-            input_tokens=180_000,
-            context_tokens=165_000,
+            input_tokens=380_000,
+            context_tokens=315_000,
             timings={"execution_finished": time.time() - 30},
         )
         reason = project_lead.rebuild_reason(
             self.state, self.lead_tid, "lead-2-2", "ny-claude/claude/claude-opus-5-5"
         )
-        self.assertEqual(reason, "上一轮读了 165000 token")
+        self.assertEqual(reason, "上一轮结束时对话有 315000 token")
 
         ctx = make_context(self.state)
         ctx = dataclasses.replace(ctx, state_dir=self.state, topic_id=self.lead_tid)

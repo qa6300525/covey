@@ -145,7 +145,17 @@ def question_element(record, tags="", *, headed=False):
 
 CANCEL_REASONS = {"switched": "话题已换配置，直接在话题里回复新模型即可", "rewound": "这一轮已回退，问题作废",
                   "stale": STALE_NOTE, "lead_stop": "负责人按你的意思停了这个话题",
-                  "web_stop": "你在网页上停了这个话题"}  # stale: closed by daily maintenance.
+                  "web_stop": "你在网页上停了这个话题", "butler_stop": "管家按你的意思停了这个话题",
+                  "project_done": "专项已做完，问题自动收起", "project_cancelled": "专项已结束，问题自动收起",
+                  "project_merged": "专项已并进别的专项，问题自动收起",
+                  "lead_closed": "负责人收起了这组问题"}  # stale: closed by daily maintenance.
+
+
+def cancel_reason_text(record) -> str:
+    """Why the cancelled question ``record`` was closed (CANCEL_REASONS), with the closer's ``cancel_note`` after it."""
+    reason = CANCEL_REASONS.get(record.get("cancel_reason"), "")
+    note = " ".join(str(record.get("cancel_note") or "").split())[:120]
+    return f"{reason}：{note}" if reason and note else reason or note
 
 
 def settled_title(record):
@@ -164,7 +174,7 @@ def settled_title(record):
         taken = record.get("continuation_job_id")
         return title + " · 你选了不处理" + (f" → 随 #{taken} 告诉了模型" if taken else "")
     if status == "cancelled":
-        reason = CANCEL_REASONS.get(record.get("cancel_reason"), "")
+        reason = cancel_reason_text(record)
         return title + " · 已取消" + (" · " + reason if reason else "")
     answer = "反馈" if record.get("response_kind") == "feedback" else "回答"
     if status == "submitting":
@@ -562,7 +572,7 @@ def settled_line(record):
     if folded(record):
         answer = f"已收起：#{record.get('superseded_by_job')} 又提了问题，在新卡上回答"
     elif status == "cancelled":
-        reason = CANCEL_REASONS.get(record.get("cancel_reason"), "")
+        reason = cancel_reason_text(record)
         answer = "已取消" + (" · " + reason if reason else "")
     elif status == SET_ASIDE:
         answer = "你选了不处理 · 话题下一轮开始前可以撤销"

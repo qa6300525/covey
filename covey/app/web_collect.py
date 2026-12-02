@@ -1474,7 +1474,7 @@ def later_and_drafts(state, topic) -> dict:
         found = revisits.read(state, topic)
         # An ordinary topic's only (a record left from before the topic joined a project is not shown; the Bridge's thread removes it).
         if (found.get("state") in (revisits.PENDING, revisits.FIRED) and isinstance(found.get("due_at"), (int, float))
-                and revisit_rules.ordinary(state, topic, str(found.get("chat_id") or ""))):
+                and revisit_rules.may_revisit(state, topic, str(found.get("chat_id") or ""))):
             out["revisit"] = {"at": round(found["due_at"]), "what": " ".join(str(found.get("look") or "").split())[:200],
                               "set_at": found.get("set_at"), "running": found.get("state") == revisits.FIRED}
     if owner_send.enabled():

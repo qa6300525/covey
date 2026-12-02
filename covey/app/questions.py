@@ -96,8 +96,8 @@ class Questions:
     def reconcile_checkpoint_questions(self, ctx, chat=None, *, backend=None):
         return self.checkpoints.reconcile(ctx, chat, backend=backend)
 
-    def defer_checkpoint_question(self, ctx, job, questions):
-        return self.checkpoints.defer(ctx, job, questions)
+    def defer_checkpoint_question(self, ctx, job, questions, *, origin=""):
+        return self.checkpoints.defer(ctx, job, questions, origin=origin)
 
     def checkpoint_result_delivered(self, ctx, record):
         return self.checkpoints.result_delivered(ctx, record)

@@ -7,7 +7,8 @@ before.
   群成员只读). Claude Code gets Read, Grep and Glob and none of the owner's MCP servers; Codex runs in its read-only
   sandbox; a Harness that can do neither does not run it (``refusal``). Its message ends with MEMBER_NOTE.
 - LOOK: the first turn of a topic the butler opened without the owner's click because it judged the work read-only
-  (app/butler_topics.py; the job's ``read_only``, its task text LOOK_NOTE). Claude Code goes without the tools that
+  (app/butler_topics.py; the job's ``read_only``). No new topic gets one since T956 (the butler and a lead no longer judge
+  a topic read-only); a job or a plan saved with ``read_only`` before that still runs held. Claude Code goes without the tools that
   change files (its shell stays, for read-only commands); Codex runs read-only; another Harness has the words alone.
 - PROXY: a 代答 topic's turn (core/topics.py proxy_topic). Claude Code gets Read, Grep, Glob, Bash, Edit and Write and
   none of the owner's MCP servers, and a hook that lets its shell run only lark-cli's read commands and its edit tools

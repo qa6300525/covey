@@ -55,6 +55,7 @@ BACKUP_DIRS = {
     # 专项 (core/projects.py) and 整理专项's decisions (projects/tidy/); of a project's folder its memory, index and inbox,
     # not the files its library copied (BACKUP_SKIP).
     "projects",
+    "rules",  # What the owner added to the butler's and the lead's rules (core/role_rules.py).
     "knowledge",  # 知识条目 (core/knowledge.py): what the owner asked to be remembered.
     "status-cards",  # 手上的事's topic cards it pinned: Feishu lists no pins of a private chat (app/pins.py).
     # 网页工作台 (core/web_sync.py): the ledger of the page's operations, so a restore does none of them twice. Not its key

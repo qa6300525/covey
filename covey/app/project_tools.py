@@ -27,27 +27,43 @@ A refusal is a ValueError, which app/butler_tools.py ButlerTools.execute turns i
 from __future__ import annotations
 
 import dataclasses
+import json
+import re
 import time
 from pathlib import Path
 
-from covey.app import butler_topics, project_lead, triage as triage_flow
+from covey.app import binding, butler_handoff, butler_topics, project_end, project_lead, triage as triage_flow
 from covey.app.butler_env import reply
-from covey.core import butler, project_memory, projects, triage, turn_source
+from covey.core import butler, memory, project_memory, projects, topic_first, triage, turn_source
 from covey.core import project_checklist as checklist
 from covey.core import project_proposals as proposals
-from covey.core.jobs import find_job_record
-from covey.core.text import cut
+from covey.core.butler_tool_specs import ASK_MAX
+from covey.core.checkpoint import read_checkpoint
+from covey.core.jobs import checkpoint_file, find_job_record
+from covey.core.locks import resource_lock
+from covey.core.state import write_private_text
+from covey.core.store import directory_store
+from covey.core.text import ZI_RULE, cut, kept_lines, zi_count
 from covey.core.topics import topic_label
 
 KINDS = ("milestone", "thread", "note")
+ASK_ORIGIN = "project_ask"
+OVERLONG_ROWS = 5
 MEMORY_KINDS = (*project_memory.KINDS[:-1], *project_memory.LEGACY_KINDS)  # style is project_style's; practice and pitfall are the older names of constraint.
 OFFERED_KINDS = project_memory.KINDS[:-1]
+SNAPSHOT = re.compile(r"现网第\s*\d+\s*代|第\s*\d+\s*代(?:部署|发版|发布|版本)|余量\s*[约≈]?\s*\d+\s*卡|剩余\s*\d+\s*卡|"
+                      r"(?:当前|目前|现在)(?:进度|已完成|完成)\s*\d+\s*[%/]|进度\s*\d+\s*%")
+SNAPSHOT_REFUSED = ("这是某一刻的快照（发版号、现网第几代、集群余量、当前进度这类），过后就过时，不要记进专项记忆：写 project_note"
+                    "（专项卡上的进展），记忆里只放长期成立的决定、约束、联系人和事实。")
+REVISE_ACTIONS = ("update", "supersede", "retire")
 ACTED_KEPT = 40  # The record's ``acted`` rows kept: one a lead turn that handed out, stopped or answered.
 TRIAGE_OFF = "问题分流没有开：负责人不能替主人答题，也不能转交问题；话题里的问题会直接问主人。"
 CHECKLIST_OFF = "协作没有开（COVEY_COLLAB）：没有目标检查表，收尾照原来的规则。"
+LONG_TITLE = (f"{{ids}} 的短标题超过 {checklist.SHORT} 字，先收下了；下次改检查表时缩到 {checklist.SHORT} 字以内"
+              "（网页上就用它叫这一条，太长会被截断）。")
 FINISH_NEXT = ("现在不能收尾。先安排补齐：project_topic_send 让原话题返工，或 project_topic_start 开新话题；核对过证据再用 project_checklist "
                "把那一条标 done（写 evidence）；主人说不要了的标 dropped，在 gap 里写主人怎么说的；协作缺口处理完用 close_gaps 写怎么处理的。"
-               "要主人定范围或取舍的，合成一个问题用 project_note 标 report 问他。")
+               "要主人定范围或取舍的，用 project_ask 问他。")
 
 
 def lead(env, request) -> tuple:
@@ -123,11 +139,27 @@ def checklist_gate(state_dir, record) -> tuple:
     return "，".join(parts) + "。" + FINISH_NEXT, [item["id"] for item in items], [gap["id"] for gap in gaps]
 
 
-def text_of(args, name="text", limit=project_lead.TEXT) -> str:
-    text = " ".join(str(args.get(name) or "").split())
+def text_of(args, name="text", limit=project_lead.TEXT, *, strict=False, lines=False) -> str:
+    """``args[name]`` on one line, cut to ``limit``; ValueError when empty. ``strict``: one longer in ``zi_count`` is
+    refused instead, naming its longest lines (``overlong``); ``lines``: its lines kept (``kept_lines``)."""
+    raw = str(args.get(name) or "")
+    text = kept_lines(raw) if lines else " ".join(raw.split())
     if not text:
         raise ValueError(f"{name} 不能为空")
+    if strict:
+        if zi_count(text) > limit:
+            raise ValueError(overlong(name, text, limit))
+        return text
     return text[:limit]
+
+
+def overlong(name, text, limit) -> str:
+    rows = sorted(((zi_count(line), at, line) for at, line in enumerate(text.split("\n"), 1) if line.strip()),
+                  key=lambda row: (-row[0], row[1]))[:OVERLONG_ROWS]
+    longest = "；".join(f"第 {at} 行 {size} 字「{cut(line.strip(), 12)}」" for size, at, line in rows)
+    size = zi_count(text)
+    return (f"{name} 最多 {limit} 字（这次 {size} 字，至少要删 {size - limit} 字；{ZI_RULE}，换行不算）。最长的几行：{longest}。"
+            "删掉或缩短这几行，其余照抄再调一次，不用整段重写；Bridge 不替你截断。")
 
 
 def acted(env, pid, request, what) -> None:
@@ -155,6 +187,7 @@ def project_topic_start(env, request):
     if topic:
         projects.add_member(env.state_dir, pid, topic)  # Again for a request that ran before: once only.
         acted(env, pid, request, "start")
+        answer = files_left(env, request, answer)
     return answer if answer.get("ok") else {**answer, "text": "没有开出话题：" + answer["text"]}
 
 
@@ -165,16 +198,31 @@ def project_topic_send(env, request):
     found = butler_topics.find_topic(env, chat, request.args.get("thread"))
     if isinstance(found, str):
         return reply(False, found)
+    wrong = butler_handoff.choice_error(request.args.get("attachments"))
+    if wrong:
+        return reply(False, wrong)
     topic = found[1].topic_id
     if topic not in (record.get("threads") or ()):
         refused = take_in(env, chat, pid, topic, request.args.get("text"))
         if refused:
             return reply(False, refused)
-    args = {"topic": topic, "text": request.args.get("text"), "note": request.args.get("note")}
+    args = {"topic": topic, "text": request.args.get("text"), "note": request.args.get("note"),
+            "attachments": request.args.get("attachments")}
     answer = butler_topics.topic_send(env, dataclasses.replace(request, args=args))
     if answer.get("ok"):
         acted(env, pid, request, "send")
+        answer = files_left(env, request, answer)
     return answer
+
+
+def files_left(env, request, answer):
+    if request.args.get("attachments") is not None:
+        return answer
+    files = butler_handoff.asked(env.state_dir, request.job_key).attachments
+    if not files:
+        return answer
+    return {**answer, "text": answer["text"] + f" 主人这一轮的附件（{butler_handoff.summary(files)}）没有转给它。"
+            "要它看，用 project_topic_send 点名 attachments（如 [\"图片 1\"]）。"}
 
 
 def take_in(env, chat, pid, topic, text) -> str:
@@ -238,13 +286,18 @@ def project_topic_stop(env, request):
 def project_note(env, request):
     pid, record = lead(env, request)
     args = request.args
+    if args.get("kind") == "ask":
+        return project_ask(env, dataclasses.replace(request, args={
+            "summary": text_of(args), "questions": [{"id": "ask", "question": text_of(args)}]}))
     kind = args.get("kind") if args.get("kind") in KINDS else "note"
     report, decision = args.get("report") is True, args.get("decision") is True
-    item = project_lead.entry(text_of(args), report=report, kind=kind, job=request.job_key)
+    text = text_of(args, limit=project_lead.NOTE_TEXT, strict=True, lines=True)
+    item = project_lead.entry(text, limit=None, lines=True, report=report, kind=kind, job=request.job_key)
 
     def change(data):
+        logged = {**item, "text": cut(" ".join(item["text"].split()), project_lead.TEXT), "report": False}
         for field, row, kept in (("notes", item, project_lead.NOTES_KEPT),
-                                 *((("decisions", {**item, "report": False}, project_lead.DECISIONS_KEPT),) if decision else ())):
+                                 *((("decisions", logged, project_lead.DECISIONS_KEPT),) if decision else ())):
             rows = data.get(field)
             rows = data[field] = rows if isinstance(rows, list) else []
             rows.append(row)
@@ -252,6 +305,125 @@ def project_note(env, request):
     projects.update(env.state_dir, pid, change)
     shown = ("，会按风格告诉主人" if project_lead.reportable(record.get("style"), kind) else "，按风格不会打扰主人") if report else ""
     return reply(True, f"已记在专项卡上{shown}" + ("；也记进了决定日志" if decision else "") + "。", id=item["id"], report=report)
+
+
+def _words(value, limit=0) -> str:
+    text = value.strip() if isinstance(value, str) else ""
+    return text[:limit] if limit else text
+
+
+def ask_question(raw, index) -> dict:
+    """One question of ``project_ask`` as a card takes it; ValueError saying what is wrong with it."""
+    where = f"第 {index} 题"
+    if not isinstance(raw, dict):
+        raise ValueError(f"{where}要是一个对象（id、question…）")
+    qid, words = " ".join(str(raw.get("id") or "").split()), _words(raw.get("question"), 500)
+    if not qid or not words:
+        raise ValueError(f"{where}要有 id 和 question")
+    made = {"id": qid, "question": words}
+    if _words(raw.get("kind"), 40):
+        made["kind"] = _words(raw.get("kind"), 40)
+    for name, limit in (("header", 40), ("context", 300)):
+        if _words(raw.get(name)):
+            made[name] = _words(raw.get(name), limit)
+    if raw.get("multiple") is True:
+        made["multiple"] = True
+    options, labels = [], set()
+    for option in raw.get("options") or () if isinstance(raw.get("options"), list) else ():
+        label = _words(option.get("label"), 100) if isinstance(option, dict) else _words(option, 100)
+        if not label or label in labels:
+            continue
+        labels.add(label)
+        item = {"label": label}
+        if isinstance(option, dict) and _words(option.get("description")):
+            item["description"] = _words(option.get("description"), 200)
+        options.append(item)
+    if options:
+        made["options"] = options
+    return made
+
+
+def pending_asks(state_dir, topic) -> list:
+    """The lead's questions still waiting for the owner in its topic ``topic`` (origin ASK_ORIGIN), oldest first."""
+    records = sorted((record for _, record in directory_store(Path(state_dir) / "questions").query(topic_id=topic, status="pending")
+                      if record.get("origin") == ASK_ORIGIN),
+                     key=lambda record: (int(record.get("job_id") or 0), record.get("created_at") or 0))
+    return [dict(question) for record in records for question in record.get("questions") or () if isinstance(question, dict)]
+
+
+def merged(*groups) -> list:
+    found = {}
+    for group in groups:
+        for question in group:
+            found[str(question.get("id") or "")] = question
+    return list(found.values())
+
+
+def project_ask(env, request):
+    """Ask the owner: the questions go into the lead turn's checkpoint, under its lock, with the lead's questions still
+    pending and those an earlier call of this turn wrote (``merged``, at most ASK_MAX); the card is made at turn end."""
+    pid, record = lead(env, request)
+    if record.get("state") not in (projects.ACTIVE, projects.PAUSED):
+        raise ValueError(ended_words(record, "问主人"))
+    raw = request.args.get("questions")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("questions 不能为空：至少一题")
+    if len(raw) > ASK_MAX:
+        raise ValueError(f"一次最多问 {ASK_MAX} 题：合并或删掉不急的")
+    asked = [ask_question(question, index) for index, question in enumerate(raw, 1)]
+    if len({question["id"] for question in asked}) != len(asked):
+        raise ValueError("这几题的 id 有重复")
+    state = Path(env.state_dir)
+    job = find_job_record(state, request.job_key) or {}
+    older = pending_asks(state, str(job.get("topic_id") or ""))
+    path = checkpoint_file(state, request.job_key)
+    summary = _words(request.args.get("summary"), 200)
+    with resource_lock("checkpoint", path):
+        cp = read_checkpoint(path)
+        current = [q for q in cp.get("questions") or () if isinstance(q, dict)] if cp.get("origin") == ASK_ORIGIN else []
+        questions = merged(older, current, asked)
+        if len(questions) > ASK_MAX:
+            ids = "、".join(q["id"] for q in merged(older, current))
+            raise ValueError(f"连同还没答的（{ids}）一共 {len(questions)} 题，超过 {ASK_MAX} 题：先精简，"
+                             "或用同一个 id 改写旧题；主人已在别处定了、或已经过时的旧卡，先用 project_ask_close 收掉")
+        question = summary or (cp.get("question") if current else "") or questions[0]["question"]
+        cp.update(requires_user=True, origin=ASK_ORIGIN, questions=questions, question=question)
+        write_private_text(path, json.dumps(cp, ensure_ascii=False))
+    acted(env, pid, request, "ask")
+    kept = [q["id"] for q in older if q["id"] in {question["id"] for question in questions}]
+    return reply(True, f"已记下 {len(questions)} 题，这一轮结束时 Bridge 发问题卡给主人（任何汇报风格都发，进“等你”）"
+                 + (f"；还没答的 {'、'.join(kept)} 并进了这张卡，旧卡会收起" if kept else "")
+                 + "。不用在回复里再问一遍；主人答了会接着叫你。", questions=[q["id"] for q in questions])
+
+
+def project_ask_close(env, request):
+    """Close a card of the lead's own asks the owner settled elsewhere or the work made moot (T1043)."""
+    pid, record = lead(env, request)
+    if record.get("state") not in (projects.ACTIVE, projects.PAUSED):
+        raise ValueError(ended_words(record, "收问题卡") + "专项结束时没答的问题卡已经自动收起了。")
+    why = text_of(request.args, "reason", limit=120)
+    opened = project_end.lead_asks(env.state_dir, record)
+    if not opened:
+        return reply(True, "你没有还在等主人回答的问题卡，没有要收的。", closed=0)
+    token = str(request.args.get("token") or "").strip().removeprefix("ask:").strip()
+    if token:
+        target = next((row for row in opened if row.get("token") == token), None)
+        if target is None:
+            raise ValueError(f"你还在等答的问题卡里没有 {token}：现在是 {'、'.join(row['token'] for row in opened)}")
+    elif len(opened) == 1:
+        target = opened[0]
+    else:
+        listed = "；".join(f"{row['token']}（{len(row.get('questions') or ())} 题）" for row in opened)
+        raise ValueError(f"有 {len(opened)} 张问题卡还在等答，写 token 说收哪张：{listed}")
+    app, ctx = project_end.lead_app(Path(env.state_dir), str(record["lead_topic_id"]), getattr(env, "topics", None))
+    teller = env.topics if getattr(getattr(env, "topics", None), "runtime", None) is not None else env
+    closed = binding.retire_open_questions(teller, app, ctx, str(record["chat_id"]), reason="lead_closed",
+                                           message="负责人收起了这组问题：" + why, tokens={target["token"]}, note=why)
+    if not closed:
+        return reply(False, f"问题卡 {target['token']} 刚被回答或收起了，没有改。", closed=0)
+    acted(env, pid, request, "close_ask")
+    return reply(True, f"已收起问题卡 {target['token']}（{len(target.get('questions') or ())} 题），它不在主人的“等你”里了；"
+                 "这不算主人的回答，也不算同意或授权：还要他定的，用 project_ask 再问。", closed=1, token=target["token"])
 
 
 def project_goal(env, request):
@@ -275,10 +447,59 @@ def project_remember(env, request):
     state = Path(env.state_dir)
     if any(row["kind"] == kind and row["text"] == text for row in project_memory.tombstones(state, record)):
         raise ValueError("主人删掉过这条专项记忆，不再记回去。")
+    if SNAPSHOT.search(text):
+        raise ValueError(SNAPSHOT_REFUSED)
     item, new = project_memory.add(state, pid, text, kind, "lead", origin={"job": str(request.job_key or "")})
     if not new:
         return reply(True, f"专项记忆里已有这条（{item['id']}），没有重复记。", id=item["id"], new=False)
     return reply(True, f"已记进专项记忆（{item['id']}）：{item['text']}", id=item["id"], new=True)
+
+
+def revise_refusal(action, entry, other=None) -> str:
+    """Why the lead may not ``action`` (update, supersede or retire) the line ``entry`` (a row with its meta), '' when it may."""
+    facts = memory.describe(entry)
+    if facts["asserted_by"] != turn_source.PARTY_OWNER:
+        return ""
+    if facts["layer"] == memory.RULE or entry["kind"] == "constraint":
+        return "这是主人的长期约定（或他明确留下的限制），负责人不能改、替代或作废；要改请问主人，由主人自己在专项卡上改。"
+    if action == "retire":
+        return ""
+    if action == "update":
+        return "这是主人的当前决定，不能改正文；办完了用 retire 收进历史，主人有了新的答复就用 supersede（by 写那条新答复的 id）。"
+    newer = other is not None and memory.describe(other)["asserted_by"] == turn_source.PARTY_OWNER and other.get("at", 0) > entry.get("at", 0)
+    return "" if newer else "这是主人的当前决定，只能被主人更新的答复替代：by 写那条新答复的 id；负责人自己写的新条不行，请问主人。"
+
+
+def project_memory_revise(env, request):
+    """Update, replace or put away a line of the project's memory (core/project_memory.py update, supersede, retire)."""
+    pid, _ = lead(env, request)
+    args = request.args
+    action, entry_id = str(args.get("op") or ""), str(args.get("id") or "").strip()
+    if action not in REVISE_ACTIONS:
+        raise ValueError("op 要是 " + "、".join(REVISE_ACTIONS) + " 之一")
+    if not entry_id:
+        raise ValueError("id 不能为空：写专项记忆那一条开头〔〕里的 id")
+    kind, why = args.get("kind"), " ".join(str(args.get("why") or "").split())
+    if kind and kind not in MEMORY_KINDS:
+        raise ValueError("kind 要是 " + "、".join(OFFERED_KINDS) + " 之一")
+    text = " ".join(str(args.get("text") or "").split())[:project_lead.TEXT]
+    if text and SNAPSHOT.search(text):
+        raise ValueError(SNAPSHOT_REFUSED)
+    common = {"why": why, "origin": {"job": str(request.job_key or "")}, "allow": revise_refusal}
+    state = Path(env.state_dir)
+    try:
+        if action == "update":
+            row = project_memory.update(state, pid, entry_id, text=text, kind=kind or "", **common)
+            return reply(True, f"已改专项记忆（{row['id']}）：{row['text']}。改之前的原文留在修改记录里。", id=row["id"])
+        if action == "supersede":
+            old, new, made = project_memory.supersede(state, pid, entry_id, text=text, kind=kind or "",
+                                                      by=str(args.get("by") or "").strip(), **common)
+            return reply(True, f"已用{'新写的' if made else '已有的'}（{new['id']}）{new['text']} 替代 {old['id']}；"
+                         "旧的收进历史，不再每轮带上，仍可查。", id=new["id"], old=old["id"], new=made)
+        row = project_memory.retire(state, pid, entry_id, **common)
+        return reply(True, f"已把专项记忆（{row['id']}）收进历史，不再每轮带上，仍可查：{row['text']}", id=row["id"])
+    except KeyError:
+        raise ValueError("专项记录不在了") from None
 
 
 def project_style(env, request):
@@ -305,34 +526,44 @@ def project_finish(env, request):
     gate = finish_gate(record)
     if gate:
         return reply(False, gate, gate="owner_first")
-    summary = text_of(request.args, "summary")
+    written = text_of(request.args, "summary", limit=project_lead.NOTE_TEXT, strict=True, lines=True)
+    summary = " ".join(written.split())
     live = project_lead.live_members(env.state_dir, record)
     if live:
         return reply(False, f"还有话题在做或等主人（{'、'.join(live)}），不能收尾：等它们结束，或先处理掉。", live=live)
     unmet, items, gaps = checklist_gate(env.state_dir, record)
     if unmet:
         return reply(False, unmet, gate="checklist", unmet=items, gaps=gaps)
-    item = project_lead.entry(summary, report=True, kind="finish", job=request.job_key)
+    item = project_lead.entry(written, limit=None, lines=True, report=True, kind="finish", job=request.job_key)
 
     def change(data):
-        data["state"], data["state_reason"], data["state_job"] = projects.DONE, summary, request.job_key
+        data["state_job"] = request.job_key
         rows = data.get("notes")
         rows = data["notes"] = rows if isinstance(rows, list) else []
         rows.append(item)
         del rows[:-project_lead.NOTES_KEPT]
-    projects.update(env.state_dir, pid, change)
+    _, retired = project_end.end(env.state_dir, pid, projects.DONE, summary, also=change, topics=getattr(env, "topics", None),
+                                 spare=request.job_key, log=getattr(getattr(env, "runtime", None), "log", None))
     dropped = [entry for entry in checklist.items(record) if entry["state"] == checklist.DROPPED] \
         if turn_source.enabled() else []
     told = ("；目标检查表里主人说不做的：" + "；".join(f"{entry['id']}「{cut(entry['criterion'], 40)}」（{cut(entry['gap'], 40)}）"
                                               for entry in dropped) + "，汇报里写明") if dropped else ""
-    return reply(True, f"专项已记为完成：{summary}{told}", state=projects.DONE)
+    closed = f"；你问主人还没答的 {len(retired)} 张问题卡已收起" if retired else ""
+    return reply(True, f"专项已记为完成：{summary}{told}{closed}", state=projects.DONE)
+
+
+def _member_ref(env, record, ref, where, state, chat) -> tuple[str, str]:
+    found = butler_topics.find_topic(env, chat, ref)
+    if isinstance(found, str):
+        return "", f"{where}：{found}"
+    if found[1].topic_id not in (record.get("threads") or ()):
+        label = topic_label(state, found[1].topic_id) or found[1].topic_id[:8]
+        return "", f"{label} 不是这个专项的话题：先用 project_topic_send 把它收进来，或换成专项里交付这一条的话题。"
+    return found[1].topic_id, ""
 
 
 def project_checklist(env, request):
-    """The project's 目标检查表 (core/project_checklist.py, 协作 on): items added or changed (``items``; a ``topic`` is one of
-    this project's topics, T number or topic id), 协作 gaps closed (``close_gaps``), or nothing given to read it. The record
-    changes under its lock (core/project_checklist.py apply checks everything first: a refusal writes nothing). The answer
-    is the checklist as the pack shows it."""
+    """The project's 目标检查表 (core/project_checklist.py, 协作 on)."""
     pid, record = lead(env, request)
     if not turn_source.enabled():
         return reply(False, CHECKLIST_OFF)
@@ -344,27 +575,38 @@ def project_checklist(env, request):
         chat, wanted = env.chat(), []
         for row in rows:
             row = dict(row) if isinstance(row, dict) else row
-            if isinstance(row, dict) and str(row.get("topic") or "").strip():
-                found = butler_topics.find_topic(env, chat, row["topic"])
-                if isinstance(found, str):
-                    return reply(False, f"{row.get('id') or '新条目'}：{found}")
-                if found[1].topic_id not in (record.get("threads") or ()):
-                    label = topic_label(state, found[1].topic_id) or found[1].topic_id[:8]
-                    return reply(False, f"{label} 不是这个专项的话题：先用 project_topic_send 把它收进来，或换成专项里交付这一条的话题。")
-                row["topic"] = found[1].topic_id
+            if isinstance(row, dict):
+                where = str(row.get("id") or "新条目")
+                if str(row.get("topic") or "").strip():
+                    tid, err = _member_ref(env, record, row["topic"], where, state, chat)
+                    if err:
+                        return reply(False, err)
+                    row["topic"] = tid
+                if isinstance(row.get("topics"), list):
+                    resolved = []
+                    for ref in row["topics"]:
+                        if str(ref or "").strip():
+                            tid, err = _member_ref(env, record, ref, where, state, chat)
+                            if err:
+                                return reply(False, err)
+                            resolved.append(tid)
+                    row["topics"] = resolved
             wanted.append(row)
         receipts, changed = project_lead.inbox_items(state, pid), []
 
         def change(data):
-            changed[:] = checklist.apply(data, wanted, close, receipts=receipts, job=request.job_key)
+            changed[:] = checklist.apply(data, wanted, close, receipts=receipts, job=request.job_key, titled=True)
         try:
             record = projects.update(state, pid, change)
         except ValueError as exc:
             return reply(False, f"目标检查表没有改：{exc}")
     else:
         changed = []
-    text = project_lead.checklist_block(state, record, project_lead.member_rows(state, record))
+    text = project_lead.checklist_block(state, record, project_lead.member_rows(state, record), detail=True)
     head = f"已更新目标检查表（{'、'.join(changed)}）。" if changed else ""
+    long = checklist.long_titles(checklist.items(record), changed)
+    if long:
+        head += LONG_TITLE.format(ids="、".join(long))
     left, gaps = checklist.unmet(record, project_lead.inbox_items(state, pid))
     return reply(True, head + "\n" + text if head else text, unmet=[item["id"] for item in left], gaps=[gap["id"] for gap in gaps])
 
@@ -435,8 +677,70 @@ def project_escalate(env, request):
     return reply(True, f"已转给主人：{label} 的问题卡" + ("已发出。" if all(sent) else "还没发出去，系统会请主人重新投递。"), sent=all(sent))
 
 
+DOWNGRADE_MAX = 1
+DOWNGRADE_WHY = 200
+DOWNGRADE_OFF = "话题优先没有开（COVEY_TOPIC_FIRST）：负责人不能自己把专项降为普通话题；要降，请主人在专项卡上点「不要专项」。"
+DOWNGRADE_NO_CARD = "专项卡还没发出来，Bridge 找不到这个专项的负责人话题，没有降：先照常推进，或请主人在专项卡上点「不要专项」。"
+DOWNGRADE_AWAY = ("叫醒你的这一轮主人不在场，没有降级：降了以后这个话题的结论没有地方发给主人。用 project_note（kind 写 milestone、"
+                  "report 为 true）告诉主人这件事只有一条线、建议降为普通话题，主人点专项卡上的「不要专项」就降；或者等主人在场的那一轮再降。")
+
+
+def owner_there(state_dir, job_key) -> bool:
+    """Whether the lead's turn ``job_key`` is one the owner is in (not a background auto-wake without the owner)."""
+    record = find_job_record(Path(state_dir), job_key) if job_key else None
+    if not record:
+        return False
+    if not projects.is_wake(record.get("message_id")):
+        return True
+    return bool(record.get("owner_present"))
+
+
+def project_downgrade(env, request):
+    """话题优先 (COVEY_TOPIC_FIRST=1): a lead that found the work one line downgrades its project (at most DOWNGRADE_MAX
+    topics) back to an ordinary topic, sparing the calling turn."""
+    from covey.app import lead_harness, project_clicks
+
+    if not topic_first.enabled():
+        return reply(False, DOWNGRADE_OFF)
+    pid, record = lead(env, request)
+    if record.get("state") not in (projects.ACTIVE, projects.PAUSED):
+        raise ValueError(ended_words(record, "降为普通话题"))
+    why = text_of(request.args, "why", limit=DOWNGRADE_WHY)
+    state = Path(env.state_dir)
+    if not owner_there(state, request.job_key):
+        return reply(False, DOWNGRADE_AWAY)
+    origin = record.get("origin") if isinstance(record.get("origin"), dict) else {}
+    topics = [topic for topic in dict.fromkeys([origin.get("topic_id"), *(record.get("threads") or ())])
+              if isinstance(topic, str) and topic]
+    labels = [topic_label(state, topic) or topic[:8] for topic in topics]
+    if len(topics) > DOWNGRADE_MAX:
+        return reply(False, f"专项里有 {len(topics)} 个话题（{'、'.join(labels)}），不是只有一条线，不能降为普通话题："
+                     "照常收口。", topics=labels)
+    found = lead_harness.target(env.topics, state, record.get("lead_topic_id"), str(record.get("chat_id") or ""), pid,
+                                allow_alias=True)
+    if found is None:
+        return reply(False, DOWNGRADE_NO_CARD)
+    app, ctx = found[0], found[1]
+    said = project_clicks.downgrade(app.controls, ctx, record, spare=request.job_key)
+    now = projects.read_record(state, pid) or {}
+    if now.get("state") != projects.CANCELLED or now.get("state_reason") != projects.DOWNGRADED:
+        return reply(False, said)
+    projects.update(state, pid, lambda data: data.update(downgrade_why=why, downgrade_job=request.job_key))
+    log = getattr(getattr(env, "runtime", None), "log", None)
+    if log is not None:
+        log(f"project downgraded by its lead project={pid[:8]} topics={len(topics)} job={request.job_key[-12:]}")
+    if labels:
+        nxt = (f"{labels[0]} 现在是普通话题，自己做完；你在主人在场的一轮里开它、给它加话的，它的结论照常直接发给主人。"
+               f"回复里一句话告诉主人降了、{labels[0]} 接着做，然后结束这一轮。")
+    else:
+        nxt = "它没有话题，这件事还没交给任何话题：回复里告诉主人，请他对管家说一句由管家开普通话题，然后结束这一轮。"
+    return reply(True, "专项已降为普通话题，专项卡缩成一行，之后不会再叫醒你。" + nxt, topics=labels, said=said)
+
+
 TOOLS = {"project_topic_start": project_topic_start, "project_topic_send": project_topic_send,
          "project_topic_stop": project_topic_stop,
-         "project_note": project_note, "project_goal": project_goal, "project_remember": project_remember, "project_style": project_style,
-         "project_finish": project_finish, "project_answer": project_answer, "project_escalate": project_escalate,
-         "project_checklist": project_checklist}
+         "project_note": project_note, "project_ask": project_ask, "project_ask_close": project_ask_close,
+         "project_goal": project_goal, "project_remember": project_remember, "project_memory_revise": project_memory_revise,
+         "project_style": project_style, "project_finish": project_finish, "project_answer": project_answer,
+         "project_escalate": project_escalate, "project_checklist": project_checklist,
+         "project_downgrade": project_downgrade}

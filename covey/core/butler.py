@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from covey.core import env as cenv
-from covey.core import butler_tracks, collab, metrics, projects
+from covey.core import butler_tracks, collab, metrics, projects, topic_first
 
 ENV = "COVEY_BUTLER"
 MCP_SERVER = "bridge"  # The MCP server's name in the butler's session: its tools are mcp__bridge__<tool> in Claude Code.
@@ -265,6 +265,7 @@ def mcp_config(release: Path, state_dir: Path, job_key: str, python: str, lead: 
               "COVEY_BUTLER_RULES": cenv.get("COVEY_BUTLER_RULES", "").strip(),  # BUTLER_RULES_ENV
               "COVEY_PROJECTS": cenv.get("COVEY_PROJECTS", "").strip(),  # PROJECTS_ENV: the butler's project tools
               "COVEY_PROJECT_TRIAGE": cenv.get("COVEY_PROJECT_TRIAGE", "").strip(),  # TRIAGE_ENV: the lead's question tools
+              "COVEY_TOPIC_FIRST": cenv.get("COVEY_TOPIC_FIRST", "").strip() if topic_first.enabled() else "",
               "COVEY_PROJECT_TIDY": cenv.get("COVEY_PROJECT_TIDY", "").strip()}  # TIDY_ENV: the butler's projects_tidy
     if lead:
         handed["COVEY_COLLAB"] = cenv.get("COVEY_COLLAB", "").strip()  # COLLAB_ENV: the lead's project_checklist, evidence

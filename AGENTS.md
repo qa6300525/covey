@@ -172,6 +172,7 @@
 | `app/project_cards.py` | 专项卡, when COVEY_PROJECTS=1 |
 | `app/project_clicks.py` | What the buttons of a 专项卡 run |
 | `app/project_context.py` | What a project's memory and library do in the Bridge, when COVEY_PROJECTS=1 and COVEY_PROJECT_MEMORY=1 |
+| `app/project_end.py` | How a project ends, in one place |
 | `app/project_facts.py` | What a project's card says, read from the records |
 | `app/project_lead.py` | The lead's runs: what a project's lead topic (the 负责人) reads and how its session lives |
 | `app/project_loop.py` | Continuing runs and guards of a project |
@@ -439,6 +440,7 @@
 | `core/reply_state.py` | The verified reply and the outcome of one turn of Codex, Pi or dsh |
 | `core/result.py` | Validated root reply identity, separate from execution and continuation rights |
 | `core/revisits.py` | 到点回来看: a topic ends its turn with `revisit` in its checkpoint (when, and what to look at) and the Bridge … |
+| `core/role_rules.py` | What the owner adds to a role's rules (我的追加) |
 | `core/roster.py` | The Harness backends the unified bot routes, in one table |
 | `core/run_dir.py` | The run directory of a job handed to a task runner, `<state>/runs/<job>/` |
 | `core/saved_results.py` | Private saved replies |
@@ -464,6 +466,7 @@
 | `core/text.py` | Text shown on a card from what a task or a tool said: secrets hidden, bounded, escaped |
 | `core/timing.py` | Millisecond timing of the live flows |
 | `core/toml_compat.py` | A TOML reader for Python 3.10, which has no tomllib |
+| `core/topic_first.py` | 话题优先 (COVEY_TOPIC_FIRST=1, off unset |
 | `core/topic_gist.py` | 话题要点: a few lines each topic keeps of what it is about at heart, written by the topic's own model at the end … |
 | `core/topic_memory.py` | The memory of one topic |
 | `core/topic_seen.py` | When the owner last saw each topic |

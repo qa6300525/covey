@@ -39,9 +39,10 @@ from covey.app.compaction import left_for_idle
 from covey.core.topic_seen import SEEN_FILE
 from covey.app import butler_tracks as tracks_module
 from covey.app.butler_tracks import Tracks
-from covey.app.prompts import first_turn_message, butler_message, resume_message, earlier_history, tool_nudge
+from covey.app.prompts import (butler_message, butler_resume_rules, butler_rules, earlier_history, first_turn_message,
+                                resume_message, tool_nudge)
 from covey.core import butler as contract
-from covey.core import butler_tracks
+from covey.core import butler_tracks, role_rules
 from covey.core import board_read, butler_opened, butler_settings, model_health, placement, projects, timing, turn_words
 from covey.core import progress as turn_progress
 from covey.core.board_read import ended_at, topic_label as topic_words
@@ -420,8 +421,16 @@ def butler_turn(ctx, job, prompt, session_id, compaction, log, harness=None):
         log(f"main thread snapshot unavailable job=#{job.job_id}: {type(exc).__name__}")
         snapshot = "[快照暂时读不到，需要时用 topics_list]"
         full_snap = True
+    resumed = bool(session_id) and not full_snap
     return ctx, butler_message(snapshot, prompt, digest_note(ctx, job, key, track, note, log),
-                               resumed=bool(session_id) and not full_snap)
+                               resumed=resumed, rules=own_rules(ctx, resumed=resumed))
+
+
+def own_rules(ctx, *, resumed: bool = False) -> str:
+    """The butler's rules (compact reminder when ``resumed``), then what the owner added to them (core/role_rules.py)."""
+    base = butler_resume_rules() if resumed else butler_rules()
+    state = ctx if isinstance(ctx, (str, Path)) else getattr(ctx, "state_dir", None)
+    return role_rules.with_addition(base, state, "butler")
 
 
 def digest_note(ctx, job, key, track, note, log) -> str:

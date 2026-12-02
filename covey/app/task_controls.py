@@ -10,8 +10,8 @@ import signal
 import threading
 from pathlib import Path
 
-from covey.core import placement, recovery, timing, turn_source
-from covey.core.butler import traits, worded
+from covey.core import placement, projects, recovery, timing, turn_source
+from covey.core.butler import is_lead, traits, worded
 from covey.core.checkpoint import read_checkpoint
 from covey.core.harness import BridgeContext
 from covey.core.jobs import BridgeReplyJob as ReplyJob
@@ -298,11 +298,16 @@ class TaskControls(Redelivery):
         asks about still waits for its answer, so that task waits on, and the turn has the checkpoint it was given.
         Every turn first takes the questions the owner set aside there (不处理: Questions.take_set_aside)."""
         self.questions.take_set_aside(ctx, job)
-        if str(job.message_id or "").startswith(ASK_PREFIX):
+        mid = str(job.message_id or "")
+        if mid.startswith(ASK_PREFIX) or projects.is_wake(mid) or not turn_source.behavior(job).answers_questions:
             return None
         previous = next(iter(self.harness.topic_records(ctx, job.chat_id, status="waiting_user")), None)
         timing.mark("ack_query")
         if not previous:
+            return None
+        topic = str(getattr(job, "topic_id", "") or getattr(ctx, "topic_id", "") or "")
+        if ((traits(topic, job.chat_id).top_level or is_lead(topic, job.chat_id))
+                and not mid.startswith("answer-") and self._still_asked(ctx, previous)):
             return None
         if job.recovery_context is None and previous.get("checkpoint_path"):
             job.recovery_context = read_checkpoint(Path(previous["checkpoint_path"]))
@@ -317,6 +322,12 @@ class TaskControls(Redelivery):
         if not previous.get("card_id"):
             return None
         return functools.partial(self.paint_answered, ctx, job.chat_id, job.job_id, previous)
+
+    @staticmethod
+    def _still_asked(ctx, previous) -> bool:
+        """Whether a question of the task ``previous`` (its record) still waits for its answer (pending)."""
+        return any(row.get("job_key") == previous.get("key") for _, row in directory_store(ctx.state_dir / "questions").query(
+            topic_id=previous.get("topic_id"), chat_id=previous.get("chat_id"), status="pending"))
 
     def paint_answered(self, ctx, chat, job_id, previous):
         paint_answered(self.cards, self.runtime.log, ctx, chat, job_id, previous)

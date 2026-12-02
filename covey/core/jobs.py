@@ -346,6 +346,10 @@ def job_file(state_dir: Path, key: str) -> Path:
     return Path(state_dir) / "jobs" / f"{safe_slug(key)}.json"
 
 
+def checkpoint_file(state_dir: Path, key: str) -> Path:
+    return state_dir / "checkpoints" / (key + ".json")
+
+
 def job_path(state_dir: Path, key: str) -> Path:
     jobs_dir(state_dir)
     return job_file(state_dir, key)

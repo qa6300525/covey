@@ -9,26 +9,34 @@ Every handler answers {"ok": bool, "text": what the model reads, "data": {...}};
 from __future__ import annotations
 
 from covey.core import env as cenv
+from covey.core import topic_first
+from covey.core.text import ZI_RULE
 
+ASK_SHORT = "部署、删除、花钱、对外发送、占机器"
+ASK_NOTE = "什么时候问主人话题自己知道，不用写“严禁发问题卡”“别问我”"
 TOPIC = {"type": "string", "description": "话题：T 号（如 T412）或 topic_id"}
 TASK = ("交给话题的任务说明：做什么、范围、约束，用主人的说法；不含路由用语（开话题、放到哪个 T 号、转给谁）和本机路径。"
-        "主人原话和附件由 Bridge 附上")
+        "主人原话和附件由 Bridge 附上。" + ASK_NOTE)
 ATTACHMENTS = {"description": "可选，主人这条消息的附件交给它哪些：all 全部（默认）、none 不给、或序号列表（如 [\"图片 1\", \"文件 2\"]，"
                               "或按附件块里的先后写 [1, 3]）。这一轮里主人又补充了消息时，补充的附件接在后面连着数"
-                              "（第一条有图片 1，补充里的图片 1 就是图片 2）。一条消息拆成几件事时，用它把附件分给对应的话题",
+                              "（第一条有图片 1，补充里的图片 1 就是图片 2）；填了 message 时默认给那条的。一条消息拆成几件事时，用它把附件分给对应的话题",
                "anyOf": [{"type": "string", "enum": ["all", "none"]},
                          {"type": "array", "items": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "string"}]}}]}
+MESSAGE = {"type": "integer", "minimum": 1,
+           "description": "可选，这件事出自主人这一轮第几条消息（开头那条是 1，补充的接着数）：只带那条的原话，话题挂在那条下面。"
+                          "一轮里几条消息说的是不同的事时填"}
+MESSAGE_SHORT = {"type": "integer", "minimum": 1, "description": "可选，同 topic_start 的 message"}
+LEAD_ATTACHMENTS = {"type": "array", "items": {"type": "string"}, "description": "可选，转给它的附件，如[\"图片 1\"]或[\"all\"]；不写不转"}
+SEND_ATTACHMENTS = {"type": "array", "items": {"type": "string"},
+                    "description": "可选，主人的附件给负责人哪些，如[\"图片 1\"]或[\"none\"]；不写全给（填了 message 给那条的）"}
 HARNESS_ARG = ("主人点名用哪个 Harness 时必须填（如“用 Claude Code”“让 Codex 做”），值写 Harness 名：claude、codex 等；"
                "主人没点名就不填，用设置里的默认")
 MODEL_ARG = "主人点名用哪个模型时必须填，写模型名；主人没点名就不填，用设置里的默认"
 EFFORT_ARG = "主人点名思考预算时必须填（如“用高预算”“max”）；主人没点名就不填，用设置里的默认"
-# 敏感词脱敏 of the new topic (app/butler_topics.py plan_start): the settings' default unless given; a topic that would redact on
-# a Harness that cannot is refused with what to ask the owner (T647 P0-8).
 REDACTION_ARG = {"type": "boolean",
                  "description": "这个话题脱不脱敏，不填用设置里新话题的默认。新话题默认脱敏、所选 Harness 又不能脱敏时，"
                                 "这次调用会被拒绝并写明原因：先问主人，主人明确同意这个话题不脱敏后，才带 false 再调一次"}
 DONE = "结论由 Bridge 发给主人，你不用等、也不用转述。"
-# 完成标准 (core/criteria.py): each turn of the topic marks them, its answer card shows those not met.
 CRITERIA = {"type": "array", "maxItems": 4, "items": {"type": "string"},
             "description": "可选，做完的标准，1 到 4 条，每条一句话：主人说的，或这件事做完必须满足的（如“全量测试通过”"
                            "“合进 main 并推送”）。话题每轮结束逐条核对，没满足的显示在答案卡上。问答、查询、调研不写"}
@@ -89,13 +97,13 @@ TOOLS = (
                     "主人这条消息的原文和附件 Bridge 会自动附在后面。话题一律直接开工"
                     "（运行方式是独立 worktree 的除外：它在话题里出一张预填好的启动卡，等主人点开始）。马上返回，不要等它做完：进展会出现在之后消息的快照里。"
                     + DONE,
-     "input_schema": {"type": "object", "required": ["title", "prompt", "workspace", "readonly", "user_requested", "why"],
+     "input_schema": {"type": "object", "required": ["title", "prompt", "workspace", "user_requested", "why"],
                       "properties": {
          "title": {"type": "string", "description": "话题的标题，说是哪件事：中文、中文标点（：，不用半角 : ,），20 字以内"},
          "prompt": {"type": "string", "description": TASK},
          "attachments": ATTACHMENTS,
+         "message": MESSAGE,
          "workspace": {"type": "string", "description": "工作区名（workspaces_list 里的），不是任意路径"},
-         "readonly": {"type": "boolean", "description": "只查看、只回答，不改任何文件、不执行有副作用的命令时为 true"},
          "user_requested": {"type": "boolean", "description": "主人在最新这条消息里亲口要求做这件事（直接下令、“去做”“开个话题”）为 true；你自己推断的为 false"},
          "why": {"type": "string", "description": "一行中文：为什么选这个工作区和配置"},
          "criteria": CRITERIA,
@@ -115,13 +123,15 @@ TOOLS = (
                                                    "不写路径，不写给主人看的话"},
          "title": {"type": "string", "description": "可选，开下一轮时任务卡上的标题，中文，20 字以内；不填用话题原来的标题"},
          "criteria": CRITERIA_CHANGE,
-         "attachments": ATTACHMENTS}}},
+         "attachments": ATTACHMENTS,
+         "message": MESSAGE_SHORT}}},
     {"name": "topic_fork",
      "description": "从一个已有话题分叉出新话题：新话题带着原话题的背景，原话题不受影响。相关但不是同一件事、又需要原话题的上下文时用。",
      "input_schema": {"type": "object", "required": ["topic", "title", "prompt"], "properties": {
          "topic": TOPIC, "title": {"type": "string", "description": "新话题的标题，说是哪件事：中文、中文标点，20 字以内"},
          "prompt": {"type": "string", "description": TASK},
-         "attachments": ATTACHMENTS}}},
+         "attachments": ATTACHMENTS,
+         "message": MESSAGE_SHORT}}},
     {"name": "question_answer",
      "description": "主人说了怎么答某个话题的选择题时（如“T412 选 A”），替他答掉。只认选择题：每题都要答，选项必须是列表里的原文，"
                     "多选给列表；自由文字的回答不行，改用 topic_send 作为补充。答完告诉主人答了什么。",
@@ -160,9 +170,6 @@ TOOLS = (
 
 NAMES = tuple(tool["name"] for tool in TOOLS)
 
-# Tools only some deployments have. The MCP server lists them when its environment says so (``listed``;
-# core/butler.py mcp_config hands the two variables on from the Bridge's own): without the variable a tool is
-# not in the list, and a call to it is refused. The variable names are core/knowledge.py's ENV and HISTORY_ENV.
 KNOWLEDGE_ENV = "COVEY_KNOWLEDGE"
 HISTORY_ENV = "COVEY_HISTORY_CMD"
 ENTRY_ID = {"type": "string", "description": "条目的 id（knowledge_search 每行开头的，如 k1a2b3c）"}
@@ -214,8 +221,6 @@ HISTORY_TOOLS = (
 ALL_NAMES = NAMES + tuple(tool["name"] for tool in KNOWLEDGE_TOOLS + HISTORY_TOOLS)
 
 
-# 管家 (COVEY_BUTLER_RULES=1, app/prompts.py BUTLER_RULES): topic_start's description says what the rules say, not that
-# the butler does a minute or two's work itself. The name is app/prompts.py's BUTLER_RULES_ENV.
 BUTLER_RULES_ENV = "COVEY_BUTLER_RULES"
 START_OWN = ("（可能超过一两分钟的、要改代码或文件的、主人说开话题的），而不是在自己这一轮里做；"
              "只读、一两分钟能做完的查询和命令你自己做。")
@@ -232,22 +237,47 @@ def butler_tools(tools) -> tuple:
 
 
 # 专项 (COVEY_PROJECTS=1, docs/architecture.md 专项): the tools of a project's lead (app/project_tools.py, app/project_lead.py).
-# The server lists them, and only them besides LEAD_READ, when COVEY_PROJECT_LEAD is set in its environment (the Bridge sets
-# it for a lead's job alone, core/butler.py mcp_config); the butler's list never has them. ``thread`` names a
-# thread of this project: T number or topic id.
 LEAD_ENV = "COVEY_PROJECT_LEAD"
 THREAD = {"type": "string", "description": "专项的话题：T 号（如 T412）或 topic_id，要是这个专项的话题"}
+ASK_MAX = 4
+PROJECT_ASK = {
+    "name": "project_ask",
+    "description": f"问主人要他定的事（{ASK_SHORT}，范围、取舍，或主人说过要自己定的）：这一轮结束时 Bridge 发问题卡、进“等你”，"
+                   "任何汇报风格都发，主人答了会接着叫你。一次最多 4 题，你之前问了还没答的会并进来。",
+    "input_schema": {"type": "object", "required": ["questions"], "properties": {
+        "summary": {"type": "string", "description": "一句话：要主人定什么"},
+        "questions": {"type": "array", "minItems": 1, "maxItems": ASK_MAX, "items": {
+            "type": "object", "required": ["id", "question"], "properties": {
+                "id": {"type": "string"},
+                "header": {"type": "string"},
+                "question": {"type": "string"},
+                "context": {"type": "string"},
+                "multiple": {"type": "boolean"},
+                "options": {"type": "array", "items": {"type": "object", "required": ["label"], "properties": {
+                    "label": {"type": "string"},
+                    "description": {"type": "string"}}}}}}}}},
+}
+PROJECT_ASK_CLOSE = {
+    "name": "project_ask_close",
+    "description": "收起你用 project_ask 问过、主人还没在卡上答、但已经不用他再答的问题卡：主人已在私聊（管家转来的话）、网页或文档里定了，"
+                   "或进展让它过时了。卡标为已收起、移出主人的“等你”；这不算主人的回答，也不算同意或授权，还要他定的用 project_ask 再问。"
+                   "状态包列着你还在等答的卡和它们的 token。",
+    "input_schema": {"type": "object", "required": ["reason"], "properties": {
+        "token": {"type": "string", "description": "要收的那张卡的 token（状态包里有）；只有一张在等时可不填"},
+        "reason": {"type": "string", "description": "一句话：为什么不用主人再答（最多 120 字，写在收起的卡上给主人看）"}}},
+}
+
 PROJECT_TOOLS = (
     {"name": "project_topic_start",
      "description": "为这个专项开一个话题去做一件事，马上返回，不要等它做完：话题结束后会有下一轮叫醒你。"
                     "prompt 是交给话题的任务说明：做什么、范围、主人提的约束、交付什么，用清楚的话写，不抄本机路径，不加你自己的计划之外的内容。"
                     "同时在做的话题不设上限；一件独立的事一个话题。工作区用 workspaces_list 选。"
                     "话题一律直接开工。",
-     "input_schema": {"type": "object", "required": ["title", "prompt", "workspace", "readonly", "why"], "properties": {
+     "input_schema": {"type": "object", "required": ["title", "prompt", "workspace", "why"], "properties": {
          "title": {"type": "string", "description": "话题的标题，说是哪件事：中文、中文标点，20 字以内"},
-         "prompt": {"type": "string", "description": "交给话题的任务说明"},
+         "prompt": {"type": "string", "description": "交给话题的任务说明。" + ASK_NOTE},
          "workspace": {"type": "string", "description": "工作区名（workspaces_list 里的），不是任意路径"},
-         "readonly": {"type": "boolean", "description": "只查看、只回答，不改任何文件、不执行有副作用的命令时为 true"},
+         "attachments": LEAD_ATTACHMENTS,
          "user_requested": {"type": "boolean", "description": "主人在这个专项里亲口要求做这件事为 true；你自己推断的为 false"},
          "why": {"type": "string", "description": "一行中文：为什么选这个工作区和配置"},
          "criteria": CRITERIA,
@@ -262,7 +292,8 @@ PROJECT_TOOLS = (
      "input_schema": {"type": "object", "required": ["thread", "text"], "properties": {
          "thread": {"type": "string", "description": "话题的 T 号（如 T412）或 topic_id：这个专项的，或还不在任何专项的普通话题"},
          "text": {"type": "string", "description": "交给话题的内容：要它做或补充的事"},
-         "note": {"type": "string", "description": "可选，一句背景（最多 100 字）"}}}},
+         "note": {"type": "string", "description": "可选，一句背景（最多 100 字）"},
+         "attachments": LEAD_ATTACHMENTS}}},
     {"name": "project_topic_stop",
      "description": "主人要停这个专项里的某个话题时用：停掉它排队和在跑的任务，也收掉它还在等主人回答的问题（话题不再等回答），"
                     "话题仍记在专项里、算结束。只能停这个专项自己的话题；停掉的话题要接着做，再用 project_topic_send 给它加话。"
@@ -270,14 +301,17 @@ PROJECT_TOOLS = (
      "input_schema": {"type": "object", "required": ["thread"], "properties": {
          "thread": THREAD, "why": {"type": "string", "description": "可选，一句话：主人为什么要停"}}}},
     {"name": "project_note",
-     "description": "在专项卡上记一句进展（最多 200 字）。report 为 true 的才是要告诉主人的，按风格过滤（只在里程碑和完成、话题结束、"
-                    "或详细时才发）；kind 说它是哪一类：milestone 里程碑，thread 话题的结果，note 一般进展。decision 为 true 时，"
-                    "也记进决定日志（之后每一轮都看到最近 10 条）。别每步都记。",
+     "description": "在专项卡上记一条进展（最多 600 字）。report 为 true 的才是要告诉主人的，按风格过滤（只在里程碑和完成、话题结束、"
+                    "或详细时才发），照 Markdown 显示：第一行一句话写结论，细节另起行，几件事写成短列表（每项一行），"
+                    "不挤成一段，不写标题和表格。kind：milestone 里程碑，thread 话题的结果，note 一般进展。要主人定的事用 project_ask。"
+                    "decision 为 true 时也记进决定日志（之后每一轮都看到最近 10 条）。别每步都记。",
      "input_schema": {"type": "object", "required": ["text"], "properties": {
-         "text": {"type": "string", "description": "一句话，最多 200 字"},
+         "text": {"type": "string", "description": "最多 600 字（" + ZI_RULE + "）：第一行写结论，细节可以另起行、写成短列表"},
          "report": {"type": "boolean", "description": "要告诉主人为 true；默认 false，只放在卡上"},
          "kind": {"type": "string", "enum": ["milestone", "thread", "note"], "description": "默认 note"},
          "decision": {"type": "boolean", "description": "这是一条定下来的决定为 true"}}}},
+    PROJECT_ASK,
+    PROJECT_ASK_CLOSE,
     {"name": "project_goal",
      "description": "写下这个专项的目标和完成标准：给主人看的一两句（要做成什么、做到什么算完，最多 200 字），网页工作台的专项标题下就显示它。"
                     "第一轮写一次；主人改了要求、目标变了再更新。只写目标，不写进度、状态和派活的安排。",
@@ -290,6 +324,20 @@ PROJECT_TOOLS = (
          "kind": {"type": "string", "enum": ["decision", "constraint", "contact", "fact"],
                   "description": "decision 决定，constraint 约束、做法和坑，contact 联系人，fact 事实"},
          "text": {"type": "string", "description": "条目本身，一句话，最多 200 字"}}}},
+    {"name": "project_memory_revise",
+     "description": "改专项记忆里已有的一条（id 是专项记忆每行开头〔〕里的）：口径变了、记错了、两条说的是一件事，都用它，"
+                    "不要再追加一条“XXX 作废”。op：update 改这条的正文或种类（改之前的原文留在修改记录里）；"
+                    "supersede 用新的替代旧的（text 写新条，或 by 写已有的一条的 id 来合并重复），旧的收进历史、不再每轮带上；"
+                    "retire 这条不再成立或已办完，收进历史。不能改、替代或作废主人的长期约定（要改请问主人）；"
+                    "主人的决定不能改正文，办完了才能 retire，主人有了更新的答复才能被那条 supersede。",
+     "input_schema": {"type": "object", "required": ["op", "id"], "properties": {
+         "op": {"type": "string", "enum": ["update", "supersede", "retire"],
+                "description": "update 改正文或种类；supersede 用新条或已有的一条替代旧的；retire 收进历史"},
+         "id": {"type": "string", "description": "要处理的那条的 id"},
+         "text": {"type": "string", "description": "update、supersede 的新正文，一句话，最多 200 字"},
+         "kind": {"type": "string", "enum": ["decision", "constraint", "contact", "fact"], "description": "可选，新的种类"},
+         "by": {"type": "string", "description": "supersede 用：已有的一条的 id，由它替代旧的（合并重复）；和 text 二选一"},
+         "why": {"type": "string", "description": "可选，一句话：为什么改（记进修改记录）"}}}},
     {"name": "project_style",
      "description": "主人说“少打扰我”“多报一点”这类时，改这个专项的汇报风格；只给要改的项。"
                     "report：ask_only 只在要主人定时说 / milestones 里程碑和完成 / each_thread 每个话题结束 / verbose 详细；"
@@ -299,12 +347,10 @@ PROJECT_TOOLS = (
          "detail": {"type": "string", "enum": ["一行", "简", "全"]}}}},
     {"name": "project_finish",
      "description": "目标和完成标准都达到、话题都结束了，收尾：专项记为做完。还有话题在跑或等主人时会拒绝；整理专项建出来、主人还没在里面说过话、你也没派过活的专项也会拒绝。"
-                    "summary 写一句做成了什么（最多 200 字），会作为做完的汇报。",
+                    "summary 写做成了什么，会作为做完的汇报：第一行一句话写结论，细节另起行。",
      "input_schema": {"type": "object", "required": ["summary"], "properties": {
-         "summary": {"type": "string", "description": "一句话：做成了什么"}}}},
+         "summary": {"type": "string", "description": "最多 600 字（" + ZI_RULE + "）：第一行写结论，细节可以另起行"}}}},
 )
-# The lead's two tools of the question triage (COVEY_PROJECT_TRIAGE=1 in the server's environment: ``lead_tools``; app/triage.py):
-# a member topic's choice question is held for the lead, which answers it or hands it back to the owner.
 TRIAGE_ENV = "COVEY_PROJECT_TRIAGE"
 TRIAGE_TOOLS = (
     {"name": "project_answer",
@@ -318,7 +364,7 @@ TRIAGE_TOOLS = (
                      "additionalProperties": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}}}}},
     {"name": "project_escalate",
      "description": "专项里一个话题交给你的问题，你答不了或不该替主人答，转给主人：问题卡马上发给主人，卡上带上你写的 why。"
-                    "拿不准、涉及部署、发布、对外发送、花钱、删东西、不可逆的操作，都转。3 分钟没人处理也会自动转给主人。"
+                    f"拿不准、涉及{ASK_SHORT}或别的撤不回的操作，都转。3 分钟没人处理也会自动转给主人。"
                     "手机上主人只看得到这张卡：能写就写 context（这题在改什么）和 recommend（你推荐哪个选项，原文）、if_not（不选它的代价）。",
      "input_schema": {"type": "object", "required": ["thread", "why"], "properties": {
          "thread": THREAD, "why": {"type": "string", "description": "一句话：为什么要主人定"},
@@ -326,22 +372,23 @@ TRIAGE_TOOLS = (
          "recommend": {"type": "string", "description": "可选，你推荐的选项（写选项原文）"},
          "if_not": {"type": "string", "description": "可选，一句话：不选推荐项的代价（写了 recommend 才有用）"}}}},
 )
-# 协作 (COVEY_COLLAB=1 in the server's environment, core/butler.py mcp_config hands it on; ``lead_tools``): the lead keeps
-# the project's 目标检查表 (app/project_tools.py project_checklist, core/project_checklist.py), and project_answer must
-# name its grounds (``evidence``, checked by the Bridge: app/triage.py grounds). Off, the lead's list is as it was.
 COLLAB_ENV = "COVEY_COLLAB"
 CHECKLIST_ITEM = {"type": "object", "properties": {
     "id": {"type": "string", "description": "要改的条目 id（状态包“目标检查表”里每行开头的，如 c2）；新加的不填"},
     "criterion": {"type": "string", "description": "完成标准，一句话（最多 200 字）；新加的必填"},
+    "title": {"type": "string", "description": "短标题，不超过 14 字，网页上就用它叫这一条；新加的必填，已有条目缺的要补"},
     "topic": {"type": "string", "description": "交付这一条的话题：这个专项的话题的 T 号或 topic_id；还没派的不填，写空串清掉"},
+    "topics": {"type": "array", "items": {"type": "string"}, "description": "也参与的话题，整组替换，最多 6 个"},
     "needs": {"type": "array", "items": {"type": "string"}, "description": "它依赖的条目 id（要先满足的），最多 6 个"},
     "evidence": {"type": "string", "description": "证据在哪：提交号、产物路径、topic_read 看到的检查点自检；标 done 必填"},
     "gap": {"type": "string", "description": "还缺什么、下一步谁做；标 blocked 写卡在哪，标 dropped 写主人为什么不要了"},
+    # Not "": Gemini refuses a declaration with an empty enum value (agy's leads failed each turn with 400, T839).
+    "waiting_on": {"type": "string", "enum": ["owner", "none"], "description": "下一步在主人手上写 owner，不在主人手上写 none"},
     "state": {"type": "string", "enum": ["open", "done", "blocked", "dropped"],
               "description": "open 没满足（新加的默认）/ done 有证据满足了 / blocked 卡住 / dropped 主人说不做了"}}}
 CHECKLIST_TOOLS = (
     {"name": "project_checklist",
-     "description": "维护这个专项的目标检查表：把完成标准拆成几条，每条写清由哪个话题交付、依赖哪几条、证据在哪、还缺什么。"
+     "description": "维护这个专项的目标检查表：把完成标准拆成几条，每条写清短标题、由哪个话题交付、依赖哪几条、证据在哪、还缺什么。"
                     "第一轮写，目标变了再改；收到话题的交付或协作缺口时对照它查漏项、冲突和依赖，再更新。"
                     "话题说做完只是它的说法：核对过证据才标 done；主人说不要了的才标 dropped。"
                     "还有 open、blocked 的条目或没处理的协作缺口时，project_finish 会拒绝收尾。"
@@ -359,7 +406,16 @@ EVIDENCE = {"type": "array", "minItems": 1, "maxItems": 6, "items": {"type": "st
                            "只有主人说的、仍有效的才算依据；待核对参考、作废、做完、被替代或只限当次的会被拒绝，"
                            "被拒了就用 project_escalate 转给主人。"}
 EVIDENCE_NOTE = "开了协作，要写 evidence：Bridge 核对每条依据，没有主人说的、仍有效的依据就拒绝，回答记着依据，主人核对得到。"
-PROJECT_NAMES = tuple(tool["name"] for tool in PROJECT_TOOLS + TRIAGE_TOOLS + CHECKLIST_TOOLS)
+DOWNGRADE_TOOL = {
+    "name": "project_downgrade",
+    "description": "拆下来只有一条线、一个话题就能做完时，把这个专项降为普通话题（和主人在专项卡上点「不要专项」一样）："
+                   "专项取消，它的话题变回普通话题、自己做完，你这一轮结束后就退出。专项里有两个以上话题时会拒绝。"
+                   "why 写一句为什么只有一条线。",
+    "input_schema": {"type": "object", "required": ["why"], "properties": {
+        "why": {"type": "string", "description": "一句话：为什么只有一条线（最多 200 字）"}}}}
+TOPIC_FIRST_TOOLS = (DOWNGRADE_TOOL,)
+PROJECT_NAMES = tuple(tool["name"] for tool in PROJECT_TOOLS + TRIAGE_TOOLS + CHECKLIST_TOOLS + TOPIC_FIRST_TOOLS)
+LEAD_ASK_TOOL = "project_ask"
 
 
 def with_evidence(tool) -> dict:
@@ -370,34 +426,39 @@ def with_evidence(tool) -> dict:
     return {**tool, "description": tool["description"] + EVIDENCE_NOTE,
             "input_schema": {**schema, "required": [*schema["required"], "evidence"],
                              "properties": {**schema["properties"], "evidence": EVIDENCE}}}
-# The lead's two tools were project_thread_start and project_thread_send in older releases. The list names only the new ones;
-# a call under an old name (a session that began earlier, a server of an older release) is run as the new one.
+
+
 RENAMED_TOOLS = {"project_thread_start": "project_topic_start", "project_thread_send": "project_topic_send"}
 
 
 def current_name(name):
     """``name``, or the new name of a tool the list no longer has under it (RENAMED_TOOLS)."""
     return RENAMED_TOOLS.get(name, name) if isinstance(name, str) else name
-LEAD_READ = ("topics_list", "topic_read", "topics_search", "workspaces_list", "models_health")  # What of TOOLS the lead has: it reads, the topics act.
 
 
-# 专项 for the butler (COVEY_PROJECTS=1 in the server's environment, which the Bridge hands on: core/butler.py mcp_config):
-# topic_start and topic_send take ``project``, and projects_list and project_send are listed after the others (app/butler_projects.py).
-# With the switch off the list is exactly what it was.
+LEAD_READ = ("topics_list", "topic_read", "topics_search", "workspaces_list", "models_health")
+
+
 PROJECTS_ENV = "COVEY_PROJECTS"
-START_PROJECT = {"type": "boolean", "description": "这件事要分成几个话题、跨几天持续推进（例如主人要长期跟进、反复推进），"
-                                                   "或主人直接说“开个专项”“转成专项”时填 true：不开普通话题，开一个专项，由它的负责人去开专项的话题。"
-                                                   "这时 title 是专项名，prompt 写目标和完成标准（主人的说法），"
-                                                   "workspace 是负责人和专项的话题默认用的工作区；"
-                                                   "harness、model、effort 这时是负责人用的，主人点名负责人用哪个（如“负责人用 Codex”）才填，"
-                                                   "负责人只能用能接 Bridge 工具的 Harness（不行时这次调用会说明）；主人要专项的话题用哪个模型，写进 prompt，负责人开话题时照办；"
-                                                   "主人要把已有的话题收进这个专项时，把它们的 T 号放进 topics；拿不准就不要填"}
+START_WHEN = ("这件事要分成几个话题、跨几天持续推进（例如主人要长期跟进、反复推进），"
+              "或主人直接说“开个专项”“转成专项”时填 true：不开普通话题，开一个专项，由它的负责人去开专项的话题。")
+START_HOW = ("这时 title 是专项名，prompt 写目标和完成标准（主人的说法），"
+             "workspace 是负责人和专项的话题默认用的工作区；"
+             "harness、model、effort 这时是负责人用的，主人点名负责人用哪个（如“负责人用 Codex”）才填，"
+             "负责人只能用能接 Bridge 工具的 Harness（不行时这次调用会说明）；主人要专项的话题用哪个模型，写进 prompt，负责人开话题时照办；"
+             "主人要把已有的话题收进这个专项时，把它们的 T 号放进 topics；拿不准就不要填")
+START_PROJECT = {"type": "boolean", "description": START_WHEN + START_HOW}
+OPEN_WHEN = ("有终点、要拆成几条互相咬合的线、并且占管家规则里开专项那条的五种情形之一，或主人直接说“开个专项”“转成专项”时"
+             "填 true：开一个专项，由它的负责人去开专项的话题；只有一条线的、讲措辞口味要主人反复微调的开普通话题，不填。")
+START_PROJECT_FIRST = {"type": "boolean", "description": OPEN_WHEN + START_HOW}
 START_TOPICS = {"type": "array", "items": {"type": "string"},
                 "description": "只在 project 为 true 时用：主人要收进这个专项的已有话题，T 号（如 T531）或话题 id，一个一项。"
                                "它们会直接挂进专项、交给负责人跟进，正在跑的不打断，等主人回答的问题仍归主人；"
                                "挂不上的（没找到、已在别的专项里）回复里会逐个说，要转告主人。只写在 prompt 里不会挂上"}
 SEND_PROJECT = {"type": "boolean", "description": "主人要把这件事长期跟进、分成几个话题跨几天推进，或直接说“转成专项”“开个专项”时填 true："
                                                   "这个话题会转成专项（只在转成专项打开时生效）；一般的补充、拿不准的都不要填"}
+SEND_PROJECT_FIRST = {"type": "boolean", "description": "这件事满足管家规则里开专项的门槛，或主人直接说“转成专项”“开个专项”时填 true："
+                                                        "这个话题会转成专项（只在转成专项打开时生效）；只有一条线的、一般的补充、拿不准的都不要填"}
 BUTLER_PROJECT_TOOLS = (
     {"name": "projects_list",
      "description": "列出主人的专项：id、名字、状态（在做、停住、收起、做完、已取消；收起是没有要做的事放久了，有新的事会自动展开）、专项的话题的 T 号、负责人最近记的一句。在做的专项都列出（最近有动静的在前），停住和收起的列最近 30 个，做完的列最近 3 个。"
@@ -410,11 +471,12 @@ BUTLER_PROJECT_TOOLS = (
      "input_schema": {"type": "object", "required": ["pid", "text"], "properties": {
          "pid": {"type": "string", "description": "专项的 id（projects_list 里的），或它名字里的几个字"},
          "text": {"type": "string", "description": "交给负责人的内容：主人这次要它做或改的事"},
+         "attachments": SEND_ATTACHMENTS,
+         "message": MESSAGE_SHORT,
          "topics": {"type": "array", "items": {"type": "string"},
                     "description": "可选：主人要收进这个专项的已有话题，T 号（如 T531）或话题 id，一个一项。直接挂进专项、交给负责人跟进，"
                                    "正在跑的不打断，等主人回答的问题仍归主人；挂不上的（没找到、已在别的专项里）回复里会逐个说，要转告主人"}}}},
 )
-# 整理专项 (COVEY_PROJECT_TIDY suggest or auto, with COVEY_PROJECTS=1; app/project_tidy.py): listed after the project tools.
 TIDY_ENV = "COVEY_PROJECT_TIDY"
 TIDY_TOOL = {
     "name": "projects_tidy",
@@ -430,13 +492,14 @@ def tidy_listed(environ) -> bool:
     return str(cenv.get(TIDY_ENV, "", environ)).strip().lower() in ("suggest", "auto")
 
 
-def project_butler_tools(tools, tidy=False) -> tuple:
+def project_butler_tools(tools, tidy=False, first=False) -> tuple:
     """``tools`` with ``project`` on topic_start (and ``topics``, the existing topics a project takes in) and topic_send, and
-    the projects_list and project_send tools last (and projects_tidy, ``tidy``)."""
+    the projects_list and project_send tools last (and projects_tidy, ``tidy``). ``first``: 话题优先 on."""
     changed = []
+    start, send = (START_PROJECT_FIRST, SEND_PROJECT_FIRST) if first else (START_PROJECT, SEND_PROJECT)
     for tool in tools:
-        extra = {"topic_start": {"project": START_PROJECT, "topics": START_TOPICS},
-                 "topic_send": {"project": SEND_PROJECT}}.get(tool["name"])
+        extra = {"topic_start": {"project": start, "topics": START_TOPICS},
+                 "topic_send": {"project": send}}.get(tool["name"])
         if extra is not None:
             schema = tool["input_schema"]
             tool = {**tool, "input_schema": {**schema, "properties": {**schema["properties"], **extra}}}
@@ -444,8 +507,6 @@ def project_butler_tools(tools, tidy=False) -> tuple:
     return tuple(changed) + BUTLER_PROJECT_TOOLS + ((TIDY_TOOL,) if tidy else ())
 
 
-# Only with COVEY_PROJECT_AUTOWAKE=1 (core/projects.py AUTOWAKE_ENV) does a topic's end wake the lead (app/project_loop.py
-# autowake_due); without it project_topic_start says so (T647 P0-6: it promised the next turn all the same).
 AUTOWAKE_ENV = "COVEY_PROJECT_AUTOWAKE"
 WOKEN = "话题结束后会有下一轮叫醒你。"
 NOT_WOKEN = "话题结束不会叫醒你（没开叫醒负责人）：它的回执留在收件箱，主人下次找你时再读。"
@@ -455,8 +516,9 @@ assert any(tool["name"] == "project_topic_start" and WOKEN in tool["description"
 def lead_tools(environ=None) -> tuple:
     """The lead's tools; the two of the question triage with COVEY_PROJECT_TRIAGE=1 in ``environ``; with COVEY_COLLAB=1 there
     also project_checklist, and project_answer asks for its ``evidence`` (``with_evidence``). An ``environ`` without
-    COVEY_PROJECT_AUTOWAKE=1 (the Bridge hands it on, core/butler.py mcp_config) has project_topic_start say no turn comes
-    when its topic ends (NOT_WOKEN)."""
+    COVEY_PROJECT_AUTOWAKE=1 has project_topic_start say no turn comes when its topic ends (NOT_WOKEN). With COVEY_TOPIC_FIRST
+    on in ``environ``, project_downgrade last (TOPIC_FIRST_TOOLS)."""
+    first = environ is not None and topic_first.enabled(environ)
     triage = environ is not None and str(cenv.get(TRIAGE_ENV, "", environ)).strip() == "1"
     collab = environ is not None and str(cenv.get(COLLAB_ENV, "", environ)).strip() == "1"
     asked = tuple(map(with_evidence, TRIAGE_TOOLS)) if collab else TRIAGE_TOOLS
@@ -465,14 +527,13 @@ def lead_tools(environ=None) -> tuple:
         tools = tuple({**tool, "description": tool["description"].replace(WOKEN, NOT_WOKEN)}
                       if tool["name"] == "project_topic_start" else tool for tool in tools)
     return (tuple(tool for tool in TOOLS if tool["name"] in LEAD_READ) + tools + (CHECKLIST_TOOLS if collab else ())
-            + (asked if triage else ()))
+            + (asked if triage else ()) + (TOPIC_FIRST_TOOLS if first else ()))
 
 
 def listed(environ) -> tuple:
     """The tools the MCP server lists in ``environ``: TOOLS, with the knowledge tools when COVEY_KNOWLEDGE is
     1 and history_search when COVEY_HISTORY_CMD is an absolute path; with COVEY_BUTLER_RULES=1 topic_start's
-    description is the butler's (``butler_tools``). The Bridge hands the variable on (core/butler.py mcp_config).
-    A project's lead (COVEY_PROJECT_LEAD set) has ``lead_tools`` and nothing else."""
+    description is the butler's (``butler_tools``). A project's lead (COVEY_PROJECT_LEAD set) has ``lead_tools``."""
     if str(cenv.get(LEAD_ENV, "", environ)).strip():
         return lead_tools(environ)
     extra = KNOWLEDGE_TOOLS if str(cenv.get(KNOWLEDGE_ENV, "", environ)).strip() == "1" else ()
@@ -480,4 +541,6 @@ def listed(environ) -> tuple:
         extra += HISTORY_TOOLS
     tools = TOOLS + extra
     tools = butler_tools(tools) if str(cenv.get(BUTLER_RULES_ENV, "", environ)).strip() == "1" else tools
-    return project_butler_tools(tools, tidy_listed(environ)) if str(cenv.get(PROJECTS_ENV, "", environ)).strip() == "1" else tools
+    if str(cenv.get(PROJECTS_ENV, "", environ)).strip() != "1":
+        return tools
+    return project_butler_tools(tools, tidy_listed(environ), topic_first.enabled(environ))

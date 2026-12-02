@@ -41,14 +41,14 @@ from covey.app.butler_model_choice import resolve
 from covey.app.launch_models import available_models
 from covey.cards.topic_card import topic_card
 from covey.app.relay_targets import butler_job_owner_message
-from covey.core import criteria, devices, butler, butler_settings, dispatch_records, model_health, placement, projects
+from covey.core import criteria, devices, butler, butler_settings, dispatch_records, model_health, placement, projects, topic_first
 from covey.core.attachments import attachment_block
 from covey.core.card_sequence import file_card, reserve
 from covey.core.harness import backend_capabilities
 from covey.core.jobs import find_job_record
 from covey.core.statuses import RUNNING
 from covey.core.locks import LOCK, topic_lock
-from covey.core.butler_opened import done, record_path, request_token, save
+from covey.core.butler_opened import by_token, done, record_path, request_token, save
 from covey.core.butler import is_butler_topic
 from covey.core.redaction import TOPIC_KEY as REDACTION_KEY
 from covey.core.state import read_object, write_json
@@ -141,16 +141,95 @@ def media_dir(ctx) -> Path:
 
 def handed(env, request, ctx):
     """(the owner's message the request's butler turn answers, the attachments of it the call hands ``ctx``'s
-    topic, carried into its incoming_media)."""
-    owner = butler_handoff.asked(env.state_dir, request.job_key)
+    topic, carried into its incoming_media). A project's lead's call hands on its own words (Asked with ``lead``; nothing
+    said, but with 话题优先 on what the owner said in the lead's turn he is in, quoted after its task: ``lead_heard``) and
+    the files of its turn it names (``attachments``), none unnamed."""
     lead = lead_of(env, request)
     if lead is not None:
-        # The words of a lead's turn are the Bridge's wake-up message unless the owner spoke in it (its message is the
-        # owner's, not a synthetic one): never quoted to a thread as the owner's.
-        owner = dataclasses.replace(owner if butler_job_owner_message(env.state_dir, request.job_key) else butler_handoff.Asked(),
-                                    lead=lead[1] or "专项")
-    items = butler_handoff.picked(owner.attachments, request.args.get("attachments"))
+        chosen = request.args.get("attachments")
+        heard = lead_heard(env.state_dir, request.job_key) if topic_first.enabled() else butler_handoff.Asked()
+        said = {"said": heard.said, "full": heard.full} if heard.said else {}
+        if not chosen or chosen == "none":
+            return butler_handoff.Asked(lead=lead[1] or "专项", **said), []
+        turn = butler_handoff.asked(env.state_dir, request.job_key)
+        owner = butler_handoff.Asked(attachments=turn.attachments, roots=turn.roots, lead=lead[1] or "专项", **said)
+        items = butler_handoff.picked(owner.attachments, chosen)
+        return owner, butler_handoff.carry(items, media_dir(ctx), owner.roots) if items else []
+    owner = butler_handoff.asked(env.state_dir, request.job_key)
+    owner, items = butler_handoff.chosen(owner, request.args.get("message"), request.args.get("attachments"))
     return owner, butler_handoff.carry(items, media_dir(ctx), owner.roots) if items else []
+
+
+def lead_heard(state_dir, job_key) -> butler_handoff.Asked:
+    """What the owner said in the lead's turn ``job_key`` when he is in it, for its hand-ons to quote (话题优先)."""
+    from covey.app import relay_targets
+    from covey.core.jobs import job_key as key_of
+
+    Asked, asked = butler_handoff.Asked, butler_handoff.asked
+    lead_record = find_job_record(Path(state_dir), str(job_key or ""))
+    if not lead_record:
+        return Asked()
+    first, job_id = relay_targets._origin_job(state_dir, lead_record)
+    origin_key = key_of(first, job_id)
+    record = find_job_record(Path(state_dir), origin_key) or lead_record
+    if projects.is_wake(lead_record.get("message_id")) or projects.is_wake(first):
+        return start_words(state_dir, record)
+    if first.startswith(relay_targets.PREFIX):
+        opened = by_token(state_dir, first[len(relay_targets.PREFIX):])
+        butler_key = str(opened.get("job_key") or "")
+        owner = asked(state_dir, butler_key) if butler_key else Asked()
+        if not owner.message_id:
+            return Asked()
+        number = butler_handoff.message_number(opened.get("message"))
+        return _spoken(owner.only(number) if number is not None else owner)
+    if first.startswith(("om_", "web-", placement.CONTINUATION)):
+        return _spoken(asked(state_dir, origin_key if record is not lead_record else job_key))
+    return Asked()
+
+
+def start_words(state_dir, job) -> butler_handoff.Asked:
+    """话题优先: the owner's words of the butler's turn that opened the project whose lead's first turn ``job`` is."""
+    if not isinstance(job, dict):
+        return butler_handoff.Asked()
+    try:
+        found = projects.topic_project(state_dir, str(job.get("topic_id") or ""))
+        record = projects.read_record(state_dir, found.id) if found is not None else {}
+    except (KeyError, OSError, ValueError):
+        return butler_handoff.Asked()
+    origin = record.get("origin") if isinstance(record.get("origin"), dict) else {}
+    if origin.get("kind") != "direct" or str(job.get("message_id") or "") != projects.wake_id(found.id, 1):
+        return butler_handoff.Asked()
+    key = str(origin.get("job_key") or "")
+    return _spoken(butler_handoff.asked(state_dir, key)) if key else butler_handoff.Asked()
+
+
+def handover_words(text) -> str:
+    """The owner's words of a 话题转交管家 message: his message whole when it is there, else what follows 说：."""
+    lines = str(text or "").split("\n")
+    if not lines or not lines[0].startswith("↪ ") or "转给管家" not in lines[0]:
+        return text
+    for at, line in enumerate(lines):
+        if line.startswith("主人在 ") and "的原话全文" in line:
+            return "\n".join(line[2:] if line.startswith("> ") else line for line in lines[at + 1:]).strip()
+    said = [line.split("说：", 1)[1] for line in lines[1:2] if line.startswith("你在 ") and "说：" in line]
+    return "\n".join(said).strip()
+
+
+def _spoken(owner) -> butler_handoff.Asked:
+    """``owner``'s words for a lead's hand-on to quote."""
+    Asked, NOTE = butler_handoff.Asked, butler_handoff.NOTE
+    full = owner.full if len(owner.full) == len(owner.said) else tuple(words for words, _ in owner.said)
+    said, kept = [], []
+    for (words, at), whole in zip(owner.said, full):
+        if str(words).startswith(NOTE) or str(whole).startswith(NOTE):
+            words = whole = butler_handoff.quoted_words(whole or words)
+            if not words:
+                continue
+        words, whole = handover_words(words), handover_words(whole)
+        said.append((words, at))
+        kept.append(whole)
+    found = Asked(said=tuple(said), full=tuple(kept))
+    return found if found.words.strip() else Asked()
 
 
 # topic_start ---------------------------------------------------------------------------------------------------
@@ -317,6 +396,10 @@ def topic_start(env, request):
         return reply(False, "title 和 prompt 都不能为空。")
     if butler_handoff.choice_error(args.get("attachments")):
         return reply(False, butler_handoff.choice_error(args.get("attachments")))
+    if lead_of(env, request) is None:
+        msg_err = butler_handoff.message_error(args.get("message"), butler_handoff.asked(env.state_dir, request.job_key))
+        if msg_err:
+            return reply(False, msg_err)
     if args.get("project") is True and getattr(env, "projects", None) is not None and projects.enabled() and lead_of(env, request) is None:
         return env.projects.start(request, args)  # 直接开专项: a project, not a topic (COVEY_PROJECTS=1; the butler's call alone).
     path = record_path(env.state_dir, request)
@@ -331,9 +414,7 @@ def topic_start(env, request):
         # A worktree takes minutes to check out; the launch card creates it and survives a restart. A device's workspace
         # runs in 原目录 only: with 独立 worktree in the settings the owner's click on the launch card starts it there.
         plan["start"] = plan["run_mode"] == "direct" and not plan.get("worktree_wanted")
-        # Judged read-only and started without the owner's click: its first turn says so and is held to it
-        # (app/tool_limits.py LOOK). A plan saved before it has none: as before.
-        plan["read_only"] = bool(plan["start"]) and args.get("readonly") is True
+        # No read-only first turn any more (T956); a plan saved with ``read_only`` by an older release keeps it.
         record = {"request": request.id, "job_key": request.job_key, "chat_id": chat, "title": title,
                   "why": why, "plan": plan, "at": time.time(), "sequence": 0}
         save(path, record)
@@ -426,7 +507,7 @@ def bind_topic(env, app, request, path, record, args, event, config, kind="main"
     plan, title = record["plan"], record["title"]
     target = topic_context(app.harness.context, event, app.store.sessions_dir)
     origin = {"kind": kind, "request": request.id, "job_key": request.job_key, "why": record["why"],
-              "readonly": args.get("readonly") is True, "user_requested": args.get("user_requested") is True,
+              "user_requested": args.get("user_requested") is True,
               "title": title, "at": record["at"]}
     lead = lead_of(env, request)
     if not record.get("topic_id"):
@@ -486,8 +567,12 @@ def place(env, request, chat) -> tuple:
     False) with the switch off or that message not known: the topic card and its thread, as before."""
     if not butler.enabled():
         return "", False
-    owner = butler_job_owner_message(env.state_dir, request.job_key)
-    if not owner:
+    number = butler_handoff.message_number(request.args.get("message"))
+    if number is not None and lead_of(env, request) is None:
+        owner = butler_handoff.asked(env.state_dir, request.job_key).only(number).message_id
+    else:
+        owner = butler_job_owner_message(env.state_dir, request.job_key)
+    if not owner or not owner.startswith("om_"):
         return "", False
     held = message_topic(Path(env.state_dir), chat, owner)
     free = (not held or is_butler_topic(held, chat)) and not dispatch_records.threaded(env.state_dir, chat, owner)
@@ -572,6 +657,10 @@ def topic_send(env, request):
         return reply(False, "text 不能为空：写这次交给它的事。")
     if butler_handoff.choice_error(request.args.get("attachments")):
         return reply(False, butler_handoff.choice_error(request.args.get("attachments")))
+    if lead_of(env, request) is None:
+        msg_err = butler_handoff.message_error(request.args.get("message"), butler_handoff.asked(env.state_dir, request.job_key))
+        if msg_err:
+            return reply(False, msg_err)
     found = find_topic(env, chat, request.args.get("topic"))
     if isinstance(found, str):
         return reply(False, found)
@@ -645,6 +734,10 @@ def topic_fork(env, request):
         return reply(False, "title 和 prompt 都不能为空。")
     if butler_handoff.choice_error(request.args.get("attachments")):
         return reply(False, butler_handoff.choice_error(request.args.get("attachments")))
+    if lead_of(env, request) is None:
+        msg_err = butler_handoff.message_error(request.args.get("message"), butler_handoff.asked(env.state_dir, request.job_key))
+        if msg_err:
+            return reply(False, msg_err)
     found = find_topic(env, chat, request.args.get("topic"))
     if isinstance(found, str):
         return reply(False, found)
@@ -677,7 +770,7 @@ def topic_fork(env, request):
         with LOCK:
             new_topic = load_topic(Path(env.state_dir), fork["topic_id"])
             new_topic["origin"] = {"kind": "main", "request": request.id, "job_key": request.job_key, "why": "",
-                                   "readonly": False, "user_requested": False, "title": title,
+                                   "user_requested": False, "title": title,
                                    "at": record["at"], "fork_of": ctx.topic_id}
             write_json(Path(env.state_dir) / "topics" / fork["topic_id"] / "topic.json", new_topic,
                        ensure_ascii=False, indent=2)

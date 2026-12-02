@@ -18,10 +18,10 @@ from typing import Any
 
 from covey.cards.review import render_history
 from covey.core import env as cenv
-from covey.core import extensions, knowledge, projects, turn_source
+from covey.core import extensions, knowledge, projects, topic_first, turn_source
 from covey.core import memory as core_memory
 from covey.core.text import stamp
-from covey.core.checkpoint import checkpoint_rules
+from covey.core.checkpoint import ASK_SHORT, checkpoint_rules
 from covey.core.butler_tool_specs import BUTLER_RULES_ENV
 
 # The one rule about language (5.9 row 13: said once in a turn's rules, which are all in Chinese). Commands' and subtasks'
@@ -95,6 +95,7 @@ def constraints(backend_name: str, runtime_note: str = "", notes: tuple[str, ...
         "这个桥接器的约束：",
         "- 只回复要发回飞书的消息正文。",
         "- 详略跟着请求走：用户要的完整方案、证据和决策背景都写全，不写空话。",
+        "- 结论和数字只按终态证据写：查到的、跑出来的才写，推算的标明是推算；提交成功、排队中、进程还在、HTTP 200 都不算做完。",
         "- 用适合飞书的 Markdown：短小节、列表、编号步骤；命令、日志、路径、diff 和代码片段放进代码块。",
         "- 不写大段文字，排成一眼能扫完的结构；不加装饰性的话。",
         f"- 你在飞书桥接器里运行，{runtime_note}。",
@@ -458,9 +459,10 @@ def resume_message(user_text: str) -> str:
 AREA_OPENING = (
     "- 你是主人的管家。主人在私聊聊天区发的每条消息是你的一轮；主人在话题里发的消息直接交给那个话题，不经过你。",
     "- 一问一答：你这一轮的回复就是给主人的答案，Bridge 把它作为聊天区的一条新消息发出，顶上链回主人那句话。"
-    "结论先行，简短；不要解释卡片、话题串这些摆放；确实要主人动手时，用一句话说点哪里。",
+    "第一行就写结论，只看这一行也懂，不用“收到，已……：”“先给结论，再列明细：”这类话开头；"
+    "简短；不要解释卡片、话题串这些摆放；确实要主人动手时，用一句话说点哪里。",
     # A question asked only in an answer's last sentence is easily missed.
-    "- 要主人定的事（选哪个、要不要交给谁、要不要做、部署删除花钱这类），不要只在回复末尾问一句：写进本任务检查点的"
+    f"- 要主人定的事（选哪个、要不要交给谁、要不要做、{ASK_SHORT}这类），不要只在回复末尾问一句：写进本任务检查点的"
     " requires_user、question 和 questions（每题一个对象，能给选项就给），Bridge 会出问题卡、放进“等你”。"
     "回复里照常先说结论和依据，再一句话说要他定什么。不答也不耽误的顺口确认不用问。"
     "只有“这句话该交给哪个话题”拿不准时不写检查点，照下面说的用 AskUserQuestion 当场问：这一轮还要带着主人这句话转交。",
@@ -583,10 +585,28 @@ ASKED_RULE = (
     "两个以上对得上或拿不准时先问主人。不要再转回 T12，也不要请主人再说一遍。")
 
 
+OPEN_RULE = (
+    "- 开专项（topic_start 带 project，或 topic_send 带 project 转成专项）要三样都占：一是有终点，说得出做到什么算完；"
+    "二是要拆成几条互相咬合的线，彼此依赖或可能冲突，最后要合起来验收；三是下面五种情形至少占一种："
+    "几条线要各自跑几小时到几天（一条等训练结果，另一条照结果改代码）；某条线要单独和主人来回、拍板，又不想打断别的线；"
+    "要换一家模型做或审（一家实现、另一家挑错，或两家各出一版再比）；改动或副作用要隔开（不同工作区、不同机器、不同部署）；"
+    "一件事要分几个阶段、换新会话接力（调研、改造、独立验收拉开几天，各阶段就是咬合的几条线）。"
+    "不占的开普通话题：只有一条线的，哪怕要做几天，话题自己会开子 Agent 并行、到点回来看、按完成标准自验；"
+    "几条线互不相干的，各开一个普通话题。讲措辞、口味、要主人高频微调的活（文案、界面的样子、写作），直接开普通话题，"
+    "不交给负责人：主人在话题里直接和它来回。主人直接说“开个专项”“转成专项”的照开。")
+ASKED_LOOK = ("话题请你另开一个话题、换一家模型做或审的，用 topic_start 开普通话题：prompt 写明只出方案或只读核查、看什么、交回什么；"
+              "主人点名了哪家才填 harness。")
+
+
 def project_rules() -> tuple[str, ...]:
     """The butler's rules for putting a new matter into a project that already exists and for what a topic hands it
-    (COVEY_PROJECTS=1); none without it, so the rules are then what they were."""
-    return (PROJECT_RULE, ASKED_RULE) if projects.enabled() else ()
+    (COVEY_PROJECTS=1); none without it, so the rules are then what they were. With 话题优先 on (COVEY_TOPIC_FIRST=1) first
+    when a project is opened at all (OPEN_RULE), and a topic on another model a topic may ask for (ASKED_LOOK)."""
+    if not projects.enabled():
+        return ()
+    if topic_first.enabled():
+        return OPEN_RULE, PROJECT_RULE, ASKED_RULE + ASKED_LOOK
+    return PROJECT_RULE, ASKED_RULE
 
 
 # The owner asking how to use Covey itself: the butler reads the running release's own one-page guide first (a release
@@ -630,8 +650,9 @@ def butler_resume_rules() -> str:
     ))
 
 
-def butler_message(snapshot: str, message: str, note: str = "", *, resumed: bool = False) -> str:
+def butler_message(snapshot: str, message: str, note: str = "", *, resumed: bool = False, rules: str | None = None) -> str:
     """A butler turn's message: its rules (compact reminder when ``resumed``), the snapshot of the owner's topics,
     then the turn's own message. ``note``: a track's parallel note (app/butler_tracks.py), between the snapshot and the message."""
-    rules = butler_resume_rules() if resumed else butler_rules()
-    return "\n\n".join((rules, snapshot, *((note,) if note else ()), message))
+    if rules is None:
+        rules = butler_resume_rules() if resumed else butler_rules()
+    return "\n\n".join((*( [rules] if rules else () ), snapshot, *((note,) if note else ()), message))

@@ -90,25 +90,17 @@ class TopicStartTest(ButlerTopicsCase):
         self.assertTrue(topic["workspace_locked"] and topic["harness_locked"])
         self.assertEqual(topic["binding_revision"], 1)
         self.assertEqual(topic["origin"], {"kind": "main", "request": "r1", "job_key": "main-job",
-                                           "why": "日志在这个仓库", "readonly": True, "user_requested": False,
+                                           "why": "日志在这个仓库", "user_requested": False,
                                            "title": "查日志", "at": topic["origin"]["at"]})
         self.assertEqual(topic["root_id"], data["root_message_id"])
         job = self.job("r1")
         self.assertEqual((job.user_text, job.topic_id, job.harness_id), ("看看昨晚的失败", data["topic_id"], "codex"))
         self.app.apps["codex"].submission.selection_card.assert_not_called()
 
-    def test_a_topic_started_at_once_as_read_only_says_so_and_is_held_to_it(self):
-        from covey.app.tool_limits import LOOK_NOTE
-
+    def test_a_topic_started_at_once_is_never_marked_read_only(self):
+        # 1e2072e4: topic_start no longer accepts/marks readonly; topics start with normal permissions.
         self.start("ro", harness="codex")
         job = self.job("ro")
-        self.assertTrue(job.read_only)
-        self.assertIn(LOOK_NOTE, job.prompt_text)
-        self.assertIn("这一轮只读", job.prompt_text)
-        self.assertNotIn("这一轮只读", job.user_text)  # The card shows the owner's words, not the Bridge's.
-        # Started at once for another reason, not judged read-only: as before.
-        self.start("rw", harness="codex", readonly=False, user_requested=True)
-        job = self.job("rw")
         self.assertFalse(job.read_only)
         self.assertNotIn("这一轮只读", job.prompt_text)
 
