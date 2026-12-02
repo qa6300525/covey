@@ -58,8 +58,8 @@ def _last_activity(records: list[dict], questions: list[dict]) -> float:
 def _has_active_revisit(state_dir: Path, topic_id: str) -> bool:
     if not revisits.enabled():
         return False
-    entry = revisits.get(state_dir, topic_id)
-    return bool(entry and entry.get("at"))
+    entry = revisits.read(state_dir, topic_id)
+    return bool(entry and entry.get("state") == revisits.PENDING)
 
 
 def _has_pending_owner_send(state_dir: Path, topic_id: str) -> bool:
@@ -69,7 +69,7 @@ def _has_pending_owner_send(state_dir: Path, topic_id: str) -> bool:
             return False
         for path in folder.glob("*.json"):
             row = read_object(path)
-            if row.get("topic_id") == topic_id and row.get("state") in ("drafted", "unsent"):
+            if row.get("topic_id") == topic_id and row.get("status") in ("drafted", "sending", "unsent"):
                 return True
     except OSError:
         return False

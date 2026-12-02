@@ -93,8 +93,9 @@ class WebArchiveTests(unittest.TestCase):
         t_pinned = "d" * 16  # idle 10 days, but pinned -> skip
         t_unseen = "e" * 16  # unseen result 8 days old -> skip (< 14d)
         t_ended = "f" * 16  # web_ended 4 days ago -> archive
+        t_revisit = "9" * 16  # idle 8 days, but pending revisit -> skip
 
-        for idx, tid in enumerate((t_short, t_long_fresh, t_long_old, t_pinned, t_unseen, t_ended), 1):
+        for idx, tid in enumerate((t_short, t_long_fresh, t_long_old, t_pinned, t_unseen, t_ended, t_revisit), 1):
             self.make_topic(tid, idx, title=f"Topic {idx}")
 
         self.add_turn(t_short, ago=4 * DAY)
@@ -118,7 +119,12 @@ class WebArchiveTests(unittest.TestCase):
         j_end = self.add_turn(t_ended, ago=4 * DAY, status="failed")
         web_ended.mark(self.state, CHAT, t_ended, self.now - 4 * DAY, job=j_end)
 
-        with mock.patch.dict(os.environ, {"COVEY_PINNED_TOPICS": "1", "COVEY_PINNED_OVERVIEW": "1"}):
+        self.add_turn(t_revisit, ago=8 * DAY)
+        self.mark_seen(t_revisit)
+        write_json(self.state / "revisits" / f"{t_revisit}.json",
+                   {"topic_id": t_revisit, "chat_id": CHAT, "state": "pending", "due_at": self.now + 600})
+
+        with mock.patch.dict(os.environ, {"COVEY_PINNED_TOPICS": "1", "COVEY_PINNED_OVERVIEW": "1", "COVEY_REVISIT": "1"}):
             write_json(self.state / "pinned-topics.json", {"schema_version": 1, "chat_id": CHAT, "since": self.now - 20 * DAY,
                                                            "keep_since": self.now - 20 * DAY, "stopped_since": self.now - 20 * DAY})
             found = app_web_archive.candidates(self.state, CHAT, now=self.now)
