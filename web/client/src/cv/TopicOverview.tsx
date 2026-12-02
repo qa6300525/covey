@@ -6,6 +6,7 @@ import { useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
 import { DismissButton, RecoverActions, useBoardOn } from './RecoverBits';
 import { DraftLines, LaterLine } from './V34Bits';
 import { Dot, useTick } from './ui';
+import { STOPPING_WORD } from './opWords';
 import { fmtDur, hhmm, isFinished, isRunning, isWaiting, shortWhen, toneOf, toneWord, type ToneKey } from './lib';
 import { TopicMemory } from './MemoryPanel';
 import { liveSubagents, liveSubagentsText, onlySubagents } from './subagentWords';
@@ -181,7 +182,7 @@ export const TopicOverview: React.FC<{
 
   if (compact) {
     const tn: ToneKey = v.failed && !isRunning(t) && !question ? (pressing ? 'stopped' : 'cancelled') : question ? 'waiting' : toneOf(t);
-    const line: string = subLine || p?.phase
+    const line: string = subLine || (p?.stopping ? STOPPING_WORD : p?.phase)
       || (v.live ? `在做第 ${lastRound?.n ?? t.round} 轮` : v.failed ? `第 ${lastRound?.n ?? t.round} 轮${pressing ? '停住了' : '已停止'}：${splitTitle((v.last?.failure ?? FALLBACK_FAILURE).title)[0]}` : question || isWaiting(t) ? '等你' : concl ? `最新结论：${concl}` : '');
     return (
       <section className="a-ov a-ovc" aria-label="话题总览（已收起）">

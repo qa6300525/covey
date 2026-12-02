@@ -1,0 +1,126 @@
+/** 置顶（v59）的按钮和发操作：侧栏话题行露出的图钉、话题页页头的图钉都走这里（topicPins.ts 是纯函数）。
+ *  点了先记下“点的结果”（PinIntent），侧栏和页头按它马上画；再发 topic_pin（数据机话题自动按 peerUrlForTopic 路由到对应机器）：
+ *  没办成就去掉记下的、退回原样并说原因。取消置顶给 5 秒「撤销」，撤销带回原来的置顶时间，回到原来的位置。 */
+import React, { useSyncExternalStore } from 'react';
+import { useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { Pin } from 'lucide-react';
+import { toast } from 'sonner';
+import type { SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
+import { peerUrlForTopic } from '@client/src/api/peer';
+import { SNAPSHOT_KEY, newOpId, usePeerSettings, useSettings, useSettingsForTopic } from '@client/src/hooks/use-workbench';
+import { sendOp } from './sendOp';
+import { holdStill } from './flip';
+import { canDo } from './v34';
+import { INTENT_MS, PIN_LIMIT, canPinTopic, isPinned, pinnedTopics, withPinIntents, type PinIntent } from '@client/src/data/topicPins';
+export { canPinTopic };
+
+const UNDO_MS = 5000;
+const STILL_MS = 1500;
+const PINNED_MS = 3000;
+const FULL = `最多置顶 ${PIN_LIMIT} 个话题，先取消一个`;
+
+/** 点的那一行留在鼠标底下：量下它在屏幕上的位置，等置顶区多一行或少一行画好以后，侧栏按它挪了多少滚回去 */
+function keepInPlace(row: Element | null): () => void {
+  const box: HTMLElement | null = row ? (row.closest('.side-scroll') as HTMLElement | null) : null;
+  if (!row || !box) return () => undefined;
+  const top: number = row.getBoundingClientRect().top;
+  return () => {
+    window.requestAnimationFrame(() => {
+      if (!row.isConnected) return;
+      const moved: number = row.getBoundingClientRect().top - top;
+      if (Math.abs(moved) >= 1) box.scrollTop += moved;
+    });
+  };
+}
+
+let intents: ReadonlyMap<string, PinIntent> = new Map();
+const listeners = new Set<() => void>();
+function putIntent(key: string, v: PinIntent | null): void {
+  const next = new Map(intents);
+  if (v) next.set(key, v);
+  else next.delete(key);
+  intents = next;
+  listeners.forEach((l: () => void) => l());
+}
+
+/** 还作数的点击（侧栏、页头叠到快照上画） */
+export const usePinIntents = (): ReadonlyMap<string, PinIntent> =>
+  useSyncExternalStore(
+    (cb: () => void) => {
+      listeners.add(cb);
+      return () => listeners.delete(cb);
+    },
+    () => intents,
+  );
+
+/** 这个话题所属的机器能不能置顶（Bridge 认 topic_pin，v59）；不传 topicKey 时只要本机或数据机有一台支持即为真 */
+export function useCanPin(topicKey?: string | null): boolean {
+  const targeted = useSettingsForTopic(topicKey);
+  const localOps: readonly string[] | undefined = useSettings().data?.data?.ops;
+  const peerOps: readonly string[] | undefined = usePeerSettings().data?.data?.ops;
+  if (topicKey) return canDo(targeted.data?.data?.ops, 'topic_pin');
+  return canDo(localOps, 'topic_pin') || canDo(peerOps, 'topic_pin');
+}
+
+/** 话题现在算不算置顶：先看还作数的点击，再看快照 */
+export function pinnedNow(t: SnapshotTopic, now: ReadonlyMap<string, PinIntent> = intents): boolean {
+  return isPinned(withPinIntents([t], now, Date.now())[0]);
+}
+
+function pinOp(qc: QueryClient, t: SnapshotTopic, pinned: boolean, at?: number, row: Element | null = null): void {
+  const cached: SnapshotResponse | undefined = qc.getQueryData<SnapshotResponse>(SNAPSHOT_KEY);
+  if (pinned && cached && pinnedTopics(withPinIntents(cached.topics, intents, Date.now())).length >= PIN_LIMIT) {
+    toast.error(FULL);
+    return;
+  }
+  const was: number | undefined = withPinIntents([t], intents, Date.now())[0].pinned_at;
+  const mark: PinIntent = { pinned, at: at ?? Date.now() / 1000, t: Date.now() };
+  holdStill(STILL_MS);
+  const keep = keepInPlace(row);
+  putIntent(t.key, mark);
+  keep();
+  const name: string = `${t.number ? `T${t.number} ` : ''}${t.title}`;
+  if (!pinned && typeof was === 'number') {
+    toast.message(`已取消置顶：${name}`, { action: { label: '撤销', onClick: () => pinOp(qc, t, true, was) }, duration: UNDO_MS });
+  } else if (pinned && at === undefined) {
+    toast.success(`已置顶：${name}`, { description: '在侧栏最上面的「置顶」里', duration: PINNED_MS });
+  }
+  const payload: Record<string, unknown> = pinned ? (at === undefined ? { pinned } : { pinned, at }) : { pinned };
+  const peerUrl: string | undefined = peerUrlForTopic(t.key) ?? (t.node ? `node:${t.node}` : undefined);
+  void sendOp({ op_id: newOpId(), kind: 'topic_pin', topic_key: t.key, payload }, qc, undefined, undefined, INTENT_MS, peerUrl).then((r) => {
+    if (r.phase === 'done') return;
+    if (intents.get(t.key) === mark) putIntent(t.key, null);
+    if (r.phase === 'timeout') toast.message('置顶还在发件箱里，Covey 收到后会改');
+    else toast.error(r.message || (pinned ? '没置顶成' : '没取消成'));
+  });
+}
+
+/** 置顶、取消置顶一个话题（先按点的画，再发 topic_pin）；row 是点的那一行（侧栏里），它留在鼠标底下 */
+export function usePinTopic(): (t: SnapshotTopic, pinned: boolean, row?: Element | null) => void {
+  const qc: QueryClient = useQueryClient();
+  return (t: SnapshotTopic, pinned: boolean, row: Element | null = null) => pinOp(qc, t, pinned, undefined, row);
+}
+
+/** 图钉按钮（开关）：已置顶是强调色的实心图钉，没置顶是空心的；label：页头那种带字的，写“已置顶”或“置顶” */
+export const PinButton: React.FC<{ t: SnapshotTopic; className?: string; label?: boolean }> = ({ t, className, label }) => {
+  usePinIntents();
+  const pin = usePinTopic();
+  const on: boolean = pinnedNow(t);
+  return (
+    <button
+      type="button"
+      className={`${className ?? ''}${on ? ' on' : ''}`}
+      aria-pressed={on}
+      aria-label="置顶"
+      title={on ? '已置顶，点一下取消' : '置顶到侧栏最上面'}
+      onClick={(e: React.MouseEvent) => {
+        e.preventDefault();
+        e.stopPropagation();
+        pin(t, !on, (e.currentTarget as Element).closest('.a-tpw'));
+      }}
+    >
+      <Pin aria-hidden="true" className={on ? 'pin-on' : undefined} />
+      {label ? <span>{on ? '已置顶' : '置顶'}</span> : null}
+    </button>
+  );
+};

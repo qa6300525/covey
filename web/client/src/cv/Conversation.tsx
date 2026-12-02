@@ -3,8 +3,9 @@ import { useNavigate } from 'react-router-dom';
 import { ArrowDown, Paperclip, RotateCw, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { CollabView, CouncilView, OutboxView, QueuedInputView, SayFile, SnapshotTopic, SubagentCard, TurnView } from '@shared/api.interface';
+import { useQueryClient } from '@tanstack/react-query';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { newOpId, postOutboxQuiet, useRoomTurns, useSendOutbox, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
+import { loadOlderRoom, newOpId, postOutboxQuiet, useRoomTurns, useSendOutbox, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
 import { addPending, getDraft, keepLocalImages, localImagesOf, markSeenSent, patchPending, removePending, setDraft, usePending, type LocalImage, type Pending, type PendingFile } from '@client/src/lib/conv-store';
 import { ageMs, errorText } from '@client/src/lib/workbench-format';
 import type { LaunchBox } from './launch';
@@ -135,10 +136,13 @@ export const Conversation: React.FC<{
   room?: { lead?: { key: string; project: string } };
 }> = ({ topicKey, mode, who = '', placeholder, butler = false, head, extra, config, onUserScroll, launch, room }) => {
   const desktop: boolean = useIsDesktop();
+  const qc = useQueryClient();
   const { data: snap } = useSnapshot();
   // 大厅、专项页的对话走 /api/room；话题这一路只有管家要（它点了“不处理”的题只在这一路有），负责人的不取（T86 体检第 10 条）
   const tq = useTurns(topicKey, turnsUseOf(room, butler));
-  const rq = useRoomTurns(!!room);
+  // 专项页的负责人对话取这个专项自己的那份（T1144）：以前和大厅共用最近 40 条再筛，专项安静一阵，最近 40 条里没有它的就只剩一行
+  const roomProject: string | null = room?.lead?.project ?? null;
+  const rq = useRoomTurns(!!room, roomProject);
   const inRoom: boolean = !!room;
   const leadKey: string = room?.lead?.key ?? '';
   const leadProject: string = room?.lead?.project ?? '';
@@ -395,6 +399,8 @@ export const Conversation: React.FC<{
   ), [groups, revealSeq]);
   const hiddenGroups = jumpGroup < 0 ? fromIdx : Math.min(jumpGroup, fromIdx);
   const visibleGroups = hiddenGroups ? groups.slice(hiddenGroups) : groups;
+  const olderRoom: boolean = !!room && rq.data?.has_more === true;
+  const [fetchingOlder, setFetchingOlder] = useState<boolean>(false);
   // 载入后把“从哪一轮开始画”定下来；链接或刻度跳到更早的一轮时，从那一轮起都留着
   const firstShownKey: string = hiddenGroups ? groupKey(groups[hiddenGroups]) : '';
   useEffect(() => {
@@ -404,29 +410,41 @@ export const Conversation: React.FC<{
   }, [loaded, groups.length, shownFrom, topicKey, firstShownKey]);
   /** 往上补更早的若干轮：先记下眼前最上面那条，画完把它放回原处，看着的内容不动 */
   const loadEarlier = (): void => {
-    if (!hiddenGroups) return;
+    if (hiddenGroups > 0) {
+      holdPlace();
+      const to: number = Math.max(0, hiddenGroups - MORE_STEP);
+      setShownFrom({ topic: topicKey, key: to ? groupKey(groups[to]) : '' });
+      return;
+    }
+    if (!olderRoom || fetchingOlder) return;
+    setFetchingOlder(true);
     holdPlace();
-    const to: number = Math.max(0, hiddenGroups - MORE_STEP);
-    setShownFrom({ topic: topicKey, key: to ? groupKey(groups[to]) : '' });
+    void loadOlderRoom(qc, roomProject)
+      .then((got: boolean) => {
+        if (got) setShownFrom({ topic: topicKey, key: '' });
+      })
+      .finally(() => {
+        setFetchingOlder(false);
+      });
   };
   const loadEarlierRef = useRef(loadEarlier);
   loadEarlierRef.current = loadEarlier;
   useLayoutEffect(() => {
     restorePlace();
-  }, [hiddenGroups, restorePlace]);
+  }, [hiddenGroups, groups.length, restorePlace]);
   // 滚到顶附近自动补（按钮留着：键盘操作，或浏览器没有 IntersectionObserver 时用）。每补一次重新看一遍：补完还在眼前就接着补
   const earlier = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const mark: HTMLDivElement | null = earlier.current;
     const root: HTMLDivElement | null = box.current;
-    if (!mark || !root || !loaded || !hiddenGroups || typeof IntersectionObserver === 'undefined') return undefined;
+    if (!mark || !root || !loaded || (!hiddenGroups && !olderRoom) || typeof IntersectionObserver === 'undefined') return undefined;
     const io = new IntersectionObserver((hits: IntersectionObserverEntry[]) => {
       if (hits.some((h: IntersectionObserverEntry) => h.isIntersecting)) loadEarlierRef.current();
     }, { root, rootMargin: '240px 0px 0px 0px' });
     io.observe(mark);
     return () => io.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loaded, hiddenGroups, topicKey]);
+  }, [loaded, hiddenGroups, olderRoom, topicKey]);
   const prevPendingCount = useRef<number>(pending.length);
   const prevFormLocked = useRef<boolean>(form.locked);
   useLayoutEffect(() => {
@@ -478,7 +496,9 @@ export const Conversation: React.FC<{
   });
   clearSelRef.current = () => { if (sel) clearSel(); };
 
-  const { stopPending, stop } = useStopController(topicKey, running, outbox);
+  const leadBusy: boolean = (!!topic && (isRunning(topic) || toneOf(topic) === 'queued'))
+    || roomTurns.some((t: RoomTurn) => t.topic_key === topicKey && t.status === 'running');
+  const { stopping, stop } = useStopController(topicKey, running || Boolean(room?.lead && leadBusy), outbox, topic, turns, room);
   const { canEditResend, handleEditResend } = useEditResend(
     topicKey,
     mode === 'topic' && !butler && !room && !running && topic?.kind === 'topic',
@@ -514,12 +534,10 @@ export const Conversation: React.FC<{
     return !!t && (isRunning(t) || isWaiting(t));
   };
 
-  const leadBusy: boolean = (!!topic && (isRunning(topic) || toneOf(topic) === 'queued'))
-    || roomTurns.some((t: RoomTurn) => t.topic_key === topicKey && t.status === 'running');
   const ownConfig: React.ReactNode = mode === 'topic' && !butler && (topic?.kind === 'topic' || topic?.kind === 'lead')
-    ? <ConfigBar topic={topic} workspace={data?.topic.workspace ?? ''} busy={running || toneOf(topic) === 'queued'} onStop={running ? stop : undefined} stopping={stopPending} />
+    ? <ConfigBar topic={topic} workspace={data?.topic.workspace ?? ''} busy={running || toneOf(topic) === 'queued'} onStop={running ? stop : undefined} stopping={stopping} />
     : room?.lead && !butler && topic?.kind === 'lead'
-      ? <ConfigBar topic={topic} workspace={tq.data?.topic.workspace ?? ''} busy={leadBusy} onStop={leadBusy ? stop : undefined} stopping={stopPending} />
+      ? <ConfigBar topic={topic} workspace={tq.data?.topic.workspace ?? ''} busy={leadBusy} onStop={leadBusy ? stop : undefined} stopping={stopping} />
       : undefined;
 
   const nav = useNavigate();
@@ -643,10 +661,10 @@ export const Conversation: React.FC<{
           <div className="col">
             {!loaded && !turns.length ? <p className="t3" style={{ textAlign: 'center', padding: 24 }}>载入对话…</p> : null}
             {loaded && !turns.length && !pending.length ? <p className="t3" style={{ textAlign: 'center', padding: 24 }}>还没有对话。</p> : null}
-            {hiddenGroups > 0 ? (
+            {hiddenGroups > 0 || olderRoom ? (
               <div ref={earlier} style={{ display: 'flex', justifyContent: 'center', margin: '6px 0 12px' }}>
-                <button type="button" className="btn sm" onClick={loadEarlier}>
-                  展开更早对话（还有 {hiddenGroups} 轮）
+                <button type="button" className="btn sm" disabled={fetchingOlder} onClick={loadEarlier}>
+                  {hiddenGroups > 0 ? `展开更早对话（还有 ${hiddenGroups} 轮）` : fetchingOlder ? '载入更早对话…' : '展开更早对话'}
                 </button>
               </div>
             ) : null}
@@ -841,7 +859,7 @@ export const Conversation: React.FC<{
         config={config ?? ownConfig}
         sendLabel={answering ? '提交回答' : '发送'}
         onStop={running && !butler ? stop : undefined}
-        stopping={running && !butler && stopPending}
+        stopping={running && !butler && stopping}
         stopTitle={subOnly && subLive ? `停止 ${subLive} 个子 Agent` : undefined}
         extra={extra !== undefined ? extra : topic?.context && !topic.session ? (ctxLimitOk(topic.context) ? `上下文 ${Math.round(topic.context.used / 1000)}K / ${fmtWindow(topic.context.limit)}` : `上下文 ${Math.round(topic.context.used / 1000)}K`) : undefined}
       />

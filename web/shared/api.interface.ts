@@ -1,13 +1,19 @@
 /* 前后端共享的类型。字段名照 CONTRACT.md（snake_case 保持不变）。 */
 
+/** 这份网页（服务端和页面同一个构建）实现到的数据约定版本 */
+export const CONTRACT_VERSION = 59;
+
+/** 大厅分页单次上限（K3，T1082） */
+export const ROOM_LIMIT_MAX = 200;
+
 export const PROJECT_STATUSES = ['在做', '等你', '停住', '收起', '做完', '已取消'] as const;
 export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
 
 export const TOPIC_STATES = ['等你', '在做', '做完', '已停止', '失败', '空闲'] as const;
 export type TopicState = (typeof TOPIC_STATES)[number];
 
-/** memory_fix（v31）：三层记忆的纠正（改条件、只限当次、确认长期），见 MemoryFixPayload */
-export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'edit_resend', 'end', 'council', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh', 'project_join'] as const;
+/** memory_fix（v31）：三层记忆的纠正（改条件、只限当次、确认长期），见 MemoryFixPayload；topic_pin（v59）：置顶或取消置顶普通话题 */
+export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'edit_resend', 'end', 'council', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh', 'project_join', 'topic_pin'] as const;
 export type OutboxKind = (typeof OUTBOX_KINDS)[number];
 export const isOutboxKind = (v: string): v is OutboxKind =>
   (OUTBOX_KINDS as readonly string[]).includes(v);
@@ -242,6 +248,8 @@ export interface TopicProgress {
   slow_step?: TopicSlowStep | null;
   /** 最新一步是还在跑的命令时才有：几时开始、已跑几秒（到分钟）、是否已跑满卡住的分钟数 */
   command?: TopicCommand;
+  /** v58：已请求停止、任务还没停下（记录是 cancel_requested）：网页把“在做”写成“正在停…”；停下后这一轮不再推 progress */
+  stopping?: boolean;
 }
 export interface TopicSlowStep {
   number: number;
@@ -374,6 +382,8 @@ export interface TurnRanWith {
 }
 
 export interface TurnView {
+  /** v58：在跑的这一轮已请求停止、还没停下（同话题 progress.stopping）：这一轮的“在做”写成“正在停…” */
+  stopping?: boolean;
   /** v31 新增，可选：这一轮属于哪次协作、是汇总方还是协助方 */
   collab?: TurnCollab;
   /** v31 新增，可选：这一轮主人那句话的消息 id（记忆的“查看原文”按它找） */
@@ -533,8 +543,16 @@ export interface SnapshotTopic {
   queued_inputs?: QueuedInputView[];
   /** 是否已被主人归档（跨设备持久化在服务端 sync_state） */
   archived?: boolean;
+  /** v59：主人置顶的时刻（秒，Covey core/topic_pins.py）；只有普通话题（kind=topic）有，侧栏置顶区按它从早到晚排 */
+  pinned_at?: number;
   /** v47 会话体检：管家（kind=butler）和负责人（kind=lead）的会话离压缩或新开还有多远；跑过一轮才有（covey app/web_session.py） */
   session?: SessionHealth;
+}
+
+/** v59：outbox kind=topic_pin 的 payload（只认主人、只对普通话题）；at 只在点「取消置顶」5 秒内「撤销」时带：放回原来的位置 */
+export interface TopicPinPayload {
+  pinned: boolean;
+  at?: number;
 }
 
 /** v47：下一轮对会话做什么。what 是 compact（压缩）、rebuild（新开会话）或 none；when 是 now（正在压）、idle（空闲时后台压）、
@@ -739,6 +757,7 @@ export interface SubagentDetailResponse {
     number: number | null;
     title: string;
     workspace: string;
+    node?: string;
   } | null;
   turns: SubagentTurnView[];
   synced_at: string | null;
@@ -786,6 +805,8 @@ export interface RoomResponse {
   cursor: string | null;
   /** v31：最近的协作（按 cursor 增量，同 turns），页面按 key 合并 */
   collabs?: CollabView[];
+  /** K3（T1082）：不带 after 时才有；大厅更早处还有没有轮次 */
+  has_more?: boolean;
 }
 
 export interface SearchHit {
@@ -1223,9 +1244,10 @@ export interface SayPayload {
   /** 话题页通过 @ 邀请作为完整子 Agent 工作的模型目录 key 列表 */
   models?: string[];
 }
-/** outbox kind=stop 的 payload（v31）：带 collab 时只停这次协作排队和在跑的咨询轮，不停接收方别的工作 */
+/** outbox kind=stop 的 payload（v31）：带 collab 时只停这次协作排队和在跑的咨询轮，不停接收方别的工作；room 表示专项页负责人对话 */
 export interface StopPayload {
   collab?: string;
+  room?: boolean;
 }
 /** memory_fix 的 what：scope 改适用范围或条件（带 applies）、once 只限当次、confirm 确认长期（只认主人） */
 export const MEMORY_FIXES = ['scope', 'once', 'confirm'] as const;

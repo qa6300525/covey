@@ -17,6 +17,8 @@ import { MobileStatus, ProgressRail, TopicOverview } from './TopicOverview';
 import { TopicBadge } from './RoleAvatar';
 import { lastAgent, listTone, stopPressing } from './topicText';
 import { MoveToProjectButton, MoveToProjectSheet } from './ProjectJoin';
+import { PinButton, useCanPin } from './PinBits';
+import { isPinned } from '@client/src/data/topicPins';
 
 /** 页头：T 号、标题、状态和轮次；右边一行小字（Harness · 模型 · 工作区 · 几号起）。token 总数这类挪进每轮的“过程” */
 export const TopicHead: React.FC<{
@@ -29,6 +31,7 @@ export const TopicHead: React.FC<{
 }> = ({ t, workspace, failed, railOpen, railActive, onToggleRail }) => {
   const nav = useNavigate();
   const desktop: boolean = useIsDesktop();
+  const canPin: boolean = useCanPin(t?.key);
   const archiveMut = useArchiveTopic();
   const renameMut = useRenameTopic();
   const [editing, setEditing] = useState<boolean>(false);
@@ -47,6 +50,8 @@ export const TopicHead: React.FC<{
     }
   }, [editing]);
   if (!t) return <Head title="话题" back="/" />;
+  // 置顶（v59）：普通话题才有；电脑放在右边那行小字里，手机放在页头右边
+  const pin = (canPin || isPinned(t)) && t.kind === 'topic' ? <PinButton t={t} className="btn sm a-hpin" label /> : null;
   // 停住的跟看板走：看板不列了（看过、点了不管了）就是灰的“已停止”，不再是红的“停住了”（T550 P1-4）
   const tn: ToneKey = failed && !isRunning(t) && !isWaiting(t) ? (stopPressing(t) ? 'stopped' : 'cancelled') : listTone(t);
   const word: string = toneWord(tn);
@@ -156,6 +161,7 @@ export const TopicHead: React.FC<{
         desktop ? (
           <span className="a-hmeta">
             <span>{meta}</span>
+            {pin}
             {archiveBtn}
             {t.project_key ? (
               <a className="btn sm" role="button" onClick={() => nav(`/projects/${encodeURIComponent(t.project_key ?? '')}/graph?sel=${encodeURIComponent(t.key)}`)}>
@@ -179,6 +185,7 @@ export const TopicHead: React.FC<{
         ) : (
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
             {renameBtn}
+            {pin}
             <MoveToProjectButton t={t} onOpen={() => setMoving(true)} />
             {archiveBtn}
           </span>

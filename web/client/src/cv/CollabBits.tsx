@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ChevronDown, ChevronRight, CornerUpLeft, ExternalLink, Square } from 'lucide-react';
 import type { CollabEvidence, CollabView, SnapshotResponse, TurnView } from '@shared/api.interface';
@@ -9,7 +9,8 @@ import { hhmm, type ToneKey } from './lib';
 import { Pill } from './ui';
 import { askLines, collabHead, collabHref, mentionInfo, participantOf, nameOf, type AskLine, type QuoteRef, type Receipt } from './collab';
 import { Who } from './RoomBits';
-import { sendAndWait } from './sendOp';
+import { useSendAndWait } from './sendOp';
+import { STOPPING_WORD } from './opWords';
 import './collab.css';
 
 /* 协作往返（汇总方的话题页、大厅）和协助方的回执（协助方的话题页），包 E，docs/web.md 协作与三层记忆 */
@@ -104,9 +105,20 @@ const CollabBlockInner: React.FC<{
 }> = ({ c, seq, snap, butler, focus = false, onQuote }) => {
   const [open, setOpen] = useState<boolean>(() => focus || c?.state === 'open');
   const [stopping, setStopping] = useState<boolean>(false);
+  const sendWait = useSendAndWait();
+  const stopTimer = useRef<number>(0);
   useEffect(() => {
     if (focus) setOpen(true);
   }, [focus]);
+  // 协作停下了（停止钮没了）或组件卸了：等着放开的定时器一并收掉
+  const ended: boolean = !c || !stoppable(c);
+  useEffect(() => {
+    if (!ended) return undefined;
+    window.clearTimeout(stopTimer.current);
+    setStopping(false);
+    return undefined;
+  }, [ended]);
+  useEffect(() => () => window.clearTimeout(stopTimer.current), []);
   if (!c) return null;
   const head = collabHead(c, snap, butler);
   const lines: AskLine[] = askLines(c, snap, butler);
@@ -114,8 +126,10 @@ const CollabBlockInner: React.FC<{
   const stop = async (): Promise<void> => {
     setStopping(true);
     // 只停这次协作排队和在跑的咨询轮，汇总方和协助方别的工作不动（stop 带 payload.collab）
-    await sendAndWait({ op_id: newOpId(), kind: 'stop', topic_key: c.integrator, payload: { collab: c.key } }, '已发出：停止本次协作');
-    setStopping(false);
+    const got = await sendWait({ op_id: newOpId(), kind: 'stop', topic_key: c.integrator, payload: { collab: c.key } }, '已发出：停止本次协作');
+    // 办成了照旧锁着写“正在停…”，到协作停下（按钮自己没了）；最多再等 15 秒，没办成、等满没回音马上放开
+    if (got === 'done') stopTimer.current = window.setTimeout(() => setStopping(false), 15000);
+    else setStopping(false);
   };
   const quote = (l: AskLine): void => onQuote?.({
     key: `ask-${l.id}`, topic_key: l.ask.reply?.topic_key ?? l.ask.to, ...(l.ask.reply?.seq ? { seq: l.ask.reply.seq } : {}), collab: c.key,
@@ -136,7 +150,7 @@ const CollabBlockInner: React.FC<{
         </button>
         {canStop ? (
           <button type="button" className="btn sm cb-stop" onClick={() => void stop()} disabled={stopping} title="只停这次协作排队和在跑的咨询，大家别的工作不动">
-            <Square />{stopping ? '停止中…' : '停止本次协作'}
+            <Square />{stopping ? STOPPING_WORD : '停止本次协作'}
           </button>
         ) : null}
       </div>

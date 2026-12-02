@@ -16,6 +16,8 @@ import {
   peerWorkspaceName,
   rawPeerWorkspace,
   registerPeerSnapshot,
+  registerPeerSubagent,
+  registerPeerTopic,
   registerPeerTurns,
   resetPeerRegistry,
 } from '../client/src/api/peer.ts';
@@ -64,6 +66,7 @@ test('mergeSnapshots 将数据机普通话题与问题合并进快照，并保�
         workspace: 'workspace',
         config: { model: 'm1', effort: 'high', work_mode: '', redaction: 'off', workspace: 'workspace', run_mode: 'direct' },
         state: '等你',
+        pinned_at: 456.7,
         updated_at: 200,
       },
     ],
@@ -85,6 +88,7 @@ test('mergeSnapshots 将数据机普通话题与问题合并进快照，并保�
   const peerTopic = merged.topics.find((t) => t.key === 'peer-t1');
   assert.equal(peerTopic?.workspace, '数据机 rubrics');
   assert.equal(peerTopic?.config?.workspace, '数据机 rubrics');
+  assert.equal(peerTopic?.pinned_at, 456.7);
   assert.equal(merged.topics.some((t) => t.key === 'peer-butler'), false);
   assert.deepEqual(merged.questions.map((q) => q.token), ['q-peer']);
   assert.equal(merged.synced_at, '2026-12-01T10:10:00.000Z');
@@ -161,4 +165,15 @@ test('mergeStats / mergeSearchHits 合并排序并去重', () => {
     [{ topic_key: 'b', kind: 'topic', seq: null, number: 1, title: 'B', snippet: '', role: 'agent', at: 30 }],
   );
   assert.deepEqual(hits.map((h) => h.topic_key), ['b', 'a']);
+});
+
+test('registerPeerSubagent / registerPeerTopic（M2）：深链直接打开子 Agent 时按 parent.node 登记归属', () => {
+  resetPeerRegistry();
+  const nodePeer = { label: '数据机 rubrics', url: 'node:rubrics' };
+  registerPeerSubagent('sa-deep-1', nodePeer.url);
+  registerPeerTopic('peer-parent-1', nodePeer.url);
+  assert.equal(peerUrlForSubagent('sa-deep-1'), 'node:rubrics');
+  assert.equal(peerUrlForTopic('peer-parent-1'), 'node:rubrics');
+  assert.equal(isPeerTopic('peer-parent-1'), true);
+  resetPeerRegistry();
 });

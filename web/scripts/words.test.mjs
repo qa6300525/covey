@@ -77,8 +77,9 @@ test('各处发件都走 opWords 或 sendOp，不再各写一套“没有回应�
 });
 
 /* ---------- P1-C4：在做的进度说明 ---------- */
-test('进度说明：在等命令跑完、这步比平均慢、可能卡住多久没动静（不写死 30 分钟）', () => {
+test('进度说明：在等命令跑完、这步比平均慢、可能卡住多久没动静（不写死 30 分钟）；已请求停止优先写“正在停…”', () => {
   const now = 10_000;
+  assert.deepEqual(T.progressNote({ stopping: true, maybe_stuck: true, command: { since: now - 60, seconds: 60, long: false } }, now), { text: '正在停…', stuck: false });
   assert.deepEqual(T.progressNote({ command: { since: now - 38 * 60, seconds: 37 * 60, long: true } }, now), { text: '在等一条命令跑完 · 已 38 分钟', stuck: false });
   assert.deepEqual(T.progressNote({ slow_step: { number: 3, since: now - 35 * 60, seconds: 34 * 60, usual: 6 * 60 } }, now), { text: '第 3 步已做 35 分钟，此前平均每步约 6 分钟', stuck: false });
   assert.deepEqual(T.progressNote({ slow_step: { number: 2, since: null, seconds: 70 * 60, usual: null } }, now), { text: '第 2 步已做 1 小时 10 分钟', stuck: false });

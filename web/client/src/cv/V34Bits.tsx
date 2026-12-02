@@ -237,7 +237,8 @@ async function markUndone(qc: QueryClient, topicKey: string, jobId: string, entr
       : t;
   await Promise.all([qc.cancelQueries({ queryKey: turnsKey(topicKey) }), qc.cancelQueries({ queryKey: ROOM_KEY })]);
   qc.setQueryData<TurnsResponse>(turnsKey(topicKey), (prev) => (prev ? { ...prev, turns: prev.turns.map(patch) } : prev));
-  qc.setQueryData<RoomResponse>(ROOM_KEY, (prev) => (prev ? { ...prev, turns: prev.turns.map(patch) } : prev));
+  // 大厅和专项页负责人对话的几份都改（T1144：专项的那份键以 ROOM_KEY 开头）
+  qc.setQueriesData<RoomResponse>({ queryKey: ROOM_KEY }, (prev) => (prev ? { ...prev, turns: prev.turns.map(patch) } : prev));
   void qc.invalidateQueries({ queryKey: turnsKey(topicKey) });
   void qc.invalidateQueries({ queryKey: ROOM_KEY });
 }
