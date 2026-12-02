@@ -6,6 +6,8 @@ import {
   RECOVER_ACTIONS,
   type FailureAction,
   type OwnerSendDraft,
+  type SessionHealth,
+  type SessionNext,
   type SettingsAsks,
   type TopicRevisit,
   type TurnCriterion,
@@ -202,6 +204,34 @@ export function revisitOf(v: unknown): TopicRevisit | undefined {
   if (at === undefined || at <= 0) return undefined;
   const setAt: number | undefined = finite(d.set_at);
   return { at, what: clip(d.what, 200), ...(setAt !== undefined && setAt > 0 ? { set_at: setAt } : {}), ...(d.running === true ? { running: true } : {}) };
+}
+
+const SESSION_WHAT: readonly string[] = ['compact', 'rebuild', 'none'];
+const SESSION_WHEN: readonly string[] = ['now', 'idle', 'before_turn', 'after_turn', ''];
+
+/** v47 会话体检：形状不对（没有 mode、next）就不带；数都要是非负的有限数，时刻没有就是 null */
+export function sessionOf(v: unknown): SessionHealth | undefined {
+  if (!isObj(v)) return undefined;
+  const d: Record<string, unknown> = obj(v);
+  const n: Record<string, unknown> = obj(d.next);
+  if ((d.mode !== 'compact' && d.mode !== 'rebuild') || !isObj(d.next) || !SESSION_WHAT.includes(str(n.what)) || !SESSION_WHEN.includes(str(n.when))) {
+    return undefined;
+  }
+  const count = (x: unknown): number => Math.max(0, Math.round(finite(x) ?? 0));
+  const at = (x: unknown): number | null => {
+    const t: number | undefined = finite(x);
+    return t !== undefined && t > 0 ? t : null;
+  };
+  const next: SessionNext = { code: clip(n.code, 24), what: n.what as SessionNext['what'], when: n.when as SessionNext['when'] };
+  if (n.before !== undefined) next.before = clip(n.before, 60);
+  if (n.after !== undefined) next.after = clip(n.after, 60);
+  const tokens: number = count(d.tokens);
+  const reset: number = count(d.idle_reset);
+  return {
+    mode: d.mode, threshold: count(d.threshold), turns: count(d.turns), started_at: at(d.started_at), started_why: clip(d.started_why, 24),
+    compactions: count(d.compactions), compacted_at: at(d.compacted_at), tokens: tokens > 0 ? tokens : null, ended_at: at(d.ended_at),
+    ...(reset > 0 ? { idle_reset: reset } : {}), next,
+  };
 }
 
 /** 等你确认的代发草稿：只留认得的字段，链接只认 https；最多 5 条 */

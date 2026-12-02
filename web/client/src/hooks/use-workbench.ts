@@ -117,7 +117,8 @@ export function afterOf(prev: TurnsResponse | undefined): number | null {
 export async function fetchMerged(qc: QueryClient, key: string): Promise<TurnsResponse> {
   const prev: TurnsResponse | undefined = qc.getQueryData<TurnsResponse>(turnsKey(key));
   const after: number | null = afterOf(prev);
-  const res: TurnsResponse = await fetchTurns(key, after);
+  // since：排在在跑那一轮前面、后来才补全的行（你那一行的图后传上来）也要换新的；只按 after 取，它们要刷新页面才看得到（2026-11-28 T932）
+  const res: TurnsResponse = await fetchTurns(key, after, prev?.cursor ?? null);
   if (!prev || after === null) return res;
   // 若服务端轮数回退（edit_resend / 回退），整份重拉，不保留已被删掉的旧轮次
   if (res.topic.round < prev.topic.round) {

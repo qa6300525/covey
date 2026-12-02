@@ -6,6 +6,7 @@ import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { newOpId, useReport, useSnapshot } from '@client/src/hooks/use-workbench';
 import { shortTime } from '@client/src/lib/workbench-format';
 import { Conversation } from './Conversation';
+import { SessionChip } from './SessionChip';
 import ProjectGraph from './ProjectGraph';
 import ProjectRail from './ProjectRail';
 import ProjectReport from './ProjectReport';
@@ -216,9 +217,15 @@ const ProjectPage: React.FC = () => {
               who="负责人"
               room={{ lead: { key: lead.key, project: p.key } }}
               head={
-                desktop ? undefined : (
-                  <p className="t3 rm-lead-note">这里说的话交给负责人，和在 <Link to="/butler">大厅</Link> 里 @ 它一样</p>
-                )
+                // 会话体检（v47）的胶囊在这句的右边：负责人的会话离新开还有多远
+                <div className="rm-lead-head">
+                  {desktop ? (
+                    <p className="t3 rm-lead-note">大厅里和这位负责人有关的部分；在这里说的话交给它，和在 <Link to="/butler">大厅</Link> 里 @ 它一样。</p>
+                  ) : (
+                    <p className="t3 rm-lead-note">这里说的话交给负责人，和在 <Link to="/butler">大厅</Link> 里 @ 它一样</p>
+                  )}
+                  <SessionChip topic={lead} />
+                </div>
               }
               placeholder={desktop ? '对负责人说一句，它会协调这个专项（同在大厅里 @ 它）' : '对负责人说一句'}
             />

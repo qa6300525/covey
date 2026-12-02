@@ -57,6 +57,8 @@
     "test:routes": "node --test scripts/routes.test.mjs",
     "test:join": "node --import ./scripts/alias.mjs --test scripts/join-plan.test.mjs",
     "test:collab": "node --import ./scripts/alias.mjs --test scripts/collab.test.mjs",
+    "test:webbuild": "node --import ./scripts/alias.mjs --test scripts/web-build.test.mjs",
+    "test:session": "node --import ./scripts/alias.mjs --test scripts/session-health.test.mjs",
     "test:memory": "node --import ./scripts/alias.mjs --test scripts/memory.test.mjs",
     "test:mention": "node --import ./scripts/alias.mjs --test scripts/mention.test.mjs",
     "test:asks": "node --import ./scripts/alias.mjs --test scripts/asks.test.mjs",

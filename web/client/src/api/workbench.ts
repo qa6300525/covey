@@ -41,6 +41,7 @@ import {
   setPeerInfo,
   type PeerInfo,
 } from './peer';
+import { buildHeader, noteServed } from '@client/src/cv/webBuild';
 
 export interface WorkbenchMe {
   name: string | null;
@@ -91,6 +92,7 @@ function isNotFound(err: unknown): boolean {
 
 async function fetchRawSnapshot(peer?: string): Promise<SnapshotResponse> {
   const res = await axiosForBackend({ ...peerConfig(peer), url: '/api/snapshot', method: 'GET' });
+  if (!peer) noteServed(res.headers);
   if (peer && !Array.isArray(res.data?.topics)) throw new Error('未读到数据机话题，请检查工作台的登录状态');
   return res.data as SnapshotResponse;
 }
@@ -115,25 +117,26 @@ export async function fetchSnapshot(
   return mergeSnapshots(localSnap, peerResult.ok ? peerResult.snap : lastPeerSnap, peer, countPeerAsks);
 }
 
-async function fetchRawTurns(key: string, after: number | null, peer?: string): Promise<TurnsResponse> {
+async function fetchRawTurns(key: string, after: number | null, since: string | null = null, peer?: string): Promise<TurnsResponse> {
   const res = await axiosForBackend({
     ...peerConfig(peer),
     url: `/api/topics/${encodeURIComponent(key)}/turns`,
     method: 'GET',
-    params: after === null ? undefined : { after },
+    params: after === null ? undefined : { after, ...(since ? { since } : {}) },
   });
   if (peer && !Array.isArray(res.data?.turns)) throw new Error('未读到数据机的对话，请检查工作台的登录状态');
   return res.data as TurnsResponse;
 }
 
-export async function fetchTurns(key: string, after: number | null): Promise<TurnsResponse> {
+/** after：增量的起点（seq）；since：上一份响应的 cursor，这之后改过的轮次也一起回来（旧服务端不认，照旧只按 after） */
+export async function fetchTurns(key: string, after: number | null, since: string | null = null): Promise<TurnsResponse> {
   const knownPeerUrl = peerUrlForTopic(key);
   if (knownPeerUrl) {
     const peer = getPeerInfo() ?? { label: '数据机', url: knownPeerUrl };
-    return registerPeerTurns(await fetchRawTurns(key, after, knownPeerUrl), peer);
+    return registerPeerTurns(await fetchRawTurns(key, after, since, knownPeerUrl), peer);
   }
   // 同一个后端：主节点的请求也读得到别的机器的话题，服务端在 topic.node 上标明归属，照它登记，之后的操作带上机器名
-  const res: TurnsResponse = await fetchRawTurns(key, after);
+  const res: TurnsResponse = await fetchRawTurns(key, after, since);
   if (res.topic?.node) {
     const peer = await ensurePeer();
     if (peer && peer.url === `node:${res.topic.node}`) return registerPeerTurns(res, peer);
@@ -209,14 +212,14 @@ export async function postOutbox(
   if (body.kind !== 'seen') lastUserActionAt = Date.now();
   const peerUrl = opts?.peer ?? peerUrlForTopic(body.topic_key);
   if (peerUrl) registerPeerOp(body.op_id, peerUrl);
+  const pcfg = peerConfig(peerUrl);
   const res = await axiosForBackend({
-    ...peerConfig(peerUrl),
-    url: '/api/outbox',
-    method: 'POST',
+    url: '/api/outbox', method: 'POST', headers: { ...pcfg.headers, ...buildHeader() },
     params: opts?.waitMs ? { wait_ms: opts.waitMs } : undefined,
     data: body,
     signal: opts?.signal,
   });
+  if (!peerUrl) noteServed(res.headers);
   if (peerUrl && res.data?.op_id !== body.op_id) throw new Error('数据机的投递结果未知，请查看话题后再操作');
   return res.data as OutboxResponse;
 }

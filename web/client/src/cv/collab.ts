@@ -167,6 +167,48 @@ export interface Plan {
   chip: '' | 'collab' | 'router' | 'bad' | 'reply';
 }
 
+/** 输入框挂在哪：有 room 是大厅那一路（room.lead 是负责人对话：专项页的对话页签、席位台选中的负责人），没有是话题页 */
+export interface Box {
+  room?: { lead?: { key: string } } | null;
+  /** 输入框所在的话题（Conversation 的 topicKey） */
+  topicKey: string;
+}
+
+/** 输入框认定的“对谁说”：负责人对话是那位负责人，话题页是这个话题；大厅（整条时间线、席位台的管家）没有定的，照点名走 */
+export function fixedTo(box: Box): string | null {
+  if (box.room) return box.room.lead?.key || null;
+  return box.topicKey || null;
+}
+
+/**
+ * 这句话的点名输入。负责人对话交给谁是定的：名单就是这位负责人，汇总方不另选，不看它在不在成员栏。
+ * 做完、取消的专项不在成员栏（快照还没到、按专项找到的负责人话题和 lead_topic_key 对不上时也不在），原来找不到就当成
+ * 大厅里没点人，照 route 交给了管家：在专项页对负责人说的话由管家接了（T1122）。大厅照点名；话题页能点名时照点名。
+ */
+export function boxInput(
+  box: Box & { canPick: boolean; picks: string[]; integrator: string | null },
+  ctx: Pick<PlanInput, 'quote' | 'snap' | 'butler' | 'collabs'>,
+): PlanInput {
+  const lead: string = box.room?.lead?.key || '';
+  return {
+    where: box.room ? 'room' : 'topic',
+    here: box.room ? null : box.topicKey,
+    picks: lead ? [lead] : box.canPick ? box.picks : [],
+    integrator: lead ? null : box.integrator,
+    ...ctx,
+  };
+}
+
+/**
+ * 发出前最后一道：输入框认定了对谁说（fixedTo），算出来的发件行却交给别人，又不是协作（回复或发起协作时交给汇总方，是主人点的），
+ * 就拦下不发，返回写给主人的原因；放行是空串。宁可让主人看到“没发出”，也不把对负责人说的话悄悄交给管家（T1122）。
+ */
+export function strayed(fixed: string | null, p: Plan, snap: SnapshotResponse | undefined, butler: string | null): string {
+  if (!fixed || p.route?.to === COLLAB || p.topicKey === fixed) return '';
+  const to: string = p.topicKey ? nameOf(p.topicKey, snap, butler) : '没有人';
+  return `没发出：这句话该交给 ${nameOf(fixed, snap, butler)}，算出来却是交给 ${to}。请刷新页面再发`;
+}
+
 /** 引用的是谁的话；属于一次协作时带上它的汇总方（汇总方不认得就不当协作引用） */
 function quoteOf(q: QuoteRef | null, input: PlanInput): QuoteOf | null {
   if (!q) return null;

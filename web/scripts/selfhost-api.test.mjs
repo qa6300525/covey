@@ -57,6 +57,10 @@ before(async () => {
   keyFile = join(dir, 'key');
   writeFileSync(keyFile, `${KEY}\n`, { mode: 0o600 });
   const staticDir = join(dir, 'client');
+  // 页面带的构建时刻（shared/webBuild.ts）：服务端只在启动时读它，快照和发件的响应带在头里；起来以后删掉这个页面，
+  // 后面“没构建前端时 index 是 404 说明”照旧
+  mkdirSync(staticDir, { recursive: true });
+  writeFileSync(join(staticDir, 'index.html'), `<html><head><meta name="covey-web-build" content="${BUILT}"></head><body></body></html>`);
   child = spawn(process.execPath, [MAIN], {
     cwd: WEB,
     env: { ...process.env, COVEY_WEB_PORT: String(port), COVEY_WEB_DB_DIR: join(dir, 'db'), COVEY_WEB_KEY_FILE: keyFile, COVEY_WEB_STATIC_DIR: staticDir, COVEY_WEB_PUBLIC_NAMES: '127.0.0.1', COVEY_WEB_PUBLIC_PORT: String(pubPort), COVEY_WEB_PUBLIC_HOST: '127.0.0.1', COVEY_WEB_TLS_DIR: join(dir, 'tls'), DATABASE_URL: process.env.SELFHOST_TEST_DATABASE_URL || '', NODE_ENV: 'production' },
@@ -75,6 +79,7 @@ before(async () => {
       await new Promise((r) => setTimeout(r, 200));
     }
   }
+  rmSync(join(staticDir, 'index.html'));
   for (let i = 0; i < 100; i += 1) {
     const h = await (await fetch(`${base}/healthz`)).json();
     if (h.public?.listening || h.public?.error) break;
@@ -101,6 +106,7 @@ const cookieOf = (res, name) => {
   return null;
 };
 const cookiePair = (setCookie) => setCookie.split(';')[0];
+const BUILT = 1796116736631;
 const api = (path, { method = 'GET', cookie = '', body, headers = {} } = {}) =>
   fetch(`${base}${path}`, {
     method,
@@ -266,6 +272,23 @@ test('登录后：读看板、话题、发一句', async () => {
   // 页面不能自己发 login 操作
   const forged = await api('/api/outbox', { method: 'POST', cookie, body: { op_id: 'login-x', kind: 'login', payload: {} } });
   assert.equal(forged.status, 400);
+});
+
+test('没刷新的旧页面：快照和发件带这一版的构建时刻；旧页面发的话拦下（409，写明刷新），新页面、没带的照收', async () => {
+  const cookie = approved.session;
+  const snap = await api('/api/snapshot', { cookie });
+  assert.equal(snap.headers.get('x-covey-web-build'), String(BUILT));
+  const say = (id, build) => api('/api/outbox', { method: 'POST', cookie, headers: build ? { 'x-covey-web-build': String(build) } : {}, body: { op_id: id, kind: 'say', topic_key: 't1', payload: { text: '这句' } } });
+  const stale = await say('stale-1', BUILT - 60000);
+  assert.equal(stale.status, 409);
+  assert.match(JSON.stringify(await stale.json()), /网页已经发了新版本，这一页还是旧的/u);
+  const inbox = await (await open('inbox', { key: SECOND_KEY })).json();
+  assert.ok(!inbox.items.some((i) => i.op_id === 'stale-1'), '旧页面的话不进发件箱');
+  for (const [id, build] of [['fresh-1', BUILT], ['newer-1', BUILT + 1], ['nohdr-1', 0]]) {
+    const ok = await say(id, build);
+    assert.equal(ok.status < 300, true, `${id} ${await ok.clone().text()}`);
+    assert.equal(ok.headers.get('x-covey-web-build'), String(BUILT));
+  }
   // 页面发的东西不能走 /openapi
   assert.equal((await fetch(`${base}/openapi/sync/inbox`, { headers: { cookie } })).status, 401);
 });

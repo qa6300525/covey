@@ -6,6 +6,7 @@ import { __express as hbsExpressEngine } from 'hbs';
 
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module';
+import { loadServedBuild } from './modules/workbench/workbench.webbuild';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
@@ -20,6 +21,8 @@ async function bootstrap() {
 
   // 注册视图引擎, 渲染 client 目录下的 html 文件
   app.setBaseViewsDir(join(process.cwd(), 'dist/client'));
+  // 这一版网页的构建时刻（shared/webBuild.ts）：快照和发件的响应带上它，页面认出没刷新的旧页面
+  loadServedBuild(join(process.cwd(), 'dist/client/index.html'));
   app.setViewEngine('html');
   app.engine('html', hbsExpressEngine);
 

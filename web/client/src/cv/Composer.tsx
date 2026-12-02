@@ -6,9 +6,9 @@ import type { SayFile, SayPayload, SlashCommandItem } from '@shared/api.interfac
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { newOpId, usePeerSettings, useSendOutbox, useSettingsForTopic } from '@client/src/hooks/use-workbench';
 import { peerUrlForTopic } from '@client/src/api/peer';
-import { addPending, getDraft, patchPending, setDraft } from '@client/src/lib/conv-store';
+import { addPending, getDraft, patchPending, setDraft, type PendingFile } from '@client/src/lib/conv-store';
 import { errorText } from '@client/src/lib/workbench-format';
-import { blobOf, useAttachments, type Attachment } from './attachments';
+import { blobOf, localImage, useAttachments, type Attachment } from './attachments';
 import { fmtSize, isTouchOnly, listEnter, listIndent, NEWLINE_KEY, SEND_KEY, slashAt, type SlashTrigger, type TextEdit } from './composerText';
 import type { LaunchBox } from './launch';
 import { LaunchLine, LaunchNote, LaunchPanel } from './LaunchPanel';
@@ -27,7 +27,7 @@ export function useSay(topicKey: string): (text: string, baseSeq: number, files?
     const value: string = text.trim();
     if (!value && !files.length) return;
     const id: string = newOpId();
-    const shown = files.map((f: SayFile) => ({ name: f.name, mime: f.mime }));
+    const shown: PendingFile[] = files.map((f: SayFile) => ({ name: f.name, mime: f.mime, ...(f.mime.startsWith('image/') ? localImage(f.id) ?? {} : {}) }));
     const payload: SayPayload = { text: value, ...(files.length ? { files } : {}), ...(opts?.queue ? { queue: true } : {}) };
     addPending(topicKey, {
       id, text: value, at: Date.now(), baseSeq, phase: 'sending', ...(shown.length ? { files: shown } : {}),

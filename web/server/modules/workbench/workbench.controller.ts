@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, ForbiddenException, Get, NotFoundException, Param, Post, Query, Req, Res } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, NotFoundException, Param, Post, Query, Req, Res } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { NeedLogin } from '@lark-apaas/fullstack-nestjs-core';
 import type {
@@ -28,6 +28,8 @@ import type {
 import { WorkbenchImagesService } from './workbench.images.service';
 import { WorkbenchQueryService } from './workbench.query.service';
 import { WorkbenchUploadsService } from './workbench.uploads.service';
+import { servedBuild, stampBuild } from './workbench.webbuild';
+import { WEB_BUILD_HEADER, staleRefusal } from '@shared/webBuild';
 import { NODE_HEADER, nodeName } from './workbench.util';
 
 /** 主人的妙搭 user_id 放环境变量 COVEY_OWNER_USER_ID；没配就谁都不放行 */
@@ -92,6 +94,8 @@ export class WorkbenchController {
   snapshot(@Req() req: Request, @Res({ passthrough: true }) res: Response): Promise<SnapshotResponse> {
     mustBeOwner(req);
     const node: string = nodeOf(req);
+    // 这一版网页的构建时刻：页面每几秒取一次快照，拿它认出自己是不是发版前打开、没刷新的旧页面（shared/webBuild.ts）
+    stampBuild(res);
     return timed(res, () => this.svc.snapshot(node));
   }
 
@@ -101,10 +105,11 @@ export class WorkbenchController {
     @Res({ passthrough: true }) res: Response,
     @Param('key') key: string,
     @Query('after') after?: string,
+    @Query('since') since?: string,
   ): Promise<TurnsResponse> {
     mustBeOwner(req);
     const n: number = after === undefined || after === '' ? NaN : Number(after);
-    return timed(res, () => this.svc.turns(key, Number.isFinite(n) ? n : null));
+    return timed(res, () => this.svc.turns(key, Number.isFinite(n) ? n : null, since ? String(since) : null));
   }
 
   @Get('subagents/:threadId')
@@ -246,6 +251,10 @@ export class WorkbenchController {
     @Query('wait_ms') waitMs?: string,
   ): Promise<OutboxResponse> {
     mustBeOwner(req);
+    stampBuild(res);
+    // 没刷新的旧页面发来的话不收：它按旧的规则算交给谁，修过的串台会再出现（12-01 飞书工作台标签开了一整天，对负责人说的话又交给了管家）
+    const stale: string = body?.kind === 'say' ? staleRefusal(req.headers[WEB_BUILD_HEADER.toLowerCase()], servedBuild()) : '';
+    if (stale) throw new ConflictException(stale);
     const node: string = nodeOf(req);
     const w: number = Number(waitMs ?? 0) || 0;
     if (w <= 0) return this.svc.addOutbox(body, 0, undefined, node);

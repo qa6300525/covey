@@ -8,12 +8,13 @@ import * as P from '../client/src/cv/pollPlan.ts';
 
 const SRC = join(dirname(fileURLToPath(import.meta.url)), '..', 'client', 'src');
 
-test('对话组件里话题这一路：话题页照旧，大厅里管家只为放下的题慢慢取，专项页负责人不取', () => {
+test('对话组件里话题这一路：话题页照旧，大厅里管家与专项页负责人只为自己的题慢慢取', () => {
   assert.equal(P.turnsUseOf(undefined, false), 'full');
   assert.equal(P.turnsUseOf(undefined, true), 'full');
   assert.equal(P.turnsUseOf({}, true), 'aside');
-  assert.equal(P.turnsUseOf({ lead: { key: 'l', project: 'p' } }, false), 'off');
-  assert.equal(P.turnsUseOf({ lead: { key: 'l', project: 'p' } }, true), 'off');
+  assert.equal(P.turnsUseOf({}, false), 'off');
+  assert.equal(P.turnsUseOf({ lead: { key: 'l', project: 'p' } }, false), 'aside');
+  assert.equal(P.turnsUseOf({ lead: { key: 'l', project: 'p' } }, true), 'aside');
   assert.equal(P.ASIDE_TURNS_MS, 30000);
 });
 

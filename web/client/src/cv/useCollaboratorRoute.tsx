@@ -3,11 +3,12 @@ import { useLocation } from 'react-router-dom';
 import { toast } from 'sonner';
 import type { CollabView, LaunchModel, SayFile, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
 import { newOpId, useSendOutbox, useSettingsForTopic } from '@client/src/hooks/use-workbench';
-import { addPending, getDraft, patchPending, setDraft } from '@client/src/lib/conv-store';
+import { addPending, getDraft, patchPending, setDraft, type PendingFile } from '@client/src/lib/conv-store';
 import { errorText } from '@client/src/lib/workbench-format';
+import { localImage } from './attachments';
 import { useSay, type ComposerHandle, type ComposerRoute, type KeyLike } from './Composer';
 import { sortModels } from './modelSort';
-import { members as roomMembers, quoteText, speaker, type Member, type RoomTurn } from './room';
+import { quoteText, speaker, type RoomTurn } from './room';
 import { RouteChip, RouteTop, type ModelMentionCandidate } from './RoomBits';
 import {
   dropMention,
@@ -24,7 +25,7 @@ import {
 import { clearMentionEnv, onMentionRequest, setMentionEnv } from './MentionNode';
 import type { Trigger } from './RichText';
 import {
-  candidates, knownKey, mentionInfo, plan as planSay, quoted, sayPayload, searchCandidates, syncPicks,
+  boxInput, candidates, fixedTo, knownKey, mentionInfo, plan as planSay, quoted, sayPayload, searchCandidates, strayed, syncPicks,
   type Candidate, type Group, type MentionInfo, type Plan, type PlanInput, type QuoteRef,
 } from './collab';
 
@@ -89,8 +90,7 @@ export function useCollaboratorRoute({
   const send = useSendOutbox();
   const say = useSay(topicKey);
 
-  const memberList: Member[] = useMemo(() => roomMembers(snap), [snap]);
-  const fixedLead: Member | null = room?.lead ? (memberList.find((m: Member) => m.key === room.lead?.key) ?? null) : null;
+  const fixedLead: string = room?.lead?.key ?? '';
   const canRoomPick: boolean = !!room && !fixedLead;
   const canModelAt: boolean = !room && mode === 'topic' && !butler && !answering && (topic?.kind === 'topic' || topic?.kind === 'lead');
 
@@ -146,16 +146,10 @@ export function useCollaboratorRoute({
   }, [canModelAt, trigger, allModels]);
 
   const here: string | null = room ? null : topicKey;
-  const planInput: PlanInput = {
-    where: room ? 'room' : 'topic',
-    here,
-    picks: fixedLead ? [fixedLead.key] : canRoomPick ? picks : [],
-    integrator: chosen,
-    quote,
-    snap,
-    butler: butlerKey,
-    collabs,
-  };
+  const planInput: PlanInput = boxInput(
+    { room, topicKey, canPick: canRoomPick, picks, integrator: chosen },
+    { quote, snap, butler: butlerKey, collabs },
+  );
   const planRef = useRef<PlanInput>(planInput);
   planRef.current = planInput;
   const sayPlan: Plan = planSay(planInput);
@@ -298,7 +292,7 @@ export function useCollaboratorRoute({
       }
       const body: string = quoted(value, quote).trim();
       const id: string = newOpId();
-      const shown = files.map((f: SayFile) => ({ name: f.name, mime: f.mime }));
+      const shown: PendingFile[] = files.map((f: SayFile) => ({ name: f.name, mime: f.mime, ...(f.mime.startsWith('image/') ? localImage(f.id) ?? {} : {}) }));
       const modelPayload: Record<string, unknown> = { text: body, ...(files.length ? { files } : {}), models: modelsInMsg };
       addPending(topicKey, {
         id, text: body, at: Date.now(), baseSeq: maxSeq, phase: 'sending', ...(shown.length ? { files: shown } : {}),
@@ -324,6 +318,11 @@ export function useCollaboratorRoute({
       toast.error(sayPlan.blocked);
       return false;
     }
+    const stray: string = strayed(fixedTo({ room, topicKey }), sayPlan, snap, butlerKey);
+    if (stray) {
+      toast.error(stray);
+      return false;
+    }
     if (!room && !picks.length && !quote) {
       if (mode === 'topic' && running && !butler && liveMode === 'queue' && onQueueEnqueue) {
         onQueueEnqueue(value, files);
@@ -337,7 +336,7 @@ export function useCollaboratorRoute({
     const target: string | null = sayPlan.topicKey;
     if (!target || (!body && !files.length)) return false;
     const id: string = newOpId();
-    const shown = files.map((f: SayFile) => ({ name: f.name, mime: f.mime }));
+    const shown: PendingFile[] = files.map((f: SayFile) => ({ name: f.name, mime: f.mime, ...(f.mime.startsWith('image/') ? localImage(f.id) ?? {} : {}) }));
     addPending(topicKey, {
       id, text: body, at: Date.now(), baseSeq: maxSeq, phase: 'sending', ...(shown.length ? { files: shown } : {}),
       retry: { kind: 'say', topic_key: target, payload }, draft: raw,

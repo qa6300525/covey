@@ -12,7 +12,8 @@ import { isTouchOnly } from './composerText';
 import { ctxLimitOk, fmtDur, fmtTok, fmtWindow, hhmm, turnStats } from './lib';
 import { isAnswerBody, saidLabel, shownText } from './topicText';
 import { Notes, StartedChips } from './turnBits';
-import { SentImages, ShownImages, withoutImageLine } from './TurnImages';
+import { SentImages, ShownImages, withoutImageLine, type DrawnImage } from './TurnImages';
+import { useLocalImages, type LocalImage } from '@client/src/lib/conv-store';
 
 /* 一轮对话在大厅（管家、负责人）和话题页里画法一样（T623）：你说的是靠右的气泡，回答前一行是谁、几点，
    下面一颗“工具 N · 用时”点开是过程（瀑布和 token、速度、上下文），再是正文、产物（折叠，T645）、输入/输出两行、图。
@@ -64,7 +65,10 @@ const OwnerBubbleInner: React.FC<{
   const qa: TurnAnswer[] | null = answer ? (o.answers?.length ? o.answers : answers ?? null) : null;
   const label: string | null = answer || (o.by && o.by !== 'owner') || o.via || o.edited ? saidLabel(o, answer) : null;
   const queued: boolean = o.status === 'queued';
-  const editableText: string = withoutImageLine(shownText(o), o.images);
+  // Covey 的图还没到时，先画刚发出时本页留下的图（T933）；到了就用 Covey 的
+  const local: LocalImage[] = useLocalImages(o.key);
+  const imgs: DrawnImage[] | undefined = o.images?.length ? o.images : local.length ? local : undefined;
+  const editableText: string = withoutImageLine(shownText(o), imgs);
   const canEdit: boolean = !!onEditResend && !answer && !queued && o.seq > 0;
 
   useEffect(() => {
@@ -154,7 +158,7 @@ const OwnerBubbleInner: React.FC<{
   }
 
   return (
-    <div className={`um${o.images?.length ? ' has-img' : ''}${qa ? ' has-qa' : ''}${queued ? ' um-queued' : ''}`} data-seq={o.seq} style={hl ? { boxShadow: JUMP_RING } : undefined}>
+    <div className={`um${imgs?.length ? ' has-img' : ''}${qa ? ' has-qa' : ''}${queued ? ' um-queued' : ''}`} data-seq={o.seq} style={hl ? { boxShadow: JUMP_RING } : undefined}>
       <div className="um-tx">
         {label ? (
           <span className="a-who">
@@ -187,7 +191,7 @@ const OwnerBubbleInner: React.FC<{
         {hhmm(o.started_at)}
         {route ? <span className="rm-route"> {route}</span> : null}
       </span>
-      {o.images?.length ? <SentImages images={o.images} /> : null}
+      {imgs?.length ? <SentImages images={imgs} /> : null}
     </div>
   );
 };

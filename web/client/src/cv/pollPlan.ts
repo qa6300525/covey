@@ -5,9 +5,9 @@
 export type TurnsUse = 'full' | 'aside' | 'off';
 export const ASIDE_TURNS_MS = 30000;
 
-/** 对话组件里话题这一路怎么取：话题页 full；大厅里管家 aside；专项页里负责人 off */
+/** 对话组件里话题这一路怎么取：话题页 full；大厅里管家与专项页负责人（T952）aside，只为自己的问题卡和发件行慢慢取 */
 export const turnsUseOf = (room: { lead?: unknown } | undefined, butler: boolean): TurnsUse =>
-  !room ? 'full' : butler && !room.lead ? 'aside' : 'off';
+  !room ? 'full' : butler || room.lead ? 'aside' : 'off';
 
 /** 子 Agent 结束后再取多久（秒）：卡片先写成结束、最后一段对话后同步过来的，这段时间里补上；之后不再轮询 */
 export const SUBAGENT_SETTLE_S = 30;

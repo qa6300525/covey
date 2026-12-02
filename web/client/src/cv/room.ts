@@ -227,6 +227,18 @@ export function keepRows<T extends { key: string }>(prev: readonly T[], next: T[
 }
 
 /**
+ * 专项页的负责人对话（T952）：负责人自己在等你答的题，和话题页上同一道题一样画——顶上“等你 · 要你定”、底下问题面板、输入框就是回答。
+ * 题和它的发件行（交过回答的锁住）都从负责人自己的对话（`own`，/api/topics/<负责人>）读，发件行再并上大厅的；
+ * 大厅不是哪一个话题的，没有这道题（大厅里的题是一行“等你”，点了去那个话题答）。以前专项页也一律没有，题只在从看板点进负责人时才看得到。
+ */
+export function roomQuestion<Q>(lead: boolean, own: { question?: Q | null; outbox?: OutboxView[] } | undefined, roomOutbox: OutboxView[]): { question: Q | null; ops: OutboxView[] } {
+  if (!lead) return { question: null, ops: roomOutbox };
+  const mine: OutboxView[] = own?.outbox ?? [];
+  const seen = new Set<string>(mine.map((o: OutboxView) => o.op_id));
+  return { question: own?.question ?? null, ops: [...mine, ...roomOutbox.filter((o: OutboxView) => !seen.has(o.op_id))] };
+}
+
+/**
  * 画名字、头像、去向要用到的那部分快照的指纹：管家是谁，专项的负责人、名字、头像，话题的 T 号、标题、种类、所属专项。
  * 它没变，这些就不用重画（状态、进度、更新时间每秒在变，不算在内）。
  */

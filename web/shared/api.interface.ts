@@ -533,6 +533,39 @@ export interface SnapshotTopic {
   queued_inputs?: QueuedInputView[];
   /** 是否已被主人归档（跨设备持久化在服务端 sync_state） */
   archived?: boolean;
+  /** v47 会话体检：管家（kind=butler）和负责人（kind=lead）的会话离压缩或新开还有多远；跑过一轮才有（covey app/web_session.py） */
+  session?: SessionHealth;
+}
+
+/** v47：下一轮对会话做什么。what 是 compact（压缩）、rebuild（新开会话）或 none；when 是 now（正在压）、idle（空闲时后台压）、
+ * before_turn（下一轮开头）、after_turn（这一轮还在做，结束时再定）或空串。code 见 docs/web.md「会话体检」 */
+export interface SessionNext {
+  code: string;
+  what: 'compact' | 'rebuild' | 'none';
+  when: 'now' | 'idle' | 'before_turn' | 'after_turn' | '';
+  /** code=model：换前、换后的模型名 */
+  before?: string;
+  after?: string;
+}
+
+/** v47 会话体检。mode=compact（管家：上下文到 threshold 后压缩，0 是不压）、rebuild（负责人：上一轮超过 threshold 就新开会话） */
+export interface SessionHealth {
+  mode: 'compact' | 'rebuild';
+  threshold: number;
+  /** 这个会话跑了几轮、第一轮开始的时刻（秒） */
+  turns: number;
+  started_at: number | null;
+  /** 为什么新开：tokens、idle、model、binding、prev_failed；空串是第一个会话或看不出来 */
+  started_why: string;
+  /** 这个会话压过几次（轮内、轮前、两轮之间），上一次在什么时候（秒） */
+  compactions: number;
+  compacted_at: number | null;
+  /** 上一轮结束时的上下文（token）和结束时刻（秒）；在跑时 ended_at 为 null */
+  tokens: number | null;
+  ended_at: number | null;
+  /** 负责人：空闲这么多秒，下一轮就新开 */
+  idle_reset?: number;
+  next: SessionNext;
 }
 
 export interface QueuedInputView {
@@ -740,6 +773,8 @@ export interface TurnsResponse {
   collabs?: CollabView[];
   /** v31：话题自己的记忆（Covey 推在话题条目的 memory 里；没有就不带） */
   memory?: MemoryItem[];
+  /** 下次增量取数带回来的 since：这之后改过的轮次也一起回来（排在在跑那一轮前面、后来补上图的那一行）。旧服务端不带 */
+  cursor?: string;
 }
 
 /** 大厅：管家、各负责人的对话和发到私聊的话题结论排在一条时间线上（按 room_at 排）；cursor 是增量取数的起点 */

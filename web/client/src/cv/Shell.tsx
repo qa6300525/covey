@@ -25,6 +25,7 @@ import { askNumbers, asks, askSum, byProjectStart, haltWords, isHalted, stoppedS
 import { TopicDragOn, topicDragProps, useJoinDrop } from './ProjectJoin';
 import { joinable } from './joinPlan';
 import { canDo } from './v34';
+import { useStaleReload } from './staleReload';
 import './covey.css';
 import './tags.css';
 import './unify.css';
@@ -1253,6 +1254,7 @@ const StaleBar: React.FC<{ words: string; onRetry: () => void }> = ({ words, onR
 const Shell: React.FC = () => {
   const desktop: boolean = useIsDesktop();
   const ui = useUi();
+  useStaleReload();
   const { inFeishu, kbOpen } = useMobileNativeShell(desktop, ui.palette, ui.light);
   const { isLoading, isError, error, refetch, data, fetchStatus } = useSnapshot();
   const loc = useLocation();

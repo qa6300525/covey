@@ -5,7 +5,7 @@ import { toast } from 'sonner';
 import type { CollabView, CouncilView, OutboxView, QueuedInputView, SayFile, SnapshotTopic, SubagentCard, TurnView } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { newOpId, postOutboxQuiet, useRoomTurns, useSendOutbox, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
-import { addPending, getDraft, markSeenSent, patchPending, removePending, setDraft, usePending, type Pending } from '@client/src/lib/conv-store';
+import { addPending, getDraft, keepLocalImages, localImagesOf, markSeenSent, patchPending, removePending, setDraft, usePending, type LocalImage, type Pending, type PendingFile } from '@client/src/lib/conv-store';
 import { ageMs, errorText } from '@client/src/lib/workbench-format';
 import type { LaunchBox } from './launch';
 import { Composer, type ComposerHandle } from './Composer';
@@ -20,10 +20,11 @@ import { ChatRound } from './chatTurn';
 import { saidLabel, shownText, stopPressing } from './topicText';
 import { JumpRail } from './JumpRail';
 import { oneLine, type Mark } from './jumpMarks';
-import { withoutImageLine } from './TurnImages';
+import { SentImages, withoutImageLine } from './TurnImages';
+import { localImage } from './attachments';
 import './images.css';
-import { buildRoom, keepRows, namesSig, onlyLead, type RoomTurn } from './room';
-import { ProjectEvent, QuestionRow, SelectionQuote } from './RoomBits';
+import { buildRoom, keepRows, namesSig, onlyLead, roomQuestion, type RoomTurn } from './room';
+import { AskBand, ProjectEvent, QuestionRow, SelectionQuote, toQuestion } from './RoomBits';
 import { RoomRound } from './RoomRound';
 import { CollabBlock, CollabReceipt } from './CollabBits';
 import { CouncilCard } from './CouncilCard';
@@ -53,6 +54,9 @@ const sameDeps = (a: readonly unknown[], b: readonly unknown[]): boolean => a.le
 const groupTime = (g: Group): number =>
   g.owner[0]?.started_at ?? g.agent?.started_at ?? g.agent?.ended_at ?? 0;
 
+/** 认回显时容的钟差：Covey 记下你那一行的时刻和本页发出的时刻不是一台机器的钟 */
+const ECHO_SKEW_MS = 120_000;
+
 /** 刚发出的一句话：状态按 outbox 行走（发送中 → 已发出，等 Covey → 已执行 / 没办成：原因，opWords.ts）。
  * 没发出去、没办成的：能照原样重发，能把字放回输入框接着改，也能关掉 */
 const PendingBubble: React.FC<{ p: Pending; row: OutboxView | undefined; onClose: () => void; onRetry?: () => void; onPutBack?: () => void }> = ({ p, row, onClose, onRetry, onPutBack }) => {
@@ -61,13 +65,14 @@ const PendingBubble: React.FC<{ p: Pending; row: OutboxView | undefined; onClose
     ? opWords('unsent', p.error)
     : row?.state === 'failed' ? opWords('failed', row.message)
       : row?.state === 'done' ? opWords('done') : p.phase === 'sent' ? opWords('waiting') : opWords('sending');
+  const imgs: LocalImage[] = localImagesOf(p.files);
   return (
-    <div className="um" style={{ opacity: failed ? 1 : 0.8 }}>
+    <div className={`um${imgs.length ? ' has-img' : ''}`} style={{ opacity: failed ? 1 : 0.8 }}>
       <div className="um-tx">
         {p.text ? <Md body={p.text} said /> : null}
-        {p.files?.length ? (
+        {p.files?.some((f: PendingFile) => !f.src) ? (
           <div className="um-files">
-            {p.files.map((f: { name: string; mime: string }, i: number) => (
+            {p.files.filter((f: PendingFile) => !f.src).map((f: PendingFile, i: number) => (
               <span className="um-file" key={`${i}-${f.name}`}>
                 <Paperclip /> {f.name}
               </span>
@@ -78,6 +83,7 @@ const PendingBubble: React.FC<{ p: Pending; row: OutboxView | undefined; onClose
       <span className="tm" role={failed ? 'alert' : undefined} style={failed ? { color: 'var(--fail)' } : undefined}>
         {text}
       </span>
+      {imgs.length ? <SentImages images={imgs} /> : null}
       {failed ? (
         <span className="um-acts">
           {onRetry ? <button type="button" className="btn sm" onClick={onRetry}><RotateCw /> 重发</button> : null}
@@ -158,10 +164,13 @@ export const Conversation: React.FC<{
   const butlerKey: string | null = rq.data?.butler_key ?? snap?.butler_key ?? null;
   // 管家的题：开着的看快照（快照一直在拉，话题这一路在大厅里 30 秒才取一次，会旧）；点了“不处理”、还能撤销的只在话题这一路有
   const snapAsk = snap?.questions.find((x) => x.topic_key === topicKey) ?? null;
-  const roomQuestion = butler && !room?.lead
+  const butlerAsk = butler && !room?.lead
     ? (room ? (snapAsk ?? (tq.data?.question?.restorable ? tq.data.question : null)) : (tq.data?.question ?? snapAsk))
     : null;
-  const data = room ? (rq.data ? { ...(tq.data ?? {}), turns: roomTurns as TurnView[], question: roomQuestion, outbox: rq.data.outbox } : undefined) : tq.data;
+  // 专项页的负责人对话：负责人自己在等你的题照话题页画（T952，以前一律没有，只有从看板点进负责人才看得到）
+  const roomAsk = room ? roomQuestion(!!room.lead, tq.data, rq.data?.outbox ?? []) : null;
+  const leadAsk = room?.lead ? (snapAsk ?? (roomAsk?.question?.restorable ? roomAsk.question : null)) : null;
+  const data = room ? (rq.data ? { ...(tq.data ?? {}), turns: roomTurns as TurnView[], question: room.lead ? leadAsk : butlerAsk, outbox: rq.data.outbox } : undefined) : tq.data;
   const isPlaceholderData: boolean = room ? !rq.data : tq.isPlaceholderData;
   const isError: boolean = room ? rq.isError : tq.isError;
   const error: Error | null = room ? rq.error : tq.error;
@@ -197,7 +206,7 @@ export const Conversation: React.FC<{
           onError: (e: Error) => {
             // 没进队列：从队列栏拿掉，在对话里留一个“没发出去”的气泡，能重发、能把字放回输入框（以前只弹一句提示，字就丢了）
             setOptQueue((prev) => prev.filter((q) => q.id !== itemId));
-            const shown = files.map((f: SayFile) => ({ name: f.name, mime: f.mime }));
+            const shown: PendingFile[] = files.map((f: SayFile) => ({ name: f.name, mime: f.mime, ...(f.mime.startsWith('image/') ? localImage(f.id) ?? {} : {}) }));
             addPending(topicKey, {
               id: opId, text: trimmed, at: Date.now(), baseSeq: maxSeqRef.current, phase: 'failed', error: errorText(e), ...(shown.length ? { files: shown } : {}),
               retry: { kind: 'say', topic_key: topicKey, payload }, draft: rawText,
@@ -236,7 +245,7 @@ export const Conversation: React.FC<{
   const text: string = draft.key === topicKey ? draft.text : getDraft(topicKey);
   const setText = (v: string): void => setDraftState({ key: topicKey, text: v });
   const input = useRef<ComposerHandle>(null);
-  const form = useQuestionForm(topicKey, question, outbox, butler);
+  const form = useQuestionForm(topicKey, question, roomAsk ? roomAsk.ops : outbox, butler);
 
   useEffect(() => {
     if (butler || !topic?.unseen || topic.kind !== 'topic') return;
@@ -248,8 +257,13 @@ export const Conversation: React.FC<{
     if (!pending.length || !loaded) return;
     const gone: string[] = [];
     for (const p of pending) {
-      const echoed: boolean = turns.some((t: TurnView) => t.role === 'owner' && t.seq > p.baseSeq
+      // 补充进在跑的任务时，你那一行排在在跑那一轮前面、占了它原来的 seq（它挪到下一个）：同 seq 的，写下的时刻在发出之后（容两分钟钟差）也算回来了
+      const back: TurnView | undefined = turns.find((t: TurnView) => t.role === 'owner'
+        && (t.seq > p.baseSeq || (t.seq === p.baseSeq && (t.started_at ?? 0) * 1000 >= p.at - ECHO_SKEW_MS))
         && (p.files?.length ? t.body.trim().startsWith(p.text.trim()) : t.body.trim() === p.text.trim()));
+      const echoed: boolean = !!back;
+      // 你那一行回来了、Covey 的图还没到：那一行先接着画这里的本地图（T933），不退回“附件：图片 N 张”
+      if (back && !back.images?.length) keepLocalImages(back.key, localImagesOf(p.files));
       const row: OutboxView | undefined = outbox.find((o: OutboxView) => o.op_id === p.id);
       const landed: boolean = !!room && turns.some((t: TurnView) => t.key === `ob-${p.id}`);
       if (echoed || landed || (row?.state === 'done' && (ageMs(p.at) ?? 0) > 20000)) gone.push(p.id);
@@ -612,6 +626,7 @@ export const Conversation: React.FC<{
   return (
     <div className="conv">
       {head}
+      {room?.lead && asking ? <AskBand q={asking} /> : null}
       <div className="feedwrap">
         <div
           className="feed"
@@ -648,7 +663,11 @@ export const Conversation: React.FC<{
                 );
               }
               if (room && rt?.synth === 'project') return <ProjectEvent key={rt.key} t={rt} />;
-              if (room && rt?.synth === 'question') return <QuestionRow key={rt.key} t={rt} topic={nameByKey.get(rt.topic_key)} butler={rt.topic_key === butlerKey} />;
+              if (room && rt?.synth === 'question') {
+                // 负责人自己的题就在这页底下（T952）：去答滚过去
+                const here: boolean = !!asking && rt.topic_key === room.lead?.key;
+                return <QuestionRow key={rt.key} t={rt} topic={nameByKey.get(rt.topic_key)} butler={rt.topic_key === butlerKey} onAnswer={here ? toQuestion : undefined} />;
+              }
               if (g.agent && g.agent.role === 'event') {
                 return (
                   <div className="mem" key={g.agent.key} data-seq={g.agent.seq} style={{ justifyContent: 'center', margin: '8px 0' }}>
@@ -789,8 +808,7 @@ export const Conversation: React.FC<{
         placeholder={
           answering
             ? words.placeholder
-            : waiting && !butler
-              ? '写你的回答'
+            : waiting && !butler && topic?.kind !== 'lead' ? '写你的回答'
               : mode === 'topic' && subOnly && !butler
                 ? (desktop ? '子 Agent 还在做：回车加入队列，等它交回、主模型看完再发' : '加入队列，子 Agent 交回后再发…')
                 : mode === 'topic' && running && !butler && liveMode === 'queue'
@@ -825,7 +843,7 @@ export const Conversation: React.FC<{
         onStop={running && !butler ? stop : undefined}
         stopping={running && !butler && stopPending}
         stopTitle={subOnly && subLive ? `停止 ${subLive} 个子 Agent` : undefined}
-        extra={extra !== undefined ? extra : topic?.context ? (ctxLimitOk(topic.context) ? `上下文 ${Math.round(topic.context.used / 1000)}K / ${fmtWindow(topic.context.limit)}` : `上下文 ${Math.round(topic.context.used / 1000)}K`) : undefined}
+        extra={extra !== undefined ? extra : topic?.context && !topic.session ? (ctxLimitOk(topic.context) ? `上下文 ${Math.round(topic.context.used / 1000)}K / ${fmtWindow(topic.context.limit)}` : `上下文 ${Math.round(topic.context.used / 1000)}K`) : undefined}
       />
     </div>
   );

@@ -369,3 +369,63 @@ test('头像条：每次咨询带谁问谁的 key（问的人空着是汇总方�
   assert.deepEqual([many.chip, many.title], ['collab', '由 T586 汇总，请 T505、T7 协助']);
   assert.deepEqual([C.plan(base()).chip, C.plan(base({ picks: ['k505'] })).chip, C.plan(base({ picks: [L1, L2] })).chip], ['', '', 'router']);
 });
+
+/* ---- 负责人对话交给谁是定的（T1122：在做完的专项页对负责人说的话，管家接了） ---- */
+
+const L3 = 'lead3';
+const doneSnap = {
+  ...snap,
+  projects: [...snap.projects, { key: 'p3', title: '灵敏度根治', goal: '', status: '做完', status_reason: '再说话会重开', lead_topic_key: L3, started_at: 130, topic_keys: [], memory: [], library: [], updated_at: 600, counts: { topics: 0, waiting: 0, running: 0 } }],
+  topics: [...snap.topics, { key: L3, number: 0, title: '负责人', kind: 'lead', project_key: 'p3', state: '空闲', unseen: false, updated_at: 600 }],
+};
+const leadBox = (key, extra = {}) => ({ room: { lead: { key, project: 'p3' } }, topicKey: key, canPick: false, picks: [], integrator: null, ...extra });
+const ctxOf = (s, extra = {}) => ({ quote: null, snap: s, butler: B, collabs: [], ...extra });
+
+test('做完的专项不在成员栏：原来负责人对话找不到它，没点人就交给了管家（复现 14:59 那句）', () => {
+  assert.ok(!R.members(doneSnap).some((m) => m.key === L3));
+  // 旧的输入：找不到固定的负责人 → 当成大厅没点人 → route 给 DESK，发件行的 topic_key 是管家
+  const old = C.plan(base({ snap: doneSnap, picks: [] }));
+  assert.deepEqual([old.route.to, old.topicKey], [DESK, B]);
+  assert.notEqual(C.strayed(C.fixedTo(leadBox(L3)), old, doneSnap, B), '');
+});
+
+test('负责人对话：名单就是这位负责人，不看成员栏；做完的、快照没到的、对不上 lead_topic_key 的都交给它', () => {
+  for (const [s, key] of [[doneSnap, L3], [snap, L1], [undefined, L3], [snap, 'lead-unknown']]) {
+    const input = C.boxInput(leadBox(key), ctxOf(s));
+    assert.deepEqual([input.where, input.here, input.picks, input.integrator], ['room', null, [key], null]);
+    const p = C.plan(input);
+    assert.deepEqual([p.route.to, p.topicKey], [DIRECT, key]);
+    assert.deepEqual(C.sayPayload('都上线了么', [], input, p), { text: '都上线了么', room: true, to: [key] });
+    assert.equal(C.strayed(C.fixedTo(leadBox(key)), p, s, B), '');
+  }
+  // 留下的点名和选过的汇总方不带进负责人对话
+  const kept = C.boxInput(leadBox(L1, { picks: ['k505'], integrator: 'k505' }), ctxOf(snap));
+  assert.deepEqual([kept.picks, kept.integrator], [[L1], null]);
+});
+
+test('负责人对话里引用一次协作的话：回复那次协作，交给它的汇总方，不算串台', () => {
+  const quote = { key: 'receipt-c1', topic_key: 'k505', seq: 9, collab: 'c1', who: '这次协作', text: '' };
+  const input = C.boxInput(leadBox(L1), ctxOf(snap, { quote, collabs: [collab()] }));
+  const p = C.plan(input);
+  assert.deepEqual([p.route.to, p.topicKey, p.collab], [COLLAB, 'k586', 'c1']);
+  assert.equal(C.strayed(C.fixedTo(leadBox(L1)), p, snap, B), '');
+});
+
+test('认定的对象：负责人对话是负责人，话题页是这个话题，大厅和席位台的管家没有；算出别人就拦下', () => {
+  assert.equal(C.fixedTo({ room: {}, topicKey: B }), null);
+  assert.equal(C.fixedTo({ room: { butlerOnly: true }, topicKey: B }), null);
+  assert.equal(C.fixedTo({ room: { lead: { key: L1, project: 'p1' } }, topicKey: L1 }), L1);
+  assert.equal(C.fixedTo({ room: null, topicKey: 'k586' }), 'k586');
+  // 大厅：照点名走，不拦
+  assert.equal(C.strayed(null, C.plan(base()), snap, B), '');
+  // 话题页：点人也是这个话题汇总，topic_key 一直是它
+  const inTopic = C.boxInput({ room: null, topicKey: 'k586', canPick: true, picks: ['k505'], integrator: null }, ctxOf(snap));
+  const tp = C.plan(inTopic);
+  assert.deepEqual([inTopic.where, inTopic.here, tp.topicKey], ['topic', 'k586', 'k586']);
+  assert.equal(C.strayed('k586', tp, snap, B), '');
+  // 话题页不能点名（负责人、答题中）：名单空着
+  assert.deepEqual(C.boxInput({ room: null, topicKey: 'k586', canPick: false, picks: ['k505'], integrator: null }, ctxOf(snap)).picks, []);
+  // 认定了负责人，算出来却是管家：拦下，写清该给谁、算成了谁
+  const desk = C.plan(base());
+  assert.equal(C.strayed(L1, desk, snap, B), '没发出：这句话该交给 夜航改版 负责人，算出来却是交给 管家。请刷新页面再发');
+});
