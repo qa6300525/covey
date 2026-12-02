@@ -26,6 +26,9 @@ STAGE_HEADING = "**这一轮中途的汇报**"
 # its id is this and the time of the restart in whole epoch seconds ("bridge-restart-1793790000"), its title the
 # Bridge's (cards/trace_view.py BRIDGE_NOTE). Every release writes it so.
 RESTART_NOTE = "bridge-restart-"
+# The title of the Bridge's own lines in a turn's trace (a restart, a reminder it sent, what it left out): what the Bridge
+# did, never what the turn did (core/progress.py ``newest_activity`` passes them by).
+BRIDGE_NOTE = "机器人"
 
 
 def reduce_subtask_usage(data):

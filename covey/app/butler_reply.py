@@ -21,7 +21,7 @@ from pathlib import Path
 
 from covey.cards.elements import markdown_panel, md
 from covey.cards.review import answer_lead
-from covey.core.deliveries import CLOCK_SLACK, read_delivery, shown_preview
+from covey.core.deliveries import CLOCK_SLACK, read_delivery, shown_preview, written_since
 from covey.core.jobs import job_key
 from covey.app import project_lead, topic_links
 from covey.core import butler_opened, dispatch_records, placement, turn_words
@@ -345,12 +345,7 @@ def supplements(state_dir, job) -> list[dict]:
         since = float((getattr(job, "timings", None) or {}).get("received") or 0)
     since -= CLOCK_SLACK
     found = []
-    for path in (Path(state_dir) / "interaction-deliveries").glob("*.json"):
-        try:
-            if path.stat().st_mtime < since:
-                continue
-        except OSError:
-            continue
+    for path in written_since(state_dir, since):  # Stats side by side: a stopped turn's end waited 1 s on them one by one (T1130).
         record = read_delivery(path)
         if (isinstance(record, dict) and record.get("job_key") == key
                 and str(record.get("job_id")) == str(job_id) and record.get("topic_id") == topic

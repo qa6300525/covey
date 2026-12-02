@@ -93,7 +93,7 @@ from covey.app.web_settings import WebSettings
 from covey.app import web_quota
 from covey.app.web_turns import STOP_AUTO_RETRY
 from covey.core import (board_read, collab, collab_records, failure, look, project_memory, projects, queued_inputs,
-                        revisits, triage, turn_source, turn_words, web_sync)
+                        revisits, topic_pins, triage, turn_source, turn_words, web_sync)
 from covey.core.metrics import timings_of
 from covey.core.attachments import message_words
 from covey.core.butler import is_butler_root, is_butler_topic
@@ -157,7 +157,8 @@ class Ops:
                        "edit_resend": self.edit_resend, "end": self.end,
                        "council": self.council, "council_stop": self.council_stop,
                        "queue_edit": self.queue_edit, "queue_remove": self.queue_remove, "queue_steer": self.queue_steer,
-                       "quota_refresh": self.quota_refresh, "project_join": self.project_join}.get(kind)
+                       "quota_refresh": self.quota_refresh, "project_join": self.project_join,
+                       "topic_pin": self.topic_pin}.get(kind)
             if handler is None:
                 raise ValueError(f"不认识的操作：{kind[:20]}")
             chat = self.runtime.access.owner_chat()
@@ -650,6 +651,34 @@ class Ops:
             return "管家的对话没有“没看”的结果"
         return "已记为看过" if board_read.mark_seen(state, chat, topic, time.time()) else "已经记为看过"
 
+    # -- topic_pin ---------------------------------------------------------------------------------------------------------
+
+    def topic_pin(self, state, chat, row, payload) -> str:
+        """置顶 on the page (v59, core/topic_pins.py): ``payload.pinned`` pins or unpins the owner's topic, ``payload.at`` (an unpin's
+        撤销) puts it back where it was. Only the owner's own topics of his private chat: not the butler's, a project's lead, a 代答
+        topic or a retired one. Failed when ``chat`` has LIMIT pinned already."""
+        if self.runtime.access.is_owner(self.runtime.owner_open_id or "") is not True:
+            raise ValueError("只有主人能置顶话题")
+        topic = str(row.get("topic_key") or "")
+        pinned = payload.get("pinned")
+        if not TOPIC_ID.fullmatch(topic):
+            raise ValueError("没有话题编号")
+        if not isinstance(pinned, bool):
+            raise ValueError("置顶还是取消置顶没说清")
+        if pinned:
+            data = read_object(topic_file(state, topic))
+            if not data or data.get("chat_id") != chat:
+                raise ValueError("这个话题不认识，或不在你的私聊里")
+            found = projects.topic_project(state, topic)
+            if is_butler_root(topic, chat) or (found is not None and found.role == projects.LEAD):
+                raise ValueError("管家和负责人的对话不用置顶，在侧栏顶上和专项里")
+            if data.get("proxy") or data.get("retired"):
+                raise ValueError("这个话题不能置顶")
+        changed = topic_pins.set_pin(state, chat, topic, pinned, at=payload.get("at"))
+        if pinned:
+            return "已置顶" if changed else "已经置顶了"
+        return "已取消置顶" if changed else "本来就没置顶"
+
     # -- forget ------------------------------------------------------------------------------------------------------------
 
     def forget(self, state, chat, row, payload) -> str:
@@ -723,8 +752,9 @@ class Ops:
             project_loop.pause_lead_wakes(state, lead["id"])
         else:
             app, ctx = self.question_target(state, chat, topic, row)
-        jobs = sorted(self.runtime.jobs.topic_jobs(topic, chat), key=lambda job: int(job.job_id))
-        job = next((job for job in reversed(jobs) if job_stage(job) != "ended"), None)
+        # The task at work, as a supplement takes it: not the newest of all, which with a message queued behind it took the queued one
+        # out and let the task the owner looked at go on (T1130).
+        job = supplement_target_of(self.runtime.jobs.topic_jobs(topic, chat), job_stage)
         records = topic_job_records(state, topic, chat_id=chat)
         waiting = self.asking(state, chat, topic) or any(
             record.get("status") == "waiting_user" for record in records)
@@ -783,6 +813,11 @@ class Ops:
                     app.controls.cancel_reply_job_from_card(stop_ctx, action, chat, message)
                     self._stop_forwarded[int(job.job_id)] = now_mono
                     said.append(f"已请求停止 #{job.job_id}")
+                # What runs next all the same: the page waits for #N to stop, not for the topic to be idle (Neon review #6, T1130).
+                later = sum(1 for each in self.runtime.jobs.topic_jobs(topic, chat) if each is not job and job_stage(each) == "queued"
+                            and not getattr(each, "cancelled_before_start", False))
+                if later:
+                    said.append(f"后面还有 {later} 条排着的消息会接着做")
         if waiting:
             from covey.app import binding
             binding.retire_open_questions(self.env.topics, app, ctx, chat, reason="web_stop", job_status="cancelled", by="web",

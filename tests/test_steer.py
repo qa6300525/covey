@@ -206,6 +206,19 @@ class DeliveryTransitionTest(unittest.TestCase):
         self.assertNotIn("target_ended", read_delivery(old))
         self.assertTrue(read_delivery(new)["target_ended"])
 
+    def test_the_records_written_since_a_turn_began_are_looked_at_side_by_side_in_name_order(self):
+        """T1130: a stopped turn's end stat'ed 776 records one by one, 1 s on the network disk; side by side the same ones come back."""
+        from covey.core import deliveries
+        folder, started = self.path.parent / "interaction-deliveries", time.time()
+        names = [f"r{n:02d}" for n in range(3 * deliveries.STAT_THREADS)]
+        for n, name in enumerate(names):
+            save_delivery(folder / (name + ".json"), {"job_key": "om_run", "job_id": 1, "text": "x", "status": "sent"})
+            if n % 3 == 0:
+                os.utime(folder / (name + ".json"), (started - 3600, started - 3600))
+        found = [path.stem for path in deliveries.written_since(self.path.parent, started - 60)]
+        self.assertEqual(found, [name for n, name in enumerate(names) if n % 3])
+        self.assertEqual(deliveries.written_since(self.path.parent / "none", 0), [])
+
 
 class ReceiptCardTest(unittest.TestCase):
     def test_the_timeline_reads_in_the_order_things_happened(self):

@@ -17,12 +17,14 @@ from covey.app.card_actions import action_value, card_object, click_kind, moved_
 from covey.cards.launch_config import SUBMIT_PREFIX
 from covey.core import timing
 from covey.core.harness import BridgeContext
-from covey.core.jobs import JOB_STOP_ACTION_KIND
+from covey.core.jobs import JOB_STOP_ACTION_KIND, harness_of
 from covey.core.locks import LOCK
 from covey.core.state import claim_once, read_json, write_durable_json
 from covey.core.store import directory_store, one_scan
 from covey.core.topics import has_topic_message, message_topic, read_topic
 from covey.feishu.message_parts import collect_message_parts
+
+STOP_KINDS = (JOB_STOP_ACTION_KIND, dispatch_cards.STOP_KIND)  # The clicks that stop a task (job_route's live_route).
 
 # One empty marker per owner message (and bot menu click) taken in; maintenance drops those a week old.
 INBOUND_DIR = 'inbound-messages'
@@ -236,6 +238,24 @@ class CardRouting:
         app.handle_card_action_event(event, target, item=item)
         return 'handled'
 
+    def live_route(self, app, target, event, raw):
+        """A stop (STOP_KINDS) of a job registered in this process (a task runner's own job, or one the Bridge runs itself): its Harness is the
+        job's own (``harness_of``, as app/job_dispatch.py chooses it), so its record is not read. That read lists the whole jobs/
+        directory once a minute (core/store.py LIST_SECONDS): 4.1-5.9 s on the network disk, and a task runner's first one comes
+        30-60 s after its start, so a stop clicked on any task running a minute or more stopped it only then (T1130). None for any
+        other click, or a job not registered here or of another topic: the record decides, as before."""
+        try:
+            job = self.runtime.jobs.find(int(raw.get('job_id')))
+        except (TypeError, ValueError):
+            return None
+        name = harness_of(job) if job is not None else ''
+        if not name or job.topic_id != target.topic_id or job.chat_id != event.get('chat_id'):
+            return None
+        owner = self.apps.get(name)
+        if owner is None or owner is app:
+            return app, target
+        return owner, owner.submission.event_context(owner.harness.context, event)
+
     def moved_card(self, ctx, event):
         """A click on a card of a feature that was taken out (card_actions.py MOVED_CARDS): the one-line notice
         under the card, nothing else happens; the outcome, or None when the card is not such a one."""
@@ -276,6 +296,9 @@ class CardRouting:
         job_id = raw.get('job_id')
         if not job_id or not target.topic_id:
             return app, target
+        live = self.live_route(app, target, event, raw) if raw.get('kind') in STOP_KINDS else None
+        if live is not None:
+            return live
         try:
             record = next((r for _, r in directory_store(target.state_dir / 'jobs').query(
                 topic_id=target.topic_id, chat_id=event.get('chat_id'), job_id=int(job_id))), None)

@@ -17,6 +17,7 @@ from pathlib import Path
 from covey.app import owner_send, pins, project_lead, project_loop, revisits as revisit_rules, topic_links, web_images, web_live_events, web_pairing, web_room, web_said, web_session, web_switch, web_turns
 from covey.core import board_read, collab, collab_records, fast_json, look, model_council as core_council, project_library, project_memory, projects, queued_inputs as core_queued, revisits, store, subagents as core_subagents, topic_first, turn_source, web_ended, web_sync
 from covey.core import owner_send as owner_send_records
+from covey.core import topic_pins
 from covey.core import memory as core_memory
 from covey.core import progress as turn_progress
 from covey.core.history_storage import history_lines
@@ -34,7 +35,7 @@ from covey.core.topics import topic_file
 from covey.core.trace_store import load_trace
 
 PASS_SLICE = 25  # Topics of a full pass looked at per step of the pass thread (a pass is many steps, never one long look).
-TOPIC_DAYS = 30  # A full look takes the topics with a job written within this many days.
+TOPIC_DAYS = 30  # A full look takes the topics with a job written within this many days, and the pinned ones (置顶).
 # A topic the pass leaves unbuilt because its inputs did not change (Collector.unchanged) is built again all the same at the latest
 # this long after its last build, for what its inputs cannot say (``limit``: each topic's own, between half of it and all of it): an
 # upload's ledger 重新上传 rewrote, an image another topic sent up, one gone with its message after KEEP_DAYS.
@@ -211,6 +212,7 @@ class Collector:
         # What this look of the pass read for every topic's inputs (``look_inputs``): its share of them (a hash), the 到点回来看 by topic
         # and the 代发 drafts by topic (``folder``: path -> (the folder's stamp, when listed, what was made of it)).
         self.look_rev, self.later, self.drafts, self.folders = "", {}, {}, {}
+        self.pinned = {}  # This look's 置顶 of the chat (core/topic_pins.py read): topic id -> when it was pinned.
 
     # What the two collectors share, as attributes of each.
     stuck = property(lambda self: self.shared.stuck, lambda self, value: setattr(self.shared, "stuck", value))
@@ -256,7 +258,7 @@ class Collector:
         if self.origins is None or self.origins.chat != str(chat):
             self.origins = web_said.Origins(state, chat)
         self.room.refresh(state)
-        self.look_inputs(state)  # The 定时回看 and drafts by topic (two folders' stamps), the switches and the menu: once a look.
+        self.look_inputs(state, chat)  # The 定时回看 and drafts by topic (two folders' stamps), the 置顶, the switches and the menu: once a look.
         self.read_collabs(state, chat)
         return state
 
@@ -424,14 +426,16 @@ class Collector:
         self.mark("indexes")
         records, family = self.read_projects(state, chat)
         if sent is not None:
-            self.look_inputs(state)
+            self.look_inputs(state, chat)
         if start:
             self.mark("board")
             self.read_board(state, chat, now)
             backfill, self.backfill = self.backfill, False  # Every topic once, not only the recent ones (images of older turns).
             self.backfilling = backfill
             jobs = board_read.topic_jobs(state, chat)
-            self.pass_left = [topic for topic, records_ in jobs.items() if topic in skip or self.recent(records_, now)]
+            # A pinned topic stays on the page however long it has been quiet (置顶, core/topic_pins.py): not only the TOPIC_DAYS ones.
+            self.pass_left = [topic for topic, records_ in jobs.items()
+                              if topic in skip or topic in self.pinned or self.recent(records_, now)]
             # The topics only that pass looks at: once it ends they are forgotten as pushed, so the next pass does not delete them.
             self.backfill_extra = {("topic", topic) for topic in jobs if topic not in self.pass_left} if backfill else set()
             self.pass_left += [key for _, key in sorted(self.backfill_extra)]
@@ -472,9 +476,12 @@ class Collector:
 
     # -- what a topic is built from (the pass leaves one unbuilt whose inputs did not change) -------------------------------------
 
-    def look_inputs(self, state) -> None:
+    def look_inputs(self, state, chat=None) -> None:
         """What this look of the pass reads once for every topic's ``inputs``: the switches a build reads and the model menu (its share,
-        ``look_rev``), the 到点回来看 by topic and the 代发 drafts by topic (``folder``: each folder listed again only when it changed)."""
+        ``look_rev``), the 到点回来看 by topic and the 代发 drafts by topic (``folder``: each folder listed again only when it changed),
+        and ``chat``'s 置顶 (core/topic_pins.py: one small file; without ``chat``, as the last look read them)."""
+        if chat is not None:
+            self.pinned = topic_pins.read(state, chat)
         from covey.core import project_proposals
 
         self.look_rev = web_sync.rev([projects.enabled(), project_proposals.enabled(), revisits.enabled(), owner_send.enabled(),
@@ -532,7 +539,8 @@ class Collector:
         queue_stamp = [(q.get("id"), q.get("updated_at")) for q in core_queued.list_items(state, topic)]
         return web_sync.rev([records, questions, files, involved, joined, [self.room.relayed_at(record) for record in records],
                              self.board.get(topic, "") if self.board is not None else None, topic in self.unseen,
-                             self.later.get(topic), self.drafts.get(topic), self.look_rev, ended_entry, sub_stamp, council_stamp, queue_stamp])
+                             self.later.get(topic), self.drafts.get(topic), self.pinned.get(topic), self.look_rev,
+                             ended_entry, sub_stamp, council_stamp, queue_stamp])
 
     def hot_inputs(self, state, chat, topic, records):
         """What a hot topic that only waits is built from (``inputs``'s reading, and the stamps of its waiting turns' traces and
@@ -577,7 +585,8 @@ class Collector:
         queue_stamp = [(q.get("id"), q.get("updated_at")) for q in core_queued.list_items(state, topic)]
         return web_sync.rev([records, questions, files, involved, joined, [self.room.relayed_at(record) for record in records],
                              self.board.get(topic, "") if self.board is not None else None, topic in self.unseen,
-                             self.later.get(topic), self.drafts.get(topic), self.look_rev, ended_entry, sub_stamp, council_stamp, queue_stamp])
+                             self.later.get(topic), self.drafts.get(topic), self.pinned.get(topic), self.look_rev,
+                             ended_entry, sub_stamp, council_stamp, queue_stamp])
 
     def unchanged(self, topic, inputs, now, sent) -> bool:
         """Whether the pass leaves ``topic`` unbuilt: its ``inputs`` (not None) are those of its last build, that build is not due again
@@ -800,6 +809,8 @@ class Collector:
         if live is not None:  # Its running turn's progress (core/progress.py), from the record the task monitor keeps.
             body["progress"] = turn_progress.progress(live, now=now or time.time(), history=turn_progress.turn_seconds(
                 records, exclude=live.get("job_id")))
+            if live.get("status") == "cancel_requested":
+                body["progress"]["stopping"] = True  # T1130: asked to stop, not stopped yet; the page says 正在停… where it says 在做.
         if (butler and butler_on()) or project:  # Data contract v47: 会话体检, how far its session is from a compaction or a new one (app/web_session.py).
             found_session = web_session.health(state, topic, records, butler=butler, model=choice["model"], running=live is not None,
                                                now=now or time.time())
@@ -813,6 +824,8 @@ class Collector:
                 body["tone"], body["ended"] = "cancelled", True
         if self.board is not None and not (butler or project):
             body["board"] = self.board.get(topic, "")
+        if topic in self.pinned and not (butler or project):
+            body["pinned_at"] = self.pinned[topic]  # v59: 置顶 on the page's sidebar, when (core/topic_pins.py).
         # What it runs with, for 换配置 on the page (data contract v21, app/web_switch.py; a project's lead's too, v36); none while
         # it waits for 开始, its launch card's to choose (a switch now would bind it to what the card is about to replace).
         if not (butler or starts):
@@ -1463,6 +1476,8 @@ class Collector:
         turn = {"topic_key": topic, "seq": seq, "role": "agent", "body": _events_to_body(events),
                 "status": "waiting" if job.get("status") == "waiting_user" else "running", "job_id": str(job.get("job_id") or ""),
                 "started_at": board_read.started_at(job), "ended_at": 0, "artifacts": []}
+        if job.get("status") == "cancel_requested":
+            turn["stopping"] = True  # T1130: as the topic's progress ``stopping``.
         turn.update(web_turns.extras(state, job, job.get("status") in RUNNING, now or time.time(), snapshot))
         packed = _pack_live_events(events)
         if packed:
