@@ -690,7 +690,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
       if (r.phase === 'done') {
         const m = /批次\s+(a[0-9a-f]{8})/u.exec(r.message || '');
         const batchId: string = m?.[1] ?? '';
-        toast.message(r.message || '已完成闲置话题整理', batchId ? {
+        toast.message(r.message || '闲置话题整理好了', batchId ? {
           action: {
             label: '撤销',
             onClick: () => {
