@@ -613,7 +613,7 @@ def question_card(record, topic="", title="", *, rowed=False):
     return question_fit(record, topic, title, rowed=rowed).card
 
 
-def question_fit(record, topic="", title="", *, rowed=False, outer=None) -> Fit:
+def question_fit(record, topic="", title="", *, rowed=False, outer=None, scope="") -> Fit:
     """``question_card`` as a ``Fit``. ``outer`` (card -> card): what goes round the card before it is sent (the top-level
     copy's row, the turn's output, its 产物: ``mirror_fit``), counted with it, so what is sent is what was measured."""
     pending = record.get('status') == 'pending'
@@ -624,7 +624,9 @@ def question_fit(record, topic="", title="", *, rowed=False, outer=None) -> Fit:
         record.get("body_delivery_required") and not record.get("body_delivery_confirmed"))
     who = " ".join(part for part in (topic, " ".join(str(title or "").split())) if part)
     own_row = bool(who) and not record.get(TOP_COPY)
-    summary = (f"{topic + ' ' if topic else ''}{look.word('waiting')} · 要你定：{ask_headline(record)}" if form
+    scope_head = " ".join(str(scope or "").split())
+    lead_prefix = (f"{scope_head} › {topic} " if topic else f"{scope_head} › ") if scope_head else (f"{topic} " if topic else "")
+    summary = (f"{lead_prefix}{look.word('waiting')} · 要你定：{ask_headline(record)}" if form
                else f"{look.word('waiting')} · {count} 题" if pending else "相同问题已回答 · 无需重复提交"
                if record.get('status') == 'superseded' and not folded(record)
                else settled_title(record))
@@ -726,17 +728,18 @@ def mirror_card(record, topic="", output="", ask=None, files=None):
 def mirror_fit(record, topic="", output="", ask=None, files=None) -> Fit:
     """``mirror_card`` as a ``Fit``: the row, the owner's words, the output and 产物 are counted with the form, so a copy
     that cannot hold them all draws its form smaller (``fitted``) — never one CardKit refuses (300305)."""
-    from covey.cards.answer_card import says, words_fold
+    from covey.cards.answer_card import origin_note, says, words_fold
     from covey.cards.review import reply_body, reply_shown
 
     meta, _ = split_ask([ask] if ask else [])
     legacy = [ask] if ask and meta is None else []  # A block sent before the title bar: kept as it was, at the top.
     settled = SETTLED_TAGS.get(record.get("status"))
     said = [*reply_shown(reply_body(output), OUTPUT_ID, label=OUTPUT_LABEL), {"tag": "hr"}] if output else []
-    words = [part for part in (words_fold(meta),) if part] if meta else []  # What he said, one line that opens.
+    words = [part for part in (origin_note(meta), words_fold(meta)) if part] if meta else []  # Scope/deep-link + owner words.
     if settled and meta and not legacy:
         doing = "member_settled" if meta.get("doing") == "member" else "about"
         meta = {**meta, "doing": doing, "says": says(meta.get("verb") or "你问", doing, meta.get("at") or "").strip()}
+    scope = str((meta or {}).get("scope") or "").strip()
 
     def outer(built):
         elements = [*words, *said, *built["body"]["elements"], *([files] if files else [])]
@@ -747,7 +750,7 @@ def mirror_fit(record, topic="", output="", ask=None, files=None) -> Fit:
                                          *elements]
             built["body"].update(padding=BODY_PADDING, vertical_spacing=BODY_SPACING)
         return banded(built)
-    return question_fit({**record, TOP_COPY: True}, topic, rowed=not legacy, outer=outer)
+    return question_fit({**record, TOP_COPY: True}, topic, rowed=not legacy, outer=outer, scope=scope)
 
 
 OUTPUT_NEXT = "这一轮的输出，问题在下一条"

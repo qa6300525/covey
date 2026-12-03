@@ -392,6 +392,81 @@ def _edit(state_dir, project_id, edit, also=None, now=None):
     return box[0]
 
 
+def seed_from(state_dir, source_project_id, target_project_id, *, entry_ids=None, include_decisions=False, now=None) -> list:
+    """Copy active long-term ``rule`` entries (plus any explicitly requested ``entry_ids`` or ``include_decisions``) from
+    ``source_project_id`` into ``target_project_id`` as seed memory, preserving provenance and redaction flags.
+    Reads the source outside the target's lock so two project locks are never nested."""
+    import shutil
+
+    if not projects.valid_id(source_project_id) or not projects.valid_id(target_project_id) or source_project_id == target_project_id:
+        return []
+    source_record = projects.read_record(state_dir, source_project_id)
+    if not source_record:
+        return []
+    wanted_ids = {str(x).strip() for x in (entry_ids or ()) if str(x).strip()}
+    source_rows = live(state_dir, source_record, style=False)
+    source_meta = _meta_rows(meta_path(state_dir, source_project_id))
+    candidates = []
+    tokens_to_copy = set()
+    for row in source_rows:
+        valid = "void" if row.get("deleted") else (row.get("valid") or "active")
+        if valid != "active" or str(row.get("applies") or "") == ONCE:
+            continue
+        parties = (row.get("asserted_by"), row.get("recorded_by"))
+        if all(p in turn_source.PARTIES for p in parties):
+            asserted = parties[0]
+        else:
+            asserted = turn_source.PARTY_OWNER if str(row.get("source") or "") in OWNERS else turn_source.PARTY_LEAD
+        layer = row.get("layer") or (
+            "decision"
+            if str(row.get("source") or "") in ANSWERS or (asserted != turn_source.PARTY_OWNER and row.get("kind") == "decision")
+            else "rule"
+        )
+        is_owner_rule = asserted == turn_source.PARTY_OWNER and layer == "rule"
+        if is_owner_rule or row["id"] in wanted_ids or (include_decisions and layer == "decision"):
+            candidates.append((dict(row), dict(source_meta.get(row["id"]) or {})))
+            qtok = ((source_meta.get(row["id"]) or {}).get("origin") or {}).get("question")
+            if isinstance(qtok, str) and TOKEN.fullmatch(qtok):
+                tokens_to_copy.add(qtok)
+    if not candidates:
+        return []
+    for qtok in tokens_to_copy:
+        try:
+            src_ans = answer_path(state_dir, source_project_id, qtok)
+            dst_ans = answer_path(state_dir, target_project_id, qtok)
+            if src_ans.is_file() and not dst_ans.exists():
+                dst_ans.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                shutil.copy2(src_ans, dst_ans)
+        except (OSError, ValueError):
+            pass
+
+    def edit(rows, meta):
+        existing_texts = {(r["kind"], r["text"]) for r in rows if not r["deleted"]}
+        existing_ids = {r["id"] for r in rows}
+        copied = []
+        for src_row, src_m in candidates:
+            if (src_row["kind"], src_row["text"]) in existing_texts:
+                continue
+            new_row = {
+                "id": src_row["id"] if src_row["id"] not in existing_ids else secrets.token_hex(3),
+                "kind": src_row["kind"],
+                "text": src_row["text"],
+                "source": src_row["source"],
+                "at": src_row["at"],
+                "deleted": 0,
+                **({"redacted": True} if src_row.get("redacted") else {}),
+            }
+            rows.append(new_row)
+            existing_ids.add(new_row["id"])
+            existing_texts.add((new_row["kind"], new_row["text"]))
+            if src_m:
+                meta[new_row["id"]] = _meta(src_m)
+            copied.append(new_row)
+        return copied
+
+    return _edit(state_dir, target_project_id, edit, now=now)
+
+
 def add(state_dir, project_id, text, kind="fact", source="lead", *, now=None, also=None, redacted=False, origin=None) -> tuple:
     """(the entry, whether it is new): ``text`` as an entry of ``kind``. The same text of the same kind that is still
     there is the one returned, not noted twice. ``also(record)``: more to change in the project's record in the same write.

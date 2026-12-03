@@ -89,19 +89,48 @@ def memory_view(ctx, job, *, redacted=None):
                                     redacted=marked(ctx.state_dir, topic) if redacted is None else redacted, since=since)
 
 
+def _member_focus(record, topic_id: str) -> tuple[str, list[str]]:
+    """(lead_goal_text, checklist lines for ``topic_id``) when explicitly set on ``record``."""
+    from covey.core import project_checklist
+
+    raw_lead_goal = record.get("lead_goal")
+    goal = " ".join(str(raw_lead_goal.get("text") if isinstance(raw_lead_goal, dict) else raw_lead_goal or "").split())[:240]
+    entries = project_checklist.items(record)
+    by_id = {item["id"]: item for item in entries}
+    lines: list[str] = []
+    for item in entries:
+        if topic_id not in project_checklist.topics_of(item):
+            continue
+        state_word = project_checklist.STATE_WORDS.get(item["state"], item["state"])
+        role_word = "主交付" if item.get("topic") == topic_id else "参与协作"
+        head = item.get("title") or item["criterion"]
+        deps = [f"{dep}({project_checklist.STATE_WORDS.get((by_id.get(dep) or {}).get('state', ''), '未知')})"
+                for dep in (item.get("needs") or ())]
+        extra = []
+        if deps:
+            extra.append("前置：" + "、".join(deps))
+        if item.get("gap"):
+            extra.append("缺口：" + item["gap"][:80])
+        suffix = f"（{'；'.join(extra)}）" if extra else ""
+        lines.append(f"  - [{item['id']} · {state_word} · {role_word}] {head[:120]}{suffix}")
+    return goal, lines
+
+
 def block(ctx, job, *, resumed: bool) -> str:
     """The project block for ``job``'s turn in ``ctx``'s topic: '' unless it is a topic of a project that is not cancelled.
     ``resumed``: the memory alone (the session read the library's index when it began). With COVEY_MEMORY=1 the memory is in
-    the one memory block (app/memory_turn.py), so only the library's index is here."""
+    the one memory block (app/memory_turn.py), so only the library's index and focus items are here."""
     try:
         found = member_record(ctx, job)
         if found is None:
             return ""
         pid, record = found
         state = ctx.state_dir
+        topic_id = str(getattr(job, "topic_id", "") or ctx.topic_id or "")
+        goal, checklist = _member_focus(record, topic_id)
         memory = [] if core_memory.enabled() else project_memory_lines(memory_view(ctx, job))
         library = [] if resumed else ["- " + line for line in project_library.index_lines(state, pid)]
-        return project_block(record.get("name"), memory, library, limit=None)
+        return project_block(record.get("name"), memory, library, limit=None, goal=goal, checklist=checklist)
     except (OSError, ValueError):  # the turn goes on without it
         return ""
 

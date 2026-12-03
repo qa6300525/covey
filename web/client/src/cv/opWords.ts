@@ -89,6 +89,8 @@ export const OP_NAME: Record<string, string> = {
   topic_archive: '归档',
   edit_resend: '修改并重发',
   council: '多模型讨论',
+  council_say: '讨论室插话',
+  council_decide: '请主模型决断',
   council_stop: '停止多模型讨论',
   queue_edit: '修改排队消息',
   queue_remove: '移出待发队列',

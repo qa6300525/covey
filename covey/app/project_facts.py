@@ -82,21 +82,25 @@ def member_state(job, status, now) -> str:
     return tone if tone in (STOPPED, CANCELLED) else DONE
 
 
-def member_view(state_dir, topic_id, now, url="", titles=None) -> Member:
+def member_view(state_dir, topic_id, now, url="", titles=None, *, record=None) -> Member:
     from covey.app import dispatch_cards as dc
+    from covey.core import project_checklist
 
     job = newest_job(state_dir, topic_id)
     status, body = dc.status_of(state_dir, {"topic_id": topic_id, "starts": True}, job, now)
     ended = status not in (dc.RUNNING, dc.WAITING)
-    at = (epoch_seconds((job or {}).get("updated_at")) or now) if ended else now
+    last_at = float(board_read.ended_at(job or {}) or epoch_seconds((job or {}).get("updated_at")) or 0.0)
+    at = (last_at or now) if ended else now
     seconds = run_seconds(timings_of(job or {}), None, at) if job is not None else None
     word = member_state(job, status, now)
     if word in (STOPPED, CANCELLED):  # Why it stopped and where, as the 看板 says it (its state is the fold's word).
         body = board_read.ended_line(job, now) or body
+    cold = bool(record and ended and project_checklist.is_cold_member(record, topic_id, last_at=last_at, live=not ended, now=now))
     return Member(topic_id=topic_id, status=word, label=topic_label(Path(state_dir), topic_id),
                   title=topic_title(Path(state_dir), topic_id), body=words(body), url=url,
                   took=dc.quantize(seconds) if seconds is not None else "",
-                  harness=(titles or {}).get(harness_of(state_dir, topic_id, job), "") if titles else "")
+                  harness=(titles or {}).get(harness_of(state_dir, topic_id, job), "") if titles else "",
+                  cold=cold)
 
 
 def lead_state(state_dir, record, now) -> str:
@@ -194,9 +198,16 @@ def facts(state_dir, record, now, titles=None, links=None, avatar="") -> Project
 
     links = links or {}
     pid, lead = str(record.get("id") or ""), str(record.get("lead_topic_id") or "")
-    topics = [topic for topic in (record.get("threads") or ()) if isinstance(topic, str)][:MEMBER_CAP]
-    members = tuple(member_view(state_dir, topic, now, (links.get("threads") or {}).get(topic, ""), titles)
-                    for topic in topics)
+    all_topics = [topic for topic in (record.get("threads") or ()) if isinstance(topic, str)]
+    all_members = [member_view(state_dir, topic, now, (links.get("threads") or {}).get(topic, ""), titles, record=record)
+                   for topic in all_topics]
+    if len(all_members) > MEMBER_CAP:
+        hot_members = [m for m in all_members if not m.cold]
+        cold_members = [m for m in all_members if m.cold]
+        kept_ids = {m.topic_id for m in (hot_members + cold_members[-max(0, MEMBER_CAP - len(hot_members)):])[:MEMBER_CAP]}
+        members = tuple(m for m in all_members if m.topic_id in kept_ids)
+    else:
+        members = tuple(all_members)
     waiting = next((member for member in members if member.status == WAITING), None)
     state = record.get("state")
     if state == projects.DONE:

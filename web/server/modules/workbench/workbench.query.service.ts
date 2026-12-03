@@ -1500,8 +1500,8 @@ export class WorkbenchQueryService {
       if (!text) throw new BadRequestException('请先写清楚要讨论的问题');
       if (Array.from(text).length > 20000) throw new BadRequestException('话太长（最多 20000 字）');
       const models: unknown = payload.models;
-      if (!Array.isArray(models) || !models.length || models.length > 3) {
-        throw new BadRequestException('models 要是 1–3 个模型');
+      if (!Array.isArray(models) || !models.length || models.length > 4) {
+        throw new BadRequestException('models 要是 1–4 个模型');
       }
       if (!models.every((m: unknown) => typeof m === 'string' && m.trim().length > 0 && m.length <= 200)) {
         throw new BadRequestException('models 里有不合法的模型名');
@@ -1511,6 +1511,34 @@ export class WorkbenchQueryService {
       }
       if (payload.angle !== undefined && !['balanced', 'critique', 'architecture'].includes(str(payload.angle))) {
         throw new BadRequestException('angle 不合法');
+      }
+      if (payload.mode !== undefined && !['classic', 'chatroom'].includes(str(payload.mode))) {
+        throw new BadRequestException('mode 不合法');
+      }
+      if (payload.auto_decide !== undefined && typeof payload.auto_decide !== 'boolean') {
+        throw new BadRequestException('auto_decide 要是布尔值');
+      }
+      return;
+    }
+    if (kind === 'council_say') {
+      if (!str(req.topic_key) || str(req.project_key)) throw new BadRequestException('council_say 要 topic_key、不带 project_key');
+      if (!isId(payload.council_id)) throw new BadRequestException('council_say 要 council_id');
+      const text: string = str(payload.text).trim();
+      if (!text) throw new BadRequestException('请写清楚要插话或追问的内容');
+      if (Array.from(text).length > 10000) throw new BadRequestException('插话太长（最多 10000 字）');
+      if (payload.target_keys !== undefined) {
+        if (!Array.isArray(payload.target_keys) || payload.target_keys.length > 4
+          || !payload.target_keys.every((k: unknown) => typeof k === 'string' && k.trim().length > 0 && k.length <= 200)) {
+          throw new BadRequestException('target_keys 不合法');
+        }
+      }
+      return;
+    }
+    if (kind === 'council_decide') {
+      if (!str(req.topic_key) || str(req.project_key)) throw new BadRequestException('council_decide 要 topic_key、不带 project_key');
+      if (!isId(payload.council_id)) throw new BadRequestException('council_decide 要 council_id');
+      if (payload.text !== undefined && (typeof payload.text !== 'string' || Array.from(payload.text).length > 4000)) {
+        throw new BadRequestException('决断附言太长（最多 4000 字）');
       }
       return;
     }

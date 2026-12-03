@@ -239,10 +239,8 @@ def project_memory_lines(view) -> list:
     return [*lines, f"专项记忆版本 {view['version']}。"] if lines else []
 
 
-def project_block(name, memory=(), library=(), limit: int | None = PROJECT_CHARS) -> str:
-    """The project's memory and library a topic of it reads: ``memory`` (lines, oldest first; past ``limit`` characters the
-    oldest are left out and a line says how many; ``limit`` None: lines already chosen, ``project_memory_lines``), then
-    ``library`` (the index's lines); '' when both are empty."""
+def project_block(name, memory=(), library=(), limit: int | None = PROJECT_CHARS, *, goal: str = "", checklist=()) -> str:
+    """The project's goal, checklist slice, memory and library a topic of it reads; '' when all are empty."""
     kept, used = [], 0
     for line in reversed(list(memory)):
         if limit is not None and used + len(line) + 1 > limit:
@@ -251,6 +249,16 @@ def project_block(name, memory=(), library=(), limit: int | None = PROJECT_CHARS
         used += len(line) + 1
     kept.reverse()
     blocks = []
+    goal_line = " ".join(str(goal or "").split())
+    check_lines = [str(line) for line in (checklist or ()) if str(line).strip()]
+    if goal_line or check_lines:
+        focus = [f"本话题属于专项「{name or '这个专项'}」："]
+        if goal_line:
+            focus.append(f"- 专项当前目标：{goal_line}")
+        if check_lines:
+            focus.append("- 本话题关联的目标检查表条目：")
+            focus.extend(check_lines)
+        blocks.append("\n".join(focus))
     if kept:
         left = len(list(memory)) - len(kept)
         blocks.append("\n".join([PROJECT_MEMORY_HEAD.format(name=name or "这个专项"), *kept,

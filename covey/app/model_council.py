@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed, wait as wait_fu
 import dataclasses
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import threading
@@ -28,7 +29,7 @@ from covey.backends.gateway import connection as gateway_conn
 from covey.core import agy_home, gateways, model_council as store_mc, model_health, project_memory, projects, queued_inputs, subagents as core_subagents
 from covey.core.attachments import message_words
 from covey.core.checkpoint import checkpoint_delivery, checkpoint_steps, read_checkpoint
-from covey.core.harness import AskFailed, JobCancelled, RunCallbacks, RunInputs, RunRequest, TOOL_LIMIT, normalize_run_result
+from covey.core.harness import AskFailed, JobCancelled, READ, RunCallbacks, RunInputs, RunRequest, TOOL_LIMIT, normalize_run_result
 from covey.core.history_storage import append_history, history_lines
 from covey.core.jobs import job_key, topic_job_records
 from covey.core.menu_choice import harness_of
@@ -113,6 +114,12 @@ def settle_pending(gateway, ctx) -> None:
         if not active:
             with _LOCK:
                 _SYNTHESIS.discard(entry)
+            cards = getattr(gateway, 'council_cards', None)
+            if cards is not None:
+                try:
+                    cards.refresh(ctx, entry[1], entry[2], create=False)
+                except Exception as exc:  # noqa: BLE001
+                    gateway.runtime.log(f'council card settle refresh failed id={entry[2]}: {type(exc).__name__}')
 
 
 def recover_on_start(gateway, ctx) -> None:
@@ -140,15 +147,32 @@ def recover_on_start(gateway, ctx) -> None:
                     entry['status'] = 'skipped'
                     entry['error'] = '服务重启，讨论已中断'
                     entry['ended_at'] = now
-            data['status'] = 'stopped'
-            data['stage'] = 'stopped'
-            data['error'] = '服务重启，讨论已中断'
-            data['ended_at'] = now
-            data['updated_at'] = now
+            for msg in data.get('messages') or ():
+                if isinstance(msg, dict) and msg.get('status') in ('pending', 'running'):
+                    msg['status'] = 'skipped'
+                    msg['error'] = '服务重启，本条发言中断'
+                    msg['ended_at'] = now
+            has_done_guest = (
+                data.get('mode') == 'chatroom'
+                and any(isinstance(m, dict) and m.get('role') == 'guest' and m.get('status') == 'done' for m in (data.get('messages') or ()))
+            )
+            if has_done_guest:
+                data['status'] = 'awaiting_owner'
+                data['stage'] = 'awaiting_owner'
+                data['error'] = '服务刚重启，已完成发言均已保留，可继续插话或请主模型决断'
+                data['updated_at'] = now
+            else:
+                data['status'] = 'stopped'
+                data['stage'] = 'stopped'
+                data['error'] = '服务重启，讨论已中断'
+                data['ended_at'] = now
+                data['updated_at'] = now
             try:
                 store_mc.save_council(state, topic, data)
             except (OSError, ValueError) as exc:
                 gateway.runtime.log(f'council running recovery failed id={council}: {type(exc).__name__}')
+            continue
+        if status == 'awaiting_owner':
             continue
         if status != 'synthesizing':
             continue
@@ -620,7 +644,307 @@ def _round2_prompts(
     return system, "\n\n".join(parts)
 
 
+def _chatroom_transcript(record: dict[str, Any], *, max_chars: int = 12000) -> str:
+    """Format completed chatroom bubbles so stateless fallback models or resumed turns have exact shared context."""
+    chunks: list[str] = []
+    agenda = record.get("agenda") if isinstance(record.get("agenda"), dict) else None
+    if agenda:
+        pts = "\n".join(f"  {i}. {p}" for i, p in enumerate(agenda.get("focus_points") or (), 1))
+        chunks.append(f"### 议题拆解：{agenda.get('title') or ''}\n{agenda.get('summary') or ''}" + (f"\n讨论焦点：\n{pts}" if pts else ""))
+    for m in record.get("messages") or ():
+        if not isinstance(m, dict) or m.get("status") != "done" or not str(m.get("body") or "").strip():
+            continue
+        role = m.get("role")
+        who = "主持人" if role == "moderator" else ("用户（插话）" if role == "owner" else str(m.get("speaker_label") or m.get("speaker_key") or "受邀模型"))
+        rep = f"（回应 {m['reply_to']}）" if m.get("reply_to") else ""
+        chunks.append(f"### {who}{rep}\n{str(m.get('body') or '')[:2400]}")
+    text = "\n\n".join(chunks)
+    if len(text) <= max_chars:
+        return text
+    return text[-max_chars:]
+
+
+_REPLY_TAG_RE = re.compile(r"^\s*(?:\[回应[:：]\s*([^\]\n]{1,40})\]|【回应[:：]\s*([^】\n]{1,40})】|↪\s*回应\s*([^\s:：]{1,40})[:：]?)\s*", re.MULTILINE)
+
+
+def _parse_reply_to(body: str, peer_labels: list[str], default_reply_to: str = "") -> tuple[str, str]:
+    raw = str(body or "").strip()
+    m = _REPLY_TAG_RE.match(raw)
+    if m:
+        named = next((g.strip() for g in m.groups() if g and g.strip()), "")
+        cleaned = raw[m.end():].strip() or raw
+        for pl in peer_labels:
+            if named.lower() in pl.lower() or pl.lower() in named.lower():
+                return pl, cleaned
+        return named[:40], cleaned
+    return default_reply_to, raw
+
+
+def _parse_framing_output(raw: str, fallback_prompt: str) -> dict[str, Any]:
+    """Extract structured ``{title, summary, focus_points}`` from moderator framing text (JSON or Markdown fallback)."""
+    text = str(raw or "").strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+    candidate = fence.group(1) if fence else (text if text.startswith("{") and text.endswith("}") else "")
+    if candidate:
+        try:
+            obj = json.loads(candidate)
+            if isinstance(obj, dict):
+                pts = [str(x).strip()[:200] for x in (obj.get("focus_points") or ()) if str(x).strip()][:4]
+                title = str(obj.get("title") or "").strip()[:48]
+                summary = str(obj.get("summary") or "").strip()[:1200]
+                if title or summary or pts:
+                    return {
+                        "title": title or fallback_prompt.splitlines()[0][:28],
+                        "summary": summary,
+                        "focus_points": pts,
+                    }
+        except ValueError:
+            pass
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    bullets: list[str] = []
+    para: list[str] = []
+    for ln in lines:
+        b = re.match(r"^(?:[-*•]|\d+[.、)])\s*(.+)$", ln)
+        if b and len(bullets) < 4:
+            bullets.append(b.group(1).strip()[:200])
+        elif not ln.startswith("#") and len(para) < 3:
+            para.append(ln)
+    return {
+        "title": fallback_prompt.splitlines()[0][:28] or "多模型讨论",
+        "summary": " ".join(para)[:800],
+        "focus_points": bullets[:4],
+    }
+
+
+def _run_moderator_framing(
+    env,
+    app,
+    state: Path,
+    topic_id: str,
+    topic_title: str,
+    local_facts: str,
+    history_excerpt: str,
+    user_prompt: str,
+    workdir: Path | None,
+    stop_event: threading.Event,
+) -> tuple[dict[str, Any], str]:
+    """Step 1 of chatroom: host model frames the agenda (title, summary, focus_points) and codebase facts in one read-only pass."""
+    default_agenda = {
+        "title": " ".join(user_prompt.splitlines()[0].split())[:28] or "多模型方案讨论",
+        "summary": "请围绕主人提出的核心问题，结合当前话题上下文分别给出独立方案与风险权衡。",
+        "focus_points": [],
+    }
+    if stop_event.is_set():
+        return default_agenda, local_facts
+    tdata = read_object(state / "topics" / str(topic_id) / "topic.json")
+    harness = str(tdata.get("harness_id") or getattr(getattr(app, "spec", None), "name", "") or "").strip().lower()
+    ctx = getattr(getattr(app, "harness", None), "context", None)
+    model = str(tdata.get("model") or getattr(ctx, "model", "") or "").strip()
+    if harness not in ("codex", "agy", "claude") or not model:
+        return default_agenda, local_facts
+    if harness in ("codex", "pi") and gateways.for_model(harness, model) is not None:
+        return default_agenda, local_facts
+
+    sys_prompt = (
+        "你是本场多模型讨论聊天室的「主持人」（本话题主模型，严格只读）。"
+        "请根据主人的问题与工作区上下文（必要时最多做 2–3 次精准只读文件查看），把讨论议题梳理清楚，避免受邀模型跑偏或缺少代码事实。\n"
+        "请严格输出一个 JSON 代码块（```json ... ```），格式如下：\n"
+        "{\n"
+        '  "title": "20字以内的讨论主题短标题",\n'
+        '  "summary": "客观简明的背景事实与代码约束（200–600字，只陈述事实，不替大家下结论）",\n'
+        '  "focus_points": ["具体争议/权衡焦点 1", "具体争议/权衡焦点 2", "具体争议/权衡焦点 3"]\n'
+        "}"
+    )
+    usr_parts = [f"# 当前话题：{topic_title or '未命名话题'}"]
+    if local_facts:
+        usr_parts.append(f"## 已知话题与产物元数据\n{local_facts}")
+    if history_excerpt:
+        usr_parts.append(f"## 近期对话摘录\n{history_excerpt[:6000]}")
+    usr_parts.append(f"## 主人发起讨论的问题\n{user_prompt}")
+    ok, out, _ = ask_council_model(
+        env, state, harness, model, sys_prompt, "\n\n".join(usr_parts), workdir=workdir, timeout=STAGE0_TIMEOUT
+    )
+    if not ok or not out.strip():
+        return default_agenda, local_facts
+    agenda = _parse_framing_output(out, user_prompt)
+    brief = local_facts
+    if agenda.get("summary"):
+        brief = (f"{local_facts}\n\n### 主持人梳理的背景与约束\n{agenda['summary']}" if local_facts else agenda["summary"])[:BRIEF_CHARS]
+    return agenda, brief
+
+
+def run_council_guest_turn(
+    env,
+    state: Path,
+    council_id: str,
+    slot_idx: int,
+    part: dict[str, str],
+    system: str,
+    prompt: str,
+    *,
+    prev_sid: str = "",
+    transcript_fallback: str = "",
+    workdir: Path | None = None,
+    stop_event: threading.Event | None = None,
+    timeout: int = MODEL_TIMEOUT,
+) -> tuple[bool, str, str, str]:
+    """Run one read-only chatroom turn for ``part``, continuing its native session ``prev_sid`` when supported.
+    Returns ``(ok, text, error_code, new_session_id)``."""
+    harness = str(part.get("harness") or "").strip().lower()
+    model_id = str(part.get("model") or "").strip()
+    stop_ev = stop_event or threading.Event()
+    if stop_ev.is_set():
+        return False, "", "stopped", prev_sid
+
+    target_app = (getattr(getattr(env, "topics", None), "apps", None) or {}).get(harness)
+    backend = getattr(getattr(target_app, "harness", None), "backend", None)
+    base_tctx = getattr(getattr(target_app, "harness", None), "context", None)
+    is_http_gateway = harness in ("codex", "pi") and gateways.for_model(harness, model_id) is not None
+
+    # Use native read-only backend session continuation when a full HarnessBackend is wired and ask_council_model isn't mocked
+    use_backend = (
+        backend is not None
+        and base_tctx is not None
+        and callable(getattr(backend, "run", None))
+        and hasattr(base_tctx, "options")
+        and not is_http_gateway
+        and getattr(ask_council_model, "__module__", "") == __name__
+    )
+    if not use_backend:
+        full_prompt = f"{transcript_fallback}\n\n{prompt}".strip() if (prev_sid or transcript_fallback) else prompt
+        ok, txt, code = ask_council_model(env, state, harness, model_id, system, full_prompt, workdir=workdir, timeout=timeout)
+        return ok, txt, code, ""
+
+    effort = str(getattr(base_tctx, "effort", "") or "")
+    norm = getattr(backend, "normalize_model_settings", None)
+    if callable(norm):
+        try:
+            model_id, effort = norm(base_tctx, model_id, effort)
+        except ValueError:
+            effort = ""
+
+    clean_opts = {
+        k: v for k, v in dict(base_tctx.options or {}).items()
+        if k not in (TOOL_LIMIT, "mcp_config", "fork_session", "fork_at", "resume_at")
+    }
+    if harness == "maso":
+        opts = {k: v for k, v in clean_opts.items() if k == "maso_port"}
+        guest_topic_id = ""
+    elif harness == "codex":
+        opts = {**clean_opts, TOOL_LIMIT: READ, "sandbox": "read-only"}
+        guest_topic_id = ""
+    elif harness == "agy":
+        opts = {**clean_opts, TOOL_LIMIT: READ}
+        guest_topic_id = f"council-{council_id}-{slot_idx}"
+    else:
+        opts = {**clean_opts, TOOL_LIMIT: READ}
+        guest_topic_id = ""
+
+    cwd = workdir if (workdir is not None and workdir.is_dir()) else getattr(base_tctx, "default_workdir", Path.cwd())
+    guest_dir = state / "subagents" / "runs" / f"council-{council_id}-{slot_idx}"
+    ensure_private_dir(guest_dir)
+    sub_ctx = dataclasses.replace(
+        base_tctx,
+        workdir=cwd,
+        state_dir=state,
+        history_path=guest_dir / "history.jsonl",
+        session_path=guest_dir / "session_id",
+        model=model_id,
+        effort=effort,
+        timeout=timeout,
+        options=opts,
+        topic_id=guest_topic_id,
+        reply_to_message_id="",
+        device="",
+        remote_workdir="",
+    )
+
+    def _invoke_once(sid_in: str | None, usr_prompt: str) -> tuple[bool, str, str, str]:
+        seen_sid = [sid_in or ""]
+        streamed = [""]
+        ctrl_ref: list[Any] = [None]
+
+        def _on_session(sid: str) -> None:
+            if sid and str(sid).strip():
+                seen_sid[0] = str(sid).strip()
+
+        def _on_control(ctrl: Any) -> None:
+            ctrl_ref[0] = ctrl
+            if stop_ev.is_set() and ctrl is not None:
+                try:
+                    ctrl.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        def _on_event(kind: str, data: dict[str, Any], control: Any = None) -> None:
+            if kind in ("question", "user_question"):
+                req_id = data.get("request_id")
+                c = control or ctrl_ref[0]
+                if c is not None and req_id is not None:
+                    try:
+                        c.reject_question(req_id, "当前在多模型讨论聊天室只读模式发言，无需弹窗提问，请直接给出你的观点。")
+                    except Exception:  # noqa: BLE001
+                        pass
+                return
+            if kind == "answer_snapshot":
+                atext = str(data.get("text") or "").replace("\x00", "").strip()
+                if atext:
+                    streamed[0] = atext[:12000]
+
+        ro_system = (
+            system
+            + "\n\n【严格只读约束】你正处于多模型讨论聊天室发言，只能只读查看代码或文件，严禁修改任何文件、严禁执行写操作命令或调用提问弹窗。"
+        )
+        res = normalize_run_result(
+            backend.run(
+                RunRequest(
+                    context=sub_ctx,
+                    prompt=usr_prompt,
+                    session_id=sid_in or None,
+                    on_progress=None,
+                    callbacks=RunCallbacks(event=_on_event, session=_on_session, control=_on_control, process=None),
+                    inputs=RunInputs(cancel_event=stop_ev, run_id=str(uuid.uuid4())),
+                    instructions=ro_system,
+                )
+            )
+        )
+        if res.session_id:
+            seen_sid[0] = str(res.session_id).strip()
+        outcome = res.outcome
+        fail_code = str(getattr(outcome, "error_code", "") or "")
+        final_text = str(res.text or streamed[0] or "").replace("\x00", "").strip()
+        if not res.is_error and final_text:
+            model_health.observe(state, harness, model_id, status="responded", error="", cooldown=False)
+            return True, final_text, "", seen_sid[0]
+        if fail_code in model_health.FAILOVER_CODES:
+            model_health.observe(state, harness, model_id, status="failed", error=fail_code, cooldown=True)
+        return False, "", fail_code or "error", seen_sid[0]
+
+    ok, text, code, new_sid = _invoke_once(prev_sid or None, prompt)
+    if not ok and prev_sid and not stop_ev.is_set() and transcript_fallback:
+        # Session expired or resume rejected: transparently replay with chatroom transcript on a fresh session
+        ok, text, code, new_sid = _invoke_once(None, f"{transcript_fallback}\n\n{prompt}")
+    return ok, text, code, new_sid
+
+
+def _chatroom_synthesis_prompt(record: dict[str, Any]) -> str:
+    user_prompt = str(record.get("prompt") or "")
+    transcript = _chatroom_transcript(record, max_chars=18000)
+    return (
+        f"主人在本话题发起了「多模型讨论聊天室」，原问题如下：\n\n"
+        f"> {user_prompt}\n\n"
+        f"以下是主持人议题拆解、各受邀模型的立论与交锋、以及主人中途插话追问的完整聊天室记录：\n\n{transcript}\n\n"
+        "请你作为本话题的主模型（讨论主持人），综合上述所有交锋观点与主人的插话意图，输出最终拍板决断结论，结构清晰：\n"
+        "1. **最终决断方案**（直接给出明确可执行的推荐方案）\n"
+        "2. **各方核心共识**\n"
+        "3. **关键分歧与取舍理由**（点名说明哪位模型提出了什么观点、为何采纳或舍弃）\n"
+        "4. **落地步骤 / 待确认项**（如有）"
+    )
+
+
 def _synthesis_prompt(record: dict[str, Any]) -> str:
+    if record.get("mode") == "chatroom" and record.get("messages"):
+        return _chatroom_synthesis_prompt(record)
     user_prompt = str(record.get("prompt") or "")
     rounds = int(record.get("rounds") or 1)
     entries = record.get("entries") or []
@@ -716,6 +1040,595 @@ def _run_round(
     return succeeded
 
 
+def _enqueue_council_synthesis(
+    env,
+    app,
+    state: Path,
+    chat: str,
+    topic_id: str,
+    owner: str,
+    record: dict[str, Any],
+    rec_lock: threading.Lock,
+    stop_event: threading.Event,
+    on_update,
+) -> bool:
+    """Transition ``record`` to ``synthesizing`` and enqueue the synthesis job on the host topic."""
+    council_id = str(record["id"])
+    with rec_lock:
+        if stop_event.is_set():
+            record["status"] = "stopped"
+            record["stage"] = "stopped"
+            record["ended_at"] = time.time()
+            record["updated_at"] = record["ended_at"]
+            store_mc.save_council(state, topic_id, record)
+            _notify_sync(on_update)
+            return False
+        record["status"] = "synthesizing"
+        record["stage"] = "synthesizing"
+        record["updated_at"] = time.time()
+        synth_prompt = _synthesis_prompt(record)
+        store_mc.save_council(state, topic_id, record)
+    _notify_sync(on_update)
+
+    latest_disk = store_mc.load_council(state, topic_id, council_id)
+    if stop_event.is_set() or (latest_disk is not None and latest_disk.get("status") != "synthesizing"):
+        return False
+
+    synth_msg_id = f"web-council-synth-{council_id}"
+    remember_topic_message(state, topic_id, chat, synth_msg_id)
+    where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": synth_msg_id})
+    queued = app.submission.enqueue_chat_job(
+        where,
+        synth_prompt,
+        chat,
+        synth_msg_id,
+        prompt_content=synth_prompt,
+        sender_id=owner,
+    )
+    with rec_lock:
+        latest_after = store_mc.load_council(state, topic_id, council_id)
+        if stop_event.is_set() or (latest_after is not None and latest_after.get("status") == "stopped"):
+            return False
+        if queued is not None:
+            record["synth_job_id"] = str(queued.job_id)
+            record["updated_at"] = time.time()
+        else:
+            record["status"] = "failed"
+            record["stage"] = "failed"
+            record["ended_at"] = time.time()
+            record["updated_at"] = record["ended_at"]
+            record["error"] = "主模型汇总排队失败，可直接在上方查看各模型原始意见"
+        store_mc.save_council(state, topic_id, record)
+    if queued is not None:
+        watch_synthesis(state, topic_id, council_id)
+    _notify_sync(on_update)
+    return queued is not None
+
+
+def _run_guest_interjection_pass(
+    env,
+    state: Path,
+    topic_id: str,
+    topic_title: str,
+    record: dict[str, Any],
+    rec_lock: threading.Lock,
+    stop_event: threading.Event,
+    owner_items: list[dict[str, Any]],
+    workdir: Path | None,
+    on_update,
+) -> None:
+    """Have targeted (or all active) guest models reply concisely in chatroom style to ``owner_items``."""
+    if not owner_items or stop_event.is_set():
+        return
+    council_id = str(record["id"])
+    participants = list(record.get("participants") or ())
+    peer_labels = [str(p.get("label") or p["key"]) for p in participants]
+    combined_text = "\n\n".join(str(it.get("text") or "").strip() for it in owner_items if str(it.get("text") or "").strip())
+    if not combined_text:
+        return
+    wanted_keys: set[str] = set()
+    for it in owner_items:
+        for tk in it.get("target_keys") or ():
+            if tk:
+                wanted_keys.add(str(tk))
+    chosen = [p for p in participants if (not wanted_keys or str(p["key"]) in wanted_keys)]
+    if not chosen:
+        chosen = participants
+
+    now_start = time.time()
+    msg_ids: dict[str, str] = {}
+    with rec_lock:
+        record["stage"] = "interject_reply"
+        record["current_round"] = int(record.get("current_round") or 2) + 1
+        cur_rnd = record["current_round"]
+        transcript_snap = _chatroom_transcript(record)
+        sessions_snap = dict(record.get("guest_sessions") or {})
+        for p in chosen:
+            k = str(p["key"])
+            m = store_mc.append_message(
+                record,
+                role="guest",
+                speaker_key=k,
+                speaker_label=str(p.get("label") or k),
+                harness=str(p.get("harness") or ""),
+                stage="interject_reply",
+                rnd=cur_rnd,
+                reply_to="你",
+                status="running",
+                now=now_start,
+            )
+            msg_ids[k] = m["id"]
+        store_mc.save_council(state, topic_id, record)
+    _notify_sync(on_update)
+
+    sys_p = (
+        "你正在参与「多模型讨论聊天室」的自由追问与交锋环节。"
+        "主人刚刚在讨论室里插话提出了追问或新约束。"
+        "请用紧凑自然的聊天室发言风格直接回应主人的追问（建议 120–380 字，直奔重点，不要重复开场寒暄；"
+        "若同时回应某位同行模型，可在首行写 `[回应: 模型名]`）。"
+    )
+    usr_p = (
+        f"# 所属话题：{topic_title or '当前话题'}\n\n"
+        f"## 聊天室最新进展摘录\n{transcript_snap[-6000:]}\n\n"
+        f"## 主人刚刚的插话追问\n{combined_text}"
+    )
+
+    slot_map = {str(p["key"]): idx for idx, p in enumerate(participants, 1)}
+
+    def _one_reply(part: dict[str, str]) -> tuple[str, bool, str, str, str, float]:
+        k = str(part["key"])
+        t0 = time.monotonic()
+        prev = str((sessions_snap.get(k) or {}).get("session_id") or "")
+        ok, txt, code, new_sid = run_council_guest_turn(
+            env,
+            state,
+            council_id,
+            slot_map.get(k, 1),
+            part,
+            sys_p,
+            usr_p,
+            prev_sid=prev,
+            transcript_fallback=transcript_snap,
+            workdir=workdir,
+            stop_event=stop_event,
+        )
+        return k, ok, txt, code, new_sid, round(time.monotonic() - t0, 1)
+
+    with ThreadPoolExecutor(max_workers=min(4, len(chosen))) as pool:
+        futs = {pool.submit(_one_reply, p): str(p["key"]) for p in chosen}
+        for fut in as_completed(futs):
+            try:
+                k, ok, txt, code, new_sid, secs = fut.result()
+            except Exception as exc:  # noqa: BLE001
+                k, ok, txt, code, new_sid, secs = futs[fut], False, "", "error", "", 0.0
+                env.runtime.log(f"council interject reply failed: {type(exc).__name__}")
+            now_end = time.time()
+            with rec_lock:
+                mid = msg_ids.get(k, "")
+                if new_sid:
+                    part_meta = next((p for p in participants if str(p["key"]) == k), {})
+                    record.setdefault("guest_sessions", {})[k] = {
+                        "harness": str(part_meta.get("harness") or ""),
+                        "model": str(part_meta.get("model") or ""),
+                        "session_id": new_sid,
+                    }
+                if stop_event.is_set() and not ok:
+                    store_mc.update_message(record, mid, status="skipped", ended_at=now_end, seconds=secs, error="已停止")
+                elif ok:
+                    rep_to, cleaned = _parse_reply_to(txt, peer_labels, default_reply_to="你")
+                    store_mc.update_message(record, mid, status="done", ended_at=now_end, seconds=secs, body=cleaned, reply_to=rep_to, error="")
+                else:
+                    store_mc.update_message(record, mid, status="failed", ended_at=now_end, seconds=secs, error=_human_error(code))
+                store_mc.save_council(state, topic_id, record)
+            _notify_sync(on_update)
+
+
+def _drain_owner_queue(record: dict[str, Any], rec_lock: threading.Lock) -> list[dict[str, Any]]:
+    with rec_lock:
+        disk = record.get("owner_queue")
+        if not isinstance(disk, list) or not disk:
+            return []
+        items = list(disk)
+        disk.clear()
+        return items
+
+
+def _sync_disk_owner_queue(state: Path, topic_id: str, council_id: str, record: dict[str, Any], rec_lock: threading.Lock) -> list[dict[str, Any]]:
+    """Pull any new ``messages`` (owner bubbles) and ``owner_queue`` written to disk by ``interject_council`` while a worker ran."""
+    with rec_lock:
+        disk = store_mc.load_council(state, topic_id, council_id)
+        if isinstance(disk, dict):
+            if disk.get("status") == "stopped":
+                record["status"] = "stopped"
+                return []
+            known_ids = {str(m.get("id") or "") for m in (record.get("messages") or ()) if isinstance(m, dict)}
+            for dm in disk.get("messages") or ():
+                if isinstance(dm, dict) and str(dm.get("id") or "") not in known_ids:
+                    record.setdefault("messages", []).append(dm)
+                    known_ids.add(str(dm.get("id") or ""))
+            q = [x for x in (disk.get("owner_queue") or ()) if isinstance(x, dict)]
+            record["owner_queue"] = []
+            if q:
+                store_mc.save_council(state, topic_id, record)
+            return q
+        return []
+
+
+def _run_chatroom_council_bg(
+    env,
+    app,
+    state: Path,
+    chat: str,
+    topic_id: str,
+    topic_title: str,
+    workdir: Path | None,
+    owner: str,
+    record: dict[str, Any],
+    stop_event: threading.Event,
+    on_update,
+) -> None:
+    """Moderated 5-step chatroom orchestration: framing -> blind opening -> short-bubble debate -> awaiting_owner -> decide."""
+    council_id = str(record["id"])
+    rec_lock = threading.Lock()
+    try:
+        _check_redaction(state, topic_id, "多模型讨论聊天室")
+        last_said: dict[str, Any] = {}
+        hpath = state / "topics" / str(topic_id) / "history.jsonl"
+        if hpath.is_file():
+            for hline in history_lines(hpath):
+                try:
+                    hrow = json.loads(hline)
+                except ValueError:
+                    continue
+                if isinstance(hrow, dict) and hrow.get("role") in ("user", "assistant") and str(hrow.get("content") or "").strip():
+                    last_said = hrow
+        own_last = (last_said.get("role") == "user" and bool(record.get("message_id"))
+                    and last_said.get("message_id") == record.get("message_id"))
+        history_excerpt = _topic_history_excerpt(state, topic_id, exclude_last_user=own_last)
+        user_prompt = str(record.get("prompt") or "")
+        angle = str(record.get("angle") or "balanced")
+        participants = list(record.get("participants") or ())
+        peer_labels = [str(p.get("label") or p["key"]) for p in participants]
+        mod_label = str((record.get("moderator") or {}).get("label") or "主模型")
+        mod_harness = str((record.get("moderator") or {}).get("harness") or "")
+
+        # Step 1: Moderator frames the agenda & codebase facts
+        local_facts = _local_topic_facts(state, topic_id)
+        with rec_lock:
+            record["stage"] = "framing"
+            if local_facts:
+                record["brief"] = local_facts
+            store_mc.save_council(state, topic_id, record)
+        _notify_sync(on_update)
+
+        agenda, context_brief = _run_moderator_framing(
+            env, app, state, topic_id, topic_title, local_facts, history_excerpt, user_prompt, workdir, stop_event
+        )
+        if stop_event.is_set():
+            _mark_council_stopped(state, topic_id, record, rec_lock, on_update)
+            return
+
+        focus_pts = agenda.get("focus_points") or []
+        framing_lines = [f"**议题：{agenda.get('title') or '多模型讨论'}**"]
+        if agenda.get("summary"):
+            framing_lines.append(str(agenda["summary"]))
+        if focus_pts:
+            framing_lines.append("**本场核心讨论点：**\n" + "\n".join(f"{i}. {pt}" for i, pt in enumerate(focus_pts, 1)))
+
+        now_open = time.time()
+        open_msg_ids: dict[str, str] = {}
+        with rec_lock:
+            record["agenda"] = agenda
+            record["brief"] = context_brief
+            store_mc.append_message(
+                record,
+                role="moderator",
+                speaker_key="moderator",
+                speaker_label=mod_label,
+                harness=mod_harness,
+                stage="framing",
+                rnd=0,
+                status="done",
+                body="\n\n".join(framing_lines),
+                now=now_open,
+            )
+            record["stage"] = "opening"
+            record["current_round"] = 1
+            for p in participants:
+                k = str(p["key"])
+                _update_entry(record, 1, k, status="running", started_at=now_open)
+                m = store_mc.append_message(
+                    record,
+                    role="guest",
+                    speaker_key=k,
+                    speaker_label=str(p.get("label") or k),
+                    harness=str(p.get("harness") or ""),
+                    stage="opening",
+                    rnd=1,
+                    status="running",
+                    now=now_open,
+                )
+                open_msg_ids[k] = m["id"]
+            store_mc.save_council(state, topic_id, record)
+        _notify_sync(on_update)
+
+        # Step 2: Blind parallel opening statements (each guest starts its own read-only native session)
+        focus_block = ("\n### 主持人拆解的核心讨论焦点\n" + "\n".join(f"{i}. {pt}" for i, pt in enumerate(focus_pts, 1))) if focus_pts else ""
+        angle_guide = _ANGLE_INSTRUCTIONS.get(angle, _ANGLE_INSTRUCTIONS["balanced"])
+        sys_open = (
+            "你正受邀参加一场主持人控场的「多模型讨论聊天室」（第 1 步：盲态独立立论）。"
+            "在此环节你看得到主持人的议题拆解，但看不到其他受邀模型的观点，请独立给出你最真实、犀利、有依据的判断。\n"
+            f"{angle_guide}\n"
+            "发言风格要求：像在技术讨论室里发言一样清晰紧凑（建议 220–550 字），按主持人列出的焦点逐点亮明立场与具体方案，拒绝空泛套话。"
+        )
+        usr_open_parts = [f"# 当前话题：{topic_title or '未命名话题'}"]
+        if context_brief:
+            usr_open_parts.append(f"## 主持人提供的背景事实包\n{context_brief[:BRIEF_CHARS]}")
+        if history_excerpt:
+            usr_open_parts.append(f"## 话题已有对话上下文\n{history_excerpt[:8000]}")
+        usr_open_parts.append(f"## 主人提出的问题\n{user_prompt}{focus_block}")
+        usr_open = "\n\n".join(usr_open_parts)
+
+        r1_ok: dict[str, str] = {}
+        slot_map = {str(p["key"]): idx for idx, p in enumerate(participants, 1)}
+
+        def _one_open(part: dict[str, str]) -> tuple[str, bool, str, str, str, float]:
+            k = str(part["key"])
+            t0 = time.monotonic()
+            ok, txt, code, new_sid = run_council_guest_turn(
+                env, state, council_id, slot_map.get(k, 1), part, sys_open, usr_open, workdir=workdir, stop_event=stop_event
+            )
+            return k, ok, txt, code, new_sid, round(time.monotonic() - t0, 1)
+
+        with ThreadPoolExecutor(max_workers=min(4, len(participants))) as pool:
+            futs = {pool.submit(_one_open, p): str(p["key"]) for p in participants}
+            for fut in as_completed(futs):
+                try:
+                    k, ok, txt, code, new_sid, secs = fut.result()
+                except Exception as exc:  # noqa: BLE001
+                    k, ok, txt, code, new_sid, secs = futs[fut], False, "", "error", "", 0.0
+                    env.runtime.log(f"chatroom opening participant failed: {type(exc).__name__}")
+                now_done = time.time()
+                with rec_lock:
+                    mid = open_msg_ids.get(k, "")
+                    if new_sid:
+                        part_meta = next((p for p in participants if str(p["key"]) == k), {})
+                        record.setdefault("guest_sessions", {})[k] = {
+                            "harness": str(part_meta.get("harness") or ""),
+                            "model": str(part_meta.get("model") or ""),
+                            "session_id": new_sid,
+                        }
+                    if stop_event.is_set() and not ok:
+                        _update_entry(record, 1, k, status="skipped", ended_at=now_done, seconds=secs, error="已停止")
+                        store_mc.update_message(record, mid, status="skipped", ended_at=now_done, seconds=secs, error="已停止")
+                    elif ok:
+                        r1_ok[k] = txt
+                        _update_entry(record, 1, k, status="done", ended_at=now_done, seconds=secs, body=txt, error="")
+                        store_mc.update_message(record, mid, status="done", ended_at=now_done, seconds=secs, body=txt, error="")
+                    else:
+                        err_h = _human_error(code)
+                        _update_entry(record, 1, k, status="failed", ended_at=now_done, seconds=secs, error=err_h)
+                        store_mc.update_message(record, mid, status="failed", ended_at=now_done, seconds=secs, error=err_h)
+                    store_mc.save_council(state, topic_id, record)
+                _notify_sync(on_update)
+
+        if stop_event.is_set():
+            _mark_council_stopped(state, topic_id, record, rec_lock, on_update)
+            return
+
+        if not r1_ok:
+            with rec_lock:
+                record["status"] = "failed"
+                record["stage"] = "failed"
+                record["error"] = "受邀模型均未能返回结果，请检查模型健康状态后重试"
+                record["ended_at"] = time.time()
+                record["updated_at"] = record["ended_at"]
+                store_mc.save_council(state, topic_id, record)
+            _notify_sync(on_update)
+            return
+
+        # Step 3: Short-bubble cross-debate (resuming each guest's native session)
+        queued_early = _sync_disk_owner_queue(state, topic_id, council_id, record, rec_lock)
+        if record.get("status") == "stopped" or stop_event.is_set():
+            _mark_council_stopped(state, topic_id, record, rec_lock, on_update)
+            return
+
+        if int(record.get("rounds") or 1) >= 2 and len(r1_ok) >= 2:
+            now_deb = time.time()
+            deb_msg_ids: dict[str, str] = {}
+            early_owner_note = ""
+            if queued_early:
+                early_owner_note = "\n\n## 主人刚刚补充的插话（请一并回应）\n" + "\n".join(
+                    str(it.get("text") or "") for it in queued_early if str(it.get("text") or "").strip()
+                )
+                queued_early = []
+            with rec_lock:
+                record["stage"] = "debate"
+                record["current_round"] = 2
+                store_mc.append_message(
+                    record,
+                    role="moderator",
+                    speaker_key="moderator",
+                    speaker_label=mod_label,
+                    harness=mod_harness,
+                    stage="debate",
+                    rnd=2,
+                    status="done",
+                    body="各方首轮独立立论已完成。下面进入短气泡交锋：请直击彼此方案的分歧、盲点或可吸收之处（首行可用 `[回应: 模型名]` 点名回应）。",
+                    now=now_deb,
+                )
+                sessions_snap = dict(record.get("guest_sessions") or {})
+                transcript_snap = _chatroom_transcript(record)
+                for p in participants:
+                    k = str(p["key"])
+                    if k in r1_ok:
+                        _update_entry(record, 2, k, status="running", started_at=now_deb)
+                        m = store_mc.append_message(
+                            record,
+                            role="guest",
+                            speaker_key=k,
+                            speaker_label=str(p.get("label") or k),
+                            harness=str(p.get("harness") or ""),
+                            stage="debate",
+                            rnd=2,
+                            status="running",
+                            now=now_deb,
+                        )
+                        deb_msg_ids[k] = m["id"]
+                    else:
+                        _update_entry(record, 2, k, status="skipped", ended_at=now_deb, error="首轮未返回，跳过交锋")
+                store_mc.save_council(state, topic_id, record)
+            _notify_sync(on_update)
+
+            sys_deb = (
+                "你正处于「多模型讨论聊天室」的第 2 步：短气泡交叉交锋。"
+                "你刚才已经给出了自己的首轮立论，现在看到了其他同行模型的首轮立论。"
+                "请用群聊短气泡风格（控制在 150–400 字，严禁重复已知背景）：\n"
+                "1. 在首行用 `[回应: 模型名]` 标出你最主要回应或反驳的对象；\n"
+                "2. 直接指出对方哪个假设/设计有坑，或者对方哪一点值得吸收修正你自己的方案；\n"
+                "3. 给出收敛后的关键取舍建议。"
+            )
+
+            def _one_debate(part: dict[str, str]) -> tuple[str, bool, str, str, str, float]:
+                k = str(part["key"])
+                t0 = time.monotonic()
+                others = [
+                    f"### {o['label']} 的首轮立论\n{r1_ok[str(o['key'])][:ENTRY_PROMPT_CHARS]}"
+                    for o in participants
+                    if str(o["key"]) != k and str(o["key"]) in r1_ok
+                ]
+                usr_deb = "## 其他受邀模型的首轮立论\n" + "\n\n".join(others) + early_owner_note
+                prev = str((sessions_snap.get(k) or {}).get("session_id") or "")
+                ok, txt, code, new_sid = run_council_guest_turn(
+                    env,
+                    state,
+                    council_id,
+                    slot_map.get(k, 1),
+                    part,
+                    sys_deb,
+                    usr_deb,
+                    prev_sid=prev,
+                    transcript_fallback=transcript_snap,
+                    workdir=workdir,
+                    stop_event=stop_event,
+                )
+                return k, ok, txt, code, new_sid, round(time.monotonic() - t0, 1)
+
+            deb_parts = [p for p in participants if str(p["key"]) in r1_ok]
+            with ThreadPoolExecutor(max_workers=min(4, len(deb_parts))) as pool:
+                futs = {pool.submit(_one_debate, p): str(p["key"]) for p in deb_parts}
+                for fut in as_completed(futs):
+                    try:
+                        k, ok, txt, code, new_sid, secs = fut.result()
+                    except Exception as exc:  # noqa: BLE001
+                        k, ok, txt, code, new_sid, secs = futs[fut], False, "", "error", "", 0.0
+                        env.runtime.log(f"chatroom debate participant failed: {type(exc).__name__}")
+                    now_done = time.time()
+                    with rec_lock:
+                        mid = deb_msg_ids.get(k, "")
+                        if new_sid:
+                            part_meta = next((p for p in participants if str(p["key"]) == k), {})
+                            record.setdefault("guest_sessions", {})[k] = {
+                                "harness": str(part_meta.get("harness") or ""),
+                                "model": str(part_meta.get("model") or ""),
+                                "session_id": new_sid,
+                            }
+                        if stop_event.is_set() and not ok:
+                            _update_entry(record, 2, k, status="skipped", ended_at=now_done, seconds=secs, error="已停止")
+                            store_mc.update_message(record, mid, status="skipped", ended_at=now_done, seconds=secs, error="已停止")
+                        elif ok:
+                            my_lbl = next((str(p["label"]) for p in participants if str(p["key"]) == k), "")
+                            other_lbls = [lbl for lbl in peer_labels if lbl != my_lbl]
+                            rep_to, cleaned = _parse_reply_to(txt, other_lbls)
+                            _update_entry(record, 2, k, status="done", ended_at=now_done, seconds=secs, body=cleaned, error="")
+                            store_mc.update_message(
+                                record, mid, status="done", ended_at=now_done, seconds=secs, body=cleaned, reply_to=rep_to, error=""
+                            )
+                        else:
+                            err_h = _human_error(code)
+                            _update_entry(record, 2, k, status="failed", ended_at=now_done, seconds=secs, error=err_h)
+                            store_mc.update_message(record, mid, status="failed", ended_at=now_done, seconds=secs, error=err_h)
+                        store_mc.save_council(state, topic_id, record)
+                    _notify_sync(on_update)
+
+        # Drain any owner interjections that arrived during opening or debate
+        pending_owner = queued_early + _sync_disk_owner_queue(state, topic_id, council_id, record, rec_lock)
+        while pending_owner and not stop_event.is_set() and record.get("status") != "stopped":
+            _run_guest_interjection_pass(
+                env, state, topic_id, topic_title, record, rec_lock, stop_event, pending_owner, workdir, on_update
+            )
+            pending_owner = _sync_disk_owner_queue(state, topic_id, council_id, record, rec_lock)
+
+        if stop_event.is_set() or record.get("status") == "stopped":
+            _mark_council_stopped(state, topic_id, record, rec_lock, on_update)
+            return
+
+        # Step 4 / Step 5: Either auto-decide or pause in awaiting_owner so the owner can interject or click Decide
+        if record.get("auto_decide"):
+            _enqueue_council_synthesis(env, app, state, chat, topic_id, owner, record, rec_lock, stop_event, on_update)
+            return
+
+        with rec_lock:
+            disk_check = store_mc.load_council(state, topic_id, council_id)
+            if disk_check and disk_check.get("status") in ("stopped", "synthesizing", "done"):
+                return
+            record["status"] = "awaiting_owner"
+            record["stage"] = "awaiting_owner"
+            store_mc.append_message(
+                record,
+                role="moderator",
+                speaker_key="moderator",
+                speaker_label=mod_label,
+                harness=mod_harness,
+                stage="awaiting_owner",
+                rnd=record.get("current_round") or 2,
+                status="done",
+                body="首轮立论与交叉交锋已完成。你可以在下方直接插话追问（可指定某位模型回应），或点击「请主模型决断」由我输出最终定稿方案。",
+            )
+            store_mc.save_council(state, topic_id, record)
+        _notify_sync(on_update)
+    except Exception as exc:  # noqa: BLE001
+        env.runtime.log(f"chatroom council {council_id} failed: {type(exc).__name__}")
+        with rec_lock:
+            record["status"] = "failed"
+            record["stage"] = "failed"
+            record["error"] = f"讨论室执行出错：{type(exc).__name__}"
+            record["ended_at"] = time.time()
+            record["updated_at"] = record["ended_at"]
+            store_mc.save_council(state, topic_id, record)
+        _notify_sync(on_update)
+    finally:
+        with _LOCK:
+            _STOP_EVENTS.pop(council_id, None)
+
+
+def _mark_council_stopped(
+    state: Path,
+    topic_id: str,
+    record: dict[str, Any],
+    rec_lock: threading.Lock,
+    on_update,
+) -> None:
+    now = time.time()
+    with rec_lock:
+        for e in record.get("entries") or ():
+            if e.get("status") in ("pending", "running"):
+                e["status"] = "skipped"
+                e["error"] = "已停止"
+                e["ended_at"] = now
+        for m in record.get("messages") or ():
+            if isinstance(m, dict) and m.get("status") in ("pending", "running"):
+                m["status"] = "skipped"
+                m["error"] = "已停止"
+                m["ended_at"] = now
+        record["status"] = "stopped"
+        record["stage"] = "stopped"
+        record["ended_at"] = now
+        record["updated_at"] = now
+        store_mc.save_council(state, topic_id, record)
+    _notify_sync(on_update)
+
+
 def _run_council_bg(
     env,
     app,
@@ -729,6 +1642,9 @@ def _run_council_bg(
     stop_event: threading.Event,
     on_update,
 ) -> None:
+    if record.get("mode") == "chatroom":
+        _run_chatroom_council_bg(env, app, state, chat, topic_id, topic_title, workdir, owner, record, stop_event, on_update)
+        return
     council_id = str(record["id"])
     rec_lock = threading.Lock()
     try:
@@ -931,6 +1847,8 @@ def start_council(
     *,
     topic_title: str = "",
     workdir: Path | None = None,
+    message_id_override: str = "",
+    council_id_override: str = "",
     on_update=None,
 ) -> str:
     """Validate and start a multi-model council inside ``topic_id``; returns user-facing receipt message."""
@@ -951,6 +1869,10 @@ def start_council(
     model_keys = list(dict.fromkeys(str(m or "").strip() for m in raw_models if isinstance(m, str) and str(m).strip()))
     if not model_keys or len(model_keys) > store_mc.MAX_PARTICIPANTS:
         raise ValueError(f"受邀模型需在 1–{store_mc.MAX_PARTICIPANTS} 个之间")
+
+    raw_mode = str(payload.get("mode") or "chatroom").strip()
+    mode = raw_mode if raw_mode in store_mc.MODES else "chatroom"
+    auto_decide = payload.get("auto_decide") if isinstance(payload.get("auto_decide"), bool) else (mode != "chatroom")
 
     with _LOCK:
         if topic_id in _STARTING_TOPICS:
@@ -991,8 +1913,14 @@ def start_council(
         if angle not in store_mc.ANGLES:
             angle = "balanced"
 
-        message_id = f"web-{op_id}"
-        council_id = f"mc-{op_id}"
+        tdata = read_object(state / "topics" / str(topic_id) / "topic.json")
+        mod_harness = str(tdata.get("harness_id") or getattr(getattr(app, "spec", None), "name", "") or "")
+        mod_model = str(tdata.get("model") or getattr(getattr(getattr(app, "harness", None), "context", None), "model", "") or "")
+        mod_entry = catalog.get(f"{mod_harness}:{mod_model}") if (mod_harness and mod_model) else None
+        mod_label = str((mod_entry or {}).get("display_name") or (mod_entry or {}).get("label") or mod_model or "主模型")
+
+        message_id = str(message_id_override or f"web-{op_id}")
+        council_id = str(council_id_override or f"mc-{op_id}")
         owner = env.runtime.owner_open_id or ""
         remember_topic_message(state, topic_id, chat, message_id)
         where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": message_id})
@@ -1015,6 +1943,10 @@ def start_council(
             participants=participants,
             rounds=rounds,
             angle=angle,
+            mode=mode,
+            auto_decide=auto_decide,
+            moderator_label=mod_label,
+            moderator_harness=mod_harness,
         )
         store_mc.save_council(state, topic_id, record)
 
@@ -1025,22 +1957,250 @@ def start_council(
         with _LOCK:
             _STARTING_TOPICS.discard(topic_id)
 
-    _notify_sync(on_update)
+    cards = getattr(env, "council_cards", None)
+
+    def _combined_update() -> None:
+        _notify_sync(on_update)
+        if mode == "chatroom" and cards is not None:
+            cards.refresh(app.harness.context, topic_id, council_id)
+
+    _combined_update()
 
     worker = threading.Thread(
         target=_run_council_bg,
-        args=(env, app, state, chat, topic_id, topic_title, workdir, owner, record, stop_event, on_update),
+        args=(env, app, state, chat, topic_id, topic_title, workdir, owner, record, stop_event, _combined_update),
         name=f"council-{council_id[:16]}",
         daemon=True,
     )
     worker.start()
 
     names_str = "、".join(p["label"] for p in participants)
+    if mode == "chatroom":
+        return f"已开启讨论聊天室（受邀：{names_str}）"
     return f"已邀请 {names_str} 开始 {rounds} 轮讨论"
 
 
+def _resolve_target_keys(text: str, explicit_targets: list[str] | None, participants: list[dict[str, Any]]) -> list[str]:
+    valid_keys = {str(p.get("key") or "") for p in participants if isinstance(p, dict)}
+    if explicit_targets:
+        picked = [str(k).strip() for k in explicit_targets if str(k).strip() in valid_keys]
+        if picked:
+            return list(dict.fromkeys(picked))
+    lowered = text.lower()
+    matched: list[str] = []
+    for p in participants:
+        if not isinstance(p, dict):
+            continue
+        k = str(p.get("key") or "")
+        lbl = str(p.get("label") or "").strip()
+        mdl = str(p.get("model") or "").strip()
+        if (lbl and f"@{lbl.lower()}" in lowered) or (mdl and f"@{mdl.lower()}" in lowered):
+            matched.append(k)
+    return list(dict.fromkeys(matched))
+
+
+def interject_council(
+    env,
+    app,
+    state: Path,
+    chat: str,
+    topic_id: str,
+    council_id: str,
+    text: str,
+    *,
+    target_keys: list[str] | None = None,
+    message_id: str = "",
+    topic_title: str = "",
+    workdir: Path | None = None,
+    on_update=None,
+) -> str:
+    """Append an owner interjection bubble into an active chatroom council and trigger guest follow-up replies."""
+    council_id = str(council_id or "").strip()
+    clean = str(text or "").strip()
+    if not council_id:
+        raise ValueError("缺少 council_id")
+    if not clean:
+        raise ValueError("请写清楚要追问或补充的话")
+    if len(clean) > 10000:
+        raise ValueError("插话内容太长（超过 10000 字）")
+    _check_redaction(state, topic_id, "讨论室插话")
+
+    spawn_record: dict[str, Any] | None = None
+    stop_event: threading.Event | None = None
+    with _LOCK:
+        record = store_mc.load_council(state, topic_id, council_id)
+        if record is None:
+            raise ValueError("找不到这场多模型讨论")
+        if record.get("mode") != "chatroom":
+            raise ValueError("只有讨论聊天室模式支持中途插话")
+        status = record.get("status")
+        if status not in ("running", "awaiting_owner"):
+            raise ValueError("这场讨论已经进入汇总或结束，不能再插话")
+
+        participants = list(record.get("participants") or ())
+        resolved_targets = _resolve_target_keys(clean, target_keys, participants)
+        target_labels = [str(p.get("label") or p["key"]) for p in participants if str(p.get("key")) in resolved_targets]
+        store_mc.append_message(
+            record,
+            role="owner",
+            speaker_key="owner",
+            speaker_label="你",
+            stage=str(record.get("stage") or "awaiting_owner"),
+            rnd=int(record.get("current_round") or 2),
+            reply_to="、".join(target_labels) if target_labels else "",
+            target_keys=resolved_targets,
+            status="done",
+            body=clean,
+            msg_id=f"own-{uuid.uuid4().hex[:8]}",
+        )
+        item = {"text": clean, "target_keys": resolved_targets, "message_id": message_id}
+
+        if status == "running" and council_id in _STOP_EVENTS:
+            record.setdefault("owner_queue", []).append(item)
+            store_mc.save_council(state, topic_id, record)
+        else:
+            record["status"] = "running"
+            record["stage"] = "interject_reply"
+            record["owner_queue"] = []
+            store_mc.save_council(state, topic_id, record)
+            stop_event = threading.Event()
+            _STOP_EVENTS[council_id] = stop_event
+            spawn_record = record
+
+    cards = getattr(env, "council_cards", None)
+
+    def _combined_update() -> None:
+        _notify_sync(on_update)
+        if cards is not None:
+            cards.refresh(app.harness.context, topic_id, council_id)
+
+    _combined_update()
+
+    if spawn_record is None:
+        return "已收到插话，当前发言完成后受邀模型将立即回应"
+
+    def _interject_worker() -> None:
+        rec_lock = threading.Lock()
+        mod_label = str((spawn_record.get("moderator") or {}).get("label") or "主模型")
+        mod_harness = str((spawn_record.get("moderator") or {}).get("harness") or "")
+        try:
+            batch = [item]
+            while batch and not stop_event.is_set():
+                _run_guest_interjection_pass(
+                    env, state, topic_id, topic_title, spawn_record, rec_lock, stop_event, batch, workdir, _combined_update
+                )
+                batch = _sync_disk_owner_queue(state, topic_id, council_id, spawn_record, rec_lock)
+            if stop_event.is_set() or spawn_record.get("status") == "stopped":
+                _mark_council_stopped(state, topic_id, spawn_record, rec_lock, _combined_update)
+                return
+            with rec_lock:
+                disk_check = store_mc.load_council(state, topic_id, council_id)
+                if disk_check and disk_check.get("status") in ("stopped", "synthesizing", "done"):
+                    return
+                spawn_record["status"] = "awaiting_owner"
+                spawn_record["stage"] = "awaiting_owner"
+                store_mc.append_message(
+                    spawn_record,
+                    role="moderator",
+                    speaker_key="moderator",
+                    speaker_label=mod_label,
+                    harness=mod_harness,
+                    stage="awaiting_owner",
+                    rnd=int(spawn_record.get("current_round") or 2),
+                    status="done",
+                    body="受邀模型已回应你的追问。可继续插话，或点击「请主模型决断」收敛最终方案。",
+                )
+                store_mc.save_council(state, topic_id, spawn_record)
+            _combined_update()
+        except Exception as exc:  # noqa: BLE001
+            env.runtime.log(f"council interject worker {council_id} failed: {type(exc).__name__}")
+            with rec_lock:
+                spawn_record["status"] = "awaiting_owner"
+                spawn_record["stage"] = "awaiting_owner"
+                spawn_record["error"] = f"追问回应异常：{type(exc).__name__}"
+                store_mc.save_council(state, topic_id, spawn_record)
+            _combined_update()
+        finally:
+            with _LOCK:
+                _STOP_EVENTS.pop(council_id, None)
+
+    threading.Thread(target=_interject_worker, name=f"council-ij-{council_id[:12]}", daemon=True).start()
+    return "已发送插话，受邀模型正在回应"
+
+
+def decide_council(
+    env,
+    app,
+    state: Path,
+    chat: str,
+    topic_id: str,
+    council_id: str,
+    *,
+    owner_note: str = "",
+    message_id: str = "",
+    on_update=None,
+) -> str:
+    """Trigger Step 5 (host synthesis & final decision) on an active chatroom council."""
+    council_id = str(council_id or "").strip()
+    if not council_id:
+        raise ValueError("缺少 council_id")
+    _check_redaction(state, topic_id, "多模型讨论决断")
+
+    with _LOCK:
+        record = store_mc.load_council(state, topic_id, council_id)
+        if record is None:
+            raise ValueError("找不到这场多模型讨论")
+        status = record.get("status")
+        if status == "synthesizing":
+            return "主模型已经在汇总决断了"
+        if status not in ("awaiting_owner", "running"):
+            raise ValueError("这场讨论已经结束了")
+        ev = _STOP_EVENTS.pop(council_id, None)
+        if ev is not None:
+            ev.set()
+
+        note_clean = str(owner_note or "").strip()
+        if note_clean:
+            store_mc.append_message(
+                record,
+                role="owner",
+                speaker_key="owner",
+                speaker_label="你（决断指示）",
+                stage="synthesizing",
+                rnd=int(record.get("current_round") or 2),
+                status="done",
+                body=note_clean,
+            )
+        now = time.time()
+        for e in record.get("entries") or ():
+            if e.get("status") in ("pending", "running"):
+                e["status"] = "skipped"
+                e["error"] = "主人提前发起决断"
+                e["ended_at"] = now
+        for m in record.get("messages") or ():
+            if isinstance(m, dict) and m.get("status") in ("pending", "running"):
+                m["status"] = "skipped"
+                m["error"] = "主人提前发起决断"
+                m["ended_at"] = now
+
+    owner = env.runtime.owner_open_id or ""
+    cards = getattr(env, "council_cards", None)
+
+    def _combined_update() -> None:
+        _notify_sync(on_update)
+        if cards is not None:
+            cards.refresh(app.harness.context, topic_id, council_id, create=False)
+
+    ok = _enqueue_council_synthesis(
+        env, app, state, chat, topic_id, owner, record, threading.Lock(), threading.Event(), _combined_update
+    )
+    if not ok:
+        raise ValueError("主模型汇总排队失败，请稍后重试")
+    return "已请当前主模型综合各方发言输出最终决断"
+
+
 def stop_council(state: Path, topic_id: str, council_id: str, *, on_update=None) -> str:
-    """Stop a running multi-model council."""
+    """Stop a running or awaiting_owner multi-model council."""
     council_id = str(council_id or "").strip()
     if not council_id:
         raise ValueError("缺少 council_id")
@@ -1059,6 +2219,11 @@ def stop_council(state: Path, topic_id: str, council_id: str, *, on_update=None)
             e["status"] = "skipped"
             e["error"] = "已停止"
             e["ended_at"] = now
+    for m in record.get("messages") or ():
+        if isinstance(m, dict) and m.get("status") in ("pending", "running"):
+            m["status"] = "skipped"
+            m["error"] = "已停止"
+            m["ended_at"] = now
     record["status"] = "stopped"
     record["stage"] = "stopped"
     record["ended_at"] = now

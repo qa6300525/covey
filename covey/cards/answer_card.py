@@ -475,7 +475,7 @@ def tail_card(elements, summary, lead="", *, words=False, **row):
     head = [md(grey(lead), size="notation")] if lead else []
     if not meta:
         return banded(card([*head, *rest], summary, update_multi=True))
-    said = [part for part in (words_fold(meta),) if part] if words and role_of(meta.get("who")) != "butler" else []
+    said = [part for part in (origin_note(meta), words_fold(meta) if words and role_of(meta.get("who")) != "butler" else None) if part]
     return banded(card([speaker_row(meta, **row), *said, *head, *rest], summary, update_multi=True,
                        padding=BODY_PADDING, spacing=BODY_SPACING))  # A topic's badge has its colour in the config.
 
@@ -527,7 +527,8 @@ def says(verb, doing, at) -> str:
     return template.format(at=f" {at} " if at else "")
 
 
-def ask_block(text, *, verb="你问", at="", url="", who="", doing="answer", meta=True, avatar="", full="", parts=()):
+def ask_block(text, *, verb="你问", at="", url="", who="", doing="answer", meta=True, avatar="", full="", parts=(),
+              scope="", project_id="", web_url="", web_label=""):
     """The block above an answer, a conclusion or a question's copy at the private chat's top level saying which
     message of the owner's it answers: grey, two
     lines, "你问 · 12:31 ›" and the message's words (two lines at most); the whole block opens ``url`` (the
@@ -563,12 +564,36 @@ def ask_block(text, *, verb="你问", at="", url="", who="", doing="answer", met
         whole = " ".join(str(full or "").split()) and str(full).strip()[:ANSWER_FULL_CHARS]
         box[ASK_META] = {"who": who, "doing": doing, "verb": verb, "at": at, "says": sentence.strip(), "words": words,
                          "url": url, **({"avatar": avatar} if avatar else {}), **({"full": whole} if whole else {}),
-                         **({"parts": [[str(kind), str(said)] for kind, said in parts]} if parts else {})}
+                         **({"parts": [[str(kind), str(said)] for kind, said in parts]} if parts else {}),
+                         **({"scope": str(scope).strip()} if str(scope or "").strip() else {}),
+                         **({"project_id": str(project_id).strip()} if str(project_id or "").strip() else {}),
+                         **({"web_url": str(web_url).strip()} if str(web_url or "").strip() else {}),
+                         **({"web_label": str(web_label).strip()} if str(web_label or "").strip() else {})}
     return box
 
 
+ORIGIN_ID = "origin_note"
 WORDS_ID = "answer_words"
 WORDS_LINE = 24  # Characters of the owner's words the one line shows (one line on a phone too); the fold has them all.
+
+
+def origin_note(meta):
+    """The compact breadcrumb/deep-link line under a top-level card's speaker row: workspace scope when not already in
+    the project speaker title, plus a direct link to the web graph/topic page when COVEY_WEB has a page_url; None when
+    neither applies."""
+    meta = meta or {}
+    scope = " ".join(str(meta.get("scope") or "").split())
+    project_id = " ".join(str(meta.get("project_id") or "").split())
+    web_url = str(meta.get("web_url") or "").strip()
+    web_label = " ".join(str(meta.get("web_label") or "").split()) or ("在全图里看 ↗" if project_id else "在网页看 ↗")
+    items = []
+    if scope and not project_id:
+        items.append(grey("工作区：" + literal_text(scope)))
+    if web_url:
+        items.append(f"[{literal_text(web_label)}]({web_url})")
+    if not items:
+        return None
+    return md(grey(" · ").join(items), size="notation", element_id=ORIGIN_ID)
 
 
 def words_fold(meta):

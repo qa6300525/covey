@@ -43,7 +43,7 @@ NOW = 1_800_000_000.0
 LEAD_NAMES = ["topics_list", "topics_search", "topic_read", "workspaces_list", "models_health",
               "project_topic_start", "project_topic_send", "project_topic_stop", "project_note", "project_ask",
               "project_ask_close", "project_goal", "project_remember", "project_memory_revise",
-              "project_style", "project_finish"]
+              "project_style", "project_finish", "project_branch"]
 
 
 class Case(unittest.TestCase):
@@ -696,18 +696,16 @@ class SendToolsTest(ToolsCase):
                     origin={"title": "别的"}, **fields)
         return topic
 
-    def test_an_ordinary_topic_the_lead_writes_to_joins_the_project_first(self):
-        """The owner, 2026-11-19: the lead opened new topics for two bugs T519 already covered, since it could not write to a
-        topic outside the project. Now project_topic_send takes it in (join_topic, by the lead), then sends."""
+    def test_an_ordinary_topic_outside_the_project_is_not_silently_taken_in(self):
+        """project_topic_send only writes to the project's own member topics; external ordinary topics stay outside."""
         self.opened()
         other = self.ordinary("om_other", 77)
         answer = self.tool("project_topic_send", request_id="s77", thread="T77", text="顺便看下这个")
-        found = projects.topic_project(self.state, other)
-        self.assertIsNotNone(found, answer)
-        self.assertEqual((found.id, found.role), (PID, projects.MEMBER))
+        self.assertFalse(answer["ok"])
+        self.assertIn("不是这个专项的话题", answer["text"])
+        self.assertIsNone(projects.topic_project(self.state, other))
         record = projects.read_record(self.state, PID)
-        self.assertIn(other, record["threads"])
-        self.assertEqual([(row["topic"], row["by"]) for row in record["joins"]][-1], (other, "lead"))
+        self.assertNotIn(other, record["threads"])
 
     def test_another_projects_topic_a_topic_taken_out_and_the_lead_are_refused(self):
         self.opened()
@@ -719,7 +717,7 @@ class SendToolsTest(ToolsCase):
         project_proposals.change_topic(self.state, kept, lambda flags: flags.update(never_auto=True))
         answer = self.tool("project_topic_send", thread="T78", text="x")
         self.assertFalse(answer["ok"])
-        self.assertIn("移出过", answer["text"])
+        self.assertIn("不是这个专项的话题", answer["text"])
         self.assertIsNone(projects.topic_project(self.state, kept))
         self.assertFalse(self.tool("project_topic_send", thread="T9999", text="x")["ok"])
         self.assertFalse(self.tool("project_topic_send", thread=LEAD, text="x")["ok"])  # The lead itself is no thread.

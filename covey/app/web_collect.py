@@ -562,7 +562,7 @@ class Collector:
         sub_stamp = [(r.get("thread_id"), r.get("status"), r.get("file_mtime_ns"), r.get("file_size"),
                       r.get("last_activity_at"), r.get("ended_at"))
                      for r in core_subagents.list_persisted(state, topic)]
-        council_stamp = [(c.get("id"), c.get("status"), c.get("updated_at"))
+        council_stamp = [(c.get("id"), c.get("status"), c.get("stage"), len(c.get("messages") or ()), c.get("updated_at"))
                          for c in core_council.list_councils(state, topic)]
         queue_stamp = [(q.get("id"), q.get("updated_at")) for q in core_queued.list_items(state, topic)]
         return web_sync.rev([records, questions, files, involved, joined, [self.room.relayed_at(record) for record in records],
@@ -610,7 +610,7 @@ class Collector:
         sub_stamp = [(r.get("thread_id"), r.get("status"), r.get("file_mtime_ns"), r.get("file_size"),
                       r.get("last_activity_at"), r.get("ended_at"))
                      for r in core_subagents.list_persisted(state, topic)]
-        council_stamp = [(c.get("id"), c.get("status"), c.get("updated_at"))
+        council_stamp = [(c.get("id"), c.get("status"), c.get("stage"), len(c.get("messages") or ()), c.get("updated_at"))
                          for c in core_council.list_councils(state, topic)]
         queue_stamp = [(q.get("id"), q.get("updated_at")) for q in core_queued.list_items(state, topic)]
         return web_sync.rev([records, questions, files, involved, joined, [self.room.relayed_at(record) for record in records],
@@ -1568,9 +1568,12 @@ class Collector:
                 version = view["version"]
             except (OSError, ValueError):  # the rest of the project is still worth pushing
                 memory, library, version = [], [], ""
+            from covey.core import project_checklist
+            checklist_topics = sorted(project_checklist.active_topics(record))
             item = web_sync.item("project", pid, {
                 "title": str(record.get("name") or ""), "goal": project_lead.lead_goal(record), "status": word, "status_reason": why,
-                "lead_topic_key": lead, "topic_keys": members, "memory": memory, "memory_version": version, "library": library,
+                "lead_topic_key": lead, "topic_keys": members, "checklist_topic_keys": checklist_topics,
+                "memory": memory, "memory_version": version, "library": library,
                 "started_at": web_pairing.moment(record.get("created_at")), "updated_at": web_pairing.moment(record.get("updated_at"))})
             with self.shared.lock:
                 self.shared.project_rows[pid] = (basis, item)

@@ -128,6 +128,11 @@ class Applier:
             made = self.create(ctx, chat, {**record, "topics": movable}, owner_named=False)
             if not made:
                 return False, "没拆成"
+            from covey.core import project_memory
+            try:
+                project_memory.seed_from(state, pid, made)
+            except (OSError, ValueError, KeyError):
+                pass
             words = f"已拆出专项「{name}」" + (f"（{gone}，没带上）" if gone else "")
             if self.fold_if_empty(state, pid):
                 words += f"；「{current.get('name')}」的话题都拆走了，已收起"

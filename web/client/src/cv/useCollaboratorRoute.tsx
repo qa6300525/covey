@@ -9,7 +9,7 @@ import { localImage } from './attachments';
 import { useSay, type ComposerHandle, type ComposerRoute, type KeyLike } from './Composer';
 import { sortModels } from './modelSort';
 import { quoteText, speaker, type RoomTurn } from './room';
-import { RouteChip, RouteTop, type ModelMentionCandidate } from './RoomBits';
+import { ModelRouteChip, RouteChip, RouteTop, type ModelMentionCandidate } from './RoomBits';
 import {
   dropMention,
   isModelMention,
@@ -100,6 +100,7 @@ export function useCollaboratorRoute({
   const [chosen, setChosen] = useState<string | null>(null);
   const [quote, setQuote] = useState<QuoteRef | null>(null);
   const [trigger, setTrigger] = useState<Trigger | null>(null);
+  const [modelModeOverride, setModelModeOverride] = useState<'council' | 'subagent' | null>(null);
   // @ 候选里列着模型时设置每 10 秒取一次（模型可用的小绿点在里面）；平时不定时拉
   const { data: settings } = useSettingsForTopic(topicKey, canModelAt && trigger !== null);
   const [active, setActive] = useState<number>(0);
@@ -245,6 +246,13 @@ export function useCollaboratorRoute({
     () => [...new Set<string>(modelMentionsInDraft.map((m: MentionRef) => modelKeyFromMention(m.key)).filter(Boolean))],
     [modelMentionsInDraft],
   );
+  const effectiveModelMode: 'council' | 'subagent' = modelModeOverride ?? (pickedModels.length >= 2 ? 'council' : 'subagent');
+
+  useEffect(() => {
+    if (pickedModels.length === 0 && modelModeOverride !== null) {
+      setModelModeOverride(null);
+    }
+  }, [pickedModels.length, modelModeOverride]);
 
   const infoMap = useMemo(() => {
     const m = new Map<string, MentionInfo>();
@@ -282,9 +290,45 @@ export function useCollaboratorRoute({
       : [];
     if (!room && modelsInMsg.length > 0) {
       const taskBody: string = stripMentionsText(raw);
+      const sendMode: 'council' | 'subagent' = modelModeOverride ?? (modelsInMsg.length >= 2 ? 'council' : 'subagent');
       if (!taskBody && !files.length && !quote) {
-        toast.error('请写清楚要交给子 Agent 处理的问题或任务');
+        toast.error(sendMode === 'council' ? '请写清楚要大家讨论的问题' : '请写清楚要交给子 Agent 处理的问题或任务');
         return false;
+      }
+      if (sendMode === 'council') {
+        if (modelsInMsg.length > 4) {
+          toast.error('讨论聊天室单次最多邀请 4 个模型（或切换为并行子 Agent）');
+          return false;
+        }
+        const cleanAsk: string = quoted(taskBody || value, quote).trim();
+        const id: string = newOpId();
+        const shown: PendingFile[] = files.map((f: SayFile) => ({ name: f.name, mime: f.mime, ...(f.mime.startsWith('image/') ? localImage(f.id) ?? {} : {}) }));
+        const councilPayload: Record<string, unknown> = {
+          text: cleanAsk,
+          models: modelsInMsg,
+          mode: 'chatroom',
+          rounds: modelsInMsg.length >= 2 ? 2 : 1,
+        };
+        addPending(topicKey, {
+          id, text: cleanAsk, at: Date.now(), baseSeq: maxSeq, phase: 'sending', ...(shown.length ? { files: shown } : {}),
+          retry: { kind: 'council', topic_key: topicKey, payload: councilPayload }, draft: raw,
+        });
+        send.mutate(
+          {
+            op_id: id,
+            kind: 'council',
+            topic_key: topicKey,
+            payload: councilPayload,
+          },
+          {
+            onSuccess: () => patchPending(topicKey, id, { phase: 'sent' }),
+            onError: (e: Error) => patchPending(topicKey, id, { phase: 'failed', error: errorText(e) }),
+          },
+        );
+        setQuote(null);
+        setTrigger(null);
+        setModelModeOverride(null);
+        return true;
       }
       if (modelsInMsg.length > 6) {
         toast.error('单次最多同时 @ 6 个模型');
@@ -312,6 +356,7 @@ export function useCollaboratorRoute({
       );
       setQuote(null);
       setTrigger(null);
+      setModelModeOverride(null);
       return true;
     }
     if (sayPlan.blocked) {
@@ -408,10 +453,16 @@ export function useCollaboratorRoute({
         onClearQuote={() => setQuote(null)}
       />
     ),
-    chip: fixedLead || !canRoomPick ? null : <RouteChip plan={sayPlan} info={infoOf} here={here} chosen={!!chosen} onIntegrator={(k: string | null) => setChosen(k)} />,
+    chip: !room && canModelAt && pickedModels.length > 0
+      ? <ModelRouteChip count={pickedModels.length} mode={effectiveModelMode} onChange={setModelModeOverride} />
+      : fixedLead || !canRoomPick
+        ? null
+        : <RouteChip plan={sayPlan} info={infoOf} here={here} chosen={!!chosen} onIntegrator={(k: string | null) => setChosen(k)} />,
     onAtClick: canModelAt && allModels.length > 0 ? invite : undefined,
     title: pickedModels.length > 0
-      ? `派 ${pickedModels.length} 个模型作为完整子 Agent 工作，完成后交回当前主模型`
+      ? effectiveModelMode === 'council'
+        ? `开启讨论聊天室：主持人拆议题 → ${pickedModels.length} 个模型盲态立论与交锋 → 你可随时插话 → 主模型决断`
+        : `派 ${pickedModels.length} 个模型作为完整子 Agent 工作，完成后交回当前主模型`
       : sayPlan.title,
     keys: pickerKeys,
     send: routeSend,

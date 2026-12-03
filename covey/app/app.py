@@ -269,6 +269,10 @@ class BridgeApp:
         if self.workspace_command(ctx, content, chat_id, message_id, attachments, **({"top": top} if top else {})):
             timing.outcome("answer")  # An answer, a held note or why neither (app/interaction.py).
             return
+        from covey.app import council_cards
+        if council_cards.maybe_handle_topic_message(self, ctx, chat_id, message_id, sender, enriched.text):
+            timing.outcome("answer")
+            return
         timing.mark("command")
         project_loop.heard(ctx.state_dir, ctx.topic_id, enriched.text)  # The owner's word in a project's thread: a receipt.
         project_context.owner_files(ctx.state_dir, ctx.topic_id, chat_id, enriched.text, ctx.history_path.parent / "incoming_media",

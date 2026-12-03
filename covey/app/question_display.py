@@ -202,7 +202,7 @@ class QuestionDisplay:
         asks (cards/answer_card.py ask_block, ``doing`` member) and quotes nothing, the words would be the lead's. The
         line opens the topic's thread at the question (its card, else the asking turn's card, app/answer_cards.py
         ask_url), as an ordinary topic's copy does; None when the topic cannot be named."""
-        from covey.app.answer_cards import ask_url, avatar, speaker
+        from covey.app.answer_cards import ask_url, avatar, speaker, topic_origin_meta
         from covey.cards.answer_card import ask_block
 
         topic, chat = str(record.get("topic_id") or ""), str(record.get("chat_id") or "")
@@ -210,6 +210,7 @@ class QuestionDisplay:
         if not who:
             return None
         picture = avatar(ctx.state_dir, topic, chat, getattr(ctx, "profile", None), self.runtime.log)
+        origin = topic_origin_meta(ctx.state_dir, topic, chat, self.runtime.log)
         turn = job if job is not None else {"chat_id": chat, "topic_id": topic, "job_id": record.get("job_id")}
         try:
             url = ask_url(ctx.state_dir, turn, topic_id=topic, at=[m for m in (str(record.get("question_message_id") or ""),) if m],
@@ -217,7 +218,7 @@ class QuestionDisplay:
         except Exception as exc:  # noqa: BLE001 - the line without its link, said
             self.runtime.log(f"question copy link failed token={str(record.get('token') or '')[:10]}: {type(exc).__name__}")
             url = ""
-        return ask_block("", who=who, doing="member", avatar=picture, url=url)
+        return ask_block("", who=who, doing="member", avatar=picture, url=url, **origin)
 
     def member_ask(self, ctx, record, job=None):
         """The row atop a project topic's question copy (T658: it could not be clicked, and a turn the owner started there

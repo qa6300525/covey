@@ -49,6 +49,7 @@
 | `app/collab_flow.py` | 协作的执行闭环 (docs/architecture.md 多参与者协作, COVEY_COLLAB=1 |
 | `app/compact_runner.py` | The butler's idle compaction runner: `bin/covey_runner.py --compact-only` |
 | `app/compaction.py` | The butler's compaction requests: its next turn compacts its native session first |
+| `app/council_cards.py` | 讨论聊天室串内实况卡控制器（cards/council_card.py）：单张原位更新话题串内讨论卡，承接飞书串内插话、决断与停止点击，不向私聊顶层刷屏。 |
 | `app/detached.py` | Run each task in its own process so a bridge restart or deploy does not stop it |
 | `app/device_files.py` | Files between the hub and a device's topic, always through the device program |
 | `app/devices.py` | Devices at the app's edge |
@@ -225,6 +226,7 @@
 | `cards/card_cost.py` | What a card costs CardKit, which refuses one over its size (code 200860) |
 | `cards/cardkit_actions.py` | What a CardKit write says, as plain JSON |
 | `cards/collab_card.py` | The 协作卡: one card in the integrator's thread that says how a collaboration stands, drawn whole from … |
+| `cards/council_card.py` | 讨论聊天室实况卡（app/council_cards.py）：在话题串内以单张原位更新卡片投影主持人五步讨论聊天室进度、议题焦点与各方发言气泡。 |
 | `cards/digest.py` | The digest card: sent at the times the deployer set, at the top level of the owner's private chat |
 | `cards/directory.py` | The directory browser card |
 | `cards/dispatch_card.py` | The 派发卡 (app/dispatch_cards.py |

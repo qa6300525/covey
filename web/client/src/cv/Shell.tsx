@@ -403,9 +403,22 @@ const ProjectGroup: React.FC<{
     if (here && !open) setOpen(true);
   }
   const show: boolean = open;
-  const hot = (t: SnapshotTopic): boolean => isWaiting(t) || isRunning(t) || stoppedKeys.has(t.key);
-  const ordered: SnapshotTopic[] = [...x.topics.filter(hot), ...x.topics.filter((t: SnapshotTopic) => !hot(t))];
-  const n: number = Math.max(SHOW_IN_GROUP, x.topics.filter(hot).length);
+  const nowSec: number = Math.floor(Date.now() / 1000);
+  const checklistSet = new Set<string>(p.checklist_topic_keys ?? []);
+  const isCold = (t: SnapshotTopic): boolean => {
+    if (isWaiting(t) || isRunning(t) || t.unseen || checklistSet.has(t.key)) return false;
+    const anchor = Math.max(t.updated_at || 0, t.joined_at ?? 0);
+    return anchor > 0 && (nowSec - anchor) >= 48 * 3600;
+  };
+  const hot = (t: SnapshotTopic): boolean => isWaiting(t) || isRunning(t) || (stoppedKeys.has(t.key) && !isCold(t)) || checklistSet.has(t.key);
+  const activePool: SnapshotTopic[] = x.topics.filter((t: SnapshotTopic) => !isCold(t));
+  const coldPool: SnapshotTopic[] = x.topics.filter(isCold);
+  const ordered: SnapshotTopic[] = [
+    ...activePool.filter(hot),
+    ...activePool.filter((t: SnapshotTopic) => !hot(t)),
+    ...coldPool,
+  ];
+  const n: number = Math.min(activePool.length, Math.max(SHOW_IN_GROUP, activePool.filter(hot).length));
   let list: SnapshotTopic[] = all ? ordered : ordered.slice(0, n);
   if (activeTopic && !list.includes(activeTopic)) list = [...list, activeTopic];
   const lead: SnapshotTopic | undefined = snap.topics.find((t: SnapshotTopic) => t.key === p.lead_topic_key);
@@ -446,7 +459,7 @@ const ProjectGroup: React.FC<{
           {ordered.length > list.length || all ? (
             <button type="button" className="a-more" onClick={() => setAll(!all)}>
               <LogoSpace />
-              {all ? '收起' : `其余 ${ordered.length - list.length} 个话题`}
+              {all ? '收起' : coldPool.length > 0 && list.length === activePool.length ? `已收起 ${coldPool.length} 个闲置话题` : `其余 ${ordered.length - list.length} 个话题`}
             </button>
           ) : null}
         </div>

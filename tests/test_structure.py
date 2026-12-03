@@ -65,6 +65,7 @@ from covey.core.harness import HARNESS_REGISTRY
 from covey.core.jobs import JOB_STOP_ACTION_KIND
 from covey.app.review import KIND as REVIEW_KIND
 from covey.cards.collab_card import KIND as COLLAB_STOP
+from covey.cards.council_card import COUNCIL_KINDS
 from covey.core.paths import BIN_DIR, entry_script, tool_root
 from covey.core.roster import CORE_HARNESSES, HARNESSES, LIVE_QUESTIONS, NAMES, PAUSED_QUESTIONS, RETIRED
 
@@ -80,7 +81,7 @@ class CardActionTableTest(unittest.TestCase):
         literal = re.compile(r"""["']kind["']\s*:\s*["'](bridge_[a-z_]+)["']""")
         emitted = {kind for path in PACKAGE.rglob("*.py") for kind in literal.findall(path.read_text())}
         constants = {JOB_STOP_ACTION_KIND, NOTE_KIND, CHECK_KIND, REQUEUE_KIND, WITHDRAW_KIND,
-                     *PROXY_PANEL_KINDS, *BUTLER_PANEL_KINDS}
+                     *PROXY_PANEL_KINDS, *BUTLER_PANEL_KINDS, *COUNCIL_KINDS}
         self.assertEqual((emitted | constants) - OTHER_ROUTES - set(ACTIONS), set())
 
     def test_every_topic_kind_names_one_component_method(self):
@@ -101,6 +102,7 @@ class CardActionTableTest(unittest.TestCase):
         before_routing |= set(TIDY_KINDS)  # 整理专项's cards (app/project_tidy.py).
         before_routing |= {REVIEW_KIND}  # 独立复核 on an answer card (app/review.py).
         before_routing |= {COLLAB_STOP}  # 停止这次协作 on the 协作卡 (app/collab_cards.py).
+        before_routing |= COUNCIL_KINDS  # 讨论聊天室实况卡 (app/council_cards.py).
         before_routing |= {OWNER_SEND, OWNER_SEND_DROP, OWNER_SEND_PICK,
                            OWNER_SEND_ASK}  # The 代发草稿 card (app/owner_send.py).
         init = next(node for node in ast.walk(ast.parse((PACKAGE / "app" / "app.py").read_text()))

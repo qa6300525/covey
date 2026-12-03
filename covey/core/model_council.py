@@ -14,11 +14,14 @@ from covey.core.locks import resource_lock
 from covey.core.state import ensure_private_dir, epoch_seconds, read_json, read_object, write_json
 
 FOLDER = "councils"
-MAX_PARTICIPANTS = 3
+MAX_PARTICIPANTS = 4
 MAX_ROUNDS = 2
 MAX_KEPT_PER_TOPIC = 8
 ENTRY_BODY_CHARS = 16000
-ACTIVE_STATUSES = ("running", "synthesizing")
+MESSAGE_BODY_CHARS = 12000
+MAX_MESSAGES = 80
+MODES = ("classic", "chatroom")
+ACTIVE_STATUSES = ("running", "awaiting_owner", "synthesizing")
 ANGLES = ("balanced", "critique", "architecture")
 ANGLE_LABELS = {
     "balanced": "均等评审",
@@ -66,6 +69,13 @@ def save_council(state_dir: Path | str, topic_id: str, record: dict[str, Any]) -
         current = read_json(path, {})
         # A late worker flush or an owner stop can race the Bridge settling the synthesis.
         if current.get('status') not in ('done', 'stopped', 'failed'):
+            disk_card = current.get('card')
+            if isinstance(disk_card, dict) and disk_card:
+                mem_card = record.get('card') if isinstance(record.get('card'), dict) else {}
+                merged_card = {**disk_card, **{k: v for k, v in mem_card.items() if v not in ("", None, 0)}}
+                if int(disk_card.get("sequence") or 0) > int(merged_card.get("sequence") or 0):
+                    merged_card["sequence"] = int(disk_card["sequence"])
+                record = {**record, "card": merged_card}
             write_json(path, record, ensure_ascii=False)
     _invalidate_cache(state_dir, topic_id)
     return path
@@ -191,7 +201,7 @@ def active_topic_ids(state_dir: Path | str) -> set[str]:
                 if not isinstance(data, dict):
                     continue
                 st = data.get("status")
-                if st == "running":
+                if st in ("running", "awaiting_owner"):
                     running_topics.add(topic_id)
                     break
                 if st == "synthesizing":
@@ -228,11 +238,17 @@ def make_council(
     participants: list[dict[str, str]],
     rounds: int,
     angle: str = "balanced",
+    mode: str = "classic",
+    auto_decide: bool | None = None,
+    moderator_label: str = "",
+    moderator_harness: str = "",
     now: float | None = None,
 ) -> dict[str, Any]:
     ts = time.time() if now is None else float(now)
+    mode = mode if mode in MODES else "classic"
     rounds = 2 if int(rounds) >= 2 and len(participants) >= 2 else 1
     angle = angle if angle in ANGLES else "balanced"
+    decide_auto = (mode != "chatroom") if auto_decide is None else bool(auto_decide)
     entries: list[dict[str, Any]] = []
     for rnd in range(1, rounds + 1):
         for p in participants:
@@ -241,8 +257,8 @@ def make_council(
                 "key": str(p["key"]),
                 "harness": str(p.get("harness") or ""),
                 "label": str(p.get("label") or p["key"]),
-                "status": "running" if rnd == 1 else "pending",
-                "started_at": ts if rnd == 1 else None,
+                "status": ("pending" if mode == "chatroom" else "running") if rnd == 1 else "pending",
+                "started_at": (None if mode == "chatroom" else ts) if rnd == 1 else None,
                 "ended_at": None,
                 "seconds": None,
                 "body": "",
@@ -253,10 +269,12 @@ def make_council(
         "topic_key": str(topic_id),
         "message_id": str(message_id),
         "prompt": str(prompt),
+        "mode": mode,
+        "auto_decide": decide_auto,
         "rounds": rounds,
         "angle": angle,
         "status": "running",
-        "stage": "round_1",
+        "stage": "framing" if mode == "chatroom" else "round_1",
         "current_round": 1,
         "created_at": ts,
         "updated_at": ts,
@@ -264,6 +282,15 @@ def make_council(
         "synth_job_id": "",
         "brief": "",
         "error": "",
+        "moderator": {
+            "label": str(moderator_label or "主模型"),
+            "harness": str(moderator_harness or ""),
+        },
+        "agenda": None,
+        "messages": [],
+        "owner_queue": [],
+        "guest_sessions": {},
+        "card": {},
         "participants": [
             {
                 "key": str(p["key"]),
@@ -276,6 +303,66 @@ def make_council(
         ],
         "entries": entries,
     }
+
+
+def append_message(
+    record: dict[str, Any],
+    *,
+    role: str,
+    speaker_key: str = "",
+    speaker_label: str = "",
+    harness: str = "",
+    stage: str = "",
+    rnd: int = 1,
+    reply_to: str = "",
+    target_keys: list[str] | tuple[str, ...] = (),
+    status: str = "done",
+    body: str = "",
+    error: str = "",
+    now: float | None = None,
+    msg_id: str = "",
+) -> dict[str, Any]:
+    """Append a structured chatroom bubble to ``record['messages']`` and return the new bubble dict."""
+    ts = time.time() if now is None else float(now)
+    msgs = record.setdefault("messages", [])
+    seq = len(msgs) + 1
+    mid = str(msg_id or f"m{seq}")
+    item: dict[str, Any] = {
+        "id": mid,
+        "seq": seq,
+        "role": str(role or "guest"),
+        "speaker_key": str(speaker_key or ""),
+        "speaker_label": str(speaker_label or speaker_key or ""),
+        "harness": str(harness or ""),
+        "stage": str(stage or record.get("stage") or ""),
+        "round": int(rnd or 1),
+        "reply_to": str(reply_to or "")[:80],
+        "target_keys": [str(k) for k in (target_keys or ()) if str(k).strip()],
+        "status": str(status or "done"),
+        "body": _clip(body, MESSAGE_BODY_CHARS) if body else "",
+        "error": str(error or "")[:200],
+        "created_at": ts,
+        "ended_at": ts if status in ("done", "failed", "skipped") else None,
+        "seconds": None,
+    }
+    msgs.append(item)
+    if len(msgs) > MAX_MESSAGES:
+        del msgs[:-MAX_MESSAGES]
+    record["updated_at"] = ts
+    return item
+
+
+def update_message(record: dict[str, Any], msg_id: str, **fields: Any) -> None:
+    """Update a chatroom bubble in place by ``msg_id``."""
+    for item in record.get("messages") or ():
+        if isinstance(item, dict) and item.get("id") == msg_id:
+            if "body" in fields and fields["body"] is not None:
+                fields["body"] = _clip(fields["body"], MESSAGE_BODY_CHARS)
+            if "error" in fields and fields["error"] is not None:
+                fields["error"] = str(fields["error"])[:200]
+            item.update(fields)
+            break
+    record["updated_at"] = time.time()
 
 
 SYNTHESIS_END = {'done': 'done', 'continued': 'done', 'failed': 'failed', 'interrupted': 'failed', 'cancelled': 'stopped'}
@@ -345,10 +432,51 @@ def web_view(record: dict[str, Any], *, synth_job: dict[str, Any] | None = None)
             "body": _clip(e.get("body") or ""),
             "error": str(e.get("error") or "")[:200],
         })
+    raw_agenda = record.get("agenda")
+    agenda = None
+    if isinstance(raw_agenda, dict):
+        pts = [str(x).strip()[:200] for x in (raw_agenda.get("focus_points") or ()) if str(x).strip()][:5]
+        title_s = str(raw_agenda.get("title") or "").strip()[:80]
+        sum_s = str(raw_agenda.get("summary") or "").strip()[:1200]
+        if title_s or sum_s or pts:
+            agenda = {"title": title_s, "summary": sum_s, "focus_points": pts}
+
+    raw_mod = record.get("moderator") if isinstance(record.get("moderator"), dict) else {}
+    moderator = {
+        "label": str(raw_mod.get("label") or "主模型")[:60],
+        "harness": str(raw_mod.get("harness") or "")[:32],
+    }
+
+    messages = []
+    for m in record.get("messages") or ():
+        if not isinstance(m, dict):
+            continue
+        messages.append({
+            "id": str(m.get("id") or ""),
+            "seq": int(m.get("seq") or 0),
+            "role": str(m.get("role") or "guest"),
+            "speaker_key": str(m.get("speaker_key") or ""),
+            "speaker_label": str(m.get("speaker_label") or m.get("speaker_key") or ""),
+            "harness": str(m.get("harness") or ""),
+            "stage": str(m.get("stage") or ""),
+            "round": int(m.get("round") or 1),
+            "reply_to": str(m.get("reply_to") or "")[:80],
+            "target_keys": [str(k) for k in (m.get("target_keys") or ()) if str(k).strip()],
+            "status": str(m.get("status") or "done"),
+            "body": _clip(m.get("body") or "", MESSAGE_BODY_CHARS),
+            "error": str(m.get("error") or "")[:200],
+            "created_at": m.get("created_at"),
+            "ended_at": m.get("ended_at"),
+            "seconds": m.get("seconds"),
+        })
+
+    mode_val = str(record.get("mode") or "classic")
     return {
         "id": str(record.get("id") or ""),
         "message_id": str(record.get("message_id") or ""),
         "prompt": str(record.get("prompt") or "")[:400],
+        "mode": mode_val if mode_val in MODES else "classic",
+        "auto_decide": bool(record.get("auto_decide", mode_val != "chatroom")),
         "rounds": int(record.get("rounds") or 1),
         "angle": str(record.get("angle") or "balanced"),
         "status": status,
@@ -360,6 +488,9 @@ def web_view(record: dict[str, Any], *, synth_job: dict[str, Any] | None = None)
         "synth_job_id": str(record.get("synth_job_id") or ""),
         "brief": str(record.get("brief") or "")[:6000],
         "error": str(record.get("error") or "")[:240],
+        "moderator": moderator,
+        "agenda": agenda,
+        "messages": messages,
         "participants": [
             {
                 "key": str(p.get("key") or ""),

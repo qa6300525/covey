@@ -13,7 +13,7 @@ export const TOPIC_STATES = ['等你', '在做', '做完', '已停止', '失败'
 export type TopicState = (typeof TOPIC_STATES)[number];
 
 /** memory_fix（v31）：三层记忆的纠正（改条件、只限当次、确认长期），见 MemoryFixPayload；topic_pin（v59）：置顶或取消置顶普通话题 */
-export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'edit_resend', 'end', 'council', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh', 'quota_config', 'project_join', 'topic_pin', 'topic_archive'] as const;
+export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'edit_resend', 'end', 'council', 'council_say', 'council_decide', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh', 'quota_config', 'project_join', 'topic_pin', 'topic_archive'] as const;
 export type OutboxKind = (typeof OUTBOX_KINDS)[number];
 export const isOutboxKind = (v: string): v is OutboxKind =>
   (OUTBOX_KINDS as readonly string[]).includes(v);
@@ -472,6 +472,8 @@ export interface SnapshotProject {
   lead_topic_key: string | null;
   started_at: number | null;
   topic_keys: string[];
+  /** 当前未完成目标检查表条目关联的主线话题 key 列表 */
+  checklist_topic_keys?: string[];
   memory: MemoryItem[];
   /** v31：专项记忆的版本（8 位十六进制，增删一条就变；负责人的状态包末尾那行“专项记忆版本”是同一个值） */
   memory_version?: string;
@@ -618,14 +620,46 @@ export interface CouncilEntry {
   error: string;
 }
 
+export interface CouncilAgenda {
+  title: string;
+  summary: string;
+  focus_points: string[];
+}
+
+export interface CouncilModerator {
+  label: string;
+  harness: string;
+}
+
+export interface CouncilMessage {
+  id: string;
+  seq: number;
+  role: 'moderator' | 'guest' | 'owner' | string;
+  speaker_key: string;
+  speaker_label: string;
+  harness: string;
+  stage: string;
+  round: number;
+  reply_to: string;
+  target_keys: string[];
+  status: 'pending' | 'running' | 'done' | 'failed' | 'skipped' | string;
+  body: string;
+  error: string;
+  created_at: number | null;
+  ended_at: number | null;
+  seconds: number | null;
+}
+
 export interface CouncilView {
   id: string;
   message_id: string;
   prompt: string;
+  mode?: 'classic' | 'chatroom';
+  auto_decide?: boolean;
   rounds: number;
   angle: CouncilAngle | string;
-  status: 'running' | 'synthesizing' | 'done' | 'stopped' | 'failed';
-  stage: 'briefing' | 'round_1' | 'round_2' | 'synthesizing' | 'done' | 'stopped' | 'failed';
+  status: 'running' | 'awaiting_owner' | 'synthesizing' | 'done' | 'stopped' | 'failed';
+  stage: 'framing' | 'opening' | 'debate' | 'interject_reply' | 'awaiting_owner' | 'briefing' | 'round_1' | 'round_2' | 'synthesizing' | 'done' | 'stopped' | 'failed' | string;
   current_round: number;
   created_at: number | null;
   updated_at: number | null;
@@ -633,6 +667,9 @@ export interface CouncilView {
   synth_job_id: string;
   brief?: string;
   error: string;
+  moderator?: CouncilModerator;
+  agenda?: CouncilAgenda | null;
+  messages?: CouncilMessage[];
   participants: CouncilParticipant[];
   entries: CouncilEntry[];
 }
@@ -642,6 +679,19 @@ export interface CouncilPayload {
   models: string[];
   rounds?: 1 | 2;
   angle?: CouncilAngle;
+  mode?: 'classic' | 'chatroom';
+  auto_decide?: boolean;
+}
+
+export interface CouncilSayPayload {
+  council_id: string;
+  text: string;
+  target_keys?: string[];
+}
+
+export interface CouncilDecidePayload {
+  council_id: string;
+  text?: string;
 }
 
 export interface CouncilStopPayload {

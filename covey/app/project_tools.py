@@ -203,9 +203,8 @@ def project_topic_send(env, request):
         return reply(False, wrong)
     topic = found[1].topic_id
     if topic not in (record.get("threads") or ()):
-        refused = take_in(env, chat, pid, topic, request.args.get("text"))
-        if refused:
-            return reply(False, refused)
+        label = topic_label(Path(env.state_dir), topic) or topic[:8]
+        return reply(False, f"{label} 不是这个专项的话题，不能从这里给它加话；要参考它的结论请用 topic_read 只读查看。")
     args = {"topic": topic, "text": request.args.get("text"), "note": request.args.get("note"),
             "attachments": request.args.get("attachments")}
     answer = butler_topics.topic_send(env, dataclasses.replace(request, args=args))
@@ -223,30 +222,6 @@ def files_left(env, request, answer):
         return answer
     return {**answer, "text": answer["text"] + f" 主人这一轮的附件（{butler_handoff.summary(files)}）没有转给它。"
             "要它看，用 project_topic_send 点名 attachments（如 [\"图片 1\"]）。"}
-
-
-def take_in(env, chat, pid, topic, text) -> str:
-    """An ordinary topic the lead gives work to joins the project first: app/project_members.py
-    join_topic, its running turn and the question it waits on left as they are. '' when it joined; else why it cannot (a lead's,
-    another project's, the butler's, one the owner took out of a project)."""
-    from covey.app.project_members import join_topic, wanted_topics
-
-    state = Path(env.state_dir)
-    label = topic_label(state, topic) or topic[:8]
-    joins, refused = wanted_topics(env, chat, [topic])
-    if refused or joins != [topic]:
-        why = refused[0]["why"] if refused else "不是主人私聊里的普通话题"
-        return f"{label} {why}，不能从这里给它加话。"
-    if proposals.never_auto(state, topic):
-        return f"{label} 被主人移出过专项，不能从这里收进来；要它做事，请主人自己决定。"
-    try:
-        join_topic(state, pid, topic, why=f"负责人给它加话：{' '.join(str(text or '').split())[:60]}", by="lead", log=env.runtime.log)
-    except (ValueError, KeyError) as exc:
-        return f"{label} 收不进这个专项：{exc}。"
-    tidy = getattr(env, "tidy", None)
-    if tidy is not None:
-        tidy.show_joined(topic, pid)
-    return ""
 
 
 STOP_NOTE = "负责人按主人的意思停了这个话题"
@@ -426,13 +401,74 @@ def project_ask_close(env, request):
                  "这不算主人的回答，也不算同意或授权：还要他定的，用 project_ask 再问。", closed=1, token=target["token"])
 
 
+def _ts_of(value) -> float:
+    from covey.core.state import epoch_seconds
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return float(epoch_seconds(value) or 0.0)
+
+
+def _goal_change_authorized(env, state: Path, record: dict, request, locked_at: float) -> bool:
+    """Whether updating an already-written ``lead_goal`` is backed by a newer owner message or owner answer."""
+    from covey.core import board_read
+    from covey.core.jobs import find_job_record
+
+    job = find_job_record(state, str(request.job_key or "")) or {}
+    msg_id = str(job.get("message_id") or "")
+    job_at = _ts_of((job.get("timings") or {}).get("received")) or _ts_of(job.get("created_at")) or float(board_read.ended_at(job) or 0.0)
+    if (project_lead.owner_message(job) or msg_id.startswith("main-")) and (job_at >= locked_at or locked_at <= 0):
+        return True
+    ev_raw = str(request.args.get("evidence") or "").strip()
+    if not ev_raw:
+        return False
+    project_topics = {str(record.get("lead_topic_id") or ""), *(t for t in record.get("threads") or () if isinstance(t, str))}
+    for token in (part.strip() for part in ev_raw.replace("，", ",").replace("；", ",").split(",") if part.strip()):
+        if token.startswith("msg:"):
+            mid = token[4:].strip()
+            found = find_job_record(state, mid) or {}
+            found_at = float(board_read.ended_at(found) or 0.0) or _ts_of(found.get("created_at"))
+            if (found.get("topic_id") in project_topics and project_lead.owner_message(found)
+                    and found_at > locked_at):
+                return True
+        elif token.startswith("ask:"):
+            qtok = token[4:].strip()
+            qpath = state / "questions" / f"{qtok}.json"
+            qrec = read_object(qpath) if qpath.is_file() else {}
+            ans_at = _ts_of(qrec.get("answered_at")) or _ts_of(qrec.get("updated_at")) or _ts_of(qrec.get("created_at"))
+            by_party = (qrec.get("answer_by") or {}).get("party") if isinstance(qrec.get("answer_by"), dict) else ""
+            if (qrec.get("topic_id") in project_topics and qrec.get("status") == "answered"
+                    and by_party in ("", "owner") and triage.state(qrec) != triage.ANSWERED and ans_at > locked_at):
+                return True
+    return False
+
+
 def project_goal(env, request):
-    """The project's goal as the lead keeps it: the record's ``lead_goal`` {text, at, job}. The record's ``goal`` stays what
-    the project was opened with (the owner's words, or the work it took over), which reads as no goal."""
-    pid, _ = lead(env, request)
+    """The project's goal as the lead keeps it: the record's ``lead_goal`` {text, at, job}. Once written, changing it requires
+    a newer owner turn or explicit ``evidence`` (msg:<id> or ask:<token>) so the lead cannot silently widen or shrink the goal."""
+    pid, record = lead(env, request)
+    active(record, "改专项目标")
     text = text_of(request.args)
+    state = Path(env.state_dir)
+    existing = record.get("lead_goal") if isinstance(record.get("lead_goal"), dict) else None
+    if existing and str(existing.get("text") or "").strip():
+        if str(existing.get("text") or "").strip() == text:
+            return reply(True, "专项的目标没变：" + text)
+        locked_at = float(existing.get("at") or 0.0)
+        if not _goal_change_authorized(env, state, record, request, locked_at):
+            return reply(
+                False,
+                "专项的目标已锁定，不能在没有主人新要求的情况下自行修改或扩大范围。"
+                "若主人已在消息或问题卡中改了要求，请填 evidence（msg:<消息 id> 或 ask:<问题 token>）；"
+                "若推进中长出了独立的另一件事，请用 project_branch 分出新专项，或先用 project_ask 问主人。",
+            )
 
     def change(data):
+        prev = data.get("lead_goal")
+        if isinstance(prev, dict) and prev.get("text"):
+            hist = list(data.get("goal_history") or ())
+            hist.append(dict(prev))
+            data["goal_history"] = hist[-20:]
         data["lead_goal"] = {"text": text, "at": time.time(), "job": str(request.job_key or "")}
     projects.update(env.state_dir, pid, change)
     return reply(True, "已记下专项的目标：" + text)
@@ -558,7 +594,7 @@ def _member_ref(env, record, ref, where, state, chat) -> tuple[str, str]:
         return "", f"{where}：{found}"
     if found[1].topic_id not in (record.get("threads") or ()):
         label = topic_label(state, found[1].topic_id) or found[1].topic_id[:8]
-        return "", f"{label} 不是这个专项的话题：先用 project_topic_send 把它收进来，或换成专项里交付这一条的话题。"
+        return "", f"{label} 不是这个专项的话题：请换成专项里交付这一条的话题。"
     return found[1].topic_id, ""
 
 
@@ -737,10 +773,24 @@ def project_downgrade(env, request):
     return reply(True, "专项已降为普通话题，专项卡缩成一行，之后不会再叫醒你。" + nxt, topics=labels, said=said)
 
 
+def project_branch(env, request):
+    """Split/branch an independent new project out of the current project, carrying long-term memory seeds."""
+    pid, record = lead(env, request)
+    active(record, "分出新专项")
+    projects_feat = getattr(env, "projects", None)
+    if projects_feat is None:
+        from covey.app.projects import Projects
+        projects_feat = Projects(env)
+    answer = projects_feat.branch(request, pid, record, request.args or {})
+    if answer.get("ok"):
+        acted(env, pid, request, "branch")
+    return answer
+
+
 TOOLS = {"project_topic_start": project_topic_start, "project_topic_send": project_topic_send,
          "project_topic_stop": project_topic_stop,
          "project_note": project_note, "project_ask": project_ask, "project_ask_close": project_ask_close,
          "project_goal": project_goal, "project_remember": project_remember, "project_memory_revise": project_memory_revise,
          "project_style": project_style, "project_finish": project_finish, "project_answer": project_answer,
          "project_escalate": project_escalate, "project_checklist": project_checklist,
-         "project_downgrade": project_downgrade}
+         "project_downgrade": project_downgrade, "project_branch": project_branch}

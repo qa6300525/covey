@@ -155,7 +155,7 @@ class Ops:
                        "memory_undo": self.memory_undo, "revisit_cancel": self.revisit_cancel,
                        "file_preview": self.file_preview, "file_open": self.file_open,
                        "edit_resend": self.edit_resend, "end": self.end,
-                       "council": self.council, "council_stop": self.council_stop,
+                       "council": self.council, "council_say": self.council_say, "council_decide": self.council_decide, "council_stop": self.council_stop,
                        "queue_edit": self.queue_edit, "queue_remove": self.queue_remove, "queue_steer": self.queue_steer,
                        "quota_refresh": self.quota_refresh, "quota_config": self.quota_config, "project_join": self.project_join,
                        "topic_pin": self.topic_pin, "topic_archive": self.topic_archive}.get(kind)
@@ -1308,6 +1308,64 @@ class Ops:
             payload,
             topic_title=topic_title,
             workdir=workdir,
+            on_update=touch,
+        )
+
+    def council_say(self, state, chat, row, payload) -> str:
+        from covey.app import model_council
+        topic = str(row.get("topic_key") or "")
+        if not topic or is_butler_root(topic, chat):
+            raise ValueError("请在具体话题里参与多模型讨论")
+        lead = projects.lead_record(state, topic, chat)
+        if lead:
+            app = self.lead_app(state, lead)
+            topic_title = str(lead.get("name") or lead.get("title") or "专项负责人")
+            workdir = None
+        else:
+            app, ctx = self.topic(state, chat, topic)
+            meta = read_object(topic_file(state, topic))
+            topic_title = str(meta.get("title") or "")
+            raw_dir = str(meta.get("workdir") or getattr(ctx, "workdir", "") or "").strip()
+            workdir = Path(raw_dir) if raw_dir else None
+        cid = str(payload.get("council_id") or "")
+        text = str(payload.get("text") or "").strip()
+        raw_targets = payload.get("target_keys")
+        targets = [str(k).strip() for k in raw_targets if isinstance(k, str) and str(k).strip()] if isinstance(raw_targets, list) else None
+        touch = (lambda: self.on_touch(topic)) if self.on_touch is not None else None
+        return model_council.interject_council(
+            self.env,
+            app,
+            state,
+            chat,
+            topic,
+            cid,
+            text,
+            target_keys=targets,
+            message_id=f"web-{row.get('op_id') or ''}",
+            topic_title=topic_title,
+            workdir=workdir,
+            on_update=touch,
+        )
+
+    def council_decide(self, state, chat, row, payload) -> str:
+        from covey.app import model_council
+        topic = str(row.get("topic_key") or "")
+        if not topic or is_butler_root(topic, chat):
+            raise ValueError("请在具体话题里发起讨论决断")
+        lead = projects.lead_record(state, topic, chat)
+        app = self.lead_app(state, lead) if lead else self.topic(state, chat, topic)[0]
+        cid = str(payload.get("council_id") or "")
+        note = str(payload.get("text") or "").strip()
+        touch = (lambda: self.on_touch(topic)) if self.on_touch is not None else None
+        return model_council.decide_council(
+            self.env,
+            app,
+            state,
+            chat,
+            topic,
+            cid,
+            owner_note=note,
+            message_id=f"web-{row.get('op_id') or ''}",
             on_update=touch,
         )
 
