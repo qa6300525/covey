@@ -68,7 +68,7 @@ def context_of(usage):
     tokens = last.get("totalTokens") if isinstance(last, dict) else None
     if type(tokens) is not int or tokens <= 0:
         return {}
-    return {"context_tokens": tokens, **({"context_window": window} if type(window) is int and window >= tokens else {})}
+    return {"context_tokens": tokens, **({"context_window": window} if type(window) is int and window > 0 else {})}
 
 
 def codex_failure_code(error, *, last_retry_code=""):

@@ -708,7 +708,7 @@ class AntigravityEventAdapter:
                     window = _agy_context_window(self.model, usage)
                     self.context_extra = {
                         "context_tokens": ctx_tokens,
-                        **({"context_window": window} if type(window) is int and window >= ctx_tokens else {}),
+                        **({"context_window": window} if type(window) is int and window > 0 else {}),
                     }
             self.emit("token_usage", self.tokens.payload(**self.context_extra))
 

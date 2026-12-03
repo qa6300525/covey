@@ -215,17 +215,29 @@ def select(found) -> tuple[list, int]:
     return kept, sum(len(scopes[scope]["left"]) for scope in SCOPES)
 
 
+def _settled_at(row) -> float:
+    """When ``row`` was retired or superseded (the latest matching entry in ``fixes``), or 0 when still active."""
+    if row.get("valid") not in project_memory.SETTLED:
+        return 0.0
+    times = [_at(fix.get("at")) for fix in (row.get("fixes") or ())
+             if isinstance(fix, dict) and fix.get("what") in ("retire", "supersede")]
+    return max(times) if times else _at(row.get("at"))
+
+
 def project_view(rows, project_id, *, redacted=False, since=None) -> dict:
     """A project's memory as every reader takes it (a member topic's turn, the lead's pack, the web page): ``rows`` is every
     entry of it, tombstones too (core/project_memory.py entries). {version (core/project_memory.py version), items (the live
     lines but the style line, as ``items`` makes them), kept, left, parts (``fill``'s of the project), voided, new}. ``since``,
-    when the reader's previous turn began (None: it had none, or reads it whole): ``voided`` the lines deleted after it,
-    as items, ``new`` the refs of the kept ones written after it. A line from a topic with redaction on is only in a view
-    with ``redacted``."""
+    when the reader's previous turn began (None: it had none, or reads it whole): ``voided`` the lines deleted or settled
+    (done/superseded) after it, as items, ``new`` the refs of the kept ones written after it. A line from a topic with
+    redaction on is only in a view with ``redacted``."""
     live = [row for row in rows if not row["deleted"] and row["kind"] != "style"]
     found = items(project=live, project_id=project_id, redacted=redacted)
     room = fill(found)[PROJECT]
-    gone = [row for row in rows if row["deleted"] and row["kind"] != "style" and since is not None and row["deleted"] > since]
+    gone = [row for row in rows if row["kind"] != "style" and since is not None and (
+        (row["deleted"] and row["deleted"] > since)
+        or (not row["deleted"] and _settled_at(row) > since)
+    )]
     voided = items(project=gone, project_id=project_id, redacted=redacted)
     new = {item["ref"] for item in room["kept"] if since is not None and item["at"] > since}
     return {"version": project_memory.version(rows), "items": found, "kept": room["kept"], "left": room["left"],

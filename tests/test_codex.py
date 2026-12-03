@@ -229,6 +229,21 @@ class CodexVerifiedReplyTests(CodexRunCase):
         self.assertEqual(context_of({"last": {"totalTokens": 87300}, "modelContextWindow": None}), {"context_tokens": 87300})
         self.assertEqual(context_of({"total": {}}), {})
 
+    def test_context_window_is_preserved_when_tokens_exceed_window_on_codex_and_agy(self):
+        from covey.backends.codex.turn import context_of
+        from covey.backends.agy.bridge import AntigravityEventAdapter
+
+        self.assertEqual(context_of({"last": {"totalTokens": 265_000}, "modelContextWindow": 258_400}),
+                         {"context_tokens": 265_000, "context_window": 258_400})
+        emitted = []
+        adapter = AntigravityEventAdapter(lambda k, d: emitted.append((k, d)), model="gemini-4-neon")
+        adapter.add_usage({"input_tokens": 1_010_000, "output_tokens": 5_000, "context_window": 1_000_000},
+                          single_request=True)
+        usages = [d for k, d in emitted if k == "token_usage"]
+        self.assertTrue(usages)
+        self.assertEqual(usages[-1].get("context_window"), 1_000_000)
+        self.assertEqual(usages[-1].get("context_tokens"), 1_015_000)
+
     def test_streamed_text_before_any_item_start_is_still_the_ttft(self):
         now = time.time()
         rows = [{"method": "bridge/modelToken", "_received_at": now + 3, "params": {"threadId": SID, "turnId": TURN}}]

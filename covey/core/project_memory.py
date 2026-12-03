@@ -305,17 +305,24 @@ VICTIMS = (lambda row: bool(row["deleted"]),
            lambda row: not row["deleted"])
 
 
-def _victim(rows):
-    """The entry that goes when ``rows`` are past a limit: the oldest that the first of ``VICTIMS`` with one says; never a style
-    line. None when only style lines are left."""
-    for test in VICTIMS:
+def _victim(rows, meta=None):
+    """The entry that goes when ``rows`` are past a limit: the oldest tombstone, then settled history (done/superseded),
+    then answers, lead facts/contacts, other lead notes, owner's own words; never a style line. None when only style
+    lines are left."""
+    meta = meta or {}
+    tiers = (
+        VICTIMS[0],
+        lambda row: not row["deleted"] and (meta.get(row["id"]) or {}).get("valid") in SETTLED,
+        *VICTIMS[1:],
+    )
+    for test in tiers:
         found = next((row for row in rows if row["kind"] != "style" and test(row)), None)
         if found is not None:
             return found
     return None
 
 
-def _fitted(rows, now) -> tuple[list, list]:
+def _fitted(rows, now, meta=None) -> tuple[list, list]:
     """(``rows`` inside the limits, the live entries that had to go): tombstones past ``TOMB_DAYS`` gone, then the oldest ones past
     ``MAX_TOMBSTONES``, then, until the count and the size fit, ``_victim`` after ``_victim``."""
     cutoff = now - TOMB_DAYS * 86400
@@ -324,7 +331,7 @@ def _fitted(rows, now) -> tuple[list, list]:
         rows.remove(next(row for row in rows if row["deleted"]))
     gone = []
     while sum(1 for row in rows if not row["deleted"]) > MAX_ENTRIES or len(dumps(rows).encode()) > MAX_BYTES:
-        victim = _victim(rows)
+        victim = _victim(rows, meta)
         if victim is None:
             break
         rows.remove(victim)
@@ -333,8 +340,8 @@ def _fitted(rows, now) -> tuple[list, list]:
     return rows, gone
 
 
-def _fit(rows, now) -> list:
-    return _fitted(rows, now)[0]
+def _fit(rows, now, meta=None) -> list:
+    return _fitted(rows, now, meta)[0]
 
 
 def _keep_gone(state_dir, project_id, gone, now, meta) -> None:
@@ -370,7 +377,7 @@ def _edit(state_dir, project_id, edit, also=None, now=None):
         rows = _merge([dict(row) for row in before], _legacy_rows(record))
         meta = {key: dict(value) for key, value in meta_before.items()}
         box.append(edit(rows, meta))
-        rows, gone = _fitted(rows, stamp)
+        rows, gone = _fitted(rows, stamp, meta)
         ids = {row["id"] for row in (*rows, *before)}
         meta = {key: _meta(value) for key, value in meta.items() if key in ids and _meta(value)}
         if meta != meta_before:
@@ -400,7 +407,9 @@ def add(state_dir, project_id, text, kind="fact", source="lead", *, now=None, al
         raise ValueError("text 不能为空")
 
     def edit(rows, meta):
-        same = next((row for row in rows if not row["deleted"] and row["kind"] == wanted["kind"] and row["text"] == wanted["text"]), None)
+        same = next((row for row in rows if not row["deleted"]
+                     and (meta.get(row["id"]) or {}).get("valid") not in SETTLED
+                     and row["kind"] == wanted["kind"] and row["text"] == wanted["text"]), None)
         if same is not None:
             kept = dict(meta.get(same["id"]) or {})
             if source in OWNERS and same["source"] not in OWNERS and kept.get("asserted_by") != turn_source.PARTY_OWNER:
