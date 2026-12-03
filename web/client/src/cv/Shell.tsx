@@ -15,6 +15,7 @@ import { Avatar, Dot, useTick } from './ui';
 import { RoleAvatar, TopicBadge } from './RoleAvatar';
 import { MarqueeTitle } from './MarqueeTitle';
 import { FilePreviewDrawer } from './FilePreviewDrawer';
+import { QuotaOrb } from './QuotaOrb';
 // 页面头 Head 在 ./Head（T86 体检 #21a：各页引它不再拖上整个外壳）
 import { SyncDot } from './Head';
 import { themeClass } from './ThemeLayer';
@@ -1470,6 +1471,7 @@ const Shell: React.FC = () => {
         ) : null}
         {desktop ? null : <TabBar />}
       </div>
+      <QuotaOrb />
       <FilePreviewDrawer />
     </div>
   );

@@ -144,6 +144,8 @@ class WebSettings:
         except OSError:
             health_stamp = 0
         out.append(health_stamp)
+        from covey.app import web_quota
+        out.append(web_quota.stamp())
         return tuple(out)
 
     # -- the snapshot ------------------------------------------------------------------------------------------------------------
