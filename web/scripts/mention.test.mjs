@@ -237,3 +237,21 @@ test('话题内 @ 模型胶囊：支持带斜杠与 [1m] 的模型 key 往返编
   const dropped = M.dropMention(md, claudeKey);
   assert.deepEqual(M.mentionsIn(dropped).map((x) => x.key), [gptKey]);
 });
+
+test('讨论聊天室使用独立入口，不再通过话题 @ 模型共用切换胶囊触发', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const url = await import('node:url');
+  const webRoot = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '..');
+  const roomBits = fs.readFileSync(path.join(webRoot, 'client/src/cv/RoomBits.tsx'), 'utf8');
+  const routeHook = fs.readFileSync(path.join(webRoot, 'client/src/cv/useCollaboratorRoute.tsx'), 'utf8');
+  const composer = fs.readFileSync(path.join(webRoot, 'client/src/cv/Composer.tsx'), 'utf8');
+  const picker = fs.readFileSync(path.join(webRoot, 'client/src/cv/CouncilPicker.tsx'), 'utf8');
+
+  assert.equal(roomBits.includes('ModelRouteChip'), false);
+  assert.equal(routeHook.includes('ModelRouteChip'), false);
+  assert.equal(routeHook.includes("kind: 'council'"), false);
+  assert.equal(composer.includes('data-testid="council-open-btn"'), true);
+  assert.equal(picker.includes('CouncilLauncherModal'), true);
+  assert.equal(picker.includes('data-testid="council-host-select"'), true);
+});

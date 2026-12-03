@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowUp, AtSign, Code2, ExternalLink, FileText, Maximize2, Minimize2, Paperclip, Plus, RotateCw, Square, X } from 'lucide-react';
+import { ArrowUp, AtSign, Code2, ExternalLink, FileText, Maximize2, MessagesSquare, Minimize2, Paperclip, Plus, RotateCw, Square, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { SayFile, SayPayload, SlashCommandItem } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
@@ -115,6 +115,10 @@ export interface ComposerRoute {
   chip?: React.ReactNode;
   /** 底栏 @ 快捷按钮（话题页点击在光标处插入 @ 以邀请模型子 Agent） */
   onAtClick?: () => void;
+  /** 底栏「讨论室」独立按钮（话题页点击打开多模型讨论聊天室发起面板，不与 @ 子 Agent 混用） */
+  onCouncilClick?: () => void;
+  /** 当前话题是否已有正在进行的讨论聊天室 */
+  councilActive?: boolean;
   /** 发送钮的 title：完整的去向（“由 T586 汇总，请 T505 协助”） */
   title?: string;
   /** 发起前就拦下的原因（协助方太多）：发送钮点不了，写着为什么 */
@@ -662,6 +666,19 @@ export const Composer: React.FC<{
       <AtSign />
     </button>
   ) : null;
+  const councilBtn = !fresh && route?.onCouncilClick ? (
+    <button
+      type="button"
+      className={`mc-invite${route.councilActive ? ' open' : ''}`}
+      onClick={route.onCouncilClick}
+      aria-label={route.councilActive ? '查看进行中的讨论聊天室' : '开启多模型讨论聊天室'}
+      title={route.councilActive ? '当前话题有正在进行的讨论聊天室，点击定位查看' : '独立开启多模型讨论聊天室（选主持人与 2–4 位嘉宾围绕议题交锋）'}
+      data-testid="council-open-btn"
+    >
+      <MessagesSquare />
+      {route.councilActive ? '讨论室进行中' : '讨论室'}
+    </button>
+  ) : null;
   const tools = (
     <>
       <button type="button" className={`cp-ic${source ? ' on' : ''}`} onClick={() => { setSource(!source); window.requestAnimationFrame(() => (source ? rich.current?.focus() : localRef.current?.focus())); }} aria-pressed={source} aria-label="Markdown 源码" title={source ? '回到边写边渲染' : '看 Markdown 源码'}>
@@ -722,7 +739,7 @@ export const Composer: React.FC<{
     </span>
   ) : null;
   if (!desktop) {
-    const canAt: boolean = !fresh && !!route?.onAtClick;
+    const canExtra: boolean = !fresh && !!(route?.onAtClick || route?.onCouncilClick);
     // 没字没附件、也没有可提交的回答时，这个位置才是停止
     const showStop: boolean = (!!onStop || stopping) && !sendable && !text.trim() && att.items.length === 0;
     return (
@@ -739,21 +756,21 @@ export const Composer: React.FC<{
         {chips ? <div className="mcatts">{chips}</div> : null}
         <div className={`mcomp${drag ? ' drag' : ''}`} {...dropProps}>
           {fileInput}
-          {/* 一行只留三样：加号、输入框、发送（或停止）。@ 收在加号里；任务在跑、还没打字时发送键的位置是停止，打了字变回发送 */}
+          {/* 一行只留三样：加号、输入框、发送（或停止）。@ 与讨论室收在加号里；任务在跑、还没打字时发送键的位置是停止，打了字变回发送 */}
           <div className="pl-wrap" ref={plusRef}>
             <button
               type="button"
               className={`pl${plusOpen ? ' on' : ''}`}
-              onClick={() => (canAt ? setPlusOpen(!plusOpen) : pick.current?.click())}
-              disabled={!canAt && !!noFiles}
-              aria-label={canAt ? '添加图片、文件，或邀请模型' : '添加图片或文件'}
-              aria-expanded={canAt ? plusOpen : undefined}
-              title={canAt ? '添加图片、文件，或邀请模型当子 Agent' : noFiles || '添加图片或文件'}
+              onClick={() => (canExtra ? setPlusOpen(!plusOpen) : pick.current?.click())}
+              disabled={!canExtra && !!noFiles}
+              aria-label={canExtra ? '添加附件、邀请子 Agent 或开启讨论室' : '添加图片或文件'}
+              aria-expanded={canExtra ? plusOpen : undefined}
+              title={canExtra ? '添加图片文件、邀请子 Agent 或开启讨论聊天室' : noFiles || '添加图片或文件'}
               style={{ border: 0 }}
             >
               <Plus />
             </button>
-            {canAt && plusOpen ? (
+            {canExtra && plusOpen ? (
               <div className="pl-menu" role="menu">
                 <button
                   type="button"
@@ -766,17 +783,32 @@ export const Composer: React.FC<{
                 >
                   <Paperclip /> 图片或文件
                 </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  data-testid="at-model-btn"
-                  onClick={() => {
-                    setPlusOpen(false);
-                    route?.onAtClick?.();
-                  }}
-                >
-                  <AtSign /> 邀请模型当子 Agent
-                </button>
+                {route?.onAtClick ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="at-model-btn"
+                    onClick={() => {
+                      setPlusOpen(false);
+                      route.onAtClick?.();
+                    }}
+                  >
+                    <AtSign /> 邀请模型当子 Agent
+                  </button>
+                ) : null}
+                {route?.onCouncilClick ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="council-open-btn"
+                    onClick={() => {
+                      setPlusOpen(false);
+                      route.onCouncilClick?.();
+                    }}
+                  >
+                    <MessagesSquare /> {route.councilActive ? '查看进行中的讨论室' : '讨论聊天室'}
+                  </button>
+                ) : null}
               </div>
             ) : null}
           </div>
@@ -820,6 +852,7 @@ export const Composer: React.FC<{
         <div className="bar">
           {plus}
           {atBtn}
+          {councilBtn}
           {route?.chip && !fresh ? <span className="cp-chip">{route.chip}</span> : null}
           {config ?? <span className="t3" style={{ fontSize: 12 }}>{extra}</span>}
           {config && extra ? <span className="t3 cp-extra" style={{ fontSize: 12 }}>{extra}</span> : null}

@@ -727,8 +727,11 @@ def _run_moderator_framing(
     user_prompt: str,
     workdir: Path | None,
     stop_event: threading.Event,
+    *,
+    council_id: str = "",
+    moderator: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str]:
-    """Step 1 of chatroom: host model frames the agenda (title, summary, focus_points) and codebase facts in one read-only pass."""
+    """Step 1 of chatroom: host/moderator model frames the agenda (title, summary, focus_points) and codebase facts in one read-only pass."""
     default_agenda = {
         "title": " ".join(user_prompt.splitlines()[0].split())[:28] or "多模型方案讨论",
         "summary": "请围绕主人提出的核心问题，结合当前话题上下文分别给出独立方案与风险权衡。",
@@ -736,17 +739,18 @@ def _run_moderator_framing(
     }
     if stop_event.is_set():
         return default_agenda, local_facts
+    mod = moderator if isinstance(moderator, dict) else {}
     tdata = read_object(state / "topics" / str(topic_id) / "topic.json")
-    harness = str(tdata.get("harness_id") or getattr(getattr(app, "spec", None), "name", "") or "").strip().lower()
+    harness = str(mod.get("harness") or tdata.get("harness_id") or getattr(getattr(app, "spec", None), "name", "") or "").strip().lower()
     ctx = getattr(getattr(app, "harness", None), "context", None)
-    model = str(tdata.get("model") or getattr(ctx, "model", "") or "").strip()
-    if harness not in ("codex", "agy", "claude") or not model:
+    model = str(mod.get("model") or tdata.get("model") or getattr(ctx, "model", "") or "").strip()
+    if harness not in ("codex", "agy", "claude", "maso") or not model:
         return default_agenda, local_facts
     if harness in ("codex", "pi") and gateways.for_model(harness, model) is not None:
         return default_agenda, local_facts
 
     sys_prompt = (
-        "你是本场多模型讨论聊天室的「主持人」（本话题主模型，严格只读）。"
+        "你是本场多模型讨论聊天室的「主持人」（严格只读）。"
         "请根据主人的问题与工作区上下文（必要时最多做 2–3 次精准只读文件查看），把讨论议题梳理清楚，避免受邀模型跑偏或缺少代码事实。\n"
         "请严格输出一个 JSON 代码块（```json ... ```），格式如下：\n"
         "{\n"
@@ -761,9 +765,23 @@ def _run_moderator_framing(
     if history_excerpt:
         usr_parts.append(f"## 近期对话摘录\n{history_excerpt[:6000]}")
     usr_parts.append(f"## 主人发起讨论的问题\n{user_prompt}")
-    ok, out, _ = ask_council_model(
-        env, state, harness, model, sys_prompt, "\n\n".join(usr_parts), workdir=workdir, timeout=STAGE0_TIMEOUT
-    )
+    usr_text = "\n\n".join(usr_parts)
+    if harness == "maso":
+        ok, out, _, _ = run_council_guest_turn(
+            env,
+            state,
+            council_id or "mod",
+            0,
+            {"key": str(mod.get("key") or f"{harness}:{model}"), "harness": harness, "model": model, "label": str(mod.get("label") or model)},
+            sys_prompt,
+            usr_text,
+            workdir=workdir,
+            stop_event=stop_event,
+        )
+    else:
+        ok, out, _ = ask_council_model(
+            env, state, harness, model, sys_prompt, usr_text, workdir=workdir, timeout=STAGE0_TIMEOUT
+        )
     if not ok or not out.strip():
         return default_agenda, local_facts
     agenda = _parse_framing_output(out, user_prompt)
@@ -1074,6 +1092,71 @@ def _enqueue_council_synthesis(
     if stop_event.is_set() or (latest_disk is not None and latest_disk.get("status") != "synthesizing"):
         return False
 
+    mod = record.get("moderator") if isinstance(record.get("moderator"), dict) else {}
+    if mod.get("custom") and mod.get("harness") and mod.get("model"):
+        mod_part = {
+            "key": str(mod.get("key") or f"{mod['harness']}:{mod['model']}"),
+            "harness": str(mod["harness"]),
+            "model": str(mod["model"]),
+            "label": str(mod.get("label") or mod["model"]),
+        }
+        tdata = read_object(state / "topics" / str(topic_id) / "topic.json")
+        raw_dir = str(tdata.get("workdir") or getattr(getattr(app, "harness", None), "context", None) and getattr(app.harness.context, "workdir", "") or "").strip()
+        mod_workdir = Path(raw_dir) if raw_dir else None
+
+        def _custom_mod_worker() -> None:
+            sys_synth = (
+                "你是本场多模型讨论聊天室的指定「主持人」（严格只读）。"
+                "请综合各位嘉宾的立论、交锋以及主人的插话偏好，输出结构清晰、可直接执行的最终拍板方案（注明共识结论、采纳取舍与少数派风险提醒）。"
+            )
+            ok_m, out_m, code_m, _ = run_council_guest_turn(
+                env, state, council_id, 0, mod_part, sys_synth, synth_prompt, workdir=mod_workdir, stop_event=stop_event
+            )
+            now_done = time.time()
+            with _LOCK:
+                cur = store_mc.load_council(state, topic_id, council_id)
+                if cur is None or cur.get("status") == "stopped":
+                    return
+                if ok_m and out_m.strip():
+                    verdict = out_m.strip()
+                    store_mc.append_message(
+                        cur,
+                        role="moderator",
+                        speaker_key="moderator",
+                        speaker_label=f"{mod_part['label']}（主持决断）",
+                        harness=mod_part["harness"],
+                        stage="done",
+                        rnd=int(cur.get("current_round") or 2),
+                        status="done",
+                        body=verdict,
+                        now=now_done,
+                    )
+                    cur["status"] = "done"
+                    cur["stage"] = "done"
+                    cur["ended_at"] = now_done
+                    cur["updated_at"] = now_done
+                    store_mc.save_council(state, topic_id, cur)
+                    synth_msg_id = f"web-council-synth-{council_id}"
+                    remember_topic_message(state, topic_id, chat, synth_msg_id)
+                    where_m = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": synth_msg_id})
+                    append_history(
+                        where_m.history_path,
+                        "assistant",
+                        f"**[讨论室主持决断 · {mod_part['label']}]**\n\n{verdict}",
+                        {"message_id": synth_msg_id, "chat_id": chat},
+                    )
+                else:
+                    cur["status"] = "failed"
+                    cur["stage"] = "failed"
+                    cur["ended_at"] = now_done
+                    cur["updated_at"] = now_done
+                    cur["error"] = f"指定主持模型（{mod_part['label']}）决断失败：{_human_error(code_m)}"
+                    store_mc.save_council(state, topic_id, cur)
+            _notify_sync(on_update)
+
+        threading.Thread(target=_custom_mod_worker, name=f"council-mod-{council_id[:12]}", daemon=True).start()
+        return True
+
     synth_msg_id = f"web-council-synth-{council_id}"
     remember_topic_message(state, topic_id, chat, synth_msg_id)
     where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": synth_msg_id})
@@ -1302,7 +1385,18 @@ def _run_chatroom_council_bg(
         _notify_sync(on_update)
 
         agenda, context_brief = _run_moderator_framing(
-            env, app, state, topic_id, topic_title, local_facts, history_excerpt, user_prompt, workdir, stop_event
+            env,
+            app,
+            state,
+            topic_id,
+            topic_title,
+            local_facts,
+            history_excerpt,
+            user_prompt,
+            workdir,
+            stop_event,
+            council_id=council_id,
+            moderator=record.get("moderator") if isinstance(record.get("moderator"), dict) else None,
         )
         if stop_event.is_set():
             _mark_council_stopped(state, topic_id, record, rec_lock, on_update)
@@ -1914,10 +2008,26 @@ def start_council(
             angle = "balanced"
 
         tdata = read_object(state / "topics" / str(topic_id) / "topic.json")
-        mod_harness = str(tdata.get("harness_id") or getattr(getattr(app, "spec", None), "name", "") or "")
-        mod_model = str(tdata.get("model") or getattr(getattr(getattr(app, "harness", None), "context", None), "model", "") or "")
-        mod_entry = catalog.get(f"{mod_harness}:{mod_model}") if (mod_harness and mod_model) else None
-        mod_label = str((mod_entry or {}).get("display_name") or (mod_entry or {}).get("label") or mod_model or "主模型")
+        topic_harness = str(tdata.get("harness_id") or getattr(getattr(app, "spec", None), "name", "") or "")
+        topic_model = str(tdata.get("model") or getattr(getattr(getattr(app, "harness", None), "context", None), "model", "") or "")
+        topic_mod_key = f"{topic_harness}:{topic_model}" if (topic_harness and topic_model) else ""
+        raw_mod_key = str(payload.get("moderator_model") or "").strip()
+        if raw_mod_key and raw_mod_key != "topic":
+            mod_entry = catalog.get(raw_mod_key)
+            if mod_entry is None:
+                raise ValueError(f"主持模型 {raw_mod_key} 已不在可选目录中")
+            mod_harness = harness_of(raw_mod_key, mod_entry)
+            mod_model = str(mod_entry.get("model") or raw_mod_key.partition(":")[2])
+            mod_label = str(mod_entry.get("display_name") or mod_entry.get("label") or mod_model or "主持人")
+            mod_key = raw_mod_key
+            mod_custom = raw_mod_key != topic_mod_key
+        else:
+            mod_harness = topic_harness
+            mod_model = topic_model
+            mod_entry = catalog.get(topic_mod_key) if topic_mod_key else None
+            mod_label = str((mod_entry or {}).get("display_name") or (mod_entry or {}).get("label") or mod_model or "主模型")
+            mod_key = topic_mod_key
+            mod_custom = False
 
         message_id = str(message_id_override or f"web-{op_id}")
         council_id = str(council_id_override or f"mc-{op_id}")
@@ -1947,6 +2057,9 @@ def start_council(
             auto_decide=auto_decide,
             moderator_label=mod_label,
             moderator_harness=mod_harness,
+            moderator_key=mod_key,
+            moderator_model=mod_model,
+            moderator_custom=mod_custom,
         )
         store_mc.save_council(state, topic_id, record)
 
