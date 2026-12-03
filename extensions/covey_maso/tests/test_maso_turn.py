@@ -246,8 +246,9 @@ class MasoTurnTest(unittest.TestCase):
         turn.receive("agent_end", {
             "agent_id": "readme_checker-1a2b", "agent_name": "readme_checker", "stop_reason": "completed", "ts": 306.0,
         })
-        # Subagent wakes root via message_injected -> must NOT raise identity_mismatch
+        # Subagent wakes root via message_injected (even multiple times) -> must NOT raise identity_mismatch
         turn.receive("message_injected", {"agent_id": "root", "injected": [{"id": "wake-msg-1"}], "ts": 306.5})
+        turn.receive("message_injected", {"agent_id": "root", "injected": [{"id": "wake-msg-2"}], "ts": 306.8})
         turn.receive("post_llm_response", {"agent_id": "root", "id": "m-final", "content": "子 Agent 统计 README 共 188 行。", "ts": 308.0})
         turn.receive("turn_end", {"agent_id": "root", "outcome": "completed", "message_id": "m-final", "ts": 308.1})
         ans = turn.receive("agent_end", {

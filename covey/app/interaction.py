@@ -252,13 +252,13 @@ class Interaction:
                 # Sent as the turn closes, before the worker has its outcome: a stop is already known.
                 trace.finish(stopped=job.cancel_event.is_set())
                 self.cards.queue_trace(ctx, job, True)
-            if job.cancel_event.is_set() and getattr(job, "agents", None):
+            if getattr(job, "agents", None) and (job.cancel_event.is_set() or getattr(self.harness, "name", "") != "codex"):
                 try:
                     core_subagents.finish_turn_subagents(
                         ctx.state_dir,
                         topic_id=str(job.topic_id or ctx.topic_id or ""),
                         agent_ids=list(job.agents),
-                        stopped=True,
+                        stopped=job.cancel_event.is_set(),
                     )
                 except (OSError, ValueError):  # observability never interrupts a turn
                     pass

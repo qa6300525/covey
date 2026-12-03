@@ -291,12 +291,18 @@ class Turn:
                 self.pending_task_prompts[key] = str(args["prompt"]).strip()
         elif tname == "exec" and isinstance(args.get("code"), str) and "Task" in args["code"]:
             code = args["code"]
+            data_map = {str(it.get("key") or ""): str(it.get("value") or "")
+                        for it in (args.get("data") or []) if isinstance(it, dict)}
             for m in re.finditer(r'subagent_name\s*:\s*["\']([^"\']+)["\']', code):
                 sname = m.group(1).strip()
-                window = code[max(0, m.start() - 600):m.end() + 600]
+                window = code[max(0, m.start() - 800):m.end() + 800]
                 pm = re.search(r'prompt\s*:\s*["\']([^"\']{4,600})["\']', window)
                 if pm and sname not in self.pending_task_prompts:
                     self.pending_task_prompts[sname] = pm.group(1).strip()
+                else:
+                    dm = re.search(r'prompt\s*:\s*DATA\.([A-Za-z0-9_]+)', window)
+                    if dm and data_map.get(dm.group(1)) and sname not in self.pending_task_prompts:
+                        self.pending_task_prompts[sname] = data_map[dm.group(1)].strip()
 
     def _ensure_subagent(self, agent_id, name, ts, *, description="", parent_id=""):
         desc = str(description or "").strip() or self._match_pending_prompt(agent_id, name)
@@ -411,8 +417,8 @@ class Turn:
             if self.input_id in ids:
                 self.injected = True
                 self.sent_at = ts
-            elif self.injected and self.waiting_subagents:
-                # A finished async subagent woke the root agent via SendMessage.
+            elif self.injected and (self.waiting_subagents or self.subagents):
+                # A subagent woke or messaged the root agent via SendMessage.
                 self.waiting_subagents = False
                 self.sent_at = ts
             elif self.injected:
