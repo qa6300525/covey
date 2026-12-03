@@ -462,6 +462,7 @@ export const Conversation: React.FC<{
 
   const {
     route,
+    councilModal,
     onText,
     sel,
     clearSel,
@@ -493,6 +494,7 @@ export const Conversation: React.FC<{
     collabs,
     collabMap,
     onUnfollow: unfollowAndSync,
+    onFollowBottom: followOnSend,
   });
   clearSelRef.current = () => { if (sel) clearSel(); };
 
@@ -816,6 +818,7 @@ export const Conversation: React.FC<{
           </button>
         ) : null}
       </div>
+      {councilModal}
       <Composer
         key={topicKey}
         topicKey={topicKey}

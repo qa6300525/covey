@@ -330,6 +330,92 @@ class Phase2DynamicProjectFoldAndBranchTests(ToolsCase):
         branch_spec = [t for t in butler_tool_specs.lead_tools() if t["name"] == "project_branch"]
         self.assertEqual([s for s in strings(branch_spec) if RETIRED.search(s)], [])
 
+    def test_project_topic_add_and_send_require_owner_authorization_and_respect_never_auto(self) -> None:
+        from covey.core import project_proposals
+        from test_glossary import RETIRED, strings
+
+        specs = [t for t in butler_tool_specs.lead_tools() if t["name"] in ("project_topic_add", "project_topic_send")]
+        self.assertEqual(len(specs), 2)
+        self.assertEqual([s for s in strings(specs) if RETIRED.search(s)], [])
+
+        t147 = "a" * 32
+        t151 = "b" * 32
+        t_removed = "c" * 32
+        for tid, num, title in ((t147, 147, "改A"), (t151, 151, "改B"), (t_removed, 159, "曾移出")):
+            write_topic(
+                self.state,
+                {"topic_id": tid},
+                topic_id=tid,
+                chat_id=self.chat,
+                harness_id="claude",
+                workdir=str(self.ctx.workdir),
+                workspace_name="project",
+                topic_number=num,
+                origin={"title": title},
+            )
+        project_proposals.change_topic(self.state, t_removed, lambda flags: flags.update(never_auto=True))
+
+        # 1) Autonomous wake-up turn without owner message or evidence -> REFUSED (no silent scope creep)
+        write_job(self.state, "lead-wake", topic_id=self.lead_tid, chat_id=self.chat, job_id=11, status="running", message_id="lead-pid-wake")
+        denied = project_tools.project_topic_add(
+            self.env,
+            Request(id="add-denied", tool="project_topic_add", args={"threads": ["T147", "T151"]}, job_key="lead-wake", created_at=NOW + 1),
+        )
+        self.assertFalse(denied["ok"])
+        self.assertIsNone(projects.topic_project(self.state, t147))
+
+        # 2) Wake-up turn that received an owner supplement in interaction-deliveries -> AUTHORIZED!
+        deliv_dir = self.state / "interaction-deliveries"
+        deliv_dir.mkdir(parents=True, exist_ok=True)
+        (deliv_dir / "sup1.json").write_text(
+            json.dumps({"job_key": "lead-wake", "message_id": "om_owner_sup", "status": "sent"}), encoding="utf-8"
+        )
+        added = project_tools.project_topic_add(
+            self.env,
+            Request(
+                id="add-ok",
+                tool="project_topic_add",
+                args={"threads": ["T147", "T159"], "why": "主人要求收拢在改的话题"},
+                job_key="lead-wake",
+                created_at=NOW + 2,
+            ),
+        )
+        self.assertTrue(added["ok"], added)
+        self.assertEqual(projects.topic_project(self.state, t147).id, PID)
+        # Owner-removed topic (never_auto) is still refused
+        self.assertIsNone(projects.topic_project(self.state, t_removed))
+        self.assertTrue(any("移出过专项" in r for r in added["data"]["refused"]))
+
+        # 3) Direct owner-triggered turn (om_...) or wake-up with msg:<id> evidence can also adopt T151
+        write_job(
+            self.state,
+            "om_owner_ask",
+            topic_id=self.lead_tid,
+            chat_id=self.chat,
+            job_id=12,
+            status="done",
+            message_id="om_owner_ask",
+            created_at=NOW + 3,
+            timings={"execution_finished": NOW + 4},
+        )
+        write_job(self.state, "lead-wake-2", topic_id=self.lead_tid, chat_id=self.chat, job_id=13, status="running", message_id="lead-pid-wake-2")
+        added_ev = project_tools.project_topic_add(
+            self.env,
+            Request(
+                id="add-ev",
+                tool="project_topic_add",
+                args={"threads": ["T151"], "evidence": "msg:om_owner_ask"},
+                job_key="lead-wake-2",
+                created_at=NOW + 5,
+            ),
+        )
+        self.assertTrue(added_ev["ok"], added_ev)
+        self.assertEqual(projects.topic_project(self.state, t151).id, PID)
+        rec = projects.read_record(self.state, PID)
+        join_by_tid = {j["topic"]: j["by"] for j in rec.get("joins") or ()}
+        self.assertEqual(join_by_tid.get(t147), "lead")
+        self.assertEqual(join_by_tid.get(t151), "lead")
+
 
 if __name__ == "__main__":
     unittest.main()

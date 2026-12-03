@@ -1,22 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Sparkles, X } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { Check, MessagesSquare, Sparkles, X } from 'lucide-react';
+import { toast } from 'sonner';
 import type { CouncilAngle, LaunchModel } from '@shared/api.interface';
-import { useSettings } from '@client/src/hooks/use-workbench';
+import { newOpId, useSendOutbox } from '@client/src/hooks/use-workbench';
+import { addPending, patchPending } from '@client/src/lib/conv-store';
+import { errorText } from '@client/src/lib/workbench-format';
 import { HealthDot } from './CustomSelect';
-import { sortModels } from './modelSort';
+import { type ModelFamily } from './modelSort';
+import { ThemeLayer } from './ThemeLayer';
 import './council.css';
 
-export interface CouncilDraft {
-  models: string[];
-  rounds: 1 | 2;
-  angle: CouncilAngle;
+export interface SortedCouncilModel {
+  item: LaunchModel;
+  family: ModelFamily;
 }
-
-export const DEFAULT_COUNCIL_DRAFT: CouncilDraft = {
-  models: [],
-  rounds: 2,
-  angle: 'balanced',
-};
 
 const ANGLE_OPTIONS: Array<{ value: CouncilAngle; label: string }> = [
   { value: 'balanced', label: '均等评审' },
@@ -30,155 +28,327 @@ export const ANGLE_LABEL: Record<string, string> = {
   architecture: '架构与落地',
 };
 
-/** 输入框上沿的「邀请模型讨论」触发按钮 + 多选浮层 */
-export const CouncilTrigger: React.FC<{
-  draft: CouncilDraft;
-  onChange: (next: CouncilDraft) => void;
+function pickDiverseGuests(models: SortedCouncilModel[], hostKey: string, maxCount = 3): string[] {
+  if (!models.length) return [];
+  const picked: string[] = [];
+  const seenFamilies = new Set<string>();
+  const isHealthy = (m: LaunchModel): boolean => m.health?.state !== 'degraded';
+
+  // Pass 1: healthy models from distinct families, avoiding duplicating the host if possible
+  for (const { item, family } of models) {
+    if (picked.length >= maxCount) break;
+    if (item.key === hostKey || !isHealthy(item) || seenFamilies.has(family.label)) continue;
+    picked.push(item.key);
+    seenFamilies.add(family.label);
+  }
+  // Pass 2: if fewer than 2 picked, allow same family or host model as long as healthy
+  if (picked.length < 2) {
+    for (const { item } of models) {
+      if (picked.length >= maxCount) break;
+      if (picked.includes(item.key) || !isHealthy(item)) continue;
+      picked.push(item.key);
+    }
+  }
+  // Pass 3: fallback to any remaining models so at least 2 are selected if catalog has >= 2
+  if (picked.length < 2) {
+    for (const { item } of models) {
+      if (picked.length >= Math.min(2, models.length)) break;
+      if (!picked.includes(item.key)) picked.push(item.key);
+    }
+  }
+  return picked;
+}
+
+/** 独立的多模型讨论聊天室发起面板（选主持人 + 2～4 位嘉宾 + 讨论视角 + 议题） */
+export const CouncilLauncherModal: React.FC<{
+  open: boolean;
+  onClose: () => void;
+  topicKey: string;
+  maxSeq: number;
+  models: SortedCouncilModel[];
   currentModelKey?: string;
-  disabled?: boolean;
-}> = ({ draft, onChange, currentModelKey, disabled = false }) => {
-  const [open, setOpen] = useState<boolean>(false);
-  // 面板开着时设置每 10 秒取一次（模型可用的小绿点在里面）
-  const { data: settings } = useSettings(open);
-  const models = useMemo(
-    () =>
-      sortModels(
-        settings?.data?.launch?.models ?? [],
-        (m: LaunchModel) => m.key,
-        (m: LaunchModel) => m.label,
-        (m: LaunchModel) => m.health,
-      ),
-    [settings],
-  );
-  const wrapRef = useRef<HTMLSpanElement | null>(null);
+  initialPrompt?: string;
+  busyReason?: string;
+  onLaunched?: (usedInitialPrompt: boolean) => void;
+}> = ({
+  open,
+  onClose,
+  topicKey,
+  maxSeq,
+  models,
+  currentModelKey,
+  initialPrompt = '',
+  busyReason = '',
+  onLaunched,
+}) => {
+  const send = useSendOutbox();
+  const [moderatorKey, setModeratorKey] = useState<string>('');
+  const [guests, setGuests] = useState<string[]>([]);
+  const [angle, setAngle] = useState<CouncilAngle>('balanced');
+  const [prompt, setPrompt] = useState<string>('');
+  const [seededFromInput, setSeededFromInput] = useState<boolean>(false);
+  const initializedTopicRef = useRef<string>('');
+  const taRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const effectiveHostKey: string = moderatorKey || currentModelKey || '';
+  const currentHostLabel: string = useMemo(() => {
+    if (!currentModelKey) return '主模型';
+    const hit = models.find((x: SortedCouncilModel) => x.item.key === currentModelKey);
+    return hit ? `${hit.item.label} · ${hit.item.harness_title}` : currentModelKey;
+  }, [models, currentModelKey]);
+
+  useEffect(() => {
+    if (!open) return;
+    if (initializedTopicRef.current !== topicKey || guests.length === 0) {
+      initializedTopicRef.current = topicKey;
+      setGuests(pickDiverseGuests(models, currentModelKey || '', 3));
+    }
+    const cleanSeed = initialPrompt.trim();
+    if (cleanSeed && !cleanSeed.includes('covey-mention:')) {
+      setPrompt((prev: string) => (prev.trim() ? prev : cleanSeed));
+      setSeededFromInput(true);
+    } else {
+      setSeededFromInput(false);
+    }
+    const timer = window.setTimeout(() => taRef.current?.focus(), 20);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, topicKey]);
 
   useEffect(() => {
     if (!open) return undefined;
-    const onDown = (e: MouseEvent): void => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
-    };
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
     };
-    document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [open]);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [open, onClose]);
 
-  if (!models.length) return null;
+  if (!open) return null;
 
-  const toggleModel = (key: string): void => {
-    const has: boolean = draft.models.includes(key);
-    const nextModels: string[] = has
-      ? draft.models.filter((k: string) => k !== key)
-      : draft.models.length >= 3
-        ? draft.models
-        : [...draft.models, key];
-    onChange({ ...draft, models: nextModels });
+  const toggleGuest = (key: string): void => {
+    setGuests((prev: string[]) => {
+      if (prev.includes(key)) return prev.filter((k: string) => k !== key);
+      if (prev.length >= 4) return prev;
+      return [...prev, key];
+    });
   };
-  const effectiveRounds: 1 | 2 = draft.models.length <= 1 ? 1 : draft.rounds;
 
-  return (
-    <span className="mc-trigger" ref={wrapRef}>
-      <button
-        type="button"
-        className={`mc-invite${open || draft.models.length ? ' open' : ''}`}
-        onClick={() => setOpen(!open)}
-        title="在当前话题内邀请 1–3 个模型并行评审或互评，再由主模型汇总定稿"
-        data-testid="council-invite"
+  const canSend: boolean = !busyReason && guests.length >= 2 && guests.length <= 4 && prompt.trim().length > 0;
+
+  const submit = (): void => {
+    if (busyReason) {
+      toast.error(busyReason);
+      return;
+    }
+    if (guests.length < 2 || guests.length > 4) {
+      toast.error('请选择 2–4 位嘉宾模型参与讨论聊天室');
+      return;
+    }
+    const cleanText = prompt.trim();
+    if (!cleanText) {
+      toast.error('请填写要大家讨论的议题');
+      taRef.current?.focus();
+      return;
+    }
+    const id = newOpId();
+    const payload: Record<string, unknown> = {
+      text: cleanText,
+      models: guests,
+      ...(moderatorKey ? { moderator_model: moderatorKey } : {}),
+      angle,
+      mode: 'chatroom',
+      rounds: 2,
+    };
+    addPending(topicKey, {
+      id,
+      text: cleanText,
+      at: Date.now(),
+      baseSeq: maxSeq,
+      phase: 'sending',
+      retry: { kind: 'council', topic_key: topicKey, payload },
+      draft: cleanText,
+    });
+    send.mutate(
+      { op_id: id, kind: 'council', topic_key: topicKey, payload },
+      {
+        onSuccess: () => patchPending(topicKey, id, { phase: 'sent' }),
+        onError: (e: Error) => patchPending(topicKey, id, { phase: 'failed', error: errorText(e) }),
+      },
+    );
+    const consumedSeed = seededFromInput && cleanText === initialPrompt.trim();
+    setPrompt('');
+    setSeededFromInput(false);
+    onClose();
+    onLaunched?.(consumedSeed);
+  };
+
+  return createPortal(
+    <ThemeLayer>
+      <div
+        className="mc-modal-mask"
+        role="dialog"
+        aria-modal="true"
+        aria-label="开启多模型讨论聊天室"
+        data-testid="council-launcher-modal"
+        onMouseDown={(e: React.MouseEvent) => {
+          if (e.target === e.currentTarget) onClose();
+        }}
       >
-        <Sparkles />
-        {draft.models.length ? `已选 ${draft.models.length} 个模型` : '邀请模型讨论'}
-      </button>
-      {open ? (
-        <div className="mc-pop" role="dialog" aria-label="邀请模型讨论">
-          <div className="mc-pop-hd">
-            <span className="mc-pop-title"><Sparkles />邀请模型讨论</span>
-            <span className="mc-pop-sub">最多选 3 个 · 只读评审</span>
+        <div className="mc-modal">
+          <div className="mc-modal-hd">
+            <div>
+              <div className="mc-pop-title">
+                <MessagesSquare />
+                开启多模型讨论聊天室
+              </div>
+              <div className="mc-pop-sub">
+                主持人拆议题 → 嘉宾各自盲立论 → 短气泡点名交锋 → 你随时插话 → 主持人拍板
+              </div>
+            </div>
+            <button type="button" className="mc-modal-x" onClick={onClose} aria-label="关闭" title="关闭（Esc）">
+              <X />
+            </button>
           </div>
-          <div className="mc-list" role="listbox" aria-multiselectable="true">
-            {(() => {
-              let lastGroup = '';
-              return models.map(({ item: m, family }) => {
-                const checked: boolean = draft.models.includes(m.key);
-                const atMax: boolean = !checked && draft.models.length >= 3;
-                const isMain: boolean = !!currentModelKey && m.key === currentModelKey;
-                const needHead = family.label !== lastGroup;
-                lastGroup = family.label;
-                return (
-                  <React.Fragment key={m.key}>
-                    {needHead ? <div className="mc-group" role="presentation">{family.label}</div> : null}
-                    <button
-                      type="button"
-                      role="option"
-                      aria-selected={checked}
-                      className={`mc-opt${checked ? ' on' : ''}`}
-                      disabled={atMax}
-                      onClick={() => toggleModel(m.key)}
-                    >
-                      <span className="mc-chk">{checked ? <Check /> : null}</span>
-                      <HealthDot health={m.health} />
-                      <span className="mc-mname" title={`${m.harness_title} · ${m.label}`}>{m.label}</span>
-                      <span className="mc-mmeta">{m.harness_title}</span>
-                      {isMain ? <span className="mc-main-note">主模型</span> : null}
+
+          <div className="mc-modal-body">
+            <div className="mc-field">
+              <label className="mc-field-lbl" htmlFor="mc-host-sel">
+                <span>主持人（负责拆议题与最终拍板）</span>
+              </label>
+              <select
+                id="mc-host-sel"
+                className="mc-host-select"
+                value={moderatorKey}
+                onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setModeratorKey(e.target.value)}
+                data-testid="council-host-select"
+              >
+                <option value="">跟随当前话题主模型（{currentHostLabel}，推荐）</option>
+                {models.map(({ item: m }) => (
+                  <option key={m.key} value={m.key}>
+                    指定：{m.label} · {m.harness_title}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="mc-field">
+              <div className="mc-field-lbl">
+                <span>受邀嘉宾（已选 {guests.length} / 4 位，需 2–4 位）</span>
+                <span className="mc-field-actions">
+                  <button
+                    type="button"
+                    className="mc-preset-btn"
+                    onClick={() => setGuests(pickDiverseGuests(models, effectiveHostKey, 3))}
+                    title="按不同模型家族自动挑选 3 位健康嘉宾"
+                  >
+                    <Sparkles /> 推荐异构阵容
+                  </button>
+                  {guests.length > 0 ? (
+                    <button type="button" className="mc-preset-btn ghost" onClick={() => setGuests([])}>
+                      清空
                     </button>
-                  </React.Fragment>
-                );
-              });
-            })()}
-          </div>
-          <div className="mc-opts-row">
-            <span className="mc-opts-label">讨论轮次</span>
-            <div className="mc-seg" role="group" aria-label="讨论轮次">
-              <button
-                type="button"
-                className={effectiveRounds === 1 ? 'on' : undefined}
-                onClick={() => onChange({ ...draft, rounds: 1 })}
-              >
-                1 轮快评
-              </button>
-              <button
-                type="button"
-                className={effectiveRounds === 2 ? 'on' : undefined}
-                disabled={draft.models.length < 2}
-                title={draft.models.length < 2 ? '至少选 2 个模型才能开启交叉互评' : undefined}
-                onClick={() => onChange({ ...draft, rounds: 2 })}
-              >
-                2 轮互评
-              </button>
+                  ) : null}
+                </span>
+              </div>
+              <div className="mc-list" role="listbox" aria-multiselectable="true" data-testid="council-guest-list">
+                {(() => {
+                  let lastGroup = '';
+                  return models.map(({ item: m, family }) => {
+                    const checked = guests.includes(m.key);
+                    const atMax = !checked && guests.length >= 4;
+                    const isHost = !!effectiveHostKey && m.key === effectiveHostKey;
+                    const needHead = family.label !== lastGroup;
+                    lastGroup = family.label;
+                    return (
+                      <React.Fragment key={m.key}>
+                        {needHead ? <div className="mc-group" role="presentation">{family.label}</div> : null}
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={checked}
+                          className={`mc-opt${checked ? ' on' : ''}`}
+                          disabled={atMax}
+                          onClick={() => toggleGuest(m.key)}
+                        >
+                          <span className="mc-chk">{checked ? <Check /> : null}</span>
+                          <HealthDot health={m.health} />
+                          <span className="mc-mname" title={`${m.harness_title} · ${m.label}`}>{m.label}</span>
+                          <span className="mc-mmeta">{m.harness_title}</span>
+                          {isHost ? <span className="mc-main-note">当前主持</span> : null}
+                        </button>
+                      </React.Fragment>
+                    );
+                  });
+                })()}
+              </div>
+            </div>
+
+            <div className="mc-opts-row">
+              <span className="mc-opts-label">讨论视角</span>
+              <div className="mc-seg" role="group" aria-label="讨论视角">
+                {ANGLE_OPTIONS.map((opt) => (
+                  <button
+                    type="button"
+                    key={opt.value}
+                    className={angle === opt.value ? 'on' : undefined}
+                    onClick={() => setAngle(opt.value)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="mc-field">
+              <label className="mc-field-lbl" htmlFor="mc-topic-input">
+                <span>讨论议题</span>
+                <span className="mc-pop-sub">⌘/Ctrl + Enter 直接开启</span>
+              </label>
+              <textarea
+                id="mc-topic-input"
+                ref={taRef}
+                className="mc-topic-ta"
+                rows={4}
+                value={prompt}
+                onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => setPrompt(e.target.value)}
+                onKeyDown={(e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                    e.preventDefault();
+                    if (canSend) submit();
+                  }
+                }}
+                placeholder="写下要大家探讨的问题、方案取舍或设计分歧（只读查证代码上下文，不改文件）…"
+                data-testid="council-topic-input"
+              />
             </div>
           </div>
-          <div className="mc-opts-row">
-            <span className="mc-opts-label">评审视角</span>
-            <div className="mc-seg" role="group" aria-label="评审视角">
-              {ANGLE_OPTIONS.map((opt) => (
-                <button
-                  type="button"
-                  key={opt.value}
-                  className={draft.angle === opt.value ? 'on' : undefined}
-                  onClick={() => onChange({ ...draft, angle: opt.value })}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div className="mc-pop-foot">
-            <span className="mc-pop-sub">
-              {disabled
-                ? '当前轮执行中，可先选好模型，结束后发送'
-                : draft.models.length
-                  ? '选好后在下方输入问题回车即发'
-                  : '勾选受邀模型，主模型最后统一汇总'}
+
+          <div className="mc-modal-ft">
+            <span className={`mc-pop-sub${busyReason ? ' warn' : ''}`}>
+              {busyReason || (guests.length < 2 ? '请至少勾选 2 位受邀嘉宾模型' : '飞书同话题串内单卡实况更新，不刷屏私聊顶层')}
             </span>
-            <button type="button" className="btn sm pri" onClick={() => setOpen(false)}>选好了</button>
+            <div className="mc-modal-btns">
+              <button type="button" className="btn sm" onClick={onClose}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn sm pri"
+                disabled={!canSend}
+                onClick={submit}
+                data-testid="council-start-submit"
+              >
+                开始讨论
+              </button>
+            </div>
           </div>
         </div>
-      ) : null}
-    </span>
+      </div>
+    </ThemeLayer>,
+    document.body,
   );
 };
-

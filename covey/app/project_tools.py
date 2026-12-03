@@ -191,6 +191,122 @@ def project_topic_start(env, request):
     return answer if answer.get("ok") else {**answer, "text": "没有开出话题：" + answer["text"]}
 
 
+ADOPT_REFUSED = (
+    "不能在没有主人明确要求时自行把专项外的普通话题收进来；"
+    "若主人已明确要求收进，可在主人直接对话的这一轮调用，或在唤醒轮填 evidence（msg:<消息 id> 或 ask:<问题 token>）；"
+    "只读参考外部普通话题请用 topic_read。"
+)
+
+
+def _adopt_authorized(env, state: Path, record: dict, request) -> bool:
+    """Whether the lead's current call has owner authorization to adopt external ordinary topics into ``record``:
+    either this turn itself was triggered by the owner (direct Feishu/Web message or butler hand-on ``main-...``),
+    or an owner supplement was delivered into this running lead job, or explicit ``evidence`` (msg:<id> / ask:<token>) checks out."""
+    from covey.core.state import read_json
+
+    if _goal_change_authorized(env, state, record, request, 0.0):
+        return True
+    job_key = str(getattr(request, "job_key", "") or "")
+    if not job_key:
+        return False
+    deliv_dir = state / "interaction-deliveries"
+    if deliv_dir.is_dir():
+        prefixes = (*project_lead.OWNER_PREFIXES, "main-")
+        for dpath in deliv_dir.glob("*.json"):
+            drec = read_json(dpath, None)
+            if not isinstance(drec, dict) or str(drec.get("job_key") or "") != job_key:
+                continue
+            if drec.get("status") in ("sent", "read", "submitting", "held") and str(drec.get("message_id") or "").startswith(prefixes):
+                return True
+    return False
+
+
+def take_in(env, chat, pid, topic, why_text, *, verb="收进") -> str:
+    """Join an external ordinary topic into project ``pid`` under ``by='lead'`` via ``project_members.join_topic``.
+    Returns '' when joined, else the refusal reason (other project's, lead's, butler's, proxy's, or owner-removed ``never_auto``)."""
+    from covey.app.project_members import join_topic, wanted_topics
+
+    state = Path(env.state_dir)
+    label = topic_label(state, topic) or topic[:8]
+    joins, refused = wanted_topics(env, chat, [topic])
+    if refused or joins != [topic]:
+        why = refused[0]["why"] if refused else "不是主人私聊里的普通话题"
+        return f"{label} {why}，不能从这里{verb}。"
+    if proposals.never_auto(state, topic):
+        return f"{label} 被主人移出过专项，不能从这里收进来；要它进专项，请主人自己决定。"
+    try:
+        join_topic(
+            state,
+            pid,
+            topic,
+            why=" ".join(str(why_text or "").split())[:80] or "按主人要求收进专项",
+            by="lead",
+            log=getattr(getattr(env, "runtime", None), "log", None),
+        )
+    except (ValueError, KeyError) as exc:
+        return f"{label} 收不进这个专项：{exc}。"
+    tidy = getattr(env, "tidy", None)
+    if tidy is not None:
+        tidy.show_joined(topic, pid)
+    return ""
+
+
+def project_topic_add(env, request):
+    """Adopt one or more external ordinary topics into this project when explicitly requested by the owner, without steering them."""
+    pid, record = lead(env, request)
+    active(record, "收进话题")
+    state = Path(env.state_dir)
+    if not _adopt_authorized(env, state, record, request):
+        return reply(False, ADOPT_REFUSED)
+    chat = env.chat()
+    if not chat:
+        return reply(False, "找不到主人的私聊会话")
+    raw = request.args.get("threads")
+    if raw is None:
+        raw = request.args.get("topics")
+    if isinstance(raw, str):
+        refs = [p.strip() for p in re.split(r"[\s,，、;；]+", raw) if p.strip()]
+    elif isinstance(raw, (list, tuple)):
+        refs = [str(p or "").strip() for p in raw if str(p or "").strip()]
+    else:
+        refs = []
+    if not refs:
+        raise ValueError("threads 不能为空：列出要收进这个专项的话题 T 号（如 [\"T147\", \"T151\"]）")
+    if len(refs) > 10:
+        raise ValueError("一次最多收进 10 个话题")
+    why_note = " ".join(str(request.args.get("why") or "").split())[:80] or "按主人要求收进专项"
+    existing = set(record.get("threads") or ())
+    joined_labels, already_labels, refused_lines = [], [], []
+    for ref in refs:
+        found = butler_topics.topic_ref(env, chat, ref)
+        if isinstance(found, str):
+            refused_lines.append(f"{ref}：{found}")
+            continue
+        tid = found[0]
+        lbl = topic_label(state, tid) or tid[:8]
+        if tid in existing:
+            if lbl not in already_labels:
+                already_labels.append(lbl)
+            continue
+        err = take_in(env, chat, pid, tid, why_note, verb="收进专项")
+        if err:
+            refused_lines.append(err)
+        else:
+            existing.add(tid)
+            joined_labels.append(lbl)
+    if joined_labels:
+        acted(env, pid, request, "add")
+    parts = []
+    if joined_labels:
+        parts.append(f"已把 {'、'.join(joined_labels)} 收进专项（不打断在跑的任务）。")
+    if already_labels:
+        parts.append(f"{'、'.join(already_labels)} 本来就在这个专项里。")
+    if refused_lines:
+        parts.append("未收进：" + "；".join(refused_lines))
+    ok = bool(joined_labels or already_labels) and not (refused_lines and not joined_labels and not already_labels)
+    return reply(ok, " ".join(parts) or "没有可收进的话题。", joined=joined_labels, already=already_labels, refused=refused_lines)
+
+
 def project_topic_send(env, request):
     pid, record = lead(env, request)
     active(record, "给话题加话")
@@ -202,9 +318,25 @@ def project_topic_send(env, request):
     if wrong:
         return reply(False, wrong)
     topic = found[1].topic_id
+    state = Path(env.state_dir)
     if topic not in (record.get("threads") or ()):
-        label = topic_label(Path(env.state_dir), topic) or topic[:8]
-        return reply(False, f"{label} 不是这个专项的话题，不能从这里给它加话；要参考它的结论请用 topic_read 只读查看。")
+        label = topic_label(state, topic) or topic[:8]
+        if not _adopt_authorized(env, state, record, request):
+            return reply(
+                False,
+                f"{label} 不是这个专项的话题，不能在没有主人明确要求时自行收进或加话"
+                "（只读参考请用 topic_read；若主人已明确要求收进，请填 evidence 如 msg:<消息 id>）。",
+            )
+        refused = take_in(
+            env,
+            chat,
+            pid,
+            topic,
+            f"负责人按主人要求收进并加话：{' '.join(str(request.args.get('text') or '').split())[:60]}",
+            verb="加话",
+        )
+        if refused:
+            return reply(False, refused)
     args = {"topic": topic, "text": request.args.get("text"), "note": request.args.get("note"),
             "attachments": request.args.get("attachments")}
     answer = butler_topics.topic_send(env, dataclasses.replace(request, args=args))
@@ -787,7 +919,8 @@ def project_branch(env, request):
     return answer
 
 
-TOOLS = {"project_topic_start": project_topic_start, "project_topic_send": project_topic_send,
+TOOLS = {"project_topic_start": project_topic_start, "project_topic_add": project_topic_add,
+         "project_topic_send": project_topic_send,
          "project_topic_stop": project_topic_stop,
          "project_note": project_note, "project_ask": project_ask, "project_ask_close": project_ask_close,
          "project_goal": project_goal, "project_remember": project_remember, "project_memory_revise": project_memory_revise,

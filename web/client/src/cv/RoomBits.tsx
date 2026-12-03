@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { AlertTriangle, Bot, Check, ChevronDown, ChevronRight, CornerUpLeft, Handshake, MessageSquare, Quote as QuoteIcon, X } from 'lucide-react';
+import { AlertTriangle, Bot, Check, ChevronDown, ChevronRight, CornerUpLeft, Handshake, Quote as QuoteIcon, X } from 'lucide-react';
 import type { ModelHealthBadge, QuestionView, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
 import { TOPIC } from '@shared/collab';
 import { HealthDot } from './CustomSelect';
@@ -111,37 +111,6 @@ export interface ModelMentionCandidate {
   isMain?: boolean;
 }
 
-/** 话题内 @ 模型时的模式切换小胶囊：讨论聊天室（主持人控场互相交锋） vs 并行子 Agent（各自独立干活） */
-export const ModelRouteChip: React.FC<{
-  count: number;
-  mode: 'council' | 'subagent';
-  onChange: (mode: 'council' | 'subagent') => void;
-}> = ({ count, mode, onChange }) => {
-  if (count <= 0) return null;
-  return (
-    <span className="mc-seg" role="group" aria-label="@模型运行方式" data-testid="model-route-mode">
-      <button
-        type="button"
-        className={mode === 'council' ? 'on' : undefined}
-        onClick={() => onChange('council')}
-        title="主持人先拆议题，各受邀模型盲态立论再短气泡互相交锋，支持你随时插话，最后由主模型决断"
-      >
-        <MessageSquare style={{ width: 11, height: 11, marginRight: 4, verticalAlign: '-1px' }} />
-        讨论聊天室
-      </button>
-      <button
-        type="button"
-        className={mode === 'subagent' ? 'on' : undefined}
-        onClick={() => onChange('subagent')}
-        title="受邀模型作为互不交流的完整子 Agent 并行查代码/改文件，完成后交回主模型"
-      >
-        <Bot style={{ width: 11, height: 11, marginRight: 4, verticalAlign: '-1px' }} />
-        并行子 Agent
-      </button>
-    </span>
-  );
-};
-
 /** 输入框上沿：大厅打 @ 时的成员候选、话题页打 @ 时的子 Agent 模型候选、引用条。没有候选和引用时整块为空，不占对话高度 */
 export const RouteTop: React.FC<{
   plan: Plan;
@@ -166,7 +135,7 @@ export const RouteTop: React.FC<{
       {modelFound ? (
         <div className="rm-picks rm-mpicks" ref={listRef} role="listbox" aria-label="@ 邀请子 Agent 模型" data-testid="model-mention-list">
           <div className="rm-mhead">
-            <span>@ 邀请模型（多位默认开启讨论聊天室，也可切并行子 Agent）</span>
+            <span>@ 邀请模型当子 Agent（可同时 @ 多位并行执行）</span>
             <span className="t3">↑↓ 选择 · Enter 插入 · Esc 关闭</span>
           </div>
           {modelFound.length ? modelFound.map((m: ModelMentionCandidate, i: number) => {

@@ -242,6 +242,9 @@ def make_council(
     auto_decide: bool | None = None,
     moderator_label: str = "",
     moderator_harness: str = "",
+    moderator_key: str = "",
+    moderator_model: str = "",
+    moderator_custom: bool = False,
     now: float | None = None,
 ) -> dict[str, Any]:
     ts = time.time() if now is None else float(now)
@@ -283,8 +286,11 @@ def make_council(
         "brief": "",
         "error": "",
         "moderator": {
+            "key": str(moderator_key or ""),
             "label": str(moderator_label or "主模型"),
             "harness": str(moderator_harness or ""),
+            "model": str(moderator_model or ""),
+            "custom": bool(moderator_custom),
         },
         "agenda": None,
         "messages": [],
@@ -443,8 +449,10 @@ def web_view(record: dict[str, Any], *, synth_job: dict[str, Any] | None = None)
 
     raw_mod = record.get("moderator") if isinstance(record.get("moderator"), dict) else {}
     moderator = {
+        "key": str(raw_mod.get("key") or "")[:96],
         "label": str(raw_mod.get("label") or "主模型")[:60],
         "harness": str(raw_mod.get("harness") or "")[:32],
+        "custom": bool(raw_mod.get("custom", False)),
     }
 
     messages = []

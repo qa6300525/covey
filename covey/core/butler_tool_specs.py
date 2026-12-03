@@ -285,13 +285,26 @@ PROJECT_TOOLS = (
          "model": {"type": "string", "description": MODEL_ARG},
          "effort": {"type": "string", "description": EFFORT_ARG},
          "redaction": REDACTION_ARG}}},
+    {"name": "project_topic_add",
+     "description": "主人明确要求把私聊里还不在任何专项的普通话题收进这个专项时用（一次最多 10 个，收进时不打断它们正在跑的任务）。"
+                    "只在主人在场直接对话（或补充）触发的这一轮，或唤醒轮带上主人明确要求收进的依据 evidence（msg:<消息 id> 或 ask:<问题 token>）时可用；"
+                    "没有主人明确要求时不能自行顺手把外部普通话题收进来（只读参考请用 topic_read）。别的专项的话题、负责人话题、管家、代答话题以及被主人移出过专项的话题会拒绝。",
+     "input_schema": {"type": "object", "required": ["threads"], "properties": {
+         "threads": {"type": "array", "minItems": 1, "maxItems": 10, "items": {"type": "string"},
+                     "description": "要收进这个专项的已有普通话题：T 号（如 T147）或 topic_id，一个一项"},
+         "why": {"type": "string", "description": "可选，一句话：主人为什么要求把它们收进专项（最多 100 字）"},
+         "evidence": {"type": "string", "description": "唤醒轮调用时提供：主人明确要求收进的消息 msg:<消息 id> 或答复 ask:<问题 token>"}}}},
     {"name": "project_topic_send",
-     "description": "给这个专项里的已有话题加话：它正在跑就作为补充，已经停了就开它的下一轮。text 写要它补做或改的事。"
-                    "只能给这个专项自己的话题加话；专项外的普通话题、别的专项的话题、负责人话题用不了（要参考外部普通话题的结论请用 topic_read 只读查看）。",
+     "description": "给这个专项里的话题加话：它正在跑就作为补充，已经停了就开它的下一轮。text 写要它补做或改的事。"
+                    "主人在专项里明确要求时（主人在场的这一轮，或填 evidence），thread 也可以是主人私聊里还不在任何专项的普通话题，它会先被收进这个专项再加话；"
+                    "没有主人明确要求时不能自行收进专项外的话题（只读参考请用 topic_read），主人移出过的话题、别的专项的话题、负责人话题照旧拒绝。",
      "input_schema": {"type": "object", "required": ["thread", "text"], "properties": {
-         "thread": THREAD,
+         "thread": {"type": "string",
+                    "description": "目标话题：T 号（如 T412）或 topic_id；默认是这个专项的话题，主人明确要求时也可以是未入任何专项的普通话题"},
          "text": {"type": "string", "description": "交给话题的内容：要它做或补充的事"},
          "note": {"type": "string", "description": "可选，一句背景（最多 100 字）"},
+         "evidence": {"type": "string",
+                      "description": "唤醒轮把未入专项的普通话题收进并加话时提供：主人明确要求的消息 msg:<消息 id> 或答复 ask:<问题 token>"},
          "attachments": LEAD_ATTACHMENTS}}},
     {"name": "project_topic_stop",
      "description": "主人要停这个专项里的某个话题时用：停掉它排队和在跑的任务，也收掉它还在等主人回答的问题（话题不再等回答），"

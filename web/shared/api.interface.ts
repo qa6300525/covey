@@ -627,8 +627,10 @@ export interface CouncilAgenda {
 }
 
 export interface CouncilModerator {
+  key?: string;
   label: string;
   harness: string;
+  custom?: boolean;
 }
 
 export interface CouncilMessage {
@@ -677,6 +679,7 @@ export interface CouncilView {
 export interface CouncilPayload {
   text: string;
   models: string[];
+  moderator_model?: string;
   rounds?: 1 | 2;
   angle?: CouncilAngle;
   mode?: 'classic' | 'chatroom';

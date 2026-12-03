@@ -25,6 +25,7 @@ OUTCOMES = {
 
 DISCUSS_RE = re.compile(r"^(?:/discuss|讨论[:：])\s*(.+)$", re.DOTALL | re.IGNORECASE)
 DECIDE_TEXT_RE = re.compile(r"^(?:/decide|决断|请主模型决断|收敛决断)\s*(.*)$", re.DOTALL | re.IGNORECASE)
+STOP_DISCUSS_RE = re.compile(r"^(?:/stop_discuss|/stop-discuss|停止讨论|结束讨论)\s*$", re.IGNORECASE)
 
 
 def _update_card_fields(state_dir: Path, topic_id: str, council_id: str, **fields: Any) -> None:
@@ -212,7 +213,17 @@ def maybe_handle_topic_message(
         clean = str(text or "").strip()
         if not clean:
             return False
+        # Never swallow @model subagent markers or unrelated slash commands
+        if "covey-mention:model:" in clean:
+            return False
+        if STOP_DISCUSS_RE.match(clean):
+            cards = getattr(env, "council_cards", None)
+            touch = getattr(env, "web_touch", None)
+            model_council.stop_council(state, topic_id, cid, on_update=lambda: (touch(topic_id) if callable(touch) else None, cards.refresh(ctx, topic_id, cid, create=False) if cards is not None else None))
+            return True
         m_dec = DECIDE_TEXT_RE.match(clean)
+        if clean.startswith("/") and not m_dec:
+            return False
         meta = read_object(topic_file(state, topic_id))
         topic_title = str(meta.get("title") or "")
         raw_dir = str(meta.get("workdir") or getattr(ctx, "workdir", "") or "").strip()
@@ -252,7 +263,11 @@ def maybe_handle_topic_message(
             return True
 
     # 2. Check if owner explicitly triggered a new chatroom via `/discuss ...` or `讨论：...`
-    m_start = DISCUSS_RE.match(str(text or "").strip())
+    # Never trigger on @-mentions or subagent mention tokens.
+    stripped = str(text or "").strip()
+    if stripped.startswith("@") or "covey-mention:model:" in stripped:
+        return False
+    m_start = DISCUSS_RE.match(stripped)
     if m_start and env is not None:
         question = m_start.group(1).strip()
         if not question:

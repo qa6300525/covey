@@ -866,3 +866,180 @@
   outline: none;
   border-color: var(--a1);
 }
+
+/* 独立讨论聊天室发起弹窗 */
+.mc-modal-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 85;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgb(10 12 18 / 45%);
+  backdrop-filter: blur(3px);
+}
+
+.mc-modal {
+  width: min(520px, calc(100vw - 24px));
+  max-height: min(86vh, 720px);
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line2);
+  border-radius: 14px;
+  background: var(--s1);
+  color: var(--t1);
+  box-shadow: 0 18px 48px rgb(0 0 0 / 28%);
+  overflow: hidden;
+}
+
+.mc-modal-hd {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.mc-modal-hd .mc-pop-sub {
+  margin-top: 3px;
+}
+
+.mc-modal-x {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--t3);
+  cursor: pointer;
+  flex: none;
+}
+
+@media (hover: hover) {
+  .mc-modal-x:hover {
+    background: var(--hover);
+    color: var(--t1);
+  }
+}
+
+.mc-modal-x svg {
+  width: 15px;
+  height: 15px;
+}
+
+.mc-modal-body {
+  padding: 12px 16px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mc-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mc-field-lbl {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--t2);
+}
+
+.mc-field-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mc-preset-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid color-mix(in srgb, var(--a1) 38%, var(--line));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--a1) 8%, var(--s1));
+  color: var(--a1);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.mc-preset-btn.ghost {
+  border-color: var(--line);
+  background: transparent;
+  color: var(--t3);
+}
+
+.mc-preset-btn svg {
+  width: 11px;
+  height: 11px;
+}
+
+.mc-host-select {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--line2);
+  border-radius: 8px;
+  background: var(--s2);
+  color: var(--t1);
+  font-size: 12.5px;
+  font-family: inherit;
+}
+
+.mc-host-select:focus {
+  outline: none;
+  border-color: var(--a1);
+}
+
+.mc-topic-ta {
+  width: 100%;
+  min-height: 82px;
+  max-height: 180px;
+  padding: 8px 10px;
+  border: 1px solid var(--line2);
+  border-radius: 8px;
+  background: var(--s2);
+  color: var(--t1);
+  font-size: 13px;
+  line-height: 1.5;
+  resize: vertical;
+  font-family: inherit;
+}
+
+.mc-topic-ta:focus {
+  outline: none;
+  border-color: var(--a1);
+}
+
+.mc-modal-ft {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 16px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--s2);
+}
+
+.mc-pop-sub.warn {
+  color: var(--wait);
+}
+
+.mc-modal-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}

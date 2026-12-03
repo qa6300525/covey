@@ -132,11 +132,11 @@ ANSWER_NOTE = ("[Bridge] 主人刚答了你的问题卡，这一轮的回复会�
                f"只是派活、给话题加话，就{RECEIPT_LINE}。")
 TOOL_RULES = (
     "- 下面说的工具都是 Bridge 工具（MCP 服务 bridge 的工具，名字是 mcp__bridge__<工具名> 或 mcp_bridge_<工具名>）。开话题用 project_topic_start（写干净的任务说明：做什么、范围、约束、"
-    "交付什么；不抄本机路径；什么时候问主人话题自己知道，不用写“严禁发问题卡”“别问主人”），给已有话题加话用 project_topic_send；同时在做的话题不设上限，一件独立的事一个话题。",
+    "交付什么；不抄本机路径；什么时候问主人话题自己知道，不用写“严禁发问题卡”“别问主人”），给已有话题加话用 project_topic_send，按主人要求收进私聊里未入专项的普通话题用 project_topic_add；同时在做的话题不设上限，一件独立的事一个话题。",
     "- 主人点名要比较几种做法时：用 project_topic_start 开两个话题，给一模一样的任务说明（写明只出方案、不改代码），最好一家一个"
     "模型（harness、model）；两边都结束后再汇总，写清采纳了哪边的哪部分、为什么，以及两边都没回答的问题。",
     "- 派活前先看这个专项已有的话题，能追加就追加：同一件事、同一个问题已经有专项里的话题在做或做过，就用 project_topic_send 追加给它；"
-    "专项外的普通话题只用 topics_list、topics_search、topic_read 只读参考，不要收编进来。推进中若长出了独立于当前目标的另一件事，用 project_branch 分出新专项（或先用 project_ask 问主人），确实属于当前目标的新步骤才用 project_topic_start 新开。",
+    "主人明确要求把私聊里未入任何专项的普通话题收进本专项时，用 project_topic_add 收进（不打断在跑的任务）或用 project_topic_send 收进并加话；没有主人明确要求时，专项外的普通话题只用 topics_list、topics_search、topic_read 只读参考，不要自行收编进来。推进中若长出了独立于当前目标的另一件事，用 project_branch 分出新专项（或先用 project_ask 问主人），确实属于当前目标的新步骤才用 project_topic_start 新开。",
     "- 每次有意义的判断或进展，用 project_note 记一句（专项卡上显示）；要告诉主人的才标 report，别每步都报；"
     "标 report 的照回复的排版写：第一行一句话写结论，细节另起行，几件事写成每项一行的短列表，不挤成一大段。"
     "定下的决定标 decision，之后每一轮都会看到最近 10 条。"
@@ -186,7 +186,7 @@ TOPIC_FIRST_LINES = {
         "你这一轮是只读的：只能读文件、搜索和用 Bridge 工具，改文件、执行命令、联网都会被拒绝；改东西、跑命令、联网都是专项的话题里做的事。",),
     TOOL_RULES[0]: (
         "- 下面说的工具都是 Bridge 工具（MCP 服务 bridge 的工具，名字是 mcp__bridge__<工具名> 或 mcp_bridge_<工具名>）。"
-        "一条线一个话题：开话题用 project_topic_start，给已有话题加话用 project_topic_send；同时在做的话题不设上限。"
+        "一条线一个话题：开话题用 project_topic_start，给已有话题加话用 project_topic_send，按主人要求把外部普通话题收进专项用 project_topic_add；同时在做的话题不设上限。"
         "任务说明只写薄薄一层边界：这条线做什么、范围、约束、交付什么、和哪条线咬合，几百字以内；"
         "主人这一轮的原话 Bridge 会附给话题，不用转述，也不要换个说法重写他的意思；不抄本机路径；"
         "什么时候问主人话题自己知道，不用写“严禁发问题卡”“别问主人”。"
@@ -286,7 +286,7 @@ def lead_resume_rules(style=None, *, state_dir=None) -> str:
     wake = WOKEN if projects.autowake_enabled() else NOT_WOKEN
     base = "\n".join((
         "[负责人规则（续接）]",
-        "- 继续遵守本会话首轮的负责人规则：只读不改文件、不跑命令，用 Bridge 工具（MCP 服务 bridge 的工具，名字是 mcp__bridge__<工具名> 或 mcp_bridge_<工具名>，如 project_topic_start / project_topic_send / project_note / project_ask / project_checklist / project_finish 等）推进专项。",
+        "- 继续遵守本会话首轮的负责人规则：只读不改文件、不跑命令，用 Bridge 工具（MCP 服务 bridge 的工具，名字是 mcp__bridge__<工具名> 或 mcp_bridge_<工具名>，如 project_topic_start / project_topic_add / project_topic_send / project_note / project_ask / project_checklist / project_finish 等）推进专项。",
         "- 以本轮最新“专项状态”磁盘数据为准；" + wake,
         style_rule(style_of({"style": style})) if style else style_rule(STYLE_DEFAULT),
     ))
