@@ -392,8 +392,11 @@ def butler_turn(ctx, job, prompt, session_id, compaction, log, harness=None):
         return project_lead.lead_turn(ctx, job, prompt, session_id, log, RELEASE)
     track = butler_tracks.track_of(job.topic_id, job.chat_id) or 0
     # Before the snapshot and the session: an idle compaction under way stops, its request back for this turn's end.
+    # A track starting fresh (not session_id) may fork the root butler's session, so stop root idle compaction too.
     if not track:
         idle_compaction.stop_for_turn(ctx, job, log)
+    elif not session_id:
+        idle_compaction.stop_for_turn(ctx, job, log, topic_id=butler_tracks.root_topic_id(job.chat_id))
     key = job_key(job.message_id, job.job_id)
     ctx = dataclasses.replace(ctx, options={**ctx.options, "compact_instructions": COMPACT_INSTRUCTIONS,
                                             "mcp_config": mcp_config(RELEASE, ctx.state_dir, key, sys.executable)})
@@ -407,11 +410,15 @@ def butler_turn(ctx, job, prompt, session_id, compaction, log, harness=None):
         ctx, prompt, note = track_start(ctx, job, prompt, session_id, harness, log)
     try:
         # A request this turn takes compacts the session first; one left to the idle compaction does not.
-        request = None if track else compaction.request(ctx)
+        request = None if track else (compaction.request(ctx) if compaction is not None else None)
         # Whole on a new session, after compaction (before-turn, idle, or in-turn native auto-compaction), or on a
         # non-compacting Harness whose last turn reported no context_tokens.
-        unseen_compact = _unseen_native_compaction(
-            ctx, job.chat_id, key, require_telemetry=not compaction.supported(ctx),
+        unseen_compact = (
+            False if track or not session_id
+            else _unseen_native_compaction(
+                ctx, job.chat_id, key,
+                require_telemetry=not (compaction is not None and compaction.supported(ctx)),
+            )
         )
         full_snap = (
             bool(track)

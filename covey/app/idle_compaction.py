@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 
 from covey.app.compaction import Compaction
-from covey.core import butler as contract
+from covey.core import butler as contract, butler_tracks
 from covey.core.jobs import context_for_job, find_job_record, job_key
 from covey.core.locks import resource_lock
 from covey.core.process import is_owned, process_identity, terminate_owned
@@ -114,7 +114,8 @@ def start(gateway, app, job, ctx, launch):
     mark = directory / MARK
     with resource_lock("record", request_path):
         request = app.compaction.request(ctx)
-        if request is None or request.get("failed") or read_object(mark) or runtime.jobs.in_topic(job.topic_id):
+        family_busy = any(runtime.jobs.in_topic(tid) for tid in butler_tracks.family_ids(job.chat_id)) if job.chat_id else runtime.jobs.in_topic(job.topic_id)
+        if request is None or request.get("failed") or read_object(mark) or family_busy:
             return None
         ensure_private_dir(directory)
         marker = {"schema_version": 1, "topic_id": job.topic_id, "started_at": time.time(),
@@ -159,9 +160,10 @@ def stop(mark: Path, marker: dict, log, why: str) -> None:
     log(f"idle compaction cancelled {why} topic={str(marker.get('topic_id') or '')[:12]}")
 
 
-def stop_for_turn(ctx, job, log) -> None:
-    """A turn of the butler starts: a compaction of its session under way stops first."""
-    mark = run_dir(ctx.state_dir, job.topic_id) / MARK
+def stop_for_turn(ctx, job, log, *, topic_id: str | None = None) -> None:
+    """A turn of the butler (or a track about to fork its session) starts: a compaction under way stops first."""
+    target = topic_id or job.topic_id
+    mark = run_dir(ctx.state_dir, target) / MARK
     marker = read_object(mark)
     if marker.get("request_path"):
         stop(mark, marker, log, f"by job=#{job.job_id}")

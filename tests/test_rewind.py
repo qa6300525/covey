@@ -399,12 +399,39 @@ class RewindTests(UnifiedCase):
     def test_a_turn_that_began_the_session_clears_the_pointer_and_undo_brings_it_back(self):
         upsert_job_record(self.ctx.state_dir, "job-1", prompt_session="older")  # Job 2 began this session.
         upsert_job_record(self.ctx.state_dir, "job-2", prompt_uuid=FIRST)
+        settled = self.source.history_path.parent / "handoff" / "settled-r1"
+        settled.parent.mkdir(parents=True, exist_ok=True)
+        settled.write_text("1", encoding="utf-8")
         form, path, _ = self.open()
         self.click(form, cards.CONFIRM, files=False)
         self.assertIsNone(read_session_id(self.source.session_path, self.claude.spec.session_pattern))
         self.assertIsNone(self.marker())
+        self.assertFalse(settled.exists())
         self.click(json.loads(path.read_text()), cards.UNDO)
         self.assertEqual(read_session_id(self.source.session_path, self.claude.spec.session_pattern), SID)
+
+    def test_drop_last_round_skips_trailing_noise_and_recent_rounds_stops_at_session_reset(self):
+        from covey.core.history_storage import drop_last_round, recent_rounds
+
+        hist = self.source.history_path
+        rows = [
+            json.dumps({"role": "user", "content": "旧会话问"}, ensure_ascii=False),
+            json.dumps({"role": "assistant", "content": "旧会话答"}, ensure_ascii=False),
+            json.dumps({"type": "session_reset", "role": "system"}, ensure_ascii=False),
+            json.dumps({"role": "user", "content": "新会话问"}, ensure_ascii=False),
+            json.dumps({"type": "notice", "content": "中间标记"}, ensure_ascii=False),
+            json.dumps({"role": "assistant", "content": "新会话答"}, ensure_ascii=False),
+            "",
+        ]
+        hist.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        recent = recent_rounds(hist, 3)
+        self.assertEqual([r.get("content") for r in recent if r.get("role") in ("user", "assistant")],
+                         ["新会话问", "新会话答"])
+        dropped = drop_last_round(hist)
+        self.assertTrue(any("新会话答" in line for line in dropped))
+        self.assertTrue(any("新会话问" in line for line in dropped))
+        # Boundary must not be crossed.
+        self.assertEqual(drop_last_round(hist), [])
 
     def test_cancel_changes_nothing(self):
         form, path, _ = self.open()

@@ -22,7 +22,9 @@ import dataclasses
 import time
 from pathlib import Path
 
+from covey.app.switch_handoff import refused_session
 from covey.core import collab
+from covey.core.session_guard import session_is_blocked
 from covey.core.harness import backend_capabilities
 from covey.core.history_storage import recent_history
 from covey.core.jobs import topic_job_records, upsert_job_record
@@ -119,6 +121,15 @@ def fork_plan(harness, ctx, helper, chat) -> dict:
     session = helper_session(harness, state, helper)
     if not session or not _transcript(harness, ctx.workdir, session):
         return {}
+    harness_name = str(getattr(getattr(harness, "spec", None), "name", "") or read_object(folder / "topic.json").get("harness_id") or "")
+    if harness_name:
+        try:
+            if session_is_blocked(ctx, harness_name, session):
+                return {}
+        except (OSError, ValueError):
+            return {}
+        if refused_session(dataclasses.replace(ctx, topic_id=helper), harness_name, session):
+            return {}
     plan = {"fork_session": session}
     running = [record for record in topic_job_records(Path(state), helper, chat_id=chat) if record.get("status") in RUNNING]
     current = max(running, key=lambda record: int(record.get("job_id") or 0), default=None)

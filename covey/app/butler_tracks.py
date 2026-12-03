@@ -384,8 +384,12 @@ def fork_options(ctx, harness, chat, log) -> dict | None:
         under_way = [record for _, record in directory_store(state / "jobs").query(
             topic_id=root, chat_id=chat, status=frozenset({"running", "cancel_requested"}))]
         record = max(under_way, key=lambda row: int(row.get("job_id") or 0), default=None)
-        if record is None or not record.get("prompt_uuid") or record.get("prompt_session") != session:
-            return {"fork_session": session}  # Nothing under way, or its question is not in the file yet: all of it.
+        if record is None:
+            return {"fork_session": session}  # Nothing under way: safe to fork from the whole session.
+        if not record.get("prompt_uuid") or record.get("prompt_session") != session:
+            # A root turn is running whose prompt_uuid is not yet recorded (or belongs to another session):
+            # forking without fork_at risks racing into its in-progress writes; fall back to context_pack.
+            return None
         if not backend_capabilities(harness.backend, ctx).rewind:
             return None
         keep = str(harness.backend.rewind_point(ctx, session, record["prompt_uuid"]).get("keep") or "")

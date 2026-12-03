@@ -30,7 +30,9 @@ controls that state shows.
 
 from __future__ import annotations
 
+import shutil
 import time
+from pathlib import Path
 from typing import Any
 
 from covey.app.artifacts import Artifacts
@@ -69,6 +71,7 @@ from covey.core import timing
 from covey.core.metrics import mark
 from covey.core.model_settings import ModelSettings
 from covey.core.history_storage import append_history
+from covey.core.state import ensure_private_dir
 from covey.core.topics import context_for_topic, has_topic_message, remember_topic_message
 from covey.feishu.media import enrich_incoming_event
 from covey.feishu.messenger import Messenger, Voice
@@ -274,6 +277,13 @@ class BridgeApp:
         if supplement is not None:
             taken = supplement(ctx, prompt, message_id, content=content, sender=sender)
             if isinstance(taken, type(ctx)):
+                if taken.history_path.parent != ctx.history_path.parent:
+                    prompt, content = self._relocate_incoming_media(
+                        ctx.history_path.parent / "incoming_media",
+                        taken.history_path.parent / "incoming_media",
+                        prompt,
+                        content,
+                    )
                 ctx = taken  # A supplement the task refused: a track of its own, queued in its topic (app/butler_tracks.py).
             elif taken:
                 timing.outcome("supplement")
@@ -293,6 +303,43 @@ class BridgeApp:
             # 换配置 committed while this message was read: it goes to the topic's Harness now, once (its
             # history line is the topic's, already written).
             self.resubmit(enriched.event, content, chat_id, message_id, submit)
+
+    def _relocate_incoming_media(self, old_dir: Path, new_dir: Path, prompt: str, content: str) -> tuple[str, str]:
+        """When a supplement falls back to another track's topic directory, copy referenced incoming_media files
+        into the target track's incoming_media and rewrite their paths so image/handoff path checks keep them."""
+        if old_dir == new_dir or not old_dir.is_dir():
+            return prompt, content
+        candidates = {str(old_dir)}
+        try:
+            candidates.add(str(old_dir.resolve()))
+        except OSError:
+            pass
+        if not any(prefix in prompt or prefix in content for prefix in candidates):
+            return prompt, content
+        try:
+            ensure_private_dir(new_dir)
+            for item in sorted(old_dir.iterdir()):
+                if not item.is_file():
+                    continue
+                old_paths = [str(item)]
+                try:
+                    resolved = str(item.resolve())
+                    if resolved not in old_paths:
+                        old_paths.append(resolved)
+                except OSError:
+                    pass
+                if not any(p in prompt or p in content for p in old_paths):
+                    continue
+                dest = new_dir / item.name
+                if not dest.exists():
+                    shutil.copy2(item, dest)
+                dest_str = str(dest)
+                for old_p in old_paths:
+                    prompt = prompt.replace(old_p, dest_str)
+                    content = content.replace(old_p, dest_str)
+        except OSError as exc:
+            self.runtime.log(f"track media relocate failed: {type(exc).__name__}")
+        return prompt, content
 
     def resubmit(self, event, content, chat_id, message_id, submit):
         app = None

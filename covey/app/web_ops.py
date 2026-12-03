@@ -1257,7 +1257,7 @@ class Ops:
             app = self.lead_app(state, lead)
             if lead.get("state") == projects.DONE:
                 projects.update(state, lead["id"], project_loop.owner_spoke)
-            topic_title = str(lead.get("title") or "专项负责人")
+            topic_title = str(lead.get("name") or lead.get("title") or "专项负责人")
             workdir = app.harness.context.default_workdir
         else:
             app, ctx = self.topic(state, chat, topic)
@@ -1289,7 +1289,7 @@ class Ops:
         lead = projects.lead_record(state, topic, chat)
         if lead:
             app = self.lead_app(state, lead)
-            topic_title = str(lead.get("title") or "专项负责人")
+            topic_title = str(lead.get("name") or lead.get("title") or "专项负责人")
             workdir = None
         else:
             app, ctx = self.topic(state, chat, topic)

@@ -66,3 +66,21 @@ def delete(state_dir, topic_id, entry_id, *, now=None) -> bool:
         row["deleted"] = time.time() if now is None else now
         _write(path, rows)
     return True
+
+
+def delete_after(state_dir, topic_id, after_ts: float, *, now=None) -> int:
+    """Tombstone live entries recorded after ``after_ts`` (used by edit_resend rewind). Returns count tombstoned."""
+    path = memory_path(state_dir, topic_id)
+    if not path.is_file():
+        return 0
+    stamp = time.time() if now is None else now
+    removed = 0
+    with shared_file_lock(path):
+        rows = project_memory.rows_at(path, writing=True)
+        for row in rows:
+            if not row.get("deleted") and float(row.get("at") or 0) > after_ts:
+                row["deleted"] = stamp
+                removed += 1
+        if removed:
+            _write(path, rows)
+    return removed

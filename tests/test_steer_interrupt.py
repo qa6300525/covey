@@ -258,5 +258,68 @@ class WatchTest(TopicFixture, unittest.TestCase):
                                                    {"token": path.stem, "job_id": self.job.job_id}, "e-1")
 
 
+class ReceiptlessRequeueTest(TopicFixture, unittest.TestCase):
+    """T136 P1-9: receipt-less topic/lead supplements with ``requeue`` (web say, @model handover, butler
+    topic_send/project_send) must requeue on held->refused and end_unread instead of dropping silently, and
+    queue_stranded must route them to the topic's Harness rather than the butler."""
+
+    def setUp(self):
+        super().setUp()
+        self.backend.declare(steering=True, steer_reads=True)
+        self.receive("om_run", "先做主任务")
+        self.running = self.app.runtime.jobs.queue.get_nowait()
+        self.running.execution_started = True
+        self.running.timings["backend_requested"] = 0
+        self.running.backend_control = SimpleNamespace(steer=mock.Mock(return_value=None), supports_steer=True)
+        self.ctx_topic = self.topic("om_run")
+        self.app.harness.context = self.ctx
+
+    def test_receiptless_topic_steer_requeues_on_refused_and_end_unread_and_routes_by_topic_harness(self):
+        from covey.core.deliveries import lost
+        from covey.core.state import read_object, write_json
+        from covey.core.topics import remember_topic_message, topic_file
+
+        tfile = topic_file(self.ctx.state_dir, self.running.topic_id)
+        write_json(tfile, {**read_object(tfile), "harness_id": self.app.harness.spec.name})
+        remember_topic_message(self.ctx.state_dir, self.running.topic_id, self.running.chat_id, "web-s1")
+        remember_topic_message(self.ctx.state_dir, self.running.topic_id, self.running.chat_id, "web-s2")
+        self.app.steering.deliver_steer(
+            self.ctx_topic, self.running, "网页补一句", "web-s1",
+            requeue={"text": "网页补一句", "prompt": "网页补一句"},
+        )
+        # Case 1: sent but unread when target turn ends -> marked requeue_auto and queued as its own turn.
+        with mock.patch("covey.app.steering.background.start", side_effect=lambda _, fn, *a: fn(*a)):
+            self.app.steering.end_unread_steers(self.ctx_topic, self.running)
+        rec1 = read_delivery(delivery_path(self.ctx.state_dir, self.running.topic_id, "web-s1"))
+        self.assertTrue(rec1.get("requeue_auto"))
+        self.assertTrue(rec1.get("requeued_job_id"))
+
+        # Case 2: held then refused in runner -> marked requeue_auto, and queue_stranded routes by topic's harness.
+        self.running.backend_control = SimpleNamespace(steer=mock.Mock(return_value="held"), supports_steer=True)
+        self.app.steering.deliver_steer(
+            self.ctx_topic, self.running, "第二条补充", "web-s2",
+            requeue={"text": "第二条补充", "prompt": "第二条补充"},
+        )
+        with mock.patch.object(type(self.app.runtime), "in_runner", new_callable=mock.PropertyMock, return_value=True):
+            self.app.steering.settle_steer(self.ctx_topic, self.running, "web-s2", status="refused", error="任务已结束")
+        rec2 = read_delivery(delivery_path(self.ctx.state_dir, self.running.topic_id, "web-s2"))
+        self.assertTrue(rec2.get("requeue_auto"))
+        # Simulate job #1 ended before restart: unregister it so queue_stranded sees it as no longer settling.
+        self.app.runtime.unregister_reply_job(self.running)
+        # Even when butler=False (this Harness is NOT the butler), it owns the topic's stranded delivery!
+        stranded = lost(self.ctx.state_dir)
+        self.assertEqual([r["mid"] for _, r in stranded], ["web-s2"])
+        queued = self.app.steering.queue_stranded(self.ctx, set(), found=stranded, butler=False)
+        self.assertEqual(len(queued), 1)
+        # Another Harness (not the topic's) with butler=True must NOT steal it.
+        other_steering = SimpleNamespace(
+            harness=SimpleNamespace(spec=SimpleNamespace(name="codex")),
+            topic_harness=self.app.steering.topic_harness,
+        )
+        self.assertFalse(self.app.steering._owns_stranded.__func__(
+            other_steering, self.ctx, {"topic_id": self.running.topic_id, "chat_id": self.running.chat_id}, butler=True,
+        ))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -441,5 +441,108 @@ class SchedulerSlotsTest(unittest.TestCase):
             thread.join(3)
 
 
+class TrackSafetyGuardsTest(unittest.TestCase):
+    """T136 P1-12: track fork waits for prompt_uuid, media relocates across tracks, and root idle compaction coordinates."""
+
+    def test_fork_options_returns_none_when_root_turn_runs_without_prompt_uuid(self):
+        import re
+        import tempfile
+        from pathlib import Path
+        from covey.app import butler_tracks as app_tracks
+        from covey.core.harness import HarnessCapabilities
+        from covey.core.jobs import upsert_job_record
+        from covey.core.state import write_json, write_private_text
+        from covey.core.topics import topic_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            workdir = Path(tmp) / "work"
+            sessions_dir = Path(tmp) / "sessions"
+            workdir.mkdir()
+            sessions_dir.mkdir()
+            root = butler_topic_id(CHAT)
+            folder = topic_file(state, root).parent
+            folder.mkdir(parents=True, exist_ok=True)
+            write_json(folder / "topic.json", {"topic_id": root, "workdir": str(workdir)})
+            sid = "11111111-1111-1111-1111-111111111111"
+            write_private_text(folder / "claude_session_id", sid + "\n")
+            (sessions_dir / f"{sid}.jsonl").write_text("{}\n", encoding="utf-8")
+            ctx = SimpleNamespace(state_dir=state, workdir=workdir, sessions_dir=sessions_dir)
+            harness = SimpleNamespace(
+                spec=SimpleNamespace(session_filename="claude_session_id", session_pattern=re.compile(r"^[0-9a-f-]{36}$")),
+                backend=SimpleNamespace(capabilities=lambda _: HarnessCapabilities(native_fork=True, rewind=True)),
+            )
+            # Idle root session: forks cleanly.
+            self.assertEqual(app_tracks.fork_options(ctx, harness, CHAT, lambda _: None), {"fork_session": sid})
+            # Root turn running before prompt_uuid is recorded: must NOT fork without fork_at.
+            upsert_job_record(state, "k-run", job_id=10, topic_id=root, chat_id=CHAT, status="running")
+            self.assertIsNone(app_tracks.fork_options(ctx, harness, CHAT, lambda _: None))
+
+    def test_relocate_incoming_media_copies_referenced_files_and_rewrites_paths(self):
+        import tempfile
+        from pathlib import Path
+        from covey.app.app import BridgeApp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_dir = Path(tmp) / "slot0" / "incoming_media"
+            new_dir = Path(tmp) / "slot1" / "incoming_media"
+            old_dir.mkdir(parents=True)
+            img = old_dir / "shot.png"
+            img.write_bytes(b"\x89PNG\r\n")
+            fake_self = SimpleNamespace(runtime=SimpleNamespace(log=lambda _: None))
+            prompt, content = BridgeApp._relocate_incoming_media(
+                fake_self, old_dir, new_dir, f"看图：{img}", f"显示：{img}",
+            )
+            dest = new_dir / "shot.png"
+            self.assertTrue(dest.is_file())
+            self.assertEqual(dest.read_bytes(), b"\x89PNG\r\n")
+            self.assertIn(str(dest), prompt)
+            self.assertIn(str(dest), content)
+            self.assertNotIn(str(old_dir), prompt)
+
+    def test_idle_compaction_defers_while_track_runs_and_fresh_track_stops_root_compaction(self):
+        import tempfile
+        from pathlib import Path
+        from covey.app import butler, idle_compaction
+        from covey.core.jobs import upsert_job_record
+        from covey.core.state import write_json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            root = butler_topic_id(CHAT)
+            t1 = track_topic_id(CHAT, 1)
+            rdir = state / "topics" / root
+            rdir.mkdir(parents=True)
+            upsert_job_record(state, "m1", job_id=1, topic_id=root, chat_id=CHAT, status="done")
+            write_json(rdir / "compact-next.json", {"version": 1, "at": 1.0})
+            jobs = SimpleNamespace(in_topic=lambda tid: tid == t1)
+            gw = SimpleNamespace(runtime=SimpleNamespace(jobs=jobs, log=lambda _: None))
+            app = SimpleNamespace(compaction=SimpleNamespace(request=lambda ctx: {"version": 1}))
+            job = SimpleNamespace(topic_id=root, chat_id=CHAT, message_id="m1", job_id=1, kind="chat",
+                                  traits=SimpleNamespace(own_turn=True))
+            ctx = SimpleNamespace(state_dir=state, topic_id=root, history_path=rdir / "history.jsonl", device="")
+            # Track 1 running blocks root idle compaction from starting.
+            with mock.patch.dict(os.environ, {butler_tracks.ENV: "1"}), \
+                    mock.patch("covey.app.idle_compaction.contract.traits_of", return_value=SimpleNamespace(own_turn=True)):
+                self.assertIsNone(idle_compaction.start(gw, app, job, ctx, SimpleNamespace()))
+            # Fresh track turn stops root's idle compaction.
+            from dataclasses import dataclass
+
+            @dataclass
+            class _FakeCtx:
+                state_dir: Path
+                topic_id: str
+                options: dict
+
+            tjob = SimpleNamespace(topic_id=t1, chat_id=CHAT, message_id="m2", job_id=2, kind="other")
+            tctx = _FakeCtx(state_dir=state, topic_id=t1, options={})
+            with mock.patch.dict(os.environ, {butler_tracks.ENV: "1"}), \
+                    mock.patch("covey.app.butler.contract.traits_of", return_value=SimpleNamespace(own_turn=True)), \
+                    mock.patch("covey.app.butler.idle_compaction.stop_for_turn") as stop_mock:
+                butler.butler_turn(tctx, tjob, "hi", None, None, lambda _: None)
+            stop_mock.assert_called_once()
+            self.assertEqual(stop_mock.call_args.kwargs.get("topic_id"), root)
+
+
 if __name__ == "__main__":
     unittest.main()

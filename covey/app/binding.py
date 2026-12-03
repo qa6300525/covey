@@ -183,6 +183,9 @@ def switch_topic(topics, ctx, chat, form, name, model, effort, work_mode="", *, 
         # A pointer the new Harness kept from an earlier binding (or this one) would
         # resume a session that missed the turns in between: it always starts fresh.
         _clear_pointer(new_app, topic_dir / new_app.spec.session_filename)
+        # Drop any pending compaction or rollover from the old binding so it never fires on the new one.
+        (topic_dir / "compact-next.json").unlink(missing_ok=True)
+        (topic_dir / "handoff" / "rollover.json").unlink(missing_ok=True)
         revision = int(topic.get("binding_revision", 1)) + 1
         topic.update(harness_id=name, model=model, effort=effort, model_settings_snapshot=True,
                      binding_revision=revision, harness_locked=True, workspace_locked=True)

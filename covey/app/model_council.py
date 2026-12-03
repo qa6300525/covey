@@ -72,6 +72,8 @@ _TOPIC_SUBAGENTS: dict[str, set[str]] = {}
 # A topic's batches whose thread has not ended: from the start until its last handover went to the main model (or there
 # was none to make). _TOPIC_SUBAGENTS is emptied as each subagent ends, up to HANDOFF_GRACE before its handover.
 _TOPIC_BATCHES: dict[str, int] = {}
+# Topics currently inside start_council / start_model_subagents validation-and-write critical section (guards TOCTOU).
+_STARTING_TOPICS: set[str] = set()
 # Only synthesizing councils are polled. The Bridge rebuilds this set once on cold start.
 _SYNTHESIS: set[tuple[Path, str, str]] = set()
 # Seconds stop_group waits after each signal when the owner stops a subagent (as backends/claude/process.py close).
@@ -123,11 +125,33 @@ def recover_on_start(gateway, ctx) -> None:
     core_subagents.interrupt_orphan_invites(state, live, gateway.runtime.log)
     for path in (state / 'topics').glob('*/councils/*.json'):
         data = read_object(path)
-        if data.get('status') != 'synthesizing' or data.get('id') != path.stem:
+        if data.get('id') != path.stem:
             continue
+        status = data.get('status')
         topic, council = path.parent.parent.name, path.stem
         with _LOCK:
             cold = council not in _STOP_EVENTS
+        if status == 'running':
+            if not cold:
+                continue
+            now = time.time()
+            for entry in data.get('entries') or ():
+                if isinstance(entry, dict) and entry.get('status') in ('pending', 'running'):
+                    entry['status'] = 'skipped'
+                    entry['error'] = '服务重启，讨论已中断'
+                    entry['ended_at'] = now
+            data['status'] = 'stopped'
+            data['stage'] = 'stopped'
+            data['error'] = '服务重启，讨论已中断'
+            data['ended_at'] = now
+            data['updated_at'] = now
+            try:
+                store_mc.save_council(state, topic, data)
+            except (OSError, ValueError) as exc:
+                gateway.runtime.log(f'council running recovery failed id={council}: {type(exc).__name__}')
+            continue
+        if status != 'synthesizing':
+            continue
         try:
             active = store_mc.settle_synthesis(state, topic, council, cold=cold)
         except (OSError, ValueError) as exc:
@@ -473,10 +497,18 @@ def _local_topic_facts(state: Path, topic_id: str) -> str:
             bits.append(f"交付摘要：{str(deliv['summary'])[:220]}")
         if deliv.get("commit"):
             bits.append(f"提交：{str(deliv['commit'])[:40]}")
+        if deliv.get("deployed"):
+            bits.append(f"已部署：{str(deliv['deployed'])[:80]}")
+        if deliv.get("verified"):
+            bits.append(f"验证：{str(deliv['verified'])[:140]}")
         if changed_files:
             bits.append("改动文件：" + ", ".join(f"`{p}`" for p in changed_files))
         elif steps:
-            done_steps = [str(s.get("title") or "") for s in steps if isinstance(s, dict) and s.get("status") == "done"]
+            done_steps = [
+                str(s.get("title") or "")
+                for s in steps
+                if isinstance(s, dict) and (s.get("state") == "done" or s.get("status") == "done")
+            ]
             if done_steps:
                 bits.append("完成步骤：" + "；".join(done_steps[:4]))
         if bits:
@@ -826,12 +858,24 @@ def _run_council_bg(
 
         # Stage 3: hand synthesis to the current topic's native main model
         with rec_lock:
+            if stop_event.is_set():
+                record["status"] = "stopped"
+                record["stage"] = "stopped"
+                record["ended_at"] = time.time()
+                record["updated_at"] = record["ended_at"]
+                store_mc.save_council(state, topic_id, record)
+                _notify_sync(on_update)
+                return
             record["status"] = "synthesizing"
             record["stage"] = "synthesizing"
             record["updated_at"] = time.time()
             synth_prompt = _synthesis_prompt(record)
             store_mc.save_council(state, topic_id, record)
         _notify_sync(on_update)
+
+        latest_disk = store_mc.load_council(state, topic_id, council_id)
+        if stop_event.is_set() or (latest_disk is not None and latest_disk.get("status") != "synthesizing"):
+            return
 
         synth_msg_id = f"web-council-synth-{council_id}"
         remember_topic_message(state, topic_id, chat, synth_msg_id)
@@ -845,6 +889,9 @@ def _run_council_bg(
             sender_id=owner,
         )
         with rec_lock:
+            latest_after = store_mc.load_council(state, topic_id, council_id)
+            if stop_event.is_set() or (latest_after is not None and latest_after.get("status") == "stopped"):
+                return
             if queued is not None:
                 record["synth_job_id"] = str(queued.job_id)
                 record["updated_at"] = time.time()
@@ -905,68 +952,78 @@ def start_council(
     if not model_keys or len(model_keys) > store_mc.MAX_PARTICIPANTS:
         raise ValueError(f"受邀模型需在 1–{store_mc.MAX_PARTICIPANTS} 个之间")
 
-    # Reject if this topic already has an active main job or active council
-    topic_jobs = env.runtime.jobs.topic_jobs(topic_id, chat)
-    if any(getattr(j, "status", "") in RUNNING for j in topic_jobs):
-        raise ValueError("当前话题正在执行中，等这一轮结束后再发起多模型讨论")
-    if topic_id in store_mc.active_topic_ids(state):
-        raise ValueError("当前话题已有一场正在进行的多模型讨论")
-
-    _, base_ctx = base_app(env)
-    catalog = available_models(env.topics, base_ctx)
-    participants: list[dict[str, str]] = []
-    for key in model_keys:
-        entry = catalog.get(key)
-        if entry is None:
-            raise ValueError(f"模型 {key} 已不在可选目录中")
-        harness = harness_of(key, entry)
-        names, _, _ = tiers(catalog, harness)
-        model_id = str(entry.get("model") or key.partition(":")[2])
-        label = str(entry.get("display_name") or entry.get("label") or model_id)
-        participants.append({
-            "key": key,
-            "harness": harness,
-            "harness_title": names.get(harness, harness),
-            "model": model_id,
-            "label": label,
-        })
-
-    raw_rounds = payload.get("rounds")
-    rounds = 2 if (raw_rounds == 2 or raw_rounds is None) and len(participants) >= 2 else 1
-    angle = str(payload.get("angle") or "balanced").strip()
-    if angle not in store_mc.ANGLES:
-        angle = "balanced"
-
-    message_id = f"web-{op_id}"
-    council_id = f"mc-{op_id}"
-    owner = env.runtime.owner_open_id or ""
-    remember_topic_message(state, topic_id, chat, message_id)
-    where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": message_id})
-    if where.topic_id != topic_id:
-        raise ValueError("这个话题现在不能发起讨论")
-
-    # Write the user's question into topic history immediately so the bubble appears right away
-    append_history(
-        where.history_path,
-        "user",
-        text,
-        {"message_id": message_id, "chat_id": chat, **({"sender_id": owner} if owner else {})},
-    )
-
-    record = store_mc.make_council(
-        council_id=council_id,
-        topic_id=topic_id,
-        message_id=message_id,
-        prompt=text,
-        participants=participants,
-        rounds=rounds,
-        angle=angle,
-    )
-    store_mc.save_council(state, topic_id, record)
-
-    stop_event = threading.Event()
     with _LOCK:
-        _STOP_EVENTS[council_id] = stop_event
+        if topic_id in _STARTING_TOPICS:
+            raise ValueError("当前话题正在发起讨论或子 Agent，请稍候再试")
+        _STARTING_TOPICS.add(topic_id)
+    try:
+        # Reject if this topic already has an active main job, active council, or active @model batch
+        topic_jobs = env.runtime.jobs.topic_jobs(topic_id, chat)
+        if any(getattr(j, "status", "") in RUNNING for j in topic_jobs):
+            raise ValueError("当前话题正在执行中，等这一轮结束后再发起多模型讨论")
+        if topic_id in store_mc.active_topic_ids(state):
+            raise ValueError("当前话题已有一场正在进行的多模型讨论")
+        if holds_queue(topic_id):
+            raise ValueError("当前话题还有 @模型 子 Agent 正在执行，等结束后再发起多模型讨论")
+
+        _, base_ctx = base_app(env)
+        catalog = available_models(env.topics, base_ctx)
+        participants: list[dict[str, str]] = []
+        for key in model_keys:
+            entry = catalog.get(key)
+            if entry is None:
+                raise ValueError(f"模型 {key} 已不在可选目录中")
+            harness = harness_of(key, entry)
+            names, _, _ = tiers(catalog, harness)
+            model_id = str(entry.get("model") or key.partition(":")[2])
+            label = str(entry.get("display_name") or entry.get("label") or model_id)
+            participants.append({
+                "key": key,
+                "harness": harness,
+                "harness_title": names.get(harness, harness),
+                "model": model_id,
+                "label": label,
+            })
+
+        raw_rounds = payload.get("rounds")
+        rounds = 2 if (raw_rounds == 2 or raw_rounds is None) and len(participants) >= 2 else 1
+        angle = str(payload.get("angle") or "balanced").strip()
+        if angle not in store_mc.ANGLES:
+            angle = "balanced"
+
+        message_id = f"web-{op_id}"
+        council_id = f"mc-{op_id}"
+        owner = env.runtime.owner_open_id or ""
+        remember_topic_message(state, topic_id, chat, message_id)
+        where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": message_id})
+        if where.topic_id != topic_id:
+            raise ValueError("这个话题现在不能发起讨论")
+
+        # Write the user's question into topic history immediately so the bubble appears right away
+        append_history(
+            where.history_path,
+            "user",
+            text,
+            {"message_id": message_id, "chat_id": chat, **({"sender_id": owner} if owner else {})},
+        )
+
+        record = store_mc.make_council(
+            council_id=council_id,
+            topic_id=topic_id,
+            message_id=message_id,
+            prompt=text,
+            participants=participants,
+            rounds=rounds,
+            angle=angle,
+        )
+        store_mc.save_council(state, topic_id, record)
+
+        stop_event = threading.Event()
+        with _LOCK:
+            _STOP_EVENTS[council_id] = stop_event
+    finally:
+        with _LOCK:
+            _STARTING_TOPICS.discard(topic_id)
 
     _notify_sync(on_update)
 
@@ -1284,10 +1341,14 @@ def _run_one_invited_subagent(
             return
         last_flush[0] = now_m
         with state_lock:
-            if stop_event.is_set() and record.get("status") in core_subagents.ACTIVE_STATUSES:
-                # Stopped: _halt_one_subagent wrote it interrupted; a late event of the run must not write it back as
-                # running. The run's last flush, once the backend returned, writes how it ended.
-                return
+            if stop_event.is_set():
+                if record.get("status") in core_subagents.ACTIVE_STATUSES:
+                    # Stopped: _halt_one_subagent wrote it interrupted; a late event of the run must not write it back as
+                    # running. The run's last flush, once the backend returned, writes how it ended.
+                    return
+                if record.get("status") != "interrupted":
+                    record["status"] = "interrupted"
+                    agent_turn["status"] = "stopped"
             snap_rec = dict(record)
             snap_turns = [dict(owner_turn), {
                 **agent_turn,
@@ -1609,15 +1670,23 @@ def _run_one_invited_subagent(
         now_ts = int(time.time())
         finish_steps(failed=True)
         with state_lock:
-            record["status"] = "failed"
-            record["end_reason"] = "error"
             record["last_activity_at"] = now_ts
             record["ended_at"] = now_ts
-            err_line = f"子 Agent 运行异常：{type(exc).__name__}: {str(exc)[:200]}"
-            record["conclusion"] = "\n\n".join(x for x in (err_line, seal()) if x)[:3000]
-            agent_turn["status"] = "failed"
-            agent_turn["body"] = (str(agent_turn.get("body") or "").strip() + "\n\n" + err_line).strip()[:16000]
             agent_turn["ended_at"] = now_ts
+            if stop_event.is_set():
+                record["status"] = "interrupted"
+                said = str(agent_turn.get("body") or "").strip() or "已停止"
+                record["conclusion"] = _said_with_note(said, seal())[:3000]
+                agent_turn["status"] = "stopped"
+                if not agent_turn["body"]:
+                    agent_turn["body"] = "已停止"
+            else:
+                record["status"] = "failed"
+                record["end_reason"] = "error"
+                err_line = f"子 Agent 运行异常：{type(exc).__name__}: {str(exc)[:200]}"
+                record["conclusion"] = "\n\n".join(x for x in (err_line, seal()) if x)[:3000]
+                agent_turn["status"] = "failed"
+                agent_turn["body"] = (str(agent_turn.get("body") or "").strip() + "\n\n" + err_line).strip()[:16000]
         flush(force=True)
     finally:
         if wrap_timer is not None:
@@ -1732,6 +1801,20 @@ def _run_subagents_batch_bg(
         _notify_sync(on_update)
 
 
+def _mark_reported(state: Path, topic_id: str, finished: list[dict[str, Any]]) -> None:
+    """Stamp ``reported_to_parent_at`` only once the handover has actually been accepted by steering,
+    queued_inputs, or enqueue_chat_job so a failed handover is never falsely marked delivered."""
+    now_ts = int(time.time())
+    for r in finished:
+        tid = str(r.get("thread_id") or "")
+        if not tid:
+            continue
+        existing = next((x for x in core_subagents.list_persisted(state, topic_id) if x.get("thread_id") == tid), None)
+        if existing is not None:
+            existing["reported_to_parent_at"] = now_ts
+            core_subagents.save_invited_subagent(state, existing, None)
+
+
 def _hand_over(
     env,
     app,
@@ -1748,16 +1831,6 @@ def _hand_over(
 ) -> bool:
     """Give the main model of ``topic_id`` what ``finished`` subagents handed in: into its running turn as a supplement,
     behind a turn that is not over as a queued input, or as a turn of its own. False when the topic no longer takes it."""
-    now_ts = int(time.time())
-    for r in finished:
-        tid = str(r.get("thread_id") or "")
-        if not tid:
-            continue
-        existing = next((x for x in core_subagents.list_persisted(state, topic_id) if x.get("thread_id") == tid), None)
-        if existing is not None:
-            existing["reported_to_parent_at"] = now_ts
-            core_subagents.save_invited_subagent(state, existing, None)
-
     handoff_prompt = _subagent_handoff_prompt(user_prompt, finished, still_running=still_running, later=later)
     remember_topic_message(state, topic_id, chat, handoff_msg_id)
     where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": handoff_msg_id})
@@ -1771,9 +1844,11 @@ def _hand_over(
         try:
             requeue = {"text": handoff_prompt, "prompt": handoff_prompt, **({"sender_id": owner} if owner else {})}
             steering.deliver_steer(where, live, handoff_prompt, handoff_msg_id, asked=message_words(handoff_prompt), requeue=requeue)
+            _mark_reported(state, topic_id, finished)
             _notify_sync(on_update)
             return True
         except SteerUncertain:
+            _mark_reported(state, topic_id, finished)
             _notify_sync(on_update)
             return True
         except SteerRefused:
@@ -1783,10 +1858,11 @@ def _hand_over(
         ts = time.time()
         queued_inputs.put_back(state, topic_id, {"id": f"q-{handoff_msg_id}", "text": handoff_prompt, "created_at": ts,
                                                  "updated_at": ts}, 0)
+        _mark_reported(state, topic_id, finished)
         _notify_sync(on_update)
         return True
 
-    app.submission.enqueue_chat_job(
+    queued = app.submission.enqueue_chat_job(
         where,
         handoff_prompt,
         chat,
@@ -1794,6 +1870,9 @@ def _hand_over(
         prompt_content=handoff_prompt,
         sender_id=owner,
     )
+    if queued is None:
+        return False
+    _mark_reported(state, topic_id, finished)
     _notify_sync(on_update)
     return True
 
@@ -1828,121 +1907,132 @@ def start_model_subagents(
     if not model_keys or len(model_keys) > MAX_INVITED_MODELS:
         raise ValueError(f"单次最多同时 @ {MAX_INVITED_MODELS} 个模型")
 
-    _, base_ctx = base_app(env)
-    catalog = available_models(env.topics, base_ctx)
-    participants: list[dict[str, str]] = []
-    for key in model_keys:
-        entry = catalog.get(key)
-        if entry is None:
-            raise ValueError(f"模型 {key} 已不在可选目录中")
-        harness = harness_of(key, entry)
-        names, _, _ = tiers(catalog, harness)
-        model_id = str(entry.get("model") or key.partition(":")[2])
-        label = str(entry.get("display_name") or entry.get("label") or model_id)
-        levels = [lv.get("effort") for lv in (entry.get("supported_reasoning_levels") or ()) if isinstance(lv, dict) and lv.get("effort")]
-        effort = str(entry.get("default_reasoning_level") or (levels[0] if levels else ""))
-        participants.append({
-            "key": key,
-            "harness": harness,
-            "harness_title": names.get(harness, harness),
-            "model": model_id,
-            "label": label,
-            "effort": effort,
-        })
-
-    safe_op = "".join(ch for ch in str(op_id or "") if ch.isalnum() or ch in ("-", "_"))[:24] or str(int(time.time() * 1000))
-    message_id = f"web-{op_id}"
-    owner = env.runtime.owner_open_id or ""
-    remember_topic_message(state, topic_id, chat, message_id)
-    where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": message_id})
-    if where.topic_id != topic_id:
-        raise ValueError("这个话题现在不能派发子 Agent")
-
-    project_loop.heard(state, topic_id, clean_text)
-    append_history(
-        where.history_path,
-        "user",
-        clean_text,
-        {"message_id": message_id, "chat_id": chat, **({"sender_id": owner} if owner else {})},
-    )
-
-    now_ts = int(time.time())
-    initial_records: list[dict[str, Any]] = []
-    stop_events: list[threading.Event] = []
-    for idx, part in enumerate(participants, 1):
-        sub_id = f"at-{safe_op}-{idx}"
-        sev = threading.Event()
-        rec: dict[str, Any] = {
-            "thread_id": sub_id,
-            "topic_id": topic_id,
-            "parent_thread_id": "",
-            "parent_agent_id": "",
-            "name": f"@{part['label']}",
-            "agent_path": part["key"],
-            "role": "subagent",
-            "depth": 1,
-            "model": part["model"],
-            "model_name": f"{part['harness_title']} · {part['label']}",
-            "task": " ".join(clean_text.split())[:300],
-            "rollout_path": "",
-            "status": "preparing",
-            "started_at": now_ts,
-            "last_activity_at": now_ts,
-            "ended_at": 0,
-            "tokens": {"input": 0, "output": 0, "cache_read": 0, "total": 0},
-            "recent_steps": [],
-            "step_count": 0,
-            "conclusion": "",
-            "artifacts": [],
-            "reported_to_parent_at": 0,
-            "source": "invited",
-        }
-        owner_turn = {
-            "role": "owner",
-            "status": "done",
-            "body": clean_text[:16000],
-            "thinking": [],
-            "tool_calls": [],
-            "started_at": now_ts,
-            "ended_at": now_ts,
-        }
-        core_subagents.save_invited_subagent(state, rec, [owner_turn])
-        with _LOCK:
-            _SUBAGENT_STOPS[sub_id] = sev
-            _TOPIC_SUBAGENTS.setdefault(topic_id, set()).add(sub_id)
-        initial_records.append(rec)
-        stop_events.append(sev)
-
-    _notify_sync(on_update)
-
-    worker = threading.Thread(
-        target=_run_subagents_batch_bg,
-        args=(
-            env,
-            app,
-            state,
-            chat,
-            topic_id,
-            topic_title,
-            workdir,
-            owner,
-            safe_op,
-            clean_text,
-            participants,
-            initial_records,
-            stop_events,
-            on_update,
-        ),
-        name=f"at-subagent-{safe_op[:14]}",
-        daemon=True,
-    )
     with _LOCK:
-        _TOPIC_BATCHES[topic_id] = _TOPIC_BATCHES.get(topic_id, 0) + 1
+        if topic_id in _STARTING_TOPICS:
+            raise ValueError("当前话题正在发起讨论或子 Agent，请稍候再试")
+        _STARTING_TOPICS.add(topic_id)
     try:
-        worker.start()
-    except BaseException:
-        _batch_ended(topic_id)
-        raise
+        if topic_id in store_mc.active_topic_ids(state):
+            raise ValueError("当前话题正在进行多模型讨论，等讨论结束后再 @ 模型子 Agent")
+
+        _, base_ctx = base_app(env)
+        catalog = available_models(env.topics, base_ctx)
+        participants: list[dict[str, str]] = []
+        for key in model_keys:
+            entry = catalog.get(key)
+            if entry is None:
+                raise ValueError(f"模型 {key} 已不在可选目录中")
+            harness = harness_of(key, entry)
+            names, _, _ = tiers(catalog, harness)
+            model_id = str(entry.get("model") or key.partition(":")[2])
+            label = str(entry.get("display_name") or entry.get("label") or model_id)
+            levels = [lv.get("effort") for lv in (entry.get("supported_reasoning_levels") or ()) if isinstance(lv, dict) and lv.get("effort")]
+            effort = str(entry.get("default_reasoning_level") or (levels[0] if levels else ""))
+            participants.append({
+                "key": key,
+                "harness": harness,
+                "harness_title": names.get(harness, harness),
+                "model": model_id,
+                "label": label,
+                "effort": effort,
+            })
+
+        safe_op = "".join(ch for ch in str(op_id or "") if ch.isalnum() or ch in ("-", "_"))[:24] or str(int(time.time() * 1000))
+        message_id = f"web-{op_id}"
+        owner = env.runtime.owner_open_id or ""
+        remember_topic_message(state, topic_id, chat, message_id)
+        where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": message_id})
+        if where.topic_id != topic_id:
+            raise ValueError("这个话题现在不能派发子 Agent")
+
+        project_loop.heard(state, topic_id, clean_text)
+        append_history(
+            where.history_path,
+            "user",
+            clean_text,
+            {"message_id": message_id, "chat_id": chat, **({"sender_id": owner} if owner else {})},
+        )
+
+        now_ts = int(time.time())
+        initial_records: list[dict[str, Any]] = []
+        stop_events: list[threading.Event] = []
+        for idx, part in enumerate(participants, 1):
+            sub_id = f"at-{safe_op}-{idx}"
+            sev = threading.Event()
+            rec: dict[str, Any] = {
+                "thread_id": sub_id,
+                "topic_id": topic_id,
+                "parent_thread_id": "",
+                "parent_agent_id": "",
+                "name": f"@{part['label']}",
+                "agent_path": part["key"],
+                "role": "subagent",
+                "depth": 1,
+                "model": part["model"],
+                "model_name": f"{part['harness_title']} · {part['label']}",
+                "task": " ".join(clean_text.split())[:300],
+                "rollout_path": "",
+                "status": "preparing",
+                "started_at": now_ts,
+                "last_activity_at": now_ts,
+                "ended_at": 0,
+                "tokens": {"input": 0, "output": 0, "cache_read": 0, "total": 0},
+                "recent_steps": [],
+                "step_count": 0,
+                "conclusion": "",
+                "artifacts": [],
+                "reported_to_parent_at": 0,
+                "source": "invited",
+            }
+            owner_turn = {
+                "role": "owner",
+                "status": "done",
+                "body": clean_text[:16000],
+                "thinking": [],
+                "tool_calls": [],
+                "started_at": now_ts,
+                "ended_at": now_ts,
+            }
+            core_subagents.save_invited_subagent(state, rec, [owner_turn])
+            with _LOCK:
+                _SUBAGENT_STOPS[sub_id] = sev
+                _TOPIC_SUBAGENTS.setdefault(topic_id, set()).add(sub_id)
+            initial_records.append(rec)
+            stop_events.append(sev)
+
+        _notify_sync(on_update)
+
+        worker = threading.Thread(
+            target=_run_subagents_batch_bg,
+            args=(
+                env,
+                app,
+                state,
+                chat,
+                topic_id,
+                topic_title,
+                workdir,
+                owner,
+                safe_op,
+                clean_text,
+                participants,
+                initial_records,
+                stop_events,
+                on_update,
+            ),
+            name=f"at-subagent-{safe_op[:14]}",
+            daemon=True,
+        )
+        with _LOCK:
+            _TOPIC_BATCHES[topic_id] = _TOPIC_BATCHES.get(topic_id, 0) + 1
+        try:
+            worker.start()
+        except BaseException:
+            _batch_ended(topic_id)
+            raise
+    finally:
+        with _LOCK:
+            _STARTING_TOPICS.discard(topic_id)
 
     names_str = "、".join(f"@{p['label']}" for p in participants)
     return f"已派子 Agent {names_str} 开始工作"

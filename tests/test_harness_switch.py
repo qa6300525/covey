@@ -1582,6 +1582,15 @@ class HarnessSwitchTests(UnifiedCase):
         self.assertEqual(len(calls), 1)
         self.assertIn('摘要', note)
 
+    def test_switch_topic_clears_stale_compact_next_and_rollover_from_old_binding(self):
+        tdir = self.source.history_path.parent
+        (tdir / 'compact-next.json').write_text('{"version": 1}\n', encoding='utf-8')
+        (tdir / 'handoff').mkdir(parents=True, exist_ok=True)
+        (tdir / 'handoff' / 'rollover.json').write_text('{"version": 1}\n', encoding='utf-8')
+        self.leave_claude()
+        self.assertFalse((tdir / 'compact-next.json').exists())
+        self.assertFalse((tdir / 'handoff' / 'rollover.json').exists())
+
     def handed_over_keeping(self):
         """``handed_over`` without removing a saved summary first."""
         calls = []

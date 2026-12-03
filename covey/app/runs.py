@@ -51,7 +51,7 @@ from covey.core.result import ERROR_CODES, ExecutionOutcome
 from covey.core.saved_results import consume_paused_question_answer, observe_verified_reply
 from covey.core.session_guard import claim_native_session, finish_native_session
 from covey.core.history_storage import recent_history
-from covey.core.state import read_json
+from covey.core.state import epoch_seconds, read_json, read_object
 from covey.core.topics import proxy_topic, read_topic
 from covey.core.trace_store import has_compaction_step
 
@@ -1020,8 +1020,18 @@ class Runs:
         if job.recovery_context is not None or job.kind != "chat":
             return None
         try:
-            ended = next((r for r in self.harness.topic_records(ctx, job.chat_id)
-                          if r.get("job_id") != job.job_id and r.get("status") in ENDED), None)
+            rewound = read_object(ctx.history_path.parent / "handoff" / session_recovery.REWOUND_FILE)
+            cutoff = rewound.get("cutoff_time") if isinstance(rewound.get("cutoff_time"), (int, float)) else None
+            ended = None
+            for r in self.harness.topic_records(ctx, job.chat_id):
+                if r.get("job_id") == job.job_id or r.get("status") not in ENDED:
+                    continue
+                if cutoff is not None:
+                    created = epoch_seconds(str(r.get("created_at") or ""))
+                    if created is not None and created > cutoff + 1.0:
+                        continue
+                ended = r
+                break
         except (OSError, ValueError, AttributeError):
             return None
         return subagent_recovery.collect(self.harness, ctx, ended) if ended else None

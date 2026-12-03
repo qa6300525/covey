@@ -54,8 +54,8 @@ from covey.core.redaction import TOPIC_KEY as REDACTION_KEY
 from covey.core.state import read_object, write_json
 from covey.core.history_storage import append_history
 from covey.core.steer import SteerRefused, SteerUncertain
-from covey.core.topics import (claim_area_root, load_topic, message_topic, read_topic, topic_label,
-                                       retired_topic, topic_file, topic_files, topic_title, workspace_locked)
+from covey.core.topics import (claim_area_root, load_topic, message_topic, read_topic, remember_topic_message,
+                               topic_label, retired_topic, topic_file, topic_files, topic_title, workspace_locked)
 from covey.core.workspaces import RUN_MODES, load_config, topic_context, touch_workspace
 
 NO_CHAT = "还不知道主人和机器人的私聊（主人还没在私聊里发过消息），没有执行。"
@@ -741,10 +741,15 @@ def topic_send(env, request):
         return done(path, record, answer)
 
     if job is not None:
+        shown = butler_handoff.shown(owner, text, items)
         steer = butler_handoff.handoff_prompt(butler_handoff.STEER, label=label, title=title, task=text, owner=owner,
                                             items=items, extra=note)
+        next_prompt = butler_handoff.handoff_prompt(butler_handoff.NEXT, label=label, title=title, task=text, owner=owner,
+                                                    items=items, extra=note)
+        remember_topic_message(Path(env.state_dir), ctx.topic_id, chat, mid)
         try:
-            saved = app.steering.deliver_steer(ctx, job, steer, mid, shown=butler_handoff.shown(owner, text, items))
+            saved = app.steering.deliver_steer(ctx, job, steer, mid, shown=shown,
+                                               requeue={"text": shown, "prompt": next_prompt})
         except SteerUncertain as exc:
             return end(reply(False, f"补充可能已送到 {label} 的任务 #{job.job_id}，送达没有确认（{exc}）；"
                                     "不会重发，别再转一次。", **data, job_id=job.job_id, uncertain=True))

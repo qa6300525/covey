@@ -23,7 +23,7 @@ from covey.core.deliveries import (REQUEUE, delivery_path, delivery_token, end_u
 from covey.cards.steer_form import closed_card, latest_request
 from covey.core.jobs import upsert_job_record, find_job_record
 from covey.core import background, placement, timing
-from covey.core.butler import traits_of
+from covey.core.butler import is_butler_topic, traits_of
 from covey.core.harness import backend_capabilities
 from covey.core.locks import resource_lock
 from covey.core.history_storage import append_history
@@ -475,6 +475,10 @@ class Steering(SteerForms, SteerReceiptFlow, SteerInterrupt):
             # Refused was never sent: a turn of its own. Uncertain may have arrived (rule 6): only said.
             if not (record.get("status") == "refused" and self.requeue_lost(ctx, job, [record])):
                 background.start(background.CARD_UPDATES, self.tell_butler_lost, ctx, job, record)
+        elif record and record.get("status") == "refused" and record.get("requeue"):
+            # Receipt-less supplement to an ordinary/lead topic (web say, @model handover, butler topic_send/project_send):
+            # never sent, so promote it to its own turn instead of silently dropping it.
+            self.requeue_lost(ctx, job, [record])
 
     def requeue_lost(self, ctx, job, records):
         """Butler supplements the turn ``job`` certainly never took (refused: never sent; or ended unread on a
@@ -524,8 +528,20 @@ class Steering(SteerForms, SteerReceiptFlow, SteerInterrupt):
             return []
         found = [(path, record) for path, record in (lost(ctx.state_dir) if found is None else found)
                  if record.get("job_key") not in running and not self.runtime.jobs.settling(record.get("job_key"))
-                 and (self.topic_harness(ctx, record) == self.harness.spec.name if on_arrival(record) else butler)]
+                 and self._owns_stranded(ctx, record, butler=butler)]
         return self._queue_marked(ctx, found, "", "the restart") if found else []
+
+    def _owns_stranded(self, ctx, record, *, butler: bool) -> bool:
+        """Whether this Harness owns the stranded delivery ``record``: on_arrival and any non-butler topic
+        record follow the topic's current Harness; butler records follow the butler Harness."""
+        if on_arrival(record):
+            return self.topic_harness(ctx, record) == self.harness.spec.name
+        topic_id = str(record.get("topic_id") or "")
+        chat_id = str(record.get("chat_id") or "")
+        if topic_id and not is_butler_topic(topic_id, chat_id):
+            owner = self.topic_harness(ctx, record)
+            return owner == self.harness.spec.name if owner else butler
+        return butler
 
     @staticmethod
     def topic_harness(ctx, record) -> str:
@@ -563,6 +579,7 @@ class Steering(SteerForms, SteerReceiptFlow, SteerInterrupt):
                         continue
                     record = update_delivery(path, requeue_state="submitting", requeue_at=time.time()) or record
                 mid, chat_id = str(record.get("mid") or ""), str(record.get("chat_id") or chat)
+                record_topic = str(record.get("topic_id") or "")
                 topic = on_arrival(record)
                 try:
                     if topic:
@@ -574,6 +591,10 @@ class Steering(SteerForms, SteerReceiptFlow, SteerInterrupt):
                         event = {"chat_id": chat_id, "message_id": mid}
                         target = (self.event_context(self.harness.context, event) if self.event_context is not None
                                   else dataclasses.replace(ctx, reply_to_message_id=mid))
+                        if record_topic and not is_butler_topic(record_topic, chat_id) and target.topic_id != record_topic:
+                            target = self.requeue_context(ctx, record)
+                            if target is None:
+                                raise ValueError("话题已不在这个 Harness 上")
                         record = self._requeue(target, chat_id, path, record, message_id=mid)
                 except ValueError as exc:  # Refused before it was queued, its reason sent: not tried again.
                     current = update_delivery(path, **{"requeue_next" if topic else "requeue_auto": False})
@@ -587,7 +608,8 @@ class Steering(SteerForms, SteerReceiptFlow, SteerInterrupt):
                 except Exception as exc:  # noqa: BLE001 - it may be queued: requeue_state uncertain, never again
                     self.runtime.log(f"{'topic' if topic else 'main thread'} supplement queue unconfirmed "
                                      f"message={mid[-10:]}: {type(exc).__name__}")
-                    if not topic:  # A topic's receipt says it (``_requeue`` repainted it); no message to say it under.
+                    if not topic and (not record_topic or is_butler_topic(record_topic, chat_id)):
+                        # Only butler messages have an owner message to reply under; topic receipts/web ops do not.
                         unsure.append((chat_id, mid))
                     continue
                 queued.append(record.get("requeued_job_id"))
@@ -651,13 +673,18 @@ class Steering(SteerForms, SteerReceiptFlow, SteerInterrupt):
                 arrived.append(record)
             elif record.get("receipt"):
                 background.start(background.CARD_UPDATES, self.show_steer_receipt, ctx, record)
-            elif traits_of(job).lists_supplements and not listed:
-                main.append(record)
+            elif traits_of(job).lists_supplements:
+                if not listed:
+                    main.append(record)
+            elif record.get("requeue"):
+                arrived.append(record)
         if arrived:
-            # A topic's messages that went in as they arrived: rounds of their own, marked before they are shown.
+            # A topic's messages that went in as they arrived (and receipt-less auto-requeue supplements):
+            # rounds of their own, marked before any receipt is shown.
             self.requeue_lost(ctx, job, arrived)
             for record in arrived:
-                background.start(background.CARD_UPDATES, self.show_steer_receipt, ctx, record)
+                if record.get("receipt"):
+                    background.start(background.CARD_UPDATES, self.show_steer_receipt, ctx, record)
         requeued = {record.get("mid") for record in self.requeue_lost(ctx, job, main)} if main else set()
         for record in main:
             if record.get("mid") not in requeued:

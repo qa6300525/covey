@@ -10,9 +10,10 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from covey.app import binding, project_loop
-from covey.core import history_storage, projects, queued_inputs, topics as core_topics, web_sync
+from covey.core import history_storage, projects, queued_inputs, topic_gist, topic_memory, topics as core_topics, web_sync
 from covey.core.butler import is_butler_root
 from covey.core.history_storage import append_history
+from covey.core.locks import topic_lock
 from covey.core.session_state import clear_session_pointer
 from covey.core.state import read_object, write_private_text
 from covey.core.topics import remember_topic_message, topic_file
@@ -173,10 +174,6 @@ def edit_resend(ops, state, chat, row: dict, payload: dict) -> str:
         raise ValueError("专项负责人对话暂不支持回退历史消息重跑")
 
     app, ctx = ops.topic(state, chat, topic)
-    topic_jobs = ops.runtime.jobs.topic_jobs(topic, chat)
-    if any(app.steering.steer_stage(j) != "ended" for j in topic_jobs):
-        raise ValueError("本话题还有正在运行或排队的任务，请先停止后再修改历史消息重跑")
-
     message = PREFIX + str(row.get("op_id"))
     owner = ops.runtime.owner_open_id or ""
     remember_topic_message(state, topic, chat, message)
@@ -184,67 +181,94 @@ def edit_resend(ops, state, chat, row: dict, payload: dict) -> str:
     if where.topic_id != topic:
         raise ValueError("这个话题现在不能收话")
 
-    hist_path = Path(where.history_path)
-    # The rows before it, the row itself and how many go: one look and one write of the main file, under the history's
-    # lock, the archive left as it is; nothing is cut unless the row is the owner's (core/history_storage.py cut_history).
-    try:
-        kept_dicts, _, dropped_count = history_storage.cut_history(hist_path, seq, role="user")
-    except history_storage.NotThatRole:
-        raise ValueError("只能修改你发出的历史消息") from None
-    cutoff_time = None
-    for prev_row in reversed(kept_dicts):
-        ts = core_topics.epoch_seconds(str(prev_row.get("time") or "")) if hasattr(core_topics, "epoch_seconds") else None
-        if ts is None:
-            from covey.core.state import epoch_seconds as _epoch_s
-            ts = _epoch_s(str(prev_row.get("time") or ""))
-        if ts is not None:
-            cutoff_time = ts
-            break
-    if cutoff_time is None and not kept_dicts:
-        cutoff_time = 0.0
-
-    tdir = hist_path.parent
-    session_candidates = {
-        tdir / "codex_session_id",
-        tdir / "agy_session_id",
-        tdir / "claude_session_id",
-        tdir / "gemini_session_id",
-    }
-    if getattr(where, "session_path", None):
-        session_candidates.add(Path(where.session_path))
-    prev_sid = ""
-    for sp in sorted(session_candidates):
-        # Under the pointer's lock, its revision moved on (core/session_state.py): a turn that read it cannot put it
-        # back, as a bare unlink let one (T86 体检第 3 条).
-        try:
-            if sp.is_file():
-                old_sid = clear_session_pointer(sp)
-                prev_sid = prev_sid or old_sid
-        except (OSError, ValueError):
-            pass
     from covey.app import session_recovery
-    session_recovery.record_rewind(
-        hist_path, seq=seq, dropped=dropped_count, prev_session_id=prev_sid, cutoff_time=cutoff_time
-    )
 
-    t_path = topic_file(state, topic)
-    if t_path.is_file():
-        with core_topics.LOCK, core_topics._LOCK:
-            tdata = read_object(t_path)
-            origin = tdata.get("origin")
-            if isinstance(origin, dict) and origin.get("codex_session_id"):
-                origin["prev_codex_session_id"] = origin.pop("codex_session_id")
-                write_private_text(t_path, json.dumps(tdata, ensure_ascii=False, indent=2) + "\n")
+    hist_path = Path(where.history_path)
+    tdir = hist_path.parent
+    # Serialize the rewind's local disk mutations against concurrent submissions/switches (topic_lock before LOCK).
+    with topic_lock(where):
+        topic_jobs = ops.runtime.jobs.topic_jobs(topic, chat)
+        if any(app.steering.steer_stage(j) != "ended" for j in topic_jobs):
+            raise ValueError("本话题还有正在运行或排队的任务，请先停止后再修改历史消息重跑")
 
+        # The rows before it, the row itself and how many go: one look and one write of the main file, under the history's
+        # lock, the archive left as it is; nothing is cut unless the row is the owner's (core/history_storage.py cut_history).
+        try:
+            kept_dicts, _, dropped_count = history_storage.cut_history(hist_path, seq, role="user")
+        except history_storage.NotThatRole:
+            raise ValueError("只能修改你发出的历史消息") from None
+        cutoff_time = None
+        for prev_row in reversed(kept_dicts):
+            ts = core_topics.epoch_seconds(str(prev_row.get("time") or "")) if hasattr(core_topics, "epoch_seconds") else None
+            if ts is None:
+                from covey.core.state import epoch_seconds as _epoch_s
+                ts = _epoch_s(str(prev_row.get("time") or ""))
+            if ts is not None:
+                cutoff_time = ts
+                break
+        if cutoff_time is None and not kept_dicts:
+            cutoff_time = 0.0
+
+        session_candidates = {
+            tdir / "codex_session_id",
+            tdir / "agy_session_id",
+            tdir / "claude_session_id",
+            tdir / "gemini_session_id",
+            tdir / "pi_session_id",
+            tdir / "dsh_session_id",
+            tdir / "deepseek_session_id",
+            tdir / "maso_session_id",
+        }
+        if getattr(where, "session_path", None):
+            session_candidates.add(Path(where.session_path))
+        apps_map = getattr(getattr(ops.env, "topics", None), "apps", None) or {}
+        for each in apps_map.values():
+            fname = getattr(getattr(each, "spec", None), "session_filename", "")
+            if fname:
+                session_candidates.add(tdir / fname)
+        prev_sid = ""
+        for sp in sorted(session_candidates):
+            # Under the pointer's lock, its revision moved on (core/session_state.py): a turn that read it cannot put it
+            # back, as a bare unlink let one (T86 体检第 3 条).
+            try:
+                if sp.is_file():
+                    old_sid = clear_session_pointer(sp)
+                    prev_sid = prev_sid or old_sid
+            except (OSError, ValueError):
+                pass
+        # Discard stale side-state from the truncated future trajectory so it cannot leak back into the rerun.
+        (tdir / "handoff" / "rollover.json").unlink(missing_ok=True)
+        (tdir / "compact-next.json").unlink(missing_ok=True)
+        if cutoff_time is not None:
+            gist = topic_gist.read(state, topic)
+            if gist:
+                gist_at = float(gist.get("updated_at") or 0)
+                if gist_at <= 0 or gist_at > cutoff_time + 1.0:
+                    topic_gist.path(state, topic).unlink(missing_ok=True)
+            topic_memory.delete_after(state, topic, cutoff_time + 1.0)
+        session_recovery.record_rewind(
+            hist_path, seq=seq, dropped=dropped_count, prev_session_id=prev_sid, cutoff_time=cutoff_time
+        )
+
+        t_path = topic_file(state, topic)
+        if t_path.is_file():
+            with core_topics.LOCK, core_topics._LOCK:
+                tdata = read_object(t_path)
+                origin = tdata.get("origin")
+                if isinstance(origin, dict) and origin.get("codex_session_id"):
+                    origin["prev_codex_session_id"] = origin.pop("codex_session_id")
+                    write_private_text(t_path, json.dumps(tdata, ensure_ascii=False, indent=2) + "\n")
+
+        # 舍去被修改消息之后的待发队列（属于旧轨迹）
+        for q_item in queued_inputs.list_items(state, topic):
+            queued_inputs.remove_item(state, topic, str(q_item.get("id") or ""))
+
+    # Network-bearing question retirement runs outside topic_lock (rules 1 & 2).
     if ops.asking(state, chat, topic):
         binding.retire_open_questions(
             ops.env.topics, app, ctx, chat, reason="rewound", job_status="cancelled", by="web",
             message="已在网页上回退并修改历史消息重跑",
         )
-
-    # 舍去被修改消息之后的待发队列（属于旧轨迹）
-    for q_item in queued_inputs.list_items(state, topic):
-        queued_inputs.remove_item(state, topic, str(q_item.get("id") or ""))
 
     project_loop.heard(state, topic, text)
     append_history(
