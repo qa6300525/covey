@@ -652,19 +652,26 @@ def recover_question_delivery(ctx, harness_questions, log):
         if (job.get("checkpoint_question_deferred") and job.get("checkpoint_question_registration_pending")
                 and not job.get("checkpoint_question_stopped")
                 and job.get("status") not in {"continued", "cancelled", "done"}):
-            upsert_job_record(ctx.state_dir, job["key"], status="failed", question_delivery_ok=False,
-                checkpoint_question_error=job.get("checkpoint_question_error") or "问题登记尚未完成",
-                status_message=f"问题登记尚未完成；{retry_hint()} 先重投完整结果，再恢复问题控件")
+            err = job.get("checkpoint_question_error") or "问题登记尚未完成"
+            msg = f"问题登记尚未完成；{retry_hint()} 先重投完整结果，再恢复问题控件"
+            if not (job.get("status") == "failed" and job.get("question_delivery_ok") is False
+                    and job.get("checkpoint_question_error") == err and job.get("status_message") == msg):
+                upsert_job_record(ctx.state_dir, job["key"], status="failed", question_delivery_ok=False,
+                    checkpoint_question_error=err, status_message=msg)
     for path, record in directory_store(ctx.state_dir / "questions").query():
         if record.get("job_key") in live:
             continue
         if record.get("body_delivery_required") and record.get("display_pending") and not triage.held(record):
             original = _in_scope(by_key(record.get("job_key")), record)
-            if original and original.get("execution_status") == "waiting_user":
-                # Restart does not publish a form or assume an interrupted send succeeded.
-                upsert_job_record(ctx.state_dir, original["key"], status="failed", question_delivery_ok=False,
-                    status_message=AUDIT_REFUSED_NOTE if original.get("delivery_error") == "audit_rejected"
-                    else f"完整结果或问题控件尚未送达；{retry_hint()} 可重新投递")
+            if (original and original.get("execution_status") == "waiting_user"
+                    and original.get("status") not in {"continued", "cancelled", "done"}):
+                msg = (AUDIT_REFUSED_NOTE if original.get("delivery_error") == "audit_rejected"
+                       else f"完整结果或问题控件尚未送达；{retry_hint()} 可重新投递")
+                if not (original.get("status") == "failed" and original.get("question_delivery_ok") is False
+                        and original.get("status_message") == msg):
+                    # Restart does not publish a form or assume an interrupted send succeeded.
+                    upsert_job_record(ctx.state_dir, original["key"], status="failed", question_delivery_ok=False,
+                        status_message=msg)
         continuation = _in_scope(by_message('answer-' + record['token']), record) if jobs else None
         if continuation and record.get('status') in {'submitting','uncertain','answered'}:
             def answered(current, job=continuation):

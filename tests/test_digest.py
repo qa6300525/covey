@@ -876,6 +876,44 @@ class BoardTests(UnifiedCase):
                                                                                            "topics": [1, ""]}}, self.ctx)
         mark.assert_not_called()
 
+    def test_old_failed_job_with_refreshed_updated_at_does_not_mask_newer_done_job(self):
+        """An older failed job whose updated_at was touched recently must not hide a newer done job of the same
+        topic that aged past RESULT_AGE and falsely count the topic as 停住了 (T138)."""
+        from covey.core import board_read
+        from covey.core.jobs import job_path
+        from covey.app import pins
+
+        topic = "t-stale-updated"
+        old_end = self.now - board_read.RESULT_AGE - 7200
+        new_end = self.now - board_read.RESULT_AGE - 3600
+        old_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(old_end))
+        new_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(new_end))
+        fresh_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now - 60))
+
+        # Older failed job (#10) has a card_message_id and a recently refreshed updated_at.
+        upsert_job_record(self.state, "j-old-fail", job_id=10, status="failed", chat_id=CHAT, topic_id=topic,
+                          card_message_id="om_old_card", harness_id="agy",
+                          timings={"backend_started": old_end - 60, "execution_finished": old_end})
+        # Newer done job (#11) ended before RESULT_AGE and its updated_at is also before RESULT_AGE.
+        upsert_job_record(self.state, "j-new-done", job_id=11, status="done", chat_id=CHAT, topic_id=topic,
+                          card_message_id="", harness_id="agy",
+                          timings={"backend_started": new_end - 60, "execution_finished": new_end})
+
+        # Pin updated_at directly on disk so #10 is inside RESULT_AGE while #11 is outside RESULT_AGE.
+        for key, stamp in (("j-old-fail", fresh_iso), ("j-new-done", new_iso)):
+            p = job_path(self.state, key)
+            data = json.loads(p.read_text())
+            data["updated_at"] = stamp
+            p.write_text(json.dumps(data))
+
+        read = board_read.read(self.state, CHAT, self.now)
+        looked = pins.PinnedTopics(None, None)
+        looked.look(self.state, CHAT, self.now, read, board=False)
+        waits = board_read.waits(self.state, CHAT, self.now)
+        asks = looked.asks(self.state, CHAT, waits, self.now, proposals=False)
+        self.assertEqual(asks.stopped, {})
+        self.assertEqual(asks.counts()["stopped"], 0)
+
     def test_marking_a_result_seen_records_a_read_after_its_end(self):
         from covey.core import board_read
         from covey.core.topic_seen import read_seen

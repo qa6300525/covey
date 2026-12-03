@@ -177,6 +177,22 @@ def read(state, chat, now, keep=frozenset(), *, summary=False) -> Read:
     jobs = select_job_records(state, lambda record: listed(record.get("topic_id"), chat) and (
         fresh(record, now) or record.get("topic_id") in wanted), chat_id=chat,
         narrow=lambda fields: may_be_read(fields, now, wanted, chat), **({'columns': BOARD_COLUMNS} if summary else {}))
+    running_topics = {r.get("topic_id") for r in jobs if r.get("status") in RUNNING and r.get("topic_id")}
+    latest_read = {}
+    for record in jobs:
+        topic_id = record.get("topic_id") or ""
+        if (topic_id and topic_id not in wanted and topic_id not in running_topics
+                and not unrun(record) and job_number(record) > job_number(latest_read.get(topic_id) or {})):
+            latest_read[topic_id] = record
+    stale_topics = [topic_id for topic_id, record in latest_read.items() if ended_at(record) < now - RESULT_AGE]
+    if stale_topics:
+        jobs = list(jobs)
+        for topic_id in stale_topics:
+            seen_num = job_number(latest_read[topic_id])
+            newer = [r for r in topic_job_records(state, topic_id, chat_id=chat)
+                     if not unrun(r) and job_number(r) > seen_num]
+            if newer:
+                jobs.append(max(newer, key=job_number))
     return Read(questions, jobs, read_seen(state), times(Path(state) / PRIORITY), keep, cells, starts(state, chat, summary=summary))
 
 
