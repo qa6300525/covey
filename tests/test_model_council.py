@@ -993,14 +993,63 @@ class CouncilFactsAndHistoryTest(unittest.TestCase):
             with self.subTest(env=env), patch.object(project_memory, "live", side_effect=AssertionError("read")):
                 self.assertNotIn("专项共享记忆", self.facts(env))
 
-    def test_a_redacted_line_is_only_for_a_topic_with_redaction_on(self) -> None:
+    def test_a_redacted_line_is_never_leaked_into_unredacted_facts(self) -> None:
         self.seed()
         self.assertNotIn("ACME", self.facts(MEMORY_ON))
         write_topic(self.state, topic_id=TOPIC, chat_id=CHAT, project=projects.project_field(PID, projects.MEMBER),
                     redaction=True)
         text = self.facts(MEMORY_ON)
-        self.assertIn("客户名单 ACME", text)
+        self.assertNotIn("ACME", text)
         self.assertIn("先迁 2024 年", text)
+
+    def test_redacted_topic_refuses_council_and_model_subagents_fail_closed(self) -> None:
+        self.seed(redaction=True)
+        app = SimpleNamespace(submission=SimpleNamespace(), harness=SimpleNamespace(context=SimpleNamespace()))
+        env = SimpleNamespace(state_dir=self.state, runtime=SimpleNamespace(owner_open_id="ou_owner", log=lambda msg: None,
+                                                                            jobs=SimpleNamespace(topic_jobs=lambda *a: [])))
+        with self.assertRaisesRegex(ValueError, "敏感词脱敏"):
+            app_mc.start_council(env, app, self.state, CHAT, TOPIC, "op-red-1",
+                                 {"text": "看看方案", "models": ["codex:gpt"]})
+        with self.assertRaisesRegex(ValueError, "敏感词脱敏"):
+            app_mc.start_model_subagents(env, app, self.state, CHAT, TOPIC, "op-red-2",
+                                         "看看代码", ["codex:gpt"])
+        self.assertFalse((self.state / "topics" / TOPIC / "history.jsonl").exists())
+        # Corrupt topic.json: fail closed rather than leaking plaintext.
+        (self.state / "topics" / TOPIC / "topic.json").write_text("{broken", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "脱敏配置无法读取"):
+            app_mc.start_council(env, app, self.state, CHAT, TOPIC, "op-red-3",
+                                 {"text": "看看方案", "models": ["codex:gpt"]})
+        with self.assertRaisesRegex(ValueError, "脱敏配置无法读取"):
+            app_mc.start_model_subagents(env, app, self.state, CHAT, TOPIC, "op-red-4",
+                                         "看看代码", ["codex:gpt"])
+
+    def test_background_council_and_subagent_also_block_redacted_topic(self) -> None:
+        self.seed(redaction=True)
+        app = SimpleNamespace(submission=SimpleNamespace(
+            enqueue_chat_job=lambda *a, **k: self.fail("should not enqueue")),
+            harness=SimpleNamespace(context=SimpleNamespace()))
+        env = SimpleNamespace(state_dir=self.state, runtime=SimpleNamespace(owner_open_id="ou_owner", log=lambda msg: None,
+                                                                            jobs=SimpleNamespace(topic_jobs=lambda *a: [])))
+        rec = core_mc.make_council(council_id="mc-red", topic_id=TOPIC, message_id="web-red", prompt="秘密内容", rounds=1,
+                                   participants=[{"key": "codex:gpt", "harness": "codex", "harness_title": "Codex",
+                                                  "model": "gpt", "label": "GPT"}])
+        core_mc.save_council(self.state, TOPIC, rec)
+        with patch.object(app_mc, "ask_council_model", side_effect=AssertionError("must not call model")):
+            app_mc._run_council_bg(env, app, self.state, CHAT, TOPIC, "脱敏", None, "ou_owner", rec,
+                                   app_mc.threading.Event(), None)
+        saved = core_mc.load_council(self.state, TOPIC, "mc-red")
+        self.assertEqual(saved["status"], "failed")
+        with tempfile.TemporaryDirectory() as tmp:
+            made = _invited(Path(tmp), SimpleNamespace(run=lambda *a, **k: self.fail("must not run backend")))
+            write_topic(made.state, topic_id=made.topic_id, chat_id="oc_chat", redaction=True)
+            part = made.participant("Fast", "gpt")
+            sub_rec = made.record("at-red-1", part)
+            out = app_mc._run_one_invited_subagent(
+                made.env, made.state, made.topic_id, "脱敏", made.workdir, "", "", "秘密任务",
+                part, ["Fast"], sub_rec, app_mc.threading.Event(), None,
+            )
+            self.assertEqual(out["status"], "failed")
+            self.assertIn("敏感词脱敏", out["conclusion"])
 
     def run_council(self, *, later: str = "") -> list[str]:
         history = self.state / "topics" / TOPIC / "history.jsonl"

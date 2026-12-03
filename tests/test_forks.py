@@ -136,6 +136,36 @@ class ForkTests(UnifiedCase):
         ctx, history = app.forks.fork_start(self.source, ['own'])
         self.assertEqual((ctx.options.get('fork_session'), history), (None, ['own']))
 
+    def test_fork_start_stops_after_settled_or_switched_and_blocks_unsafe_origin(self):
+        from covey.core.session_guard import block_policy_session
+
+        self.fork()
+        app, target = self.route_reply('om_forwarded')
+        # Blocked source session falls back to source history instead of native forking.
+        block_policy_session(self.source, 'codex', self.session, 'ev-policy-1')
+        ctx, history = app.forks.fork_start(target, [])
+        self.assertNotIn('fork_session', ctx.options)
+        self.assertEqual([row['content'] for row in history][-2:], ['remember the codeword', 'OK'])
+
+        # Switching binding_revision on a fresh fork disables fork_start (no cross-harness session bleed).
+        own_hist = [{'role': 'user', 'content': 'topic B turn 2'}, {'role': 'assistant', 'content': 'topic B reply 2'}]
+        data = read_topic(target)
+        data['binding_revision'] = 2
+        write_topic(target, data)
+        ctx2, history2 = app.forks.fork_start(target, own_hist)
+        self.assertNotIn('fork_session', ctx2.options)
+        self.assertEqual(history2, own_hist)
+
+        # Reset binding_revision=1 and verify that once the forked topic finished a turn of its own,
+        # clearing session_id later must never re-fork source or overwrite its history.
+        data['binding_revision'] = 1
+        write_topic(target, data)
+        upsert_job_record(target.state_dir, 'b-done-1', job_id=20, status='done', chat_id='chat',
+                          backend='codex', topic_id=target.topic_id, user_text='topic B turn 1')
+        ctx, history = app.forks.fork_start(target, own_hist)
+        self.assertNotIn('fork_session', ctx.options)
+        self.assertEqual(history, own_hist)
+
     def test_a_reply_in_the_new_topic_runs_without_a_launch_card(self):
         self.fork()
         before = {name: a.submission.selection_card.call_count for name, a in self.app.apps.items()}

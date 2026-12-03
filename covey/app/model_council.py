@@ -36,6 +36,7 @@ from covey.core.one_shot import run_lines
 from covey.core.process import stop_group
 from covey.core.process_env import child_process_env
 from covey.core.protocol import STEP_TITLES
+from covey.core.redaction import topic_redaction
 from covey.core.state import ensure_private_dir, read_object
 from covey.core.statuses import ENDED, RUNNING
 from covey.core.steer import SteerRefused, SteerUncertain
@@ -77,6 +78,17 @@ _SYNTHESIS: set[tuple[Path, str, str]] = set()
 STOP_GRACE = 3
 # A failed subagent's ``end_reason`` (data contract v37): the error codes the page has words for, others are "error".
 END_REASONS = frozenset({"timeout", "rate_limited", "quota_exhausted", "server_fault", "authentication_error", "region_blocked"})
+
+
+def _check_redaction(state: Path, topic_id: str, action: str) -> None:
+    """Fail-closed guard: model council and @-model subagents bypass the redaction relay, so a topic with
+    sensitive-term redaction on (or whose setting cannot be read) must never send prompts out here."""
+    try:
+        redacting = bool(topic_redaction(state, topic_id))
+    except ValueError:
+        raise ValueError(f"本话题的敏感词脱敏配置无法读取，已禁止发起{action}，避免敏感词明文外泄") from None
+    if redacting:
+        raise ValueError(f"本话题开着敏感词脱敏，暂不支持发起{action}（多模型与子 Agent 不走脱敏中继，避免敏感词明文外泄）")
 
 
 def watch_synthesis(state: Path, topic: str, council: str) -> None:
@@ -420,9 +432,8 @@ def _local_topic_facts(state: Path, topic_id: str) -> str:
             pgoal = str(prec.get("goal") or "").strip()
             if pname:
                 lines.append(f"- 所属专项：{pname}" + (f" — 目标：{pgoal[:300]}" if pgoal else ""))
-            # Same reader and filters as an ordinary member turn (app/project_context.py member_record, memory_rows):
-            # off with COVEY_PROJECTS / COVEY_PROJECT_MEMORY off, live rows without the style line, and a line from a
-            # topic with redaction on only for a topic with redaction on (core/memory.py items).
+            # Same reader as an ordinary member turn, except council/@-model prompts never traverse the redaction
+            # relay: lines marked ``redacted`` and settled history rows (done/superseded) are always excluded.
             mems = []
             try:
                 from types import SimpleNamespace
@@ -432,8 +443,8 @@ def _local_topic_facts(state: Path, topic_id: str) -> str:
                                        history_path=state / "topics" / str(topic_id) / "history.jsonl")
                 found = project_context.member_record(tctx, SimpleNamespace(topic_id=topic_id))
                 if found is not None:
-                    marked = project_context.marked(state, topic_id)
-                    mems = [m for m in project_memory.live(state, found[1], style=False) if marked or not m.get("redacted")]
+                    mems = [m for m in project_memory.live(state, found[1], style=False)
+                            if not m.get("redacted") and m.get("valid") not in project_memory.SETTLED]
             except (OSError, ValueError):  # the facts go on without the memory
                 mems = []
             if mems:
@@ -689,6 +700,7 @@ def _run_council_bg(
     council_id = str(record["id"])
     rec_lock = threading.Lock()
     try:
+        _check_redaction(state, topic_id, "多模型讨论")
         # start_council appended this question to the history just before starting this thread, and the prompt carries it
         # on its own: leave it out of the excerpt, but only when the last said line is that very message (a line that came
         # in after it is never dropped).
@@ -884,6 +896,7 @@ def start_council(
         raise ValueError("请先写清楚要大家讨论的问题")
     if len(text) > 20000:
         raise ValueError("话太长（超过 20000 字）")
+    _check_redaction(state, topic_id, "多模型讨论")
 
     raw_models = payload.get("models")
     if not isinstance(raw_models, list) or not raw_models:
@@ -1288,6 +1301,17 @@ def _run_one_invited_subagent(
         now_ts = int(time.time())
         record.update({"status": "interrupted", "ended_at": now_ts, "last_activity_at": now_ts, "conclusion": "已停止"})
         agent_turn.update({"status": "stopped", "body": "已停止", "ended_at": now_ts})
+        flush(force=True)
+        return dict(record)
+    try:
+        _check_redaction(state, topic_id, "@模型子 Agent")
+    except ValueError as exc:
+        now_ts = int(time.time())
+        msg = str(exc)
+        with state_lock:
+            record.update({"status": "failed", "end_reason": "error", "ended_at": now_ts,
+                           "last_activity_at": now_ts, "conclusion": msg[:3000]})
+            agent_turn.update({"status": "failed", "body": msg[:16000], "ended_at": now_ts})
         flush(force=True)
         return dict(record)
 
@@ -1798,6 +1822,7 @@ def start_model_subagents(
         raise ValueError("请先写清楚要交给子 Agent 处理的任务")
     if len(clean_text) > 20000:
         raise ValueError("话太长（超过 20000 字）")
+    _check_redaction(state, topic_id, "@模型子 Agent")
 
     model_keys = list(dict.fromkeys(str(m or "").strip() for m in (raw_models or ()) if isinstance(m, str) and str(m).strip()))
     if not model_keys or len(model_keys) > MAX_INVITED_MODELS:
