@@ -877,7 +877,6 @@ const ProxyTab: React.FC<{ p: SettingsProxyPage; ops: Ops; feishu: string }> = (
 /** 自托管构建才有的“已登录的浏览器”（妙搭上不渲染，也不会加载这一块） */
 const SessionsPanel = lazy(() => import('@client/src/selfhost/SessionsPanel'));
 
-/** 页底的外观：所有标签页下面都有（精选多套配色方案 + T 号徽标风格） */
 const Appearance: React.FC = () => {
   const ui = useUi();
   return (
@@ -964,20 +963,20 @@ const SettingsPage: React.FC = () => {
   const q = useSettings(true);
   const ops: Ops = useOps();
   const snap = q.data ?? null;
-  const first: string | undefined = snap?.data.tabs?.[0]?.key;
-  if (snap && first && (!tab || !snap.data.tabs.some((t) => t.key === tab))) return <Navigate to={`/settings/${first}`} replace />;
+  const tabs = [...(snap?.data.tabs ?? []), { key: 'appearance', label: '外观与配色' }];
+  if (snap && !tabs.some((t) => t.key === tab)) return <Navigate to={`/settings/${tabs[0].key}`} replace />;
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
       <Head title="设置" />
       <div className="st-wrap">
         <div className={`st-in${tab === 'config' ? ' wide' : ''}`}>
-          {snap ? (
-            <>
-              <nav className="st-tabs" aria-label="设置分页">
-                {snap.data.tabs.map((t) => <NavLink key={t.key} to={`/settings/${t.key}`} className={({ isActive }) => (isActive ? 'on' : '')}>{t.label}</NavLink>)}
-              </nav>
-              <Body data={snap.data} tab={tab ?? ''} ops={ops} />
-            </>
+          <nav className="st-tabs" aria-label="设置分页">
+            {tabs.map((t) => <NavLink key={t.key} to={`/settings/${t.key}`} className={({ isActive }) => (isActive ? 'on' : '')}>{t.label}</NavLink>)}
+          </nav>
+          {tab === 'appearance' ? (
+            <Appearance />
+          ) : snap ? (
+            <Body data={snap.data} tab={tab ?? ''} ops={ops} />
           ) : q.isError ? (
             // 没读到（网络、服务器）：照实说原因，给重试。不是“需要部署新版 Covey”
             <div className="st-empty">
@@ -992,7 +991,6 @@ const SettingsPage: React.FC = () => {
               <FeishuBtn feishu="" />
             </div>
           )}
-          <Appearance />
           {SELFHOST ? <Suspense fallback={null}><SessionsPanel /></Suspense> : null}
         </div>
       </div>
