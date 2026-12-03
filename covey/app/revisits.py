@@ -16,7 +16,8 @@ thread, no record, nothing read.
 - The revisit turn ended (``after_runner``): its own ``revisit`` sets the next one (``round`` one more, at most
   core/revisits.py MAX_ROUND in a row), else the record goes; a turn that did not end done ends the watch, unless
   an automatic retry (app/auto_retry.py: a rate limit, a server fault) is scheduled for it: the watch waits for that
-  retry and goes on with its end (``lineage``), a retry that is cancelled or runs out ends it as before.
+  retry and goes on with its end (``lineage``), a retry that is cancelled or runs out ends it as before. A finished
+  execution waiting for the owner's answer ends the watch too; its question stays, a live question's turn stays.
 - Quiet (``silent``, app/turn_delivery.py TurnDelivery, in the task runner): a revisit turn that found nothing new
   (``"unchanged": true``) and asks for the next look is not told: its saved reply is kept and counts as delivered (no
   answer card, no relay to the top level), its task card shows its first sentence, and the 看板 keeps the topic as seen
@@ -158,6 +159,12 @@ def after_runner(log, state_dir, job) -> None:
 HOPS = 8  # Automatic retries followed from a revisit turn at most.
 
 
+def execution_ended(record) -> bool:
+    """A finished turn, including a delivered question; a live question has no execution_finished mark yet."""
+    return record.get("status") in ENDED or (record.get("status") == "waiting_user"
+        and bool((record.get("timings") or {}).get("execution_finished")))
+
+
 def lineage(state, record):
     """(the message of the revisit turn ``record`` belongs to or its own, the record that settles it, whether it is
     still to come): a revisit turn that failed has an automatic retry scheduled, queued or running (app/auto_retry.py),
@@ -179,7 +186,7 @@ def lineage(state, record):
         if current.get("auto_retry_state") != "queued":
             break
         found = select_job_records(state, lambda r, key=current["key"]: r.get("retry_of") == key)
-        if not found or found[0].get("status") not in ENDED:
+        if not found or not execution_ended(found[0]):
             return message, current, True  # Queued or running: its end is the turn's.
         current = found[0]
     return message, current, False
@@ -193,7 +200,7 @@ def settle(log, state, record, now=None) -> None:
         return  # A retry of a revisit turn that failed is to come: the watch waits for it.
     topic, chat = str(record.get("topic_id") or ""), str(record.get("chat_id") or "")
     status = str(record.get("status") or "")
-    if not topic or status not in ENDED:
+    if not topic or not execution_ended(record):
         return
     if not may_revisit(state, topic, chat):
         existing = records.read(state, topic) if records.enabled() else {}
@@ -334,7 +341,7 @@ class Revisits:
             job = find_job_record(state, str(record.get("message") or ""))
             if job is None and now - float(record.get("fired_at") or 0) > LOST:
                 self.again(state, record, now)  # Marked, never queued (the Bridge stopped in between).
-            elif job is not None and job.get("status") in ENDED:
+            elif job is not None and execution_ended(job):
                 settle(self.runtime.log, state, job)  # Ended while no Bridge saw its runner go.
             return
         if float(record.get("due_at") or 0) > now or self.busy(state, topic, chat):

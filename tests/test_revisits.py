@@ -8,6 +8,7 @@ import json
 import os
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -17,6 +18,7 @@ from support.world import UnifiedCase
 from covey.app import revisits
 from covey.app.runs import Runs
 from covey.app.turn_delivery import TurnDelivery
+from covey.app.web_collect import later_and_drafts
 from covey.cards.board import REVISIT_KIND, board_card
 from covey.core import projects
 from covey.core import revisits as records
@@ -163,6 +165,66 @@ class FlowTest(RevisitCase):
             self.tick(app, ctx)
         turn = app.runtime.jobs.queue.get_nowait()
         self.assertEqual((self.record()["tries"], turn.message_id), (2, self.record()["message"]))
+
+    def test_a_finished_look_waiting_for_the_owner_leaves_no_running_revisit(self):
+        self.end(self.first, revisit={"minutes": 5})
+        self.tick(after=6 * MINUTE)
+        turn = self.app.runtime.jobs.queue.get_nowait()
+        self.end(turn, status="waiting_user", requires_user=True, question="是否继续？",
+                 revisit={"minutes": 5})
+        self.assertEqual(self.record(), {})
+        self.assertEqual(self.saved(turn)["status"], "waiting_user")
+        self.assertTrue(json.loads(Path(self.saved(turn)["checkpoint_path"]).read_text())["requires_user"])
+        self.assertEqual(revisits.board_rows(self.state, "chat", str), [])
+        self.assertNotIn("revisit", later_and_drafts(self.state, self.topic))
+
+    def test_a_restarted_bridge_clears_a_finished_question_but_keeps_a_live_look(self):
+        self.end(self.first, revisit={"minutes": 5})
+        self.tick(after=6 * MINUTE)
+        turn = self.app.runtime.jobs.queue.get_nowait()
+        app, ctx = self.restarted()
+        self.tick(app, ctx, after=7 * MINUTE)
+        self.assertEqual(self.record()["state"], records.FIRED)
+        upsert_job_record(self.state, job_key(turn.message_id, turn.job_id), status="waiting_user")
+        self.tick(app, ctx, after=7 * MINUTE)
+        self.assertEqual(self.record()["state"], records.FIRED)
+        with mock.patch.object(revisits, "after_runner"):
+            self.end(turn, status="waiting_user", requires_user=True, question="是否继续？")
+        self.tick(app, ctx, after=7 * MINUTE)
+        self.assertEqual(self.record(), {})
+        self.assertEqual(self.saved(turn)["status"], "waiting_user")
+        self.assertTrue(app.runtime.jobs.queue.empty())
+        self.assertNotIn("revisit", later_and_drafts(self.state, self.topic))
+
+    def test_a_finished_retry_question_settles_the_original_revisit(self):
+        self.end(self.first, revisit={"minutes": 5})
+        self.tick(after=6 * MINUTE)
+        turn = self.app.runtime.jobs.queue.get_nowait()
+        key = job_key(turn.message_id, turn.job_id)
+        upsert_job_record(self.state, key, auto_retry_state="queued")
+        self.end(turn, status="failed")
+        retry = "auto-retry-question"
+        upsert_job_record(self.state, retry, message_id=retry, job_id=999, topic_id=self.topic,
+                          chat_id="chat", retry_of=key, status="waiting_user")
+        self.tick(after=7 * MINUTE)
+        self.assertEqual(self.record()["state"], records.FIRED)
+        upsert_job_record(self.state, retry, timings={"execution_finished": time.time()})
+        tail = find_job_record(self.state, retry)
+        self.assertEqual(revisits.lineage(self.state, tail), (turn.message_id, tail, False))
+        self.tick(after=7 * MINUTE)
+        self.assertEqual(self.record(), {})
+        self.assertEqual(find_job_record(self.state, retry)["status"], "waiting_user")
+
+    def test_a_finished_question_does_not_clear_a_replacement_revisit(self):
+        self.end(self.first, revisit={"minutes": 5})
+        self.tick(after=6 * MINUTE)
+        turn = self.app.runtime.jobs.queue.get_nowait()
+        replacement = records.armed(self.topic, "chat", {"minutes": 20, "look": "看新任务"},
+                                    by="new-request", round_=1)
+        records.change(self.state, self.topic, lambda _: replacement)
+        self.end(turn, status="waiting_user", requires_user=True)
+        self.assertEqual(self.record()["set_by"], "new-request")
+        self.assertEqual(self.record()["state"], records.PENDING)
 
     def test_a_quiet_look_leaves_a_result_not_seen_unseen(self):
         self.end(self.first, revisit={"minutes": 5})
