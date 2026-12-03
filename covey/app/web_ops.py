@@ -157,7 +157,7 @@ class Ops:
                        "edit_resend": self.edit_resend, "end": self.end,
                        "council": self.council, "council_stop": self.council_stop,
                        "queue_edit": self.queue_edit, "queue_remove": self.queue_remove, "queue_steer": self.queue_steer,
-                       "quota_refresh": self.quota_refresh, "project_join": self.project_join,
+                       "quota_refresh": self.quota_refresh, "quota_config": self.quota_config, "project_join": self.project_join,
                        "topic_pin": self.topic_pin, "topic_archive": self.topic_archive}.get(kind)
             if handler is None:
                 raise ValueError(f"不认识的操作：{kind[:20]}")
@@ -174,6 +174,11 @@ class Ops:
 
     def quota_refresh(self, state, chat, row, payload):
         return web_quota.refresh(self.fetch, payload.get("skip", []))
+
+    def quota_config(self, state, chat, row, payload):
+        if not self.runtime.access.is_owner(self.runtime.owner_open_id):
+            raise ValueError("只有机器人主人能改资源额度配置")
+        return web_quota.configure(self.fetch, payload)
 
     def topic(self, state, chat, key):
         """(app, ctx) of the owner's topic ``key``; ValueError when it is not one (unknown, another chat's, retired, the butler's).

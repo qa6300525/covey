@@ -1322,6 +1322,9 @@ export class WorkbenchQueryService {
     if (usage && u?.resource_quota_enabled === true) {
       const quota = await this.snapshotData('resource_quota');
       usage.resourceQuota = (quota?.resources ?? []) as NonNullable<UsageResponse['resourceQuota']>;
+      if (Array.isArray(quota?.catalog)) {
+        usage.resourceQuotaCatalog = quota.catalog as NonNullable<UsageResponse['resourceQuotaCatalog']>;
+      }
     }
     return usage;
   }
@@ -1551,6 +1554,31 @@ export class WorkbenchQueryService {
       }
       if (skip !== undefined && (!Array.isArray(skip) || skip.length > 20 || !skip.every(isId))) {
         throw new BadRequestException('skip 要是资源 id 的列表');
+      }
+      return;
+    }
+    if (kind === 'quota_config') {
+      const { action, id, name, fields, ...rest } = payload;
+      if (str(req.topic_key) || str(req.project_key) || Object.keys(rest).length) {
+        throw new BadRequestException('额度配置不带话题、专项或多余字段');
+      }
+      if (action !== 'remove' && action !== 'restore' && action !== 'update') {
+        throw new BadRequestException('quota_config 的 action 只能是 remove、restore 或 update');
+      }
+      if (!isId(id)) {
+        throw new BadRequestException('quota_config 要有合法的资源 id');
+      }
+      if (name !== undefined && (typeof name !== 'string' || name.length > 40)) {
+        throw new BadRequestException('显示名称要是 40 字以内的文字');
+      }
+      if (fields !== undefined) {
+        if (!fields || typeof fields !== 'object' || Array.isArray(fields)) {
+          throw new BadRequestException('fields 要是键值对象');
+        }
+        const entries = Object.entries(fields as Record<string, unknown>);
+        if (entries.length > 10 || entries.some(([k, v]) => !isId(k) || typeof v !== 'string' || v.length > 300)) {
+          throw new BadRequestException('连接参数键值不合法或过长');
+        }
       }
       return;
     }

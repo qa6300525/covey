@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import type { ResourceQuota, UsageDay, UsageHarness, UsageResponse } from '@shared/api.interface';
+import { SlidersHorizontal } from 'lucide-react';
+import type { ResourceQuota, ResourceQuotaCatalogItem, UsageDay, UsageHarness, UsageResponse } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { useUsage } from '@client/src/hooks/use-workbench';
 import { Head } from './Head';
@@ -56,7 +57,6 @@ const DayTable: React.FC<{ days: UsageDay[]; today: string; picked: string | nul
     <tbody>
       {[...days].reverse().map((d: UsageDay, i: number, all: UsageDay[]) => {
         const pct: number | null = cachePct(d);
-        // 新的在上：周日这一行往下是上一周，画一条分隔
         const wk: boolean = all.length > 7 && i > 0 && weekdayOf(d.date) === 0;
         return (
           <tr key={d.date} id={`usage-${d.date}`} className={`${d.date === picked ? 'on' : ''}${wk ? ' wk' : ''}`} onClick={() => onPick(d.date)}>
@@ -120,14 +120,31 @@ const Body: React.FC<{ u: UsageResponse; n: number; desktop: boolean }> = ({ u, 
   );
 };
 
-function QuotaPanel({ resources, reload }: { resources: ResourceQuota[]; reload: () => void }) {
+function QuotaPanel({
+  resources,
+  catalog,
+  reload,
+}: {
+  resources: ResourceQuota[];
+  catalog?: ResourceQuotaCatalogItem[];
+  reload: () => void;
+}) {
+  const [managing, setManaging] = useState<boolean>(false);
   return (
     <section className="us-quota" aria-labelledby="resource-quota-title">
       <div className="us-quota-head">
         <h2 id="resource-quota-title">资源额度</h2>
+        <button
+          type="button"
+          className={`qo-manage-btn${managing ? ' on' : ''}`}
+          onClick={() => setManaging(!managing)}
+        >
+          <SlidersHorizontal />
+          <span>{managing ? '收起管理' : '管理'}</span>
+        </button>
       </div>
-      <p className="us-note">账号额度包含 Covey 之外的使用（也可从右侧全局悬浮球随时查看）。</p>
-      <QuotaCardsContent resources={resources} reload={reload} layout="grid" />
+      <p className="us-note">账号额度包含 Covey 之外的使用（也可从右侧全局悬浮球随时查看与管理）。</p>
+      <QuotaCardsContent resources={resources} catalog={catalog} managing={managing} reload={reload} layout="grid" />
     </section>
   );
 }
@@ -149,7 +166,15 @@ const UsagePage: React.FC = () => {
       <Head title="用量" sub={desktop ? '每天用了多少 token、做了多少任务' : undefined} back="/" />
       <div className="scroll">
         <div className="us-col">
-          {u?.resourceQuota && <QuotaPanel resources={u.resourceQuota} reload={() => { void refetch(); }} />}
+          {u?.resourceQuota && (
+            <QuotaPanel
+              resources={u.resourceQuota}
+              catalog={u.resourceQuotaCatalog}
+              reload={() => {
+                void refetch();
+              }}
+            />
+          )}
           <div className="us-ranges">
             <div className="us-seg" role="group" aria-label="看最近几天">
               {RANGES.map((r: number) => (

@@ -122,6 +122,7 @@
   top: -6px;
   padding-top: 6px;
   z-index: 66;
+  user-select: text;
 }
 
 .cv .qo-pop-wrap.side-right {
@@ -146,7 +147,7 @@
 /* 详情浮窗主体：对齐参考截图的干净浅灰底 + 纯白圆角分组卡，深色模式自适应层次 */
 .cv .qo-pop {
   position: relative;
-  width: min(376px, calc(100vw - 24px));
+  width: min(382px, calc(100vw - 24px));
   border-radius: 16px;
   border: 1px solid color-mix(in srgb, var(--line2) 90%, transparent);
   background: var(--s1);
@@ -154,7 +155,7 @@
   box-shadow: 0 20px 48px -12px rgba(0, 0, 0, 0.58), 0 4px 14px rgba(0, 0, 0, 0.25);
   display: flex;
   flex-direction: column;
-  max-height: min(78dvh, 680px);
+  max-height: min(80dvh, 700px);
   animation: qoPopIn 0.14s cubic-bezier(0.2, 0.85, 0.25, 1);
 }
 
@@ -197,10 +198,7 @@
   border-right: 1px solid color-mix(in srgb, var(--line2) 90%, transparent);
 }
 
-.cv.light .qo-pop-wrap:not(.up) .qo-caret {
-  border-color: rgba(15, 23, 42, 0.1);
-}
-
+.cv.light .qo-pop-wrap:not(.up) .qo-caret,
 .cv.light .qo-pop-wrap.up .qo-caret {
   border-color: rgba(15, 23, 42, 0.1);
 }
@@ -223,6 +221,12 @@
   flex: none;
 }
 
+.cv .qo-hd-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .cv .qo-hd h2 {
   margin: 0;
   font-size: 16px;
@@ -236,6 +240,39 @@
   font-size: 12px;
   color: var(--t3);
   line-height: 1.35;
+}
+
+.cv .qo-manage-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--t2);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.cv .qo-manage-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
+.cv .qo-manage-btn.on {
+  border-color: color-mix(in srgb, var(--a1) 55%, var(--line2));
+  background: color-mix(in srgb, var(--a1) 14%, transparent);
+  color: var(--t1);
+  font-weight: 500;
+}
+
+@media (hover: hover) {
+  .cv .qo-manage-btn:hover {
+    background: color-mix(in srgb, var(--t3) 14%, transparent);
+    color: var(--t1);
+  }
 }
 
 .cv .qo-close {
@@ -351,6 +388,10 @@
   height: 14px;
 }
 
+.cv .qo-icon-btn.danger:hover {
+  color: #e05252;
+}
+
 .cv .qo-icon-btn.grip {
   cursor: grab;
 }
@@ -364,6 +405,132 @@
     color: var(--t1);
     background: color-mix(in srgb, var(--t3) 14%, transparent);
   }
+}
+
+.cv .qo-confirm-del {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cv .qo-del-yes {
+  border: 0;
+  border-radius: 5px;
+  background: #e05252;
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 7px;
+  cursor: pointer;
+}
+
+.cv .qo-del-no {
+  border: 1px solid var(--line2);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--t2);
+  font-size: 11.5px;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+
+/* 原地编辑面板 */
+.cv .qo-edit-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg) 55%, var(--s2));
+  border: 1px solid var(--line2);
+}
+
+.cv.light .qo-edit-form {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+.cv .qo-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.cv .qo-field label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--t2);
+}
+
+.cv .qo-field input {
+  width: 100%;
+  box-sizing: border-box;
+  border-radius: 6px;
+  border: 1px solid var(--line2);
+  background: var(--s1);
+  color: var(--t1);
+  font-size: 12px;
+  padding: 5px 8px;
+  outline: none;
+}
+
+.cv.light .qo-field input {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.15);
+}
+
+.cv .qo-field input:focus {
+  border-color: var(--a1);
+}
+
+.cv .qo-edit-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.cv .qo-btn-save {
+  border: 0;
+  border-radius: 6px;
+  background: var(--a1);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+
+.cv .qo-btn-save:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.cv .qo-btn-cancel {
+  border: 1px solid var(--line2);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--t2);
+  font-size: 12px;
+  padding: 4px 9px;
+  cursor: pointer;
+}
+
+/* 可重新添加的已删监控源 */
+.cv .qo-add-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--line2);
+}
+
+.cv .qo-add-title {
+  font-size: 11.5px;
+  color: var(--t3);
+  font-weight: 500;
 }
 
 /* 单个计量窗口 */

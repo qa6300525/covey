@@ -866,7 +866,7 @@ class WebSync:
         except Exception as exc:  # noqa: BLE001 - next pass still reconciles
             self.runtime.log(f"web prune rewound turns failed topic={topic_key[:12]}: {type(exc).__name__}")
 
-    SLOW_INBOX_KINDS = frozenset({"settings", "tidy", "tidy_decide", "quota_refresh"})
+    SLOW_INBOX_KINDS = frozenset({"settings", "tidy", "tidy_decide", "quota_refresh", "quota_config"})
     FAST_INBOX_KINDS = frozenset({"file_preview", "file_open"})
 
     @staticmethod
@@ -899,7 +899,7 @@ class WebSync:
             self.wake.set()
             began = time.monotonic()
             chat = self.runtime.access.owner_chat()
-            if kind_name in ("settings", "quota_refresh"):
+            if kind_name in ("settings", "quota_refresh", "quota_config"):  # sync updated settings/quota
                 self.settings_due = True
                 if chat:
                     self.push_settings(chat, time.time())
@@ -1034,7 +1034,7 @@ class WebSync:
                     touched.append(opened)
                     self.collector.touch(opened)
                 self.wake.set()  # The quick look builds what the operation touched now, not at its next tick.
-                if kind_name in ("settings", "quota_refresh"):
+                if kind_name in ("settings", "quota_refresh", "quota_config"):  # sync updated settings/quota
                     self.settings_due = wanted = True  # Pushed below, before the ack: the page reads the new settings when it sees done.
                 elif kind_name == "launch":
                     self.settings_due = True  # Preselect refresh runs asynchronously so launch ack is not blocked.

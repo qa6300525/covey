@@ -62,11 +62,11 @@ class WebSettingsTest(UnifiedCase):
         # T619: the card's 配置 is one page here too, every section open (no card's size to keep to).
         self.assertEqual([t["label"] for t in data["tabs"]], ["配置", "工作区", "脱敏", "群聊"] + (["代答"] if available() else []))
         # Data contract v34: the operations this Covey does, so the page shows 收尾、停止 and 不对 only where they are done.
-        self.assertTrue({"project_finish", "project_stop", "memory_undo", "recover", "topic_pin", "topic_archive"} <= set(data["ops"]))
+        self.assertTrue({"project_finish", "project_stop", "memory_undo", "recover", "topic_pin", "topic_archive", "quota_config"} <= set(data["ops"]))
         from covey.core import web_sync as core_web_sync
-        self.assertEqual(core_web_sync.CONTRACT_VERSION, 60)
+        self.assertEqual(core_web_sync.CONTRACT_VERSION, 61)
         if "contract" in data:
-            self.assertEqual(data["contract"], 60)
+            self.assertEqual(data["contract"], 61)
         self.assertNotIn("nodes", data)
         config = data["config"]
         self.assertEqual([config[part]["title"] for part in ("topic", "main")], ["新话题", "管家"])

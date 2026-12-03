@@ -7,7 +7,9 @@ import {
   normWindowLabel,
   quotaAccent,
   quotaStatusBadge,
+  removedCatalogItems,
   resetCountdownWords,
+  resolveQuotaCatalog,
   sortQuotaResources,
 } from '../client/src/cv/quotaData.ts';
 
@@ -65,4 +67,18 @@ test('悬浮球摘要计算最低余量、告警色与采集时间文案', () =>
   assert.equal(quotaAccent('claude'), '#c96442');
   assert.deepEqual(quotaStatusBadge({ status: 'ok', stale: false }), { text: '已更新', warn: false });
   assert.match(collectedAtWords(1796274300, false, 1796274300 * 1000), /^采集于 \d{2}:\d{2}$/u);
+});
+
+test('管理目录补齐与已删监控项过滤', () => {
+  const res = [{ id: 'codex', name: 'Codex', status: 'ok', updatedAt: 1, stale: false, windows: [], balances: [] }];
+  const fallbackMap = resolveQuotaCatalog(res);
+  assert.equal(fallbackMap.get('codex')?.fields[0]?.key, 'codexAuth');
+
+  const serverCatalog = [
+    { id: 'codex', defaultName: 'Codex', name: 'Codex 主号', removed: false, fields: [{ key: 'codexAuth', label: 'auth.json 路径', value: '~/.codex/auth.json' }] },
+    { id: 'claude_share', defaultName: 'Claude Share', name: 'Claude Share', removed: true, fields: [] },
+  ];
+  const merged = resolveQuotaCatalog(res, serverCatalog);
+  assert.equal(merged.get('codex')?.name, 'Codex 主号');
+  assert.deepEqual(removedCatalogItems(serverCatalog).map((x) => x.id), ['claude_share']);
 });

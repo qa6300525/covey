@@ -1,8 +1,8 @@
 /**
- * 资源额度监控的数据计算与偏好同步（供全局悬浮球 QuotaOrb 与用量页 UsagePage 共用）。
- * 纯函数与轻量外部订阅，不依赖 DOM 组件。
+ * 资源额度监控的数据计算、默认字段目录与偏好同步（供全局悬浮球 QuotaOrb 与用量页 UsagePage 共用）。
+ * 零外部运行时依赖，可直接由 Node 单测加载。
  */
-import type { ResourceQuota } from '@shared/api.interface';
+import type { ResourceQuota, ResourceQuotaCatalogItem, ResourceQuotaField } from '@shared/api.interface';
 
 function readLocal(k: string, d: string): string {
   try {
@@ -45,6 +45,40 @@ const ACCENT_BY_ID: Readonly<Record<string, string>> = {
 const WINDOW_LABELS: Readonly<Record<string, string>> = {
   'Daily Limits': '每日',
   'Weekly Limits': '每周',
+};
+
+const FALLBACK_SPECS: Readonly<Record<string, { defaultName: string; fields: Omit<ResourceQuotaField, 'value'>[] }>> = {
+  antigravity: {
+    defaultName: 'Antigravity',
+    fields: [{ key: 'agyCmd', label: 'agy CLI 路径', placeholder: '~/.local/bin/agy' }],
+  },
+  claude: {
+    defaultName: 'Claude',
+    fields: [
+      { key: 'host', label: 'SSH 主机别名', placeholder: 'quota-claude' },
+      { key: 'sshConfig', label: 'SSH 配置路径', placeholder: '~/Library/Application Support/Resource Quota/ssh_config' },
+      { key: 'remoteBridge', label: '远端脚本路径', placeholder: '/path/to/remote_bridge.py' },
+    ],
+  },
+  codex: {
+    defaultName: 'Codex',
+    fields: [{ key: 'codexAuth', label: 'auth.json 路径', placeholder: '~/.codex/auth.json' }],
+  },
+  llmbox: {
+    defaultName: 'LLMBOX',
+    fields: [{ key: 'bytedcli', label: 'bytedcli 路径', placeholder: '/opt/homebrew/bin/bytedcli' }],
+  },
+  claude_ny: {
+    defaultName: 'Claude · 纽约',
+    fields: [
+      { key: 'host', label: 'SSH 主机', placeholder: 'user@host' },
+      { key: 'account', label: 'Magpie 账号', placeholder: 'username' },
+    ],
+  },
+  claude_share: {
+    defaultName: 'Claude Share',
+    fields: [{ key: 'claudeShareConfig', label: '分享配置路径', placeholder: '~/.local/claude-share-magpie/config.json' }],
+  },
 };
 
 export interface OrbPos {
@@ -130,7 +164,35 @@ export function writeOrbPos(pos: OrbPos): void {
   writeLocal(QUOTA_ORB_POS_KEY, JSON.stringify({ side: pos.side, top: Math.max(12, Math.round(pos.top)) }));
 }
 
-/* ---------- 排序、品牌色与文案计算 ---------- */
+/* ---------- 目录补齐、排序、品牌色与文案计算 ---------- */
+
+/** 合并服务端推来的 catalog；旧快照还没带 catalog 时用内置规格补齐，保证编辑表单随时可用 */
+export function resolveQuotaCatalog(
+  resources: readonly ResourceQuota[],
+  catalog?: readonly ResourceQuotaCatalogItem[],
+): Map<string, ResourceQuotaCatalogItem> {
+  const out = new Map<string, ResourceQuotaCatalogItem>();
+  if (catalog?.length) {
+    for (const item of catalog) out.set(item.id, item);
+  }
+  for (const r of resources) {
+    if (!out.has(r.id)) {
+      const fb = FALLBACK_SPECS[r.id];
+      out.set(r.id, {
+        id: r.id,
+        defaultName: fb?.defaultName ?? r.name,
+        name: r.name,
+        removed: false,
+        fields: (fb?.fields ?? []).map((f) => ({ ...f, value: '' })),
+      });
+    }
+  }
+  return out;
+}
+
+export function removedCatalogItems(catalog?: readonly ResourceQuotaCatalogItem[]): ResourceQuotaCatalogItem[] {
+  return (catalog ?? []).filter((item) => item.removed === true);
+}
 
 export function quotaAccent(id: string, name = ''): string {
   if (ACCENT_BY_ID[id]) return ACCENT_BY_ID[id];

@@ -1,7 +1,7 @@
 /* 前后端共享的类型。字段名照 CONTRACT.md（snake_case 保持不变）。 */
 
 /** 这份网页（服务端和页面同一个构建）实现到的数据约定版本 */
-export const CONTRACT_VERSION = 60;
+export const CONTRACT_VERSION = 61;
 
 /** 大厅分页单次上限（K3，T1082） */
 export const ROOM_LIMIT_MAX = 200;
@@ -13,7 +13,7 @@ export const TOPIC_STATES = ['等你', '在做', '做完', '已停止', '失败'
 export type TopicState = (typeof TOPIC_STATES)[number];
 
 /** memory_fix（v31）：三层记忆的纠正（改条件、只限当次、确认长期），见 MemoryFixPayload；topic_pin（v59）：置顶或取消置顶普通话题 */
-export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'edit_resend', 'end', 'council', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh', 'project_join', 'topic_pin', 'topic_archive'] as const;
+export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'edit_resend', 'end', 'council', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh', 'quota_config', 'project_join', 'topic_pin', 'topic_archive'] as const;
 export type OutboxKind = (typeof OUTBOX_KINDS)[number];
 export const isOutboxKind = (v: string): v is OutboxKind =>
   (OUTBOX_KINDS as readonly string[]).includes(v);
@@ -891,6 +891,19 @@ export interface UsageSpan extends UsageFigures {
   since: string;
   harnesses: UsageHarness[];
 }
+export interface ResourceQuotaField {
+  key: string;
+  label: string;
+  value: string;
+  placeholder?: string;
+}
+export interface ResourceQuotaCatalogItem {
+  id: string;
+  defaultName: string;
+  name: string;
+  removed: boolean;
+  fields: ResourceQuotaField[];
+}
 export interface ResourceQuota {
   id: string;
   name: string;
@@ -902,6 +915,7 @@ export interface ResourceQuota {
 }
 export interface UsageResponse {
   resourceQuota?: ResourceQuota[];
+  resourceQuotaCatalog?: ResourceQuotaCatalogItem[];
   /** Covey 算这份数的时刻（秒） */
   at: number | null;
   /** 最近 90 天，旧的在前，最后一天是今天（还没过完）；没任务的天也在 */
