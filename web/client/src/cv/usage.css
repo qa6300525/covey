@@ -1,5 +1,4 @@
-/* 用量（Covey 数据约定 v26）：看板「本周用量」的每日柱和用量页。一根柱子一个色（品牌色压暗），停上去的那根亮，今天没过完浅一档；
-   字只用灰度的字色，线是发丝线（dataviz：柱宽不超过 24px、顶上 4px 圆角、底边方的） */
+/* 用量（Covey 数据约定 v26+）：看板「本周用量」的每日柱和用量页（模型/渠道分摊柱状图、4 格总览指标、排行占比条与单价管理） */
 .cv{
 /* ---------- 柱状图 ---------- */
 .ub{position:relative;outline:none;border-radius:6px;-webkit-tap-highlight-color:transparent}
@@ -8,6 +7,9 @@
 .ub-bar{fill:color-mix(in srgb,var(--a1) 55%,transparent);transition:fill .12s}
 .ub-bar.today{fill:color-mix(in srgb,var(--a1) 30%,transparent)}
 .ub-bar.on{fill:var(--a1)}
+.ub-stack{opacity:.88;transition:opacity .12s}
+.ub-stack.today{opacity:.62}
+.ub-stack.on{opacity:1}
 .ub-grid{stroke:var(--line);stroke-width:1}
 .ub-base{stroke:var(--line2);stroke-width:1}
 .ub-tick,.ub-x,.ub-peak{fill:var(--t4,var(--t3));font-size:10.5px;font-family:var(--font);font-variant-numeric:tabular-nums}
@@ -16,10 +18,15 @@
 .ub-x.on{fill:var(--t1)}
 .ub-hit{fill:transparent;cursor:pointer}
 .ub-tip{position:absolute;z-index:6;pointer-events:none;transform:translate(-50%,-100%);white-space:nowrap;
-  background:var(--s3);border:1px solid var(--line2);border-radius:8px;padding:6px 10px;font-size:11.5px;line-height:1.6;color:var(--t2);
+  background:var(--s3);border:1px solid var(--line2);border-radius:8px;padding:7px 11px;font-size:11.5px;line-height:1.55;color:var(--t2);
   box-shadow:0 8px 22px -8px rgba(0,0,0,.55)}
-.ub-tip b{font-size:15px;font-weight:600;color:var(--t1);font-variant-numeric:tabular-nums}
+.ub-tip b{font-size:14.5px;font-weight:600;color:var(--t1);font-variant-numeric:tabular-nums}
 .ub-tip .k{color:var(--t3)}
+.ub-tip-segs{margin-top:5px;padding-top:5px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:2px}
+.ub-tip-seg{display:flex;align-items:center;gap:6px;font-size:11px;font-variant-numeric:tabular-nums}
+.ub-tip-seg i{width:7px;height:7px;border-radius:50%;flex-shrink:0}
+.ub-tip-seg .nm{color:var(--t2);max-width:140px;overflow:hidden;text-overflow:ellipsis}
+.ub-tip-seg .val{margin-left:auto;color:var(--t1);font-weight:500;padding-left:8px}
 &.light .ub-tip{background:var(--s1);box-shadow:0 8px 22px -10px rgba(20,25,45,.28)}
 
 /* ---------- 看板右栏：本周用量 ---------- */
@@ -29,7 +36,7 @@
 
 /* ---------- 用量页 ---------- */
 .us-page{display:flex;flex-direction:column;flex:1;min-height:0}
-.us-col{max-width:880px;margin:0 auto;padding:16px 24px 48px}
+.us-col{max-width:920px;margin:0 auto;padding:16px 24px 48px;width:100%}
 .us-quota{margin-bottom:24px}
 .us-quota-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .us-quota-head h2{font-size:15px;font-weight:600}
@@ -44,27 +51,83 @@
 @media (hover:hover){.us-quota-title button:hover,.us-quota-off button:hover{color:var(--t1)}}
 .us-quota-window{display:grid;grid-template-columns:1fr auto;gap:2px 8px;padding:4px 0;font-size:12px}
 .us-quota-window small{grid-column:1/-1;color:var(--t3)}
-.us-ranges{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:18px}
+
+/* 顶部时间与渠道筛选栏 */
+.us-ranges{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px}
 .us-seg{display:inline-flex;border:1px solid var(--line2);border-radius:8px;padding:2px;gap:2px}
-.us-seg button{border:0;background:transparent;color:var(--t3);font:inherit;font-size:12.5px;padding:3px 12px;border-radius:6px;cursor:pointer}
+.us-seg button{border:0;background:transparent;color:var(--t3);font:inherit;font-size:12.5px;padding:3px 11px;border-radius:6px;cursor:pointer}
 @media (hover:hover){.us-seg button:hover{color:var(--t1)}}
 .us-seg button[aria-pressed="true"]{background:var(--s3);color:var(--t1);font-weight:500}
+.us-select{background:var(--s2);border:1px solid var(--line2);border-radius:8px;color:var(--t1);font:inherit;font-size:12.5px;padding:4px 10px;cursor:pointer;outline:none}
 .us-when{font-size:12px;color:var(--t3);font-variant-numeric:tabular-nums}
-.us-sum{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
-.us-big{font-size:34px;font-weight:600;letter-spacing:-.5px;color:var(--t1);font-variant-numeric:normal}
-.us-big small{font-size:13px;font-weight:400;color:var(--t3);margin-left:6px;letter-spacing:0}
-.us-avg{font-size:13px;color:var(--t2)}
-.us-meta{font-size:12.5px;color:var(--t3);margin:2px 0 14px}
-.us-sec{font-size:11px;letter-spacing:.06em;color:var(--t4,var(--t3));font-weight:500;margin:28px 0 10px}
-.us-chart{margin-top:4px}
-.us-note{font-size:11.5px;color:var(--t4,var(--t3));margin-top:6px}
-/* 各 Harness：名字、一根同色的横条、数（ranked bars，一个色） */
-.us-hs{display:grid;grid-template-columns:minmax(84px,max-content) 1fr auto;gap:8px 12px;align-items:center;font-size:12.5px}
-.us-hs .nm{color:var(--t2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.us-hs .tr{height:6px;border-radius:3px;background:var(--line)}
-.us-hs .tr i{display:block;height:100%;border-radius:3px;background:color-mix(in srgb,var(--a1) 55%,transparent);min-width:2px}
-.us-hs .v{color:var(--t3);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
-.us-hs .v b{color:var(--t1);font-weight:500}
+.us-price-btn{margin-left:auto;display:inline-flex;align-items:center;gap:4px;border:1px solid var(--line2);background:transparent;color:var(--t2);border-radius:8px;padding:4px 10px;font:inherit;font-size:12px;cursor:pointer}
+@media (hover:hover){.us-price-btn:hover{color:var(--t1);border-color:var(--t3)}}
+.us-price-btn.on{background:var(--s3);color:var(--t1)}
+
+/* 4 格总览指标带（对标 magpie KPI 磁贴） */
+.us-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,185px),1fr));gap:10px;margin-bottom:14px}
+.us-kpi{padding:12px 14px;border:1px solid var(--line2);border-radius:10px;background:var(--s2);display:flex;flex-direction:column;gap:3px}
+.us-kpi-lbl{font-size:11.5px;color:var(--t3)}
+.us-kpi-val{font-size:25px;font-weight:600;letter-spacing:-.4px;color:var(--t1);font-variant-numeric:tabular-nums;line-height:1.2}
+.us-kpi-val.cost{color:#3DD68C}
+.us-kpi-sub{font-size:11.5px;color:var(--t3);line-height:1.45;font-variant-numeric:tabular-nums}
+.us-kpi-sub .warn{font-style:normal;color:#F2555A}
+
+/* 趋势柱图容器与指标切换 */
+.us-chart-card{border:1px solid var(--line2);border-radius:10px;padding:12px 14px 10px;background:var(--s2)}
+.us-chart-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px}
+.us-legend{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:11.5px;color:var(--t3)}
+.us-legend-item{display:inline-flex;align-items:center;gap:5px;max-width:150px}
+.us-legend-item i{width:8px;height:8px;border-radius:50%;flex-shrink:0}
+.us-legend-item span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.us-chart{margin-top:2px}
+.us-sec{font-size:11px;letter-spacing:.06em;color:var(--t4,var(--t3));font-weight:500;margin:26px 0 10px}
+.us-note{font-size:11.5px;color:var(--t4,var(--t3));margin-top:6px;line-height:1.6}
+
+/* 模型 / 渠道 / Harness 排行占比列表 */
+.us-bd{margin-top:20px}
+.us-bd-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}
+.us-rank-list{display:flex;flex-direction:column;gap:12px}
+.us-rank-item{padding:10px 12px;border:1px solid var(--line);border-radius:9px;display:flex;flex-direction:column;gap:6px}
+.us-rank-top{display:flex;align-items:baseline;justify-content:space-between;gap:10px}
+.us-rank-name{display:inline-flex;align-items:center;gap:7px;min-width:0;font-size:13.5px;color:var(--t1)}
+.us-rank-name b{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.us-dot{width:8px;height:8px;border-radius:50%;flex-shrink:0}
+.us-rank-right{display:inline-flex;align-items:baseline;gap:6px;font-variant-numeric:tabular-nums;white-space:nowrap;font-size:14px}
+.us-rank-right b{color:var(--t1);font-weight:600}
+.us-rank-right .pct{font-size:11.5px;color:var(--t3)}
+.us-rank-bar{height:5px;border-radius:3px;background:var(--line);overflow:hidden}
+.us-rank-bar i{display:block;height:100%;border-radius:3px;min-width:2px;transition:width .18s}
+.us-rank-sub{display:flex;flex-wrap:wrap;gap:4px 0;font-size:11.5px;color:var(--t3);font-variant-numeric:tabular-nums;line-height:1.5}
+.us-rank-sub span+span::before{content:" · ";color:var(--t4,var(--t3))}
+.us-rank-sub .warn{color:#F2555A}
+
+/* 单价标签与管理面板 */
+.us-badge{font-size:10.5px;padding:1px 6px;border-radius:4px;border:1px solid var(--line2);color:var(--t3);font-weight:400;white-space:nowrap}
+.us-badge.src-custom{color:var(--a1);border-color:color-mix(in srgb,var(--a1) 40%,transparent)}
+.us-badge.src-unpriced{color:#F5A524;border-color:color-mix(in srgb,#F5A524 40%,transparent)}
+.us-pricing{margin-bottom:16px;padding:12px 14px;border:1px solid var(--line2);border-radius:10px;background:var(--s2)}
+.us-pricing-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:10px}
+.us-pricing-head h3{margin:0;font-size:13.5px;font-weight:600;color:var(--t1)}
+.us-op-msg{font-size:12px;color:var(--t2);white-space:nowrap}
+.us-pricing-list{display:flex;flex-direction:column;border-top:1px solid var(--line)}
+.us-pricing-row{padding:8px 0;border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:8px}
+.us-pricing-main{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12.5px}
+.us-pricing-title{display:inline-flex;align-items:center;gap:7px;min-width:0}
+.us-pricing-title b{font-weight:500;color:var(--t1)}
+.us-pricing-title code{font-size:11px;color:var(--t3)}
+.us-pricing-vals{color:var(--t2);font-variant-numeric:tabular-nums;margin-left:auto}
+.us-pricing-vals b{color:var(--t1);font-weight:500}
+.us-pricing-vals .muted{color:var(--t3)}
+.us-pricing-acts{display:inline-flex;align-items:center;gap:6px}
+.us-pricing-acts button{border:1px solid var(--line2);background:transparent;color:var(--t2);border-radius:6px;padding:2px 8px;font:inherit;font-size:11.5px;cursor:pointer;display:inline-flex;align-items:center;gap:4px}
+@media (hover:hover){.us-pricing-acts button:hover{color:var(--t1);border-color:var(--t3)}}
+.us-pricing-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;align-items:end;padding:8px 10px;border-radius:8px;background:var(--s3)}
+.us-pricing-form label{display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--t3)}
+.us-pricing-form input{background:var(--s1);border:1px solid var(--line2);border-radius:6px;padding:4px 8px;color:var(--t1);font:inherit;font-size:12px;font-variant-numeric:tabular-nums}
+.us-pricing-form button.save{border:0;background:var(--a1);color:#fff;border-radius:6px;padding:5px 12px;font:inherit;font-size:12px;font-weight:500;cursor:pointer}
+.us-pricing-form button.save:disabled{opacity:.5;cursor:default}
+
 /* 每天一行，新的在上 */
 .us-table{width:100%;border-collapse:collapse;font-size:12.5px;font-variant-numeric:tabular-nums}
 .us-table th{font-weight:400;color:var(--t4,var(--t3));text-align:right;padding:6px 8px;border-bottom:1px solid var(--line2);white-space:nowrap}
@@ -81,6 +144,6 @@
 }
 @media (max-width:767px){
   .cv .us-col{padding:12px 14px 40px}
-  .cv .us-big{font-size:28px}
+  .cv .us-kpi-val{font-size:21px}
   .cv .us-table th,.cv .us-table td{padding:6px 5px}
 }

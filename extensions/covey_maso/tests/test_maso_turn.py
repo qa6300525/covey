@@ -189,6 +189,27 @@ class MasoTurnTest(unittest.TestCase):
         snapshots = [d["text"] for k, d in emitted if k == "answer_snapshot"]
         self.assertEqual(snapshots[-1], "已完成排查。")
 
+    def test_root_token_usage_carries_actual_model_when_reported(self):
+        from covey_maso.bridge import Turn
+        emitted = []
+        turn = Turn("main", "req-m", emit=lambda k, d: emitted.append((k, d)))
+        turn.receive("message_injected", {"agent_id": "main", "injected": [{"id": "req-m"}], "ts": 10.0})
+        turn.receive("post_llm_response", {
+            "agent_id": "main", "id": "m1", "content": "done",
+            "model": "gemini-4-carbon_reasoning_medium",
+            "usage": {"prompt_tokens": 500, "completion_tokens": 25, "cached_tokens": 400},
+        })
+        turn.receive("post_llm_response", {
+            "agent_id": "sub-1", "agent_name": "explorer", "id": "s1", "content": "found",
+            "model": "gemini-4-neon_reasoning_low",
+            "usage": {"prompt_tokens": 200, "completion_tokens": 20, "cached_tokens": 100},
+        })
+        usage_events = [d for k, d in emitted if k == "token_usage"]
+        self.assertEqual(len(usage_events), 1)
+        self.assertEqual(usage_events[0]["model"], "gemini-4-carbon_reasoning_medium")
+        sub_events = [d for k, d in emitted if k == "subtask_usage"]
+        self.assertEqual(sub_events[-1]["agents"]["sub-1"]["model"], "gemini-4-neon_reasoning_low")
+
     def test_subagent_emits_description_summary_and_subtask_usage_without_polluting_root(self):
         from covey_maso.bridge import Turn
 

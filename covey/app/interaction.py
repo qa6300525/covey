@@ -119,13 +119,18 @@ def _record_turn_metric(cards, ctx, job, kind, data):
     elif kind == "redaction":
         cards.queue_trace(ctx, job, False)  # The process record keeps it for 任务详情.
     else:
+        extra = {key: getattr(trace, key) for key in CONTEXT_FIELDS if getattr(trace, key, None)}
+        if getattr(trace, "model", None):
+            extra["resolved_model"] = trace.model
+        cost = data.get("cost_usd")
+        if type(cost) in (int, float) and cost == cost and 0 <= cost < 1e9:
+            extra["cost_usd"] = round(float(cost), 6)
         upsert_job_record(ctx.state_dir, job.message_id, output_tokens=trace.output_tokens,
             input_tokens=getattr(trace, "input_tokens", None), input_tokens_scope="parent_turn",
             cache_read_tokens=getattr(trace, "cache_read_tokens", None),
             cache_write_tokens=getattr(trace, "cache_write_tokens", None),
             output_tokens_scope="parent_turn", measured_output_tokens=trace.measured_output_tokens,
-            generation_seconds=trace.generation_seconds,
-            **{key: getattr(trace, key) for key in CONTEXT_FIELDS if getattr(trace, key, None)})
+            generation_seconds=trace.generation_seconds, **extra)
         cards.queue_trace(ctx, job, False)
 
 

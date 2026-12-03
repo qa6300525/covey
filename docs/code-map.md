@@ -343,6 +343,7 @@
 | `core/model_health.py` | Per-model runtime health observations and circuit-breaker cooldowns under <state>/backend-health/ |
 | `core/model_names.py` | How model ids read: a readable name from an id, the budget a preset id ends with, where a budget ranks, and … |
 | `core/model_policy.py` | Bounded model safety metadata and user-facing stop reasons |
+| `core/model_pricing.py` | Model resource attribution and USD/1M-token pricing table (builtin reference rates + local overrides) |
 | `core/model_settings.py` | Persisted model defaults with per-job configuration snapshots |
 | `core/node_agent.py` | The Node: the program that stays on a device (and on the hub itself) and keeps one connection to its hub |
 | `core/node_rules.py` | The rules that turn a node's samples into alerts, as pure functions |

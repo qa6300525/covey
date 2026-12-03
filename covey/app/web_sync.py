@@ -689,7 +689,11 @@ class WebSync:
             quota_snapshot = web_quota.read_cached(now)
             if quota_snapshot is not None:
                 items.append(web_sync.item("settings", web_sync.QUOTA_KEY, quota_snapshot))
-            if full:  # 本周用量 as the card counts it (data contract v15): once a full look, its rev changes as tasks run.
+            from covey.core import model_pricing
+            p_stamp = model_pricing.stamp(Path(self.env.state_dir))
+            prev_p = getattr(self, "pricing_stamp", p_stamp)
+            self.pricing_stamp = p_stamp
+            if full or p_stamp != prev_p:  # 本周用量: once a full look, or immediately when model pricing changed.
                 items.append(web_sync.item("settings", web_sync.USAGE_KEY, builder.usage(now)))
                 if quota_snapshot is not None:
                     web_quota.maybe_start_auto_refresh(now=now, log=self.runtime.log)

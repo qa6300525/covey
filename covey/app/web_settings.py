@@ -56,7 +56,7 @@ EDITABLE = frozenset({cards.TOPIC_HARNESS, cards.TOPIC_PROVIDER, cards.TOPIC_MOD
 BUTLER_KINDS = frozenset({cards.HARNESS, cards.PROVIDER, cards.MODEL, cards.EFFORT, cards.COMPACT, cards.REDACTION,
                           cards.SPACE})
 CHANGES = ("row", "untrust", "note", "redaction", "terms", "group", "free", "workspace_add", "workspace_remove", "workspace_prune",
-           "node_add", "node_remove", "refresh", "proxy", "probe_model")  # payload["what"].
+           "node_add", "node_remove", "refresh", "proxy", "probe_model", "model_pricing")  # payload["what"].
 PROXY_TAB, PROXY_LABEL = "proxy", "代答"  # The bot menu's own 代答 card, a tab of the page's 设置 (not of the card's).
 FREE_ON_PAGE = ("", "owner")  # 免@ the page may set: only ever tighter; 你和选中的人 and 群里所有人 stay on the card.
 MODE_TOPICS = "topics"  # cards/butler_panel.py MODE_CHOICES: 每条直接开一个话题, saved only with ``confirm`` (the card's 确定改).
@@ -145,7 +145,9 @@ class WebSettings:
             health_stamp = 0
         out.append(health_stamp)
         from covey.app import web_quota
+        from covey.core import model_pricing
         out.append(web_quota.stamp())
+        out.append(model_pricing.stamp(state))
         return tuple(out)
 
     # -- the snapshot ------------------------------------------------------------------------------------------------------------
@@ -209,7 +211,7 @@ class WebSettings:
         since = now - weekly_usage.WINDOW_DAYS * 86400
         titles = {name: harness.spec.title for name, harness in (getattr(self.env.topics, "harnesses", {}) or {}).items()}
         records = select_job_records(Path(self.env.state_dir), lambda r: (weekly_usage.created_at(r) or 0) >= since)
-        found = weekly_usage.summarize(records, now, titles)
+        found = weekly_usage.summarize(records, now, titles, state_dir=Path(self.env.state_dir))
         return {**found, "outcomes": dict(found["outcomes"]), "ended": dict(found["ended"]), "at": now,
                 "history": weekly_usage.history(Path(self.env.state_dir), now, titles),
                 **({"resource_quota_enabled": True} if web_quota.config_path().is_file() else {})}
@@ -545,3 +547,17 @@ class WebSettings:
             return f"{name} 暂不可用：{why}（{secs}s）"
         ok_cnt = sum(1 for r in results if r["ok"])
         return f"已测 {len(results)} 个模型：可用 {ok_cnt}，异常 {len(results) - ok_cnt}"
+
+    def change_model_pricing(self, ctx, payload) -> str:
+        """Save or reset a model's custom USD/1M-token pricing from the 用量 page."""
+        from covey.core import model_pricing
+        model_key = str(payload.get("model_key") or "").strip().lower()
+        action = str(payload.get("action") or "set").strip().lower()
+        if action == "reset":
+            return model_pricing.update_custom_rate(ctx.state_dir, model_key, None)
+        if action != "set":
+            raise ValueError("不支持的单价操作")
+        rate_fields = payload.get("rate")
+        if not isinstance(rate_fields, dict):
+            raise ValueError("请填写完整的模型单价")
+        return model_pricing.update_custom_rate(ctx.state_dir, model_key, rate_fields)

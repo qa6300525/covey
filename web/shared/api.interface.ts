@@ -923,9 +923,63 @@ export interface UsageFigures {
   /** 没有 token 记录的任务（如还没收到回复就停了），算进 tasks，不在 token 里 */
   untracked: number;
 }
+export interface UsageSliceCell {
+  tasks: number;
+  tokens: number;
+  cost_usd: number;
+}
+export interface UsageRate {
+  input: number;
+  output: number;
+  cache_read: number;
+  cache_write: number;
+}
+export type UsagePriceSource = 'builtin' | 'custom' | 'unpriced';
+export interface UsageBreakdownRow {
+  key: string;
+  title: string;
+  vendor?: string;
+  tasks: number;
+  tokens: number;
+  input: number;
+  cache: number;
+  cache_write: number;
+  output: number;
+  untracked: number;
+  cost_usd: number;
+  unpriced: number;
+  stopped: number;
+  retried_ok: number;
+  timed_tasks: number;
+  tps: number | null;
+  ttft_s: number | null;
+  price_source?: UsagePriceSource;
+  rate?: UsageRate | null;
+  models?: UsageBreakdownRow[];
+}
+export interface UsagePricingItem {
+  key: string;
+  title: string;
+  vendor: string;
+  tasks: number;
+  tokens: number;
+  cost_usd: number;
+  source: UsagePriceSource;
+  rate: UsageRate | null;
+  builtin_rate: UsageRate | null;
+}
 export interface UsageDay extends UsageFigures {
   /** 2026-11-21 */
   date: string;
+  cache_write?: number;
+  cost_usd?: number;
+  unpriced?: number;
+  stopped?: number;
+  retried_ok?: number;
+  by_model?: Record<string, UsageSliceCell>;
+  by_provider?: Record<string, UsageSliceCell>;
+  by_provider_model?: Record<string, Record<string, UsageSliceCell>>;
+  by_harness?: Record<string, UsageSliceCell>;
 }
 export interface UsageHarness {
   title: string;
@@ -940,6 +994,17 @@ export interface UsageSpan extends UsageFigures {
   days: number;
   since: string;
   harnesses: UsageHarness[];
+  cache_write?: number;
+  cost_usd?: number;
+  unpriced?: number;
+  stopped?: number;
+  retried_ok?: number;
+  timed_tasks?: number;
+  tps?: number | null;
+  ttft_s?: number | null;
+  models?: UsageBreakdownRow[];
+  providers?: UsageBreakdownRow[];
+  harness_details?: UsageBreakdownRow[];
 }
 export interface ResourceQuotaField {
   key: string;
@@ -966,11 +1031,13 @@ export interface ResourceQuota {
 export interface UsageResponse {
   resourceQuota?: ResourceQuota[];
   resourceQuotaCatalog?: ResourceQuotaCatalogItem[];
+  /** 模型单价配置表（内置参考价 + 本机覆盖价） */
+  pricingCatalog?: UsagePricingItem[];
   /** Covey 算这份数的时刻（秒） */
   at: number | null;
   /** 最近 90 天，旧的在前，最后一天是今天（还没过完）；没任务的天也在 */
   days: UsageDay[];
-  /** 7、30、90 天各自的合计 */
+  /** 1（今天）、7、30、90 天各自的合计 */
   spans: UsageSpan[];
   /** 最早一条任务记录的日期，落在这些天里才有；那之前还没有记录，不画成 0 */
   first: string | null;

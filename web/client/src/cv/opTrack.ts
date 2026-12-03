@@ -58,7 +58,11 @@ export function pullPlan(
   const own: Pull[] = [];
   if (body.topic_key) own.push({ t: 'turns', key: body.topic_key });
   if (body.payload?.room === true) own.push({ t: 'room' });
-  if (kind === 'settings') return { all: [{ t: 'settings' }], follow: [] };
+  if (kind === 'settings') {
+    return body.payload?.what === 'model_pricing'
+      ? { all: [{ t: 'settings' }, { t: 'quota' }], follow: [{ t: 'quota' }] }
+      : { all: [{ t: 'settings' }], follow: [] };
+  }
   if (kind === 'memory_edit') return { all: [{ t: 'memory' }], follow: [] };
   if (kind === 'upgrade') return { all: [{ t: 'upgrade' }], follow: [{ t: 'upgrade' }] };
   if (kind === 'quota_refresh') return { all: [{ t: 'quota' }], follow: [{ t: 'quota' }] };

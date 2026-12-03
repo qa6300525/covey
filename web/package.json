@@ -48,7 +48,7 @@
     "upgrade": "npx -y @lark-apaas/fullstack-cli sync --disable-gen-openapi",
     "test:room": "node --test scripts/room.test.mjs",
     "test:tidy": "node --test scripts/tidy-panel.test.mjs",
-    "test:usage": "node --test scripts/usage.test.mjs",
+    "test:usage": "node --import ./scripts/alias.mjs --test scripts/usage.test.mjs",
     "test:quota": "node --import ./scripts/alias.mjs --test scripts/quota-orb.test.mjs",
     "test:process": "node --test scripts/process-fold.test.mjs",
     "test:subagent": "node --test scripts/subagent-words.test.mjs",

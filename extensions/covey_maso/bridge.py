@@ -242,9 +242,11 @@ class Turn:
         self.last_output_at = 0.0
         self.subagents = {}
         self.subagent_usage = {}  # agent_id -> {msg_id: (prompt, completion, cached)}
+        self.subagent_models = {}  # agent_id -> actual model reported by subagent
         self.subagent_content = {}  # agent_id -> latest assistant content
         self.pending_task_prompts = {}  # subagent_name -> prompt captured from Task/Fork args
         self.waiting_subagents = False  # True when root entered IDLE waiting for async subagents to finish
+        self.actual_model = ""
 
     def usage(self):
         if self.counts and all(value is not None for value in self.counts.values()):
@@ -264,6 +266,8 @@ class Turn:
             payload["context_tokens"] = self.last_context_tokens
         if type(self.context_window) is int and self.context_window > 0:
             payload["context_window"] = self.context_window
+        if self.actual_model:
+            payload["model"] = self.actual_model
         return payload
 
     def _match_pending_prompt(self, agent_id, name):
@@ -337,7 +341,7 @@ class Turn:
             out = sum(v[1] for v in msgs.values())
             cached = sum(v[2] for v in msgs.values())
             info = self.subagents.get(sid) or {}
-            agents[sid] = {
+            entry = {
                 "name": info.get("name") or sid,
                 "level": 2 if info.get("parent_id") else 1,
                 "input_tokens": inp,
@@ -345,6 +349,9 @@ class Turn:
                 "cache_write_tokens": 0,
                 "output_tokens": out,
             }
+            if self.subagent_models.get(sid):
+                entry["model"] = self.subagent_models[sid]
+            agents[sid] = entry
         if agents:
             self.emit("subtask_usage", {"agents": agents, "unreported": 0, "pending": 0})
 
@@ -376,6 +383,9 @@ class Turn:
             content = data.get("content")
             if isinstance(content, str) and content.strip():
                 self.subagent_content[agent_id] = content.strip()
+            sub_model = str(data.get("model") or "").strip()
+            if sub_model and sub_model.lower() != "default":
+                self.subagent_models[agent_id] = sub_model[:200]
             msg_id = data.get("id")
             usage = data.get("usage") or {}
             inp, out = usage.get("prompt_tokens"), usage.get("completion_tokens")
@@ -485,6 +495,9 @@ class Turn:
             msg_id = data["id"]
             content = data.get("content")
             self.last_response = (msg_id, content)
+            raw_model = str(data.get("model") or "").strip()
+            if raw_model and raw_model.lower() != "default":
+                self.actual_model = raw_model[:200]
             usage = data.get("usage") or {}
             counts = (usage.get("prompt_tokens"), usage.get("completion_tokens"))
             valid_counts = all(type(n) is int and n >= 0 for n in counts)
