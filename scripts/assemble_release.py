@@ -11,7 +11,7 @@
   去掉包里的 standalone/；包里 bin/*.py 的入口（如扩展自带的运行时脚本）放进 DIR/bin/，盖掉核心里同名的转发脚本。
 - 写 DIR/extensions/enabled：按 --ext 的顺序，每个扩展检出列出它根目录 `enabled` 文件里的包名（一行一个，# 开头是注释，
   必须是这个检出里的包）；检出没有 `enabled` 文件就列出它所有的包。没列的包随 release 带着，但默认不启用、DIR/RELEASE_MANIFEST（每个检出的完整提交号）；
-  最后重写 DIR/AGENTS.md 里的模块表（scripts/code_map.py，和单仓库一样包含扩展的模块）。
+  最后重写 DIR/docs/code-map.md 里的模块表（scripts/code_map.py，和单仓库一样包含扩展的模块）。
 - --ext 可重复，--ext-ref 按顺序和它配对（少给的用 HEAD）。不给 --ext 时就是纯核心的 git archive，
   不建 extensions/enabled。按提交取，不看工作区；DIR 必须不存在或为空。只用标准库，核心代码里不写任何扩展名。
 - `--precompile [PYTHON]`（默认不预编译，release 的文件清单不变）：拼完后用 PYTHON（缺省是运行本脚本的解释器；要给服务实际运行的那个，
@@ -116,7 +116,7 @@ def assemble(core: Path, core_ref: str, exts: list[tuple[Path, str]], out: Path)
                     for script in sorted(scripts.glob("*.py")):
                         shutil.copy2(script, out / "bin" / script.name)
             manifest.append(f"extension {sha} {' '.join(packages)}")
-        # The code map in AGENTS.md lists the extensions' modules too, as in the single repository.
+        # The code map in docs/code-map.md lists the extensions' modules too, as in the single repository.
         code_map = out / "scripts" / "code_map.py"
         if code_map.exists():
             done = subprocess.run([sys.executable, "-B", str(code_map), "--write"], cwd=out, timeout=120,

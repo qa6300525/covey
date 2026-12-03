@@ -27,7 +27,7 @@
 | `compat_report.py` | 用线上数据判断标了 `# compat(...)` 的兼容代码能不能删 |
 | `check_shim_compat.py` | 检查 `covey/core/device_shim.py` 只用标准库、能在 Python 3.9 上跑 |
 | `check_doc_links.py` | 检查 Markdown 里的相对链接和锚点是否有效 |
-| `code_map.py` | 从各模块的 docstring 生成 `AGENTS.md` 的模块表；`--check` 只检查 |
+| `code_map.py` | 从各模块的 docstring 生成 `docs/code-map.md` 的模块表；`--check` 只检查 |
 | `privacy_check.py` | 隐私检查：扫要公开的文件里的个人、公司信息，有命中就退出码 1 |
 | `cardkit_check.py` | 把卡片 JSON 用机器人身份在 CardKit 建一遍（不发到任何聊天），检查它能不能被接受 |
 | `card_sketches.py` | 用当前代码的卡片重画 README 和文档里的卡片示意图 |

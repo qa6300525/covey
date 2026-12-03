@@ -1,6 +1,6 @@
 # 架构与开发说明
 
-改代码前读[总览](#总览)、[代码布局与约束](#代码布局与约束)和两条数据流，再读要改的那一节（`grep -n '^#' docs/architecture.md` 取行号）。本文写结构、数据流和不变量；按文件找代码见根目录 `AGENTS.md` 的模块表，字段和细节见模块 docstring，常量、文案和日志格式以代码为准，规则的来由见架构决策记录。用户行为见[使用指南](usage.md)，部署见[运维指南](operations.md)和[配置](configuration.md)，验证见[测试与验收](testing.md)。
+改代码前读[总览](#总览)、[代码布局与约束](#代码布局与约束)和两条数据流，再读要改的那一节（`grep -n '^#' docs/architecture.md` 取行号）。本文写结构、数据流和不变量；按文件找代码见[模块表](code-map.md)，字段和细节见模块 docstring，常量、文案和日志格式以代码为准，规则的来由见架构决策记录。用户行为见[使用指南](usage.md)，部署见[运维指南](operations.md)和[配置](configuration.md)，验证见[测试与验收](testing.md)。
 
 ## 总览
 
@@ -56,7 +56,7 @@ bin/  →  app/  →  feishu/ · cards/ · backends/<名字>/  →  core/
 
 ### 代码位置
 
-跨模块的分工（一个模块一行的表在 `AGENTS.md`）：
+跨模块的分工（一个模块一行的表在[模块表](code-map.md)）：
 
 - **卡片渲染**：骨架、按钮、折叠面板和元素预算（`CARD_NODES`、`CARD_BYTES`）在 `cards/elements.py`，菜单面板、启动卡、回执、目录浏览共用它的面板样式；CardKit 写的 JSON 在 `cards/cardkit_actions.py`；表单卡的发布与整卡替换在 `app/form_cards.py`。
 - **执行过程**：数据 `core/trace.py`（`ToolTrace`），落盘 `core/trace_store.py`，面板数据 `cards/trace_view.py`，画面板 `cards/trace_updates.py`，卡上数字 `cards/facts.py`。状态行：`core/longtask.py` 的 `TaskMonitor` 收集事实，`core/status_line.py` 的 `status_text` 出文字；状态词在 `core/turn_words.py`。各后端的事件适配器共用 `core/steps.py`。

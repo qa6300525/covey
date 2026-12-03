@@ -699,7 +699,7 @@ DOC_FILES = ["AGENTS.md", "README.md", *sorted(str(p.relative_to(REPO)) for p in
 # A backticked path whose first part is one of these is the repo's; others (`proxy/web/profile`, `jobs/`,
 # `harnesses.json`) are under a deployer's data root.
 DOC_ROOTS = {"covey", "bin", "docs", "scripts", "tests", "integrations", "skills"}
-# AGENTS.md's code map names paths under covey/ and covey/backends/ without the prefix; these
+# docs/code-map.md's module table and AGENTS.md's code map name paths under covey/ and covey/backends/ without the prefix; these
 # also start data-root paths (`cards/.locks`) and model IDs (`claude/claude-opus-5`), so only a file name with a
 # code suffix or a directory with its trailing / counts.
 DOC_SHORT_ROOTS = {"app", "core", "cards", "feishu", "service", "backends", "claude", "codex", "maso", "dsh", "pi",
@@ -777,7 +777,7 @@ def doc_anchors(path):
 
 class DocReferenceTest(unittest.TestCase):
     """A file the docs name in backticks or link to exists, and a linked heading too, so a moved or deleted
-    module fails here instead of leaving AGENTS.md's code map stale. A backticked name the code does not have
+    module fails here instead of leaving docs/code-map.md stale. A backticked name the code does not have
     is only printed: about half of such hits are words from outside (DOC_EXTERNAL_NAMES)."""
 
     def test_every_path_the_docs_name_exists(self):
@@ -832,21 +832,32 @@ class DocReferenceTest(unittest.TestCase):
 
 
 class CodeMapTest(unittest.TestCase):
-    """AGENTS.md's module table is what scripts/code_map.py generates from the modules' docstrings, so every
-    covey module has its row and a moved or deleted one leaves none behind."""
+    """docs/code-map.md's module table is what scripts/code_map.py generates from the modules' docstrings, so every
+    covey module has its row and a moved or deleted one leaves none behind; AGENTS.md keeps its key rules in the
+    first 10 KB and points to docs/code-map.md instead of inlining the table."""
 
     def test_the_module_table_matches_the_docstrings(self):
         spec = importlib.util.spec_from_file_location("code_map", REPO / "scripts/code_map.py")
         code_map = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(code_map)
-        text = (REPO / "AGENTS.md").read_text()
+        code_map_path = REPO / "docs/code-map.md"
+        self.assertTrue(code_map_path.is_file(), "docs/code-map.md is missing")
+        text = code_map_path.read_text(encoding="utf-8")
         self.assertIn(code_map.BEGIN, text)
         self.assertEqual(code_map.current(text), code_map.generate(),
-                         "AGENTS.md's code map is stale: python3 -B scripts/code_map.py --write")
+                         "docs/code-map.md is stale: python3 -B scripts/code_map.py --write")
         listed = set(re.findall(r"^\| `([^`]+\.py)` \|", code_map.generate(), re.M))
         modules = {str(p.relative_to(PACKAGE)) for p in PACKAGE.rglob("*.py")
                    if p.name != "__init__.py" and "__pycache__" not in p.parts}
         self.assertEqual(sorted(modules - listed), [])
+
+        agents_bytes = (REPO / "AGENTS.md").read_bytes()
+        agents_text = agents_bytes.decode("utf-8")
+        self.assertNotIn(code_map.BEGIN, agents_text, "AGENTS.md should link to docs/code-map.md instead of inlining it")
+        self.assertIn("docs/code-map.md", agents_text)
+        head_10k = agents_bytes[:10240].decode("utf-8", errors="ignore")
+        for heading in ("## 最容易改坏的规则", "## 怎么挑测试", "## 省 token"):
+            self.assertIn(heading, head_10k, f"{heading} must stay within the first 10 KB of AGENTS.md")
 
 
 class StandardLibraryTest(unittest.TestCase):
