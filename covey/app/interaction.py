@@ -110,7 +110,7 @@ def _record_turn_metric(cards, ctx, job, kind, data):
             try:
                 core_subagents.record_usage(
                     ctx.state_dir,
-                    topic_id=str(job.topic_id or ctx.topic_id or ""),
+                    topic_id=str(getattr(job, "topic_id", "") or getattr(ctx, "topic_id", "") or ""),
                     agents_usage=data["agents"],
                 )
             except (OSError, ValueError):  # observability never interrupts a turn
@@ -201,7 +201,7 @@ class Interaction:
                 try:
                     core_subagents.record_event(
                         ctx.state_dir,
-                        topic_id=str(job.topic_id or ctx.topic_id or ""),
+                        topic_id=str(getattr(job, "topic_id", "") or getattr(ctx, "topic_id", "") or ""),
                         parent_thread_id=str(getattr(job, "session_id", "") or ""),
                         agent_id=str(data.get("id") or ""),
                         data=data,
@@ -214,7 +214,7 @@ class Interaction:
                 try:
                     core_subagents.record_step(
                         ctx.state_dir,
-                        topic_id=str(job.topic_id or ctx.topic_id or ""),
+                        topic_id=str(getattr(job, "topic_id", "") or getattr(ctx, "topic_id", "") or ""),
                         agent_id=str(data.get("child_id") or ""),
                         step_data=data,
                     )
@@ -224,7 +224,7 @@ class Interaction:
                 try:
                     core_subagents.record_note(
                         ctx.state_dir,
-                        topic_id=str(job.topic_id or ctx.topic_id or ""),
+                        topic_id=str(getattr(job, "topic_id", "") or getattr(ctx, "topic_id", "") or ""),
                         agent_id=str(data.get("child_id") or ""),
                         text=str(data.get("text") or ""),
                     )
@@ -256,7 +256,7 @@ class Interaction:
                 try:
                     core_subagents.finish_turn_subagents(
                         ctx.state_dir,
-                        topic_id=str(job.topic_id or ctx.topic_id or ""),
+                        topic_id=str(getattr(job, "topic_id", "") or getattr(ctx, "topic_id", "") or ""),
                         agent_ids=list(job.agents),
                         stopped=job.cancel_event.is_set(),
                     )

@@ -383,6 +383,28 @@ class UnifiedSubagentsTests(unittest.TestCase):
             self.assertEqual(core_subagents.active_topic_ids(self.state), set())
             self.assertEqual(scandir_calls, 1)
 
+    def test_interaction_handles_missing_topic_id_on_ctx_or_job(self):
+        inter, _, job = _make_interaction(self.state, "claude", "")
+        bare_ctx = SimpleNamespace(state_dir=self.state)
+        bare_job = SimpleNamespace(
+            message_id=job.message_id, job_id=job.job_id,
+            trace_lock=threading.Lock(), tool_trace=None, timings={},
+            backend_retry={}, activity_monitor=None, answer_finalized=False,
+            execution_started=False, agents={}, cancel_event=threading.Event(),
+        )
+        # Must not raise AttributeError when ctx or job lacks topic_id
+        inter.structured_harness_event(bare_ctx, bare_job, "subtask_usage", {
+            "agents": {"a1": {"name": "sub", "level": 1, "input_tokens": 10, "output_tokens": 5}},
+            "unreported": 0, "pending": 0,
+        }, None)
+        inter.structured_harness_event(bare_ctx, bare_job, "agent_state", {
+            "id": "a1", "name": "sub", "status": "running", "started_at": 1000,
+        }, None)
+        inter.structured_harness_event(bare_ctx, bare_job, "tool", {
+            "id": "t1", "name": "bash", "detail": "ls", "status": "done", "started_at": 1000, "child_id": "a1",
+        }, None)
+        inter.structured_harness_event(bare_ctx, bare_job, "trace_finished", {}, None)
+
 
 if __name__ == "__main__":
     unittest.main()
