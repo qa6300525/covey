@@ -94,7 +94,7 @@ class Clicks:
             after_ack(lambda: hand(ctx, message))
         return outcome
 
-    def decide(self, ctx, chat, event, raw, message) -> str:
+    def decide(self, ctx, chat, event, raw, message, *, immediate=False) -> str:
         """A click on the proposal card."""
         from covey.app.card_actions import form_fields
 
@@ -195,11 +195,14 @@ class Clicks:
             shown = {**view, "name": name, "goal": goal, "state": proposals.DONE if pid else proposals.FAILED, "note": words,
                      "ask_auto": False, "rows": rows, "labels": [label_title(state, topic) for topic in topics]}
             proposals.update_proposal(state, record["id"], lambda data: data.update(view=shown))
-            self.proposal_cards.patch_own(ctx, message, cards.proposal_card(shown))
-        after_ack(build)
+            after_ack(lambda: self.proposal_cards.patch_own(ctx, message, cards.proposal_card(shown)))
+        if immediate:
+            build()
+        else:
+            after_ack(build)
         return "tidy_named" if named else "tidy_create"
 
-    def row_click(self, ctx, chat, event, raw, message) -> str:
+    def row_click(self, ctx, chat, event, raw, message, *, immediate=False) -> str:
         """好, 不用 and 全部照办 on the 整理专项 card."""
         state, run = Path(ctx.state_dir), str(raw.get("run") or "")
         if not run.replace("-", "").isalnum():
@@ -245,6 +248,9 @@ class Clicks:
                 saved["view"] = view
                 write_json(path, saved, ensure_ascii=False, indent=1)
             if message:  # A 整理 whose card was never sent has nothing to redraw.
-                self.messenger.patch_card(ctx.profile, message, cards.tidy_card(view))
-        after_ack(act)
+                after_ack(lambda: self.messenger.patch_card(ctx.profile, message, cards.tidy_card(view)))
+        if immediate:
+            act()
+        else:
+            after_ack(act)
         return {cards.OK_KIND: "tidy_ok", cards.ALL_KIND: "tidy_all"}.get(raw["kind"], "tidy_row_decline")

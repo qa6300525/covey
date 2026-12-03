@@ -701,6 +701,8 @@ class SuggestionLayoutTest(TidyCase):
         self.assertEqual(tags(cards.tidy_card(view)), [("整理好了", "green")])
 
     def test_the_web_page_lists_the_suggestion_and_decides_it_through_the_cards_click(self):
+        from covey.app import card_lanes
+
         record, pid, members = self.split_run()
         shown = self.tidy.web_view()["proposals"]
         self.assertEqual([(each["kind"], each["tag"], each["verb"], each["state"]) for each in shown], [("split", "拆出", "拆出来", "open")])
@@ -709,10 +711,14 @@ class SuggestionLayoutTest(TidyCase):
         self.assertNotIn("link", shown[0]["topics"][0])
         self.assertEqual(shown[0]["project"], "")  # 去专项 only once it is done (v28).
         before = self.tidy.web_stamps()
-        state, words = Ops(self.env).run({"kind": "tidy_decide", "op_id": "o1", "payload": {"proposal": shown[0]["id"], "choice": "ok"}})
+        self.app.messenger.patch_card.reset_mock()
+        with card_lanes.collecting() as later:
+            state, words = Ops(self.env).run({"kind": "tidy_decide", "op_id": "o1", "payload": {"proposal": shown[0]["id"], "choice": "ok"}})
         self.assertEqual(state, "done", words)
         self.assertEqual(proposals.read_proposal(self.state, shown[0]["id"])["state"], proposals.DONE)
         self.assertNotEqual(self.tidy.web_stamps(), before)
+        self.app.messenger.patch_card.assert_not_called()
+        card_lanes.run_follow_ups(later, self.app.runtime.log)
         self.assertEqual(self.app.messenger.patch_card.call_args.args[1], record["message_id"])  # The card redrawn the same.
         self.assertNotIn("拆出来", text(self.patched()))
         after = self.tidy.web_view()["proposals"][0]
@@ -736,6 +742,8 @@ class SuggestionLayoutTest(TidyCase):
         self.assertEqual(self.tidy.web_view()["proposals"][0]["state"], "declined")
 
     def test_a_new_project_waiting_on_its_own_card_is_declined_from_the_page(self):
+        from covey.app import card_lanes
+
         self.filler(3)
         one, two = self.topic("网关失联"), self.topic("网关扩容")
         self.verdicts.append({"suggestions": [
@@ -744,13 +752,17 @@ class SuggestionLayoutTest(TidyCase):
         self.tidy.runs.whole(self.ctx, CHAT, "run-c", "test", "")
         shown = self.tidy.web_view()["proposals"]
         self.assertEqual([(each["kind"], each["headline"], each["run"]) for each in shown], [("create", "新建专项「推理网关稳定」", "")])
-        state, words = Ops(self.env).run({"kind": "tidy_decide", "op_id": "o1", "payload": {"proposal": shown[0]["id"], "choice": "decline"}})
+        with card_lanes.collecting() as later:
+            state, words = Ops(self.env).run({"kind": "tidy_decide", "op_id": "o1", "payload": {"proposal": shown[0]["id"], "choice": "decline"}})
         self.assertEqual(state, "done", words)
         self.assertEqual(proposals.read_proposal(self.state, shown[0]["id"])["state"], proposals.DECLINED)
+        card_lanes.run_follow_ups(later, self.app.runtime.log)
         self.assertIn("不管了", text(self.patched()))
         self.assertEqual([(each["state"], each["project"]) for each in self.tidy.web_view()["proposals"]], [("declined", "")])
 
     def test_a_new_project_made_from_the_page_is_the_one_its_row_opens(self):
+        from covey.app import card_lanes
+
         self.filler(3)
         one, two = self.topic("网关失联"), self.topic("网关扩容")
         self.verdicts.append({"suggestions": [
@@ -758,11 +770,16 @@ class SuggestionLayoutTest(TidyCase):
         self.see(lambda: [one, two])
         self.tidy.runs.whole(self.ctx, CHAT, "run-c", "test", "")
         pid = self.tidy.web_view()["proposals"][0]["id"]
-        state, words = Ops(self.env).run({"kind": "tidy_decide", "op_id": "o1", "payload": {"proposal": pid, "choice": "ok"}})
+        self.app.messenger.patch_card.reset_mock()
+        with card_lanes.collecting() as later:
+            state, words = Ops(self.env).run({"kind": "tidy_decide", "op_id": "o1", "payload": {"proposal": pid, "choice": "ok"}})
         self.assertEqual(state, "done", words)
         made = proposals.read_proposal(self.state, pid)["project_made"]
         self.assertEqual(projects.read_record(self.state, made)["name"], "推理网关稳定")
         self.assertEqual([(each["state"], each["project"]) for each in self.tidy.web_view()["proposals"]], [("done", made)])
+        self.app.messenger.patch_card.assert_not_called()
+        card_lanes.run_follow_ups(later, self.app.runtime.log)
+        self.app.messenger.patch_card.assert_called_once()
         projects.record_path(self.state, made).unlink()  # Gone: no 去专项.
         self.assertEqual(self.tidy.web_view()["proposals"][0]["project"], "")
 
