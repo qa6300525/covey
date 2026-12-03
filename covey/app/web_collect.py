@@ -802,8 +802,17 @@ class Collector:
         form = board_read.launch_form(state, topic, chat) if latest and latest.get("status") == board_read.START else {}
         starts = bool(form)
         sub_cards, sub_turns_map = ([], {})
+        topic_has_live_job = any(record.get("status") in RUNNING for record in records)
         if not (butler or project):
             try:
+                if not topic_has_live_job and topic in self.active_subagents:
+                    if core_subagents.reconcile_orphan_subagents(
+                        state,
+                        topic_id=topic,
+                        now=now,
+                        grace_seconds=core_subagents.ORPHAN_GRACE_SECONDS,
+                    ):
+                        self.active_subagents = core_subagents.active_topic_ids(state)
                 parent_sids = core_subagents.topic_session_ids(state, topic, records)
                 sub_cards, sub_turns_map = core_subagents.sync_topic_subagents(state, topic, parent_sids)
             except (OSError, ValueError):  # never block topic sync

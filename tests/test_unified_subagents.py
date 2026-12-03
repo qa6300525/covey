@@ -405,6 +405,92 @@ class UnifiedSubagentsTests(unittest.TestCase):
         }, None)
         inter.structured_harness_event(bare_ctx, bare_job, "trace_finished", {}, None)
 
+    def test_orphan_subagents_reconciled_on_startup_and_idle_topic_without_harming_live_or_grace(self):
+        from covey.app.web_collect import Collector
+        from covey.core.jobs import upsert_job_record
+
+        now = int(time.time())
+        # 1. Idle topic with an old orphan event subagent (e.g. T140 explorer_p0_4_6-1711)
+        core_subagents.record_event(
+            self.state, topic_id="topic_orphan", harness="maso",
+            parent_thread_id="p1", agent_id="explorer_orphan_1",
+            data={"id": "explorer_orphan_1", "name": "explorer_p0_4_6", "status": "running", "started_at": now - 600},
+        )
+        orphan_path = self.state / "subagents" / "explorer_orphan_1.json"
+        orphan_rec = json.loads(orphan_path.read_text(encoding="utf-8"))
+        orphan_rec["last_activity_at"] = now - 600
+        orphan_path.write_text(json.dumps(orphan_rec), encoding="utf-8")
+        core_subagents.invalidate_topic_cache(self.state, "topic_orphan")
+
+        # 2. Live topic with a running job: must NOT be touched on startup
+        core_subagents.record_event(
+            self.state, topic_id="topic_live", harness="maso",
+            parent_thread_id="p2", agent_id="sub_live_1",
+            data={"id": "sub_live_1", "name": "live_worker", "status": "running", "started_at": now - 600},
+        )
+        live_path = self.state / "subagents" / "sub_live_1.json"
+        live_rec = json.loads(live_path.read_text(encoding="utf-8"))
+        live_rec["last_activity_at"] = now - 600
+        live_path.write_text(json.dumps(live_rec), encoding="utf-8")
+
+        # 3. Codex event subagent & invited subagent: must NOT be touched by reconcile_orphan_subagents
+        core_subagents.record_event(
+            self.state, topic_id="topic_codex", harness="codex",
+            parent_thread_id="p3", agent_id="codex_sub_1",
+            data={"id": "codex_sub_1", "name": "codex_worker", "status": "running", "started_at": now - 600},
+        )
+        invited_path = self.state / "subagents" / "invited_1.json"
+        invited_path.write_text(json.dumps({
+            "thread_id": "invited_1", "topic_id": "topic_inv", "source": "invited",
+            "status": "running", "started_at": now - 600, "last_activity_at": now - 600,
+        }), encoding="utf-8")
+        core_subagents.invalidate_topic_cache(self.state)
+
+        # Startup reconciliation: grace_seconds=0, live_topics={"topic_live"}
+        closed = core_subagents.reconcile_orphan_subagents(
+            self.state, live_topics={"topic_live"}, grace_seconds=0, now=now,
+            reason="服务重启时父话题已无在跑任务，子 Agent 未收到结束事件，已自动标记中断",
+        )
+        self.assertEqual(closed, ["explorer_orphan_1"])
+        orphan_after = json.loads(orphan_path.read_text(encoding="utf-8"))
+        self.assertEqual(orphan_after["status"], "interrupted")
+        self.assertEqual(orphan_after["end_reason"], "orphan")
+        self.assertIn("服务重启时父话题已无在跑任务", orphan_after["conclusion"])
+        self.assertEqual(json.loads(live_path.read_text(encoding="utf-8"))["status"], "running")
+        self.assertEqual(json.loads((self.state / "subagents" / "codex_sub_1.json").read_text(encoding="utf-8"))["status"], "running")
+        self.assertEqual(json.loads(invited_path.read_text(encoding="utf-8"))["status"], "running")
+
+        # 4. Idle topic web_collect safeguard: grace window protects fresh subagent, closes stale orphan
+        chat_id = "oc_idle_test"
+        tid_idle = "topic_idle_wc"
+        upsert_job_record(
+            self.state, "om_done_wc",
+            chat_id=chat_id, topic_id=tid_idle, harness_id="maso",
+            status="completed", created_at=now - 120, ended_at=now - 10, prompt="done",
+        )
+        core_subagents.record_event(
+            self.state, topic_id=tid_idle, harness="maso",
+            parent_thread_id="p4", agent_id="sub_grace_1",
+            data={"id": "sub_grace_1", "name": "grace_worker", "status": "running", "started_at": now - 5},
+        )
+        collector = Collector(SimpleNamespace(apps={}, runtime=SimpleNamespace(log=lambda *a, **k: None)))
+        collector.look_inputs(self.state, chat_id)
+        recs = [{"message_id": "om_done_wc", "chat_id": chat_id, "topic_id": tid_idle, "status": "completed", "created_at": now - 120, "ended_at": now - 10}]
+        # Within 30s grace window: stays running and subagents_only=True
+        items_grace = collector.topic_items(self.state, chat_id, tid_idle, recs, now=now)
+        row_grace = next(it["data"] for it in items_grace if it["type"] == "topic")
+        self.assertTrue(row_grace["subagents_only"])
+        self.assertEqual(json.loads((self.state / "subagents" / "sub_grace_1.json").read_text(encoding="utf-8"))["status"], "running")
+
+        # After grace window (>30s): automatically marked interrupted and subagents_only becomes False
+        items_stale = collector.topic_items(self.state, chat_id, tid_idle, recs, now=now + core_subagents.ORPHAN_GRACE_SECONDS + 5)
+        row_stale = next(it["data"] for it in items_stale if it["type"] == "topic")
+        self.assertFalse(row_stale.get("subagents_only"))
+        after_stale = json.loads((self.state / "subagents" / "sub_grace_1.json").read_text(encoding="utf-8"))
+        self.assertEqual(after_stale["status"], "interrupted")
+        self.assertEqual(after_stale["end_reason"], "orphan")
+        self.assertTrue(after_stale["conclusion"])
+
 
 if __name__ == "__main__":
     unittest.main()

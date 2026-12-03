@@ -1023,6 +1023,101 @@ def record_usage(
         invalidate_topic_cache(state_dir, topic_id)
 
 
+ORPHAN_GRACE_SECONDS = 30
+_DEFAULT_ORPHAN_REASON = "父话题已无在跑任务，子 Agent 未收到结束事件，已自动标记中断"
+
+
+def reconcile_orphan_subagents(
+    state_dir: Path | str,
+    *,
+    live_topics: set[str] | frozenset[str] | None = None,
+    topic_id: str | None = None,
+    grace_seconds: int = ORPHAN_GRACE_SECONDS,
+    now: int | None = None,
+    reason: str = "",
+    log=None,
+) -> list[str]:
+    """Mark stale event-tracked non-Codex subagents as interrupted when their parent topic has no live job.
+
+    Never touches invited subagents (owned by model_council/interrupt_orphan_invites), rollout/Codex subagents
+    (which may run independently of the parent turn), topics in live_topics, or records within
+    grace_seconds of their last activity. Performs local disk I/O only.
+    """
+    now_ts = int(time.time() if now is None else now)
+    _records, by_topic, active_topics = _load_persisted_index(state_dir)
+    if topic_id is not None:
+        if topic_id not in active_topics:
+            return []
+        candidates = list(by_topic.get(topic_id, ()))
+    else:
+        if not active_topics:
+            return []
+        candidates = [
+            rec for tid in active_topics
+            for rec in by_topic.get(tid, ())
+        ]
+    note = reason or _DEFAULT_ORPHAN_REASON
+    closed: list[str] = []
+    touched_topics: set[str] = set()
+    for rec_snap in candidates:
+        if rec_snap.get("source") != "event" or rec_snap.get("status") not in ACTIVE_STATUSES:
+            continue
+        if str(rec_snap.get("harness") or "").lower() == "codex":
+            continue
+        rec_topic = str(rec_snap.get("topic_id") or "")
+        if live_topics is not None and rec_topic in live_topics:
+            continue
+        if grace_seconds > 0:
+            last_ts = int(rec_snap.get("last_activity_at") or rec_snap.get("started_at") or 0)
+            if last_ts > 0 and (now_ts - last_ts) < grace_seconds:
+                continue
+        tid = str(rec_snap.get("thread_id") or "").strip()
+        if not tid:
+            continue
+        path = _subagents_dir(state_dir) / f"{_safe_id(tid)}.json"
+        with _LOCK:
+            cur = _read_json(path)
+            if (
+                not cur
+                or cur.get("source") != "event"
+                or cur.get("status") not in ACTIVE_STATUSES
+                or str(cur.get("harness") or "").lower() == "codex"
+            ):
+                continue
+            cur_topic = str(cur.get("topic_id") or "")
+            if topic_id is not None and cur_topic != topic_id:
+                continue
+            if live_topics is not None and cur_topic in live_topics:
+                continue
+            if grace_seconds > 0:
+                last_ts = int(cur.get("last_activity_at") or cur.get("started_at") or 0)
+                if last_ts > 0 and (now_ts - last_ts) < grace_seconds:
+                    continue
+            rec = dict(cur)
+            rec["status"] = "interrupted"
+            rec["ended_at"] = int(rec.get("ended_at") or now_ts)
+            rec["last_activity_at"] = max(int(cur.get("last_activity_at") or 0), now_ts)
+            rec["end_reason"] = "orphan"
+            rec["file_mtime_ns"] = time.time_ns()
+            if not rec.get("conclusion"):
+                rec["conclusion"] = note
+            for step in rec.get("recent_steps") or []:
+                if isinstance(step, dict) and step.get("status") == "running":
+                    step["status"] = "failed"
+            rec["file_size"] = _sync_event_turns_locked(state_dir, rec)
+            try:
+                _write_json_atomic(path, rec)
+                closed.append(tid)
+                touched_topics.add(cur_topic)
+            except OSError:
+                pass
+    for touched_tid in touched_topics:
+        invalidate_topic_cache(state_dir, touched_tid)
+    if closed and log is not None:
+        log(f"orphan event subagents marked interrupted count={len(closed)} topics={len(touched_topics)}")
+    return closed
+
+
 def finish_turn_subagents(
     state_dir: Path | str,
     *,

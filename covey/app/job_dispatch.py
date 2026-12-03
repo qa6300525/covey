@@ -132,6 +132,20 @@ class JobDispatch:
         # Only the state directory's owning Bridge reaches this startup hook, before its workers start.
         from covey.app.model_council import recover_on_start
         recover_on_start(self, ctx)
+        from covey.core import subagents as core_subagents
+        from covey.core.statuses import RUNNING
+        live_topics = {
+            str(r.get("topic_id") or "")
+            for _, r in directory_store(ctx.state_dir / "jobs").query()
+            if r.get("status") in RUNNING and r.get("topic_id")
+        }
+        core_subagents.reconcile_orphan_subagents(
+            ctx.state_dir,
+            live_topics=live_topics,
+            grace_seconds=0,
+            reason="服务重启时父话题已无在跑任务，子 Agent 未收到结束事件，已自动标记中断",
+            log=self.runtime.log,
+        )
 
     def release_started_launches(self, ctx):
         """A restart between 开始任务's acknowledgement and its follow-up left a bound topic's
