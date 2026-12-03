@@ -45,6 +45,7 @@ from covey.core.state import epoch_seconds, read_object, write_json
 from covey.core.statuses import ENDED, RUNNING
 from covey.core.text import cut, kept_lines, last_line, stamp  # noqa: F401  (last_line: app/project_loop.py)
 from covey.core.topics import topic_file, topic_label, topic_title
+from covey.core.trace_store import has_compaction_step
 from covey.core.turn_words import RESULTS, UNSET_PHASES
 from covey.core.web_sync import PREFIX as WEB_PREFIX
 
@@ -286,7 +287,7 @@ def lead_resume_rules(style=None, *, state_dir=None) -> str:
     wake = WOKEN if projects.autowake_enabled() else NOT_WOKEN
     base = "\n".join((
         "[负责人规则（续接）]",
-        "- 继续遵守本会话首轮的负责人规则：只读不改文件、不跑命令，用 Bridge 工具（project_topic_start / project_topic_send / project_note / project_ask / project_checklist / project_finish 等）推进专项。",
+        "- 继续遵守本会话首轮的负责人规则：只读不改文件、不跑命令，用 Bridge 工具（MCP 服务 bridge 的工具，名字是 mcp__bridge__<工具名> 或 mcp_bridge_<工具名>，如 project_topic_start / project_topic_send / project_note / project_ask / project_checklist / project_finish 等）推进专项。",
         "- 以本轮最新“专项状态”磁盘数据为准；" + wake,
         style_rule(style_of({"style": style})) if style else style_rule(STYLE_DEFAULT),
     ))
@@ -744,12 +745,15 @@ def rebuild(state_dir, topic_id, key, model, now=None, session_id="", records=No
     if last is None:
         return "", ""
     tokens = last.get("context_tokens")
-    if type(tokens) is not int:
+    if type(tokens) is not int or tokens <= 0:
         raw = last.get("input_tokens")
-        steps = last.get("tool_calls")
+        steps = last.get("tool_step_count") if type(last.get("tool_step_count")) is int else last.get("tool_calls")
         tokens = raw // max(1, steps + 1) if type(raw) is int and type(steps) is int and steps > 0 else raw
-    if type(tokens) is int:
-        if tokens > RESET_TOKENS:
+    window = last.get("context_window")
+    window_limit = int(0.82 * window) if type(window) is int and window >= 100_000 else RESET_TOKENS
+    limit = min(RESET_TOKENS, window_limit)
+    if type(tokens) is int and tokens > 0:
+        if tokens > limit:
             return "tokens", f"上一轮结束时对话有 {tokens} token"
     elif session_id:
         turns = session_turns(state_dir, topic_id, key, session_id, records)
@@ -798,6 +802,31 @@ def held(ctx):
     return dataclasses.replace(ctx, options={**ctx.options, TOOL_LIMIT: LEAD})
 
 
+def _session_compacted(state_dir, topic_id, key, session_id) -> bool:
+    """Whether ``session_id`` of this lead topic suffered native compaction in its previous turn (a trace compaction
+    step or a >30% drop in ``context_tokens`` compared to an earlier turn in the same session)."""
+    if not session_id:
+        return False
+    try:
+        rows = [r for r in topic_job_records(state_dir, topic_id)
+                if r.get("key") != key and r.get("status") in GOOD_ENDS and str(r.get("session_id") or "") == session_id]
+    except (OSError, ValueError):
+        return False
+    if not rows:
+        return False
+    rows.sort(key=lambda r: int(r.get("job_id") or 0))
+    last = rows[-1]
+    if has_compaction_step(state_dir, last, default_on_error=False):
+        return True
+    tokens = last.get("context_tokens")
+    if type(tokens) is int and tokens > 0:
+        earlier = next((r.get("context_tokens") for r in reversed(rows[:-1])
+                        if type(r.get("context_tokens")) is int and r["context_tokens"] > 0), None)
+        if earlier is not None and tokens < int(earlier * 0.7):
+            return True
+    return False
+
+
 def lead_turn(ctx, job, prompt, session_id, log, release, now=None):
     """(context, message) of a lead's turn: the Bridge's tools of the lead, the turn held to reading (``held``), and the
     message headed by the rules and the state pack. A turn whose project record is gone (``read_record``) goes on as the
@@ -812,14 +841,15 @@ def lead_turn(ctx, job, prompt, session_id, log, release, now=None):
     ctx = held(dataclasses.replace(ctx, options={**ctx.options, "mcp_config": config}))
     if job.kind != "chat":
         return ctx, prompt
+    full = not session_id or _session_compacted(ctx.state_dir, job.topic_id, key, session_id)
     try:
-        pack = state_pack(ctx.state_dir, record, key, full=not session_id, redacted=project_context.marked(ctx.state_dir, job.topic_id),
+        pack = state_pack(ctx.state_dir, record, key, full=full, redacted=project_context.marked(ctx.state_dir, job.topic_id),
                           since=board_read.previous_start(ctx.state_dir, job.topic_id, job.job_id) if session_id else None)
     except Exception as exc:  # noqa: BLE001 - the turn goes on with the rules alone
         log(f"lead state pack unavailable job=#{job.job_id}: {type(exc).__name__}")
         pack = "[专项状态暂时读不到：先用 topic_read 看话题]"
-    rules = (lead_resume_rules(record.get("style"), state_dir=ctx.state_dir) if session_id
-             else lead_rules(record.get("style"), state_dir=ctx.state_dir))
+    rules = (lead_rules(record.get("style"), state_dir=ctx.state_dir) if full
+             else lead_resume_rules(record.get("style"), state_dir=ctx.state_dir))
     note = ANSWER_NOTE if str(job.message_id or "").startswith("answer-") else ""
     return ctx, "\n\n".join(part for part in (rules, pack, note, prompt) if part)
 

@@ -452,6 +452,7 @@ def recover_turn(
     ready=None,
     note=None,
     log=None,
+    rollover_only: bool = False,
 ) -> tuple[list[dict[str, Any]], str]:
     """Augment a fresh native session (when no ``switch_handoff`` ran) with full transcript file + digest/summary
     whenever rollover occurred, trajectory was rewound, or earlier history exceeded ``recent_history``'s 6-round window."""
@@ -466,6 +467,9 @@ def recover_turn(
     if rollover and _marker_settled(ctx, float(rollover.get("at") or 0)):
         rollover_path.unlink(missing_ok=True)
         rollover = {}
+
+    if rollover_only and not rollover:
+        return history_snapshot, ""
 
     rewound = read_object(rewound_path)
     if rewound and _marker_settled(ctx, float(rewound.get("at") or 0)):

@@ -20,6 +20,7 @@ import threading
 from pathlib import Path
 
 from covey.core.locks import resource_lock
+from covey.core.protocol import STEP_TITLES
 from covey.core.state import write_private_text
 from covey.core.logs import append_private_text
 from covey.core.jobs import job_file
@@ -195,4 +196,23 @@ def forget(state_dir: Path, key: str) -> None:
     """Drop the in-memory view, e.g. when another process takes over writing."""
     with _guard:
         _written.pop(str(trace_path(state_dir, key)), None)
+
+
+COMPACTION_STEP_NAMES = frozenset({"context_compaction", STEP_TITLES.get("context_compaction", "压缩上下文")})
+
+
+def has_compaction_step(state_dir: Path | str, record: dict, *, default_on_error: bool = False) -> bool:
+    """Whether ``record``'s persisted process trace contains a context-compaction step.
+
+    ``ToolTrace.apply_normalized`` stores ``STEP_TITLES['context_compaction']`` in ``step['title']`` rather than
+    ``step['name']``, so match both ``title`` and legacy/raw ``name``."""
+    try:
+        steps = (load_trace(Path(state_dir), record) or {}).get("steps") or {}
+    except (OSError, ValueError):
+        return default_on_error
+    rows = steps.values() if isinstance(steps, dict) else steps
+    return any(isinstance(step, dict)
+               and (step.get("title") in COMPACTION_STEP_NAMES or step.get("name") in COMPACTION_STEP_NAMES)
+               for step in rows)
+
 

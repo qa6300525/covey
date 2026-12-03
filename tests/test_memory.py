@@ -353,6 +353,42 @@ class ResumeRulesTest(TurnCase):
         self.assertTrue(self.whole(self.turn(2)))
         self.assertTrue(self.short(self.turn(3)))
 
+    def test_a_tooltrace_title_compaction_step_goes_whole(self):
+        """Production traces store STEP_TITLES['context_compaction'] in 'title' (no 'name' key)."""
+        self.turn(1)
+        save_trace(self.state, "om1", {"steps": {"compact-auto-1": {
+            "title": "压缩上下文", "detail": "", "status": "done", "started": NOW}}})
+        self.assertTrue(self.whole(self.turn(2)))
+        self.assertTrue(self.short(self.turn(3)))
+
+    def test_pending_compact_first_goes_whole_on_the_compacting_turn_itself(self):
+        from covey.app.compaction import Compaction
+
+        self.turn(1)
+        comp = Compaction(self.runs.harness, runtime=self.runs.runtime)
+        comp.supported = lambda ctx: True
+        self.runs.compaction = comp
+        comp.set_requested(self.ctx, 1, tokens=310_000, threshold=300_000)
+        job = self.job(job_id=2, topic=TOPIC, session_id="s1")
+        live = runs_module._Live(self.ctx)
+        prompt, _, _, _ = self.runs._prompt(live, job, "s1")
+        self.assertIn(MEMORY_HEAD, prompt)
+        self.assertNotIn(RESUME_RULES_SAME, prompt)
+
+    def test_rules_session_short_resumed_turn_still_records_memory_ids_for_void(self):
+        job1 = self.job(job_id=1, topic=TOPIC, session_id="s1")
+        write_job(self.state, "om1", job_id=1, topic_id=TOPIC, status="done", session_id="s1")
+        first = self.runs._with_rules(self.ctx, job1, "MSG", "RULES", fresh=False, rules_session=True)
+        self.assertIn(MEMORY_HEAD, first)
+        job2 = self.job(job_id=2, topic=TOPIC, session_id="s1", text="以后别再这样了")
+        write_job(self.state, "om2", job_id=2, topic_id=TOPIC, status="running", session_id="s1")
+        second = self.runs._with_rules(self.ctx, job2, "MSG", "RULES", fresh=False, rules_session=True)
+        self.assertIn(RESUME_RULES_SAME, second)
+        self.assertIn(MEMORY_FIX_RULE, second)
+        one, two = find_job_record(self.state, "om1"), find_job_record(self.state, "om2")
+        self.assertTrue(two.get("memory_ids"))
+        self.assertEqual(one["memory_ids"], two["memory_ids"])
+
     def test_token_counts_that_look_compacted_go_whole(self):
         # No compaction step (Codex reports none): the counts alone. Turn 3's context is smaller than turn 2's.
         self.turn(1)

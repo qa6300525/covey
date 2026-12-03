@@ -287,6 +287,46 @@ class RebuildTest(Case):
         with mock.patch.dict(os.environ, {projects.ENV: ""}):
             self.assertEqual(project_lead.settle_session(ctx, job, sessions, SimpleNamespace(), 7, "sid"), (7, "sid"))
 
+    def test_rebuild_uses_tool_step_count_zero_fallback_window_share_and_detects_compaction(self):
+        from covey.core.trace_store import save_trace
+
+        # tool_step_count (the real job field) divides raw input_tokens; 400k over 3 steps -> 100k -> no rebuild.
+        self.last(input_tokens=400_000, tool_step_count=3)
+        self.assertEqual(self.reason(), "")
+
+        # context_tokens=0 falls through to REBUILD_TURNS_FALLBACK instead of short-circuiting.
+        for n in range(1, project_lead.REBUILD_TURNS_FALLBACK + 1):
+            self.lead_job(f"lead-{n}", job_id=n, status="done", model="claude-opus-5",
+                          session_id="sid-zero", context_tokens=0, timings={"execution_finished": NOW - 60})
+        self.assertIn("已连着", project_lead.rebuild_reason(
+            self.state, LEAD, "lead-99", "claude-opus-5", NOW, session_id="sid-zero"))
+
+        # 200k window triggers rebuild past 82% even under RESET_TOKENS=300k.
+        self.lead_job("lead-100", job_id=100, status="done", model="claude-opus-5",
+                      session_id="sid-win", context_tokens=170_000, context_window=200_000,
+                      timings={"execution_finished": NOW - 60})
+        self.assertIn("170000", project_lead.rebuild_reason(
+            self.state, LEAD, "lead-101", "claude-opus-5", NOW, session_id="sid-win"))
+
+        # lead_resume_rules reminds of the mcp__bridge__ prefix.
+        self.assertIn("mcp__bridge__", project_lead.lead_resume_rules())
+
+        # When the previous turn in the same session compacted, lead_turn sends full lead_rules and full pack.
+        from covey.core.harness import BridgeContext
+
+        save_trace(self.state, "lead-100", {"steps": {"c1": {"title": "压缩上下文", "status": "done", "started": NOW}}})
+        ctx = BridgeContext(
+            profile=None, workspace_name="ws", default_workdir=self.state, workdir=self.state,
+            state_dir=self.state, history_path=self.state / "topics" / LEAD / "history.jsonl",
+            session_path=self.state / "topics" / LEAD / "claude_session_id", sessions_dir=self.state,
+            model="claude-opus-5", effort="", timeout=0, backend_cmd="claude", skip_permissions=True,
+            options={}, topic_id=LEAD,
+        )
+        job = SimpleNamespace(topic_id=LEAD, chat_id=CHAT, message_id="lead-101", job_id=101, kind="chat")
+        _, msg = project_lead.lead_turn(ctx, job, "继续推进", "sid-win", self.logs.append, Path("."))
+        self.assertIn("[负责人规则]", msg)
+        self.assertNotIn("[负责人规则（续接）]", msg)
+
 
 class SessionPointerTest(unittest.TestCase):
     def test_clear_session_is_a_compare_and_set_of_the_pointer(self):

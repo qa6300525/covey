@@ -31,7 +31,7 @@ from covey.cards.answer_card import memory_element
 from covey.core import memory, principles, project_memory, projects, topic_memory, turn_source
 from covey.core.butler import is_butler_topic
 from covey.core.checkpoint import read_checkpoint
-from covey.core.jobs import find_job_record, upsert_job_record
+from covey.core.jobs import find_job_record, topic_job_records, upsert_job_record
 from covey.core.topics import proxy_topic
 
 PER_TURN = 3
@@ -106,10 +106,29 @@ def _take(ctx, record, text, marked, quote=""):
              **({"redacted": True} if marked else {})} if new else None)
 
 
+def _carried_memory_ids(ctx, record) -> list:
+    """The ``memory_ids`` carried by ``record``, falling back to the latest earlier turn in the same session when a
+    short resumed turn did not write its own."""
+    ids = record.get("memory_ids")
+    if isinstance(ids, list) and ids:
+        return ids
+    tid = str(record.get("topic_id") or "")
+    sid = str(record.get("session_id") or "")
+    jid = int(record.get("job_id") or 0)
+    if not tid or not sid:
+        return []
+    earlier = [r for r in topic_job_records(ctx.state_dir, tid)
+               if str(r.get("session_id") or "") == sid and int(r.get("job_id") or 0) < jid
+               and isinstance(r.get("memory_ids"), list) and r["memory_ids"]]
+    if not earlier:
+        return []
+    return max(earlier, key=lambda r: int(r.get("job_id") or 0))["memory_ids"]
+
+
 def _void(ctx, record, item):
     """(the note of one ``memory_void`` item, or None): a line of 它总结的 the turn carried, struck out."""
     wanted = str(item.get("id") or "").strip()
-    carried = next((row for row in record.get("memory_ids") or () if isinstance(row, dict) and row.get("n") == wanted), None)
+    carried = next((row for row in _carried_memory_ids(ctx, record) if isinstance(row, dict) and row.get("n") == wanted), None)
     if carried is None or carried.get("by") != memory.LEAD or not str(carried.get("ref")).startswith("project:"):
         return None
     _, project_id, entry_id = str(carried["ref"]).split(":", 2)
