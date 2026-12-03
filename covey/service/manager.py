@@ -207,10 +207,10 @@ class Manager:
     def reconcile_all(self):
         for path in sorted((self.root / "services").glob("*.json")):
             error = error_path(self.root, path.name.removesuffix(".json"))
-            manifest, failed = None, None
+            manifest, failed, reconciled_alive = None, None, None
             try:
                 manifest = read_json(path, None)
-                self.reconcile(manifest)
+                reconciled_alive = self.reconcile(manifest)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError) as exc:
                 failed = str(exc)
                 # A broken backend/config, or a manifest removed mid-pass, must not take other
@@ -226,9 +226,9 @@ class Manager:
                 self.reported.pop(path.name, None)
                 with contextlib.suppress(OSError):  # It has ended: the same error again is news.
                     error.unlink()
-            self.tell(manifest, failed)
+            self.tell(manifest, failed, alive=reconciled_alive)
 
-    def tell(self, manifest, failed):
+    def tell(self, manifest, failed, *, alive=None):
         """The owner's word on the service of ``manifest`` after its pass (service/down_notice.py); ``failed``: the error
         the pass ended with. Never a reason for the pass, or the Manager, to stop. Switched off, nothing is read or
         written: the pass is as it was."""
@@ -237,7 +237,8 @@ class Manager:
         try:
             status = read_json(status_path(self.root, manifest["id"]), {})
             status = status if isinstance(status, dict) else {}
-            self.notices.check(manifest, status, failed, alive=owned_state(status.get("process")) is not False)
+            is_alive = (owned_state(status.get("process")) is not False) if alive is None else bool(alive)
+            self.notices.check(manifest, status, failed, alive=is_alive)
         except Exception as exc:  # noqa: BLE001 - never the services' problem
             self.notices.once(manifest["id"], f"notice check failed: {type(exc).__name__}: {exc}")
 
@@ -270,10 +271,10 @@ class Manager:
         now = time.time()
         if manifest["desired_state"] != "running":
             save(path, {"status": "stopped", "checked_at": now, "generation": manifest["generation"]})
-            return
+            return False
         if alive:
             self._check_running(manifest, key, path, status, identity, now)
-            return
+            return True if key not in self.unresponsive else None
         if status.get("process"):
             cleanup_group(identity)
             # An unexpected exit (including code zero) is different from desired stop.

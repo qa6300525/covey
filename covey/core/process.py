@@ -148,10 +148,19 @@ def query(name, *, timeout=2):
     return None
 
 
+_SELF_IDENTITY: tuple[int, dict[str, object]] | None = None
+
+
 def process_identity(pid: int):
     """What tells this live process of this user apart from a later one given the same PID: its start time,
     as the string /proc shows (runner.json and wake.json compare it so), and the boot. None when the process
     has gone, is a zombie or is another user's."""
+    global _SELF_IDENTITY
+    self_pid = os.getpid()
+    if pid == self_pid:
+        cached = _SELF_IDENTITY
+        if cached is not None and cached[0] == self_pid:
+            return dict(cached[1])
     row = procfs.stat_with_uid(pid)
     if row is None:
         return None
@@ -161,7 +170,10 @@ def process_identity(pid: int):
     try:
         if uid != os.getuid():
             return None
-        return {"pid": pid, "start_ticks": str(stat.start_ticks), "boot_id": procfs.boot_id()}
+        ident = {"pid": pid, "start_ticks": str(stat.start_ticks), "boot_id": procfs.boot_id()}
+        if pid == self_pid:
+            _SELF_IDENTITY = (self_pid, dict(ident))
+        return ident
     except (OSError, ValueError):
         return None
 

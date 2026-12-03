@@ -4,6 +4,8 @@ Pure data and atomic JSON persistence; no model invocation or network call lives
 """
 from __future__ import annotations
 
+import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,20 @@ ANGLE_LABELS = {
     "critique": "挑刺与风险",
     "architecture": "架构与落地",
 }
+
+_CACHE_LOCK = threading.Lock()
+_LIST_CACHE: dict[str, tuple[tuple[int, int], tuple[tuple[str, int, int, int], ...], list[dict[str, Any]]]] = {}
+_ACTIVE_RESCAN_SECONDS = 2.0
+# state_key -> (root_stamp, scanned_at, council_topics, dir_sig, running_topics, synth_checks)
+_ACTIVE_CACHE: dict[str, tuple[tuple[int, int], float, tuple[str, ...], tuple[tuple[str, int, int], ...], set[str], list[tuple[str, str]]]] = {}
+
+
+def _invalidate_cache(state_dir: Path | str, topic_id: str | None = None) -> None:
+    state_key = str(Path(state_dir).resolve())
+    with _CACHE_LOCK:
+        _ACTIVE_CACHE.pop(state_key, None)
+        if topic_id is not None:
+            _LIST_CACHE.pop(str(councils_dir(state_dir, topic_id)), None)
 
 
 def councils_dir(state_dir: Path | str, topic_id: str) -> Path:
@@ -51,6 +67,7 @@ def save_council(state_dir: Path | str, topic_id: str, record: dict[str, Any]) -
         # A late worker flush or an owner stop can race the Bridge settling the synthesis.
         if current.get('status') not in ('done', 'stopped', 'failed'):
             write_json(path, record, ensure_ascii=False)
+    _invalidate_cache(state_dir, topic_id)
     return path
 
 
@@ -64,19 +81,43 @@ def load_council(state_dir: Path | str, topic_id: str, council_id: str) -> dict[
 
 def list_councils(state_dir: Path | str, topic_id: str, *, limit: int = MAX_KEPT_PER_TOPIC) -> list[dict[str, Any]]:
     folder = councils_dir(state_dir, topic_id)
-    if not folder.is_dir():
-        return []
-    rows: list[dict[str, Any]] = []
     try:
-        files = sorted(folder.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        dir_st = folder.stat()
     except OSError:
         return []
-    for path in files[: max(limit * 2, 16)]:
-        data = read_object(path)
+    dir_stamp = (dir_st.st_ino, dir_st.st_mtime_ns)
+    cache_key = str(folder)
+    try:
+        file_entries: list[tuple[str, int, int, int]] = []
+        with os.scandir(folder) as it:
+            for entry in it:
+                if not entry.name.endswith(".json") or entry.name.startswith("."):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                file_entries.append((entry.name, st.st_ino, st.st_mtime_ns, st.st_size))
+    except OSError:
+        return []
+    file_entries.sort(key=lambda item: item[2], reverse=True)
+    sig = tuple(file_entries[: max(limit * 2, 16)])
+    with _CACHE_LOCK:
+        cached = _LIST_CACHE.get(cache_key)
+        if cached is not None and cached[0] == dir_stamp and cached[1] == sig:
+            rows = cached[2]
+            return [dict(r) for r in (rows[-limit:] if len(rows) > limit else rows)]
+    rows = []
+    for name, _, _, _ in sig:
+        data = read_object(folder / name)
         if isinstance(data, dict) and data.get("id"):
             rows.append(data)
     rows.sort(key=lambda r: float(r.get("created_at") or 0.0))
-    return rows[-limit:] if len(rows) > limit else rows
+    with _CACHE_LOCK:
+        if len(_LIST_CACHE) > 256:
+            _LIST_CACHE.clear()
+        _LIST_CACHE[cache_key] = (dir_stamp, sig, rows)
+    return [dict(r) for r in (rows[-limit:] if len(rows) > limit else rows)]
 
 
 def active_topic_ids(state_dir: Path | str) -> set[str]:
@@ -86,34 +127,95 @@ def active_topic_ids(state_dir: Path | str) -> set[str]:
 
     state = Path(state_dir)
     topics_root = state / "topics"
-    if not topics_root.is_dir():
-        return set()
-    active: set[str] = set()
     try:
-        for folder in topics_root.glob(f"*/{FOLDER}"):
-            if not folder.is_dir():
+        root_st = topics_root.stat()
+    except OSError:
+        return set()
+    root_stamp = (root_st.st_ino, root_st.st_mtime_ns)
+    state_key = str(state.resolve())
+
+    # Collect (topic_id, councils_dir_ino, councils_dir_mtime_ns) cheaply via scandir/stat without reading JSON.
+    now_mono = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _ACTIVE_CACHE.get(state_key)
+
+    dir_stamps: list[tuple[str, int, int]] = []
+    if cached is not None and cached[0] == root_stamp and (now_mono - cached[1]) < _ACTIVE_RESCAN_SECONDS:
+        # Fast path: topics_root did not change and rescan window active; only stat known council dirs.
+        council_topics = cached[2]
+        for topic_id in council_topics:
+            try:
+                cst = (topics_root / topic_id / FOLDER).stat()
+            except OSError:
                 continue
-            topic_id = folder.parent.name
+            dir_stamps.append((topic_id, cst.st_ino, cst.st_mtime_ns))
+        scanned_at = cached[1]
+    else:
+        try:
+            with os.scandir(topics_root) as it:
+                for entry in it:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    cdir = Path(entry.path) / FOLDER
+                    try:
+                        cst = cdir.stat()
+                    except OSError:
+                        continue
+                    dir_stamps.append((entry.name, cst.st_ino, cst.st_mtime_ns))
+        except OSError:
+            return set()
+        dir_stamps.sort()
+        council_topics = tuple(t for t, _, _ in dir_stamps)
+        scanned_at = now_mono
+
+    dir_sig = tuple(dir_stamps)
+    if cached is not None and cached[0] == root_stamp and cached[3] == dir_sig:
+        running_topics, synth_checks = cached[4], cached[5]
+        active = set(running_topics)
+        for topic_id, sjid in synth_checks:
+            if topic_id in active:
+                continue
+            jobs = topic_job_records(state, topic_id)
+            sjob = next((r for r in jobs if str(r.get("job_id") or "") == sjid), None)
+            if sjob is None or sjob.get("status") in RUNNING:
+                active.add(topic_id)
+        return active
+
+    running_topics: set[str] = set()
+    synth_checks: list[tuple[str, str]] = []
+    try:
+        for topic_id, _, _ in dir_stamps:
+            folder = topics_root / topic_id / FOLDER
             for path in folder.glob("*.json"):
                 data = read_object(path)
                 if not isinstance(data, dict):
                     continue
                 st = data.get("status")
                 if st == "running":
-                    active.add(topic_id)
+                    running_topics.add(topic_id)
                     break
                 if st == "synthesizing":
                     sjid = str(data.get("synth_job_id") or "")
                     if not sjid:
-                        active.add(topic_id)
+                        running_topics.add(topic_id)
                         break
-                    jobs = topic_job_records(state, topic_id)
-                    sjob = next((r for r in jobs if str(r.get("job_id") or "") == sjid), None)
-                    if sjob is None or sjob.get("status") in RUNNING:
-                        active.add(topic_id)
-                        break
+                    synth_checks.append((topic_id, sjid))
     except OSError:
-        return active
+        return running_topics
+
+    with _CACHE_LOCK:
+        if len(_ACTIVE_CACHE) > 32:
+            _ACTIVE_CACHE.clear()
+        _ACTIVE_CACHE[state_key] = (root_stamp, scanned_at, council_topics, dir_sig, set(running_topics), list(synth_checks))
+
+    active = set(running_topics)
+    for topic_id, sjid in synth_checks:
+        if topic_id in active:
+            continue
+        jobs = topic_job_records(state, topic_id)
+        sjob = next((r for r in jobs if str(r.get("job_id") or "") == sjid), None)
+        if sjob is None or sjob.get("status") in RUNNING:
+            active.add(topic_id)
     return active
 
 

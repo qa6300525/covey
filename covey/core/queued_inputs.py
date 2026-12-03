@@ -21,6 +21,7 @@ RETRY_SECONDS = (15, 60)
 _FAILURE_FIELDS = ("attempts", "last_error", "last_failed_at")
 _LOCK = threading.Lock()
 _CORRUPT: list[Path] = []  # Unreadable queue files set aside since take_corrupt last ran (under _LOCK).
+_READ_CACHE: dict[str, tuple[tuple[int, int, int] | None, list[dict[str, Any]]]] = {}
 
 
 def queue_path(state_dir: Path | str, topic_id: str) -> Path:
@@ -95,6 +96,7 @@ def waiting(row: dict[str, Any] | None, now: float | None = None) -> bool:
 
 
 def _write_raw(path: Path, items: list[dict[str, Any]]) -> None:
+    _READ_CACHE.pop(str(path), None)
     if not items:
         try:
             path.unlink(missing_ok=True)
@@ -106,8 +108,22 @@ def _write_raw(path: Path, items: list[dict[str, Any]]) -> None:
 
 
 def list_items(state_dir: Path | str, topic_id: str) -> list[dict[str, Any]]:
+    path = queue_path(state_dir, topic_id)
+    key = str(path)
+    try:
+        st = path.stat()
+        stamp: tuple[int, int, int] | None = (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        stamp = None
     with _LOCK:
-        return [dict(row) for row in _read_raw(queue_path(state_dir, topic_id))]
+        cached = _READ_CACHE.get(key)
+        if cached is not None and cached[0] == stamp:
+            return [dict(row) for row in cached[1]]
+        rows = [] if stamp is None else _read_raw(path)
+        if len(_READ_CACHE) > 512:
+            _READ_CACHE.clear()
+        _READ_CACHE[key] = (stamp, rows)
+        return [dict(row) for row in rows]
 
 
 def enqueue_item(

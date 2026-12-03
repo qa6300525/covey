@@ -3,10 +3,12 @@ only. The boot watchdog (service/boot.py), the memory watchdog (service/memguard
 (an extension's supervisor) keep their own readers: each of them runs without the rest of the package."""
 from __future__ import annotations
 
+import ctypes
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 
 _HAS_PROC = os.path.isdir("/proc")
@@ -80,6 +82,105 @@ def _run_darwin_ps(cmd: list[str], pid_int: int) -> str | None:
     return None
 
 
+_DARWIN_LIBPROC = None
+_DARWIN_PROC_INIT = False
+_PROC_PIDTBSDINFO = 3
+_PROC_PIDTASKINFO = 4
+_DARWIN_STATE_MAP = {1: "I", 2: "R", 3: "S", 4: "T", 5: "Z"}
+
+
+class _ProcBsdInfo(ctypes.Structure):
+    _fields_ = [
+        ("pbi_flags", ctypes.c_uint32),
+        ("pbi_status", ctypes.c_uint32),
+        ("pbi_xstatus", ctypes.c_uint32),
+        ("pbi_pid", ctypes.c_uint32),
+        ("pbi_ppid", ctypes.c_uint32),
+        ("pbi_uid", ctypes.c_uint32),
+        ("pbi_gid", ctypes.c_uint32),
+        ("pbi_ruid", ctypes.c_uint32),
+        ("pbi_rgid", ctypes.c_uint32),
+        ("pbi_svuid", ctypes.c_uint32),
+        ("pbi_svgid", ctypes.c_uint32),
+        ("rfu_1", ctypes.c_uint32),
+        ("pbi_comm", ctypes.c_char * 16),
+        ("pbi_name", ctypes.c_char * 32),
+        ("pbi_nfiles", ctypes.c_uint32),
+        ("pbi_pgid", ctypes.c_uint32),
+        ("pbi_pjobc", ctypes.c_uint32),
+        ("e_tdev", ctypes.c_uint32),
+        ("e_tpgid", ctypes.c_uint32),
+        ("pbi_nice", ctypes.c_int32),
+        ("pbi_start_tvsec", ctypes.c_uint64),
+        ("pbi_start_tvusec", ctypes.c_uint64),
+    ]
+
+
+class _ProcTaskInfo(ctypes.Structure):
+    _fields_ = [
+        ("pti_virtual_size", ctypes.c_uint64),
+        ("pti_resident_size", ctypes.c_uint64),
+        ("pti_total_user", ctypes.c_uint64),
+        ("pti_total_system", ctypes.c_uint64),
+        ("pti_threads_user", ctypes.c_uint64),
+        ("pti_threads_system", ctypes.c_uint64),
+        ("pti_policy", ctypes.c_int32),
+        ("pti_faults", ctypes.c_int32),
+        ("pti_pageins", ctypes.c_int32),
+        ("pti_cow_faults", ctypes.c_int32),
+        ("pti_messages_sent", ctypes.c_int32),
+        ("pti_messages_received", ctypes.c_int32),
+        ("pti_syscalls_mach", ctypes.c_int32),
+        ("pti_syscalls_unix", ctypes.c_int32),
+        ("pti_csw", ctypes.c_int32),
+        ("pti_threadnum", ctypes.c_int32),
+        ("pti_numrunning", ctypes.c_int32),
+        ("pti_priority", ctypes.c_int32),
+    ]
+
+
+def _get_darwin_libproc():
+    global _DARWIN_LIBPROC, _DARWIN_PROC_INIT
+    if _DARWIN_PROC_INIT:
+        return _DARWIN_LIBPROC
+    _DARWIN_PROC_INIT = True
+    if sys.platform != "darwin":
+        return None
+    try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+        lib.proc_pidinfo.restype = ctypes.c_int
+        _DARWIN_LIBPROC = lib
+    except (OSError, AttributeError):
+        _DARWIN_LIBPROC = None
+    return _DARWIN_LIBPROC
+
+
+def _darwin_libproc_row(pid_int: int) -> tuple[int, Stat] | None:
+    """Read (uid, Stat) directly from macOS kernel via libproc proc_pidinfo without spawning ``ps``."""
+    lib = _get_darwin_libproc()
+    if lib is None:
+        return None
+    bsd = _ProcBsdInfo()
+    sz = ctypes.sizeof(bsd)
+    ret = lib.proc_pidinfo(pid_int, _PROC_PIDTBSDINFO, 0, ctypes.byref(bsd), sz)
+    if ret != sz:
+        return None
+    state = _DARWIN_STATE_MAP.get(bsd.pbi_status, "S")
+    raw_name = bsd.pbi_name or bsd.pbi_comm
+    comm = raw_name.decode("utf-8", "replace").strip()
+    rss_pages = 0
+    task = _ProcTaskInfo()
+    tsz = ctypes.sizeof(task)
+    if lib.proc_pidinfo(pid_int, _PROC_PIDTASKINFO, 0, ctypes.byref(task), tsz) == tsz:
+        rss_pages = int(task.pti_resident_size) // _PAGE_SIZE
+    try:
+        sess = os.getsid(pid_int)
+    except OSError:
+        sess = int(bsd.pbi_pgid)
+    return int(bsd.pbi_uid), Stat(comm, state, int(bsd.pbi_ppid), int(bsd.pbi_pgid), sess, int(bsd.pbi_start_tvsec), rss_pages)
+
+
 def is_zombie_or_gone(pid) -> bool | None:
     """On non-/proc systems, True if ``pid`` is gone or a zombie, False if alive, None if ``ps`` transiently timed out."""
     try:
@@ -91,6 +192,9 @@ def is_zombie_or_gone(pid) -> bool | None:
     if _HAS_PROC:
         found = stat(pid_int)
         return True if found is None else found.state == "Z"
+    row = _darwin_libproc_row(pid_int)
+    if row is not None:
+        return row[1].state == "Z"
     try:
         out = _exec_ps(["ps", "-ww", "-o", "state=", "-p", str(pid_int)], timeout=5).strip()
     except (subprocess.TimeoutExpired, OSError):
@@ -122,6 +226,9 @@ def _darwin_ps_row(pid):
         pid_int = int(pid)
         if not _pid_exists(pid_int):
             return None
+        fast = _darwin_libproc_row(pid_int)
+        if fast is not None:
+            return fast
         out = _run_darwin_ps(["ps", "-ww", "-o", "uid=,state=,ppid=,pgid=,rss=,lstart=,comm=", "-p", str(pid_int)], pid_int)
         if not out:
             return None
@@ -306,16 +413,32 @@ def cpu_time_ms(pid) -> int | None:
         return None
 
 
+def _darwin_sysctl_str(name: bytes) -> str | None:
+    lib = _get_darwin_libproc()
+    if lib is None:
+        return None
+    try:
+        buf = ctypes.create_string_buffer(128)
+        size = ctypes.c_size_t(len(buf))
+        if lib.sysctlbyname(name, buf, ctypes.byref(size), None, 0) == 0 and size.value > 0:
+            return buf.value.decode("utf-8", "replace").strip()
+    except (OSError, AttributeError):
+        return None
+    return None
+
+
 def boot_id() -> str:
     """This boot's id. Raises OSError when it cannot be read."""
     if _HAS_PROC:
         return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     global _BOOT_ID
     if _BOOT_ID is None:
-        try:
-            value = _exec_ps(["sysctl", "-n", "kern.bootsessionuuid"], timeout=5).strip()
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise OSError(f"kern.bootsessionuuid unavailable: {exc}") from None
+        value = _darwin_sysctl_str(b"kern.bootsessionuuid")
+        if not value:
+            try:
+                value = _exec_ps(["sysctl", "-n", "kern.bootsessionuuid"], timeout=5).strip()
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise OSError(f"kern.bootsessionuuid unavailable: {exc}") from None
         if not value:
             raise OSError("kern.bootsessionuuid empty")
         _BOOT_ID = value

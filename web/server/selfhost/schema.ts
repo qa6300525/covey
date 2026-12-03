@@ -10,6 +10,7 @@ export const SCHEMA: string[] = [
     key varchar(128) PRIMARY KEY, title text NOT NULL DEFAULT '', status varchar(16) NOT NULL DEFAULT '在做',
     rev varchar(64) NOT NULL DEFAULT '', data jsonb NOT NULL DEFAULT '{}'::jsonb, updated_at double precision NOT NULL DEFAULT 0,
     _created_at ${TS}, _updated_at ${TS})`,
+  'CREATE INDEX IF NOT EXISTS idx_projects_updated ON projects(updated_at DESC)',
   `CREATE TABLE IF NOT EXISTS topics (
     key varchar(128) PRIMARY KEY, project_key varchar(128), number integer, title text NOT NULL DEFAULT '',
     state varchar(16) NOT NULL DEFAULT '空闲', unseen boolean NOT NULL DEFAULT false, rev varchar(64) NOT NULL DEFAULT '',
@@ -17,22 +18,31 @@ export const SCHEMA: string[] = [
     _created_at ${TS}, _updated_at ${TS})`,
   'CREATE INDEX IF NOT EXISTS idx_topics_project_key ON topics(project_key)',
   'CREATE INDEX IF NOT EXISTS idx_topics_state ON topics(state)',
+  'CREATE INDEX IF NOT EXISTS idx_topics_updated ON topics(updated_at DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_topics_number ON topics(number)',
   `CREATE TABLE IF NOT EXISTS turns (
     key varchar(160) PRIMARY KEY, topic_key varchar(128) NOT NULL, seq integer NOT NULL DEFAULT 0,
     role varchar(16) NOT NULL DEFAULT 'agent', status varchar(16) NOT NULL DEFAULT 'done', body text NOT NULL DEFAULT '',
     rev varchar(64) NOT NULL DEFAULT '', data jsonb NOT NULL DEFAULT '{}'::jsonb, _created_at ${TS}, _updated_at ${TS})`,
   'CREATE INDEX IF NOT EXISTS idx_turns_topic_key ON turns(topic_key, seq)',
+  "CREATE INDEX IF NOT EXISTS idx_turns_running ON turns(topic_key, seq DESC) WHERE status = 'running' AND role <> 'owner'",
+  'CREATE INDEX IF NOT EXISTS idx_turns_updated_at ON turns(_updated_at)',
   `CREATE TABLE IF NOT EXISTS questions (
     key varchar(160) PRIMARY KEY, topic_key varchar(128) NOT NULL, turn_key varchar(160), state varchar(16) NOT NULL DEFAULT 'open',
     rev varchar(64) NOT NULL DEFAULT '', data jsonb NOT NULL DEFAULT '{}'::jsonb, _created_at ${TS}, _updated_at ${TS})`,
   'CREATE INDEX IF NOT EXISTS idx_questions_topic_key ON questions(topic_key)',
   'CREATE INDEX IF NOT EXISTS idx_questions_state ON questions(state)',
+  'CREATE INDEX IF NOT EXISTS idx_questions_updated_at ON questions(_updated_at)',
   `CREATE TABLE IF NOT EXISTS outbox (
     seq bigserial, op_id varchar(64) PRIMARY KEY, kind varchar(16) NOT NULL, topic_key varchar(128), project_key varchar(128),
     payload jsonb NOT NULL DEFAULT '{}'::jsonb, state varchar(16) NOT NULL DEFAULT 'new', message text NOT NULL DEFAULT '',
     acked_at timestamptz(3), _created_at ${TS}, _updated_at ${TS})`,
   'CREATE INDEX IF NOT EXISTS idx_outbox_seq ON outbox(seq)',
   'CREATE INDEX IF NOT EXISTS idx_outbox_state ON outbox(state)',
+  'CREATE INDEX IF NOT EXISTS idx_outbox_state_seq ON outbox(state, seq)',
+  'CREATE INDEX IF NOT EXISTS idx_outbox_topic_seq ON outbox(topic_key, seq DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_outbox_project_seq ON outbox(project_key, seq DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_outbox_kind_seq ON outbox(kind, seq DESC)',
   `CREATE TABLE IF NOT EXISTS sync_state (
     name varchar(64) PRIMARY KEY, value jsonb NOT NULL DEFAULT '{}'::jsonb, _created_at ${TS}, _updated_at ${TS})`,
   `CREATE TABLE IF NOT EXISTS images (

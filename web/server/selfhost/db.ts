@@ -11,9 +11,13 @@ import type { SQL } from 'drizzle-orm';
 import { SCHEMA } from './schema';
 import type { SelfhostConfig } from './config';
 
-export interface SelfhostDb {
-  kind: 'pglite' | 'postgres';
+export interface DbExecutor {
   execute(query: SQL): Promise<unknown>;
+}
+
+export interface SelfhostDb extends DbExecutor {
+  kind: 'pglite' | 'postgres';
+  transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T>;
   close(): Promise<void>;
   /** 整库快照（PGlite 的 dumpDataDir('gzip')，tar.gz）；外部 Postgres 返回 null，用 pg_dump */
   dump(): Promise<Buffer | null>;
@@ -60,7 +64,14 @@ export async function openDb(cfg: Pick<SelfhostConfig, 'databaseUrl' | 'dbDir'>)
     const orm = drizzle(client);
     for (const ddl of SCHEMA) await client.unsafe(ddl);
     log.log('已连外部 Postgres（DATABASE_URL）');
-    return { kind: 'postgres', execute: (q: SQL) => orm.execute(q) as Promise<unknown>, close: () => client.end(), dump: () => Promise.resolve(null) };
+    return {
+      kind: 'postgres',
+      execute: (q: SQL) => orm.execute(q) as Promise<unknown>,
+      transaction: <T>(fn: (tx: DbExecutor) => Promise<T>) =>
+        orm.transaction((tx) => fn({ execute: (q: SQL) => tx.execute(q) as Promise<unknown> })),
+      close: () => client.end(),
+      dump: () => Promise.resolve(null),
+    };
   }
   const { PGlite } = await import('@electric-sql/pglite');
   applyRestore(cfg.dbDir);
@@ -76,6 +87,15 @@ export async function openDb(cfg: Pick<SelfhostConfig, 'databaseUrl' | 'dbDir'>)
       const { sql, params } = dialect.sqlToQuery(q);
       return pg.query(sql, params as unknown[]);
     },
+    transaction: <T>(fn: (tx: DbExecutor) => Promise<T>) =>
+      pg.transaction((tx) =>
+        fn({
+          execute: (q: SQL) => {
+            const { sql, params } = dialect.sqlToQuery(q);
+            return tx.query(sql, params as unknown[]);
+          },
+        }),
+      ),
     close: () => pg.close(),
     dump: async () => Buffer.from(await (await pg.dumpDataDir('gzip')).arrayBuffer()),
   };

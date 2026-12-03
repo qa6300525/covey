@@ -214,6 +214,9 @@ class Collector:
         self.look_rev, self.later, self.drafts, self.folders = "", {}, {}, {}
         self.pinned = {}  # This look's 置顶 of the chat (core/topic_pins.py read): topic id -> when it was pinned.
         self.archived = {}  # This look's 归档 of the chat (core/web_archive.py read_chat): topic id -> archive entry.
+        self.ended = {}  # This look's 终结 of the chat (core/web_ended.py): topic id -> end record.
+        self.active_councils = set()  # Topics with an active multi-model council, read once per look.
+        self._file_cache = {}  # name -> (file_stamp, parsed_value) for chat-level JSON files.
 
     # What the two collectors share, as attributes of each.
     stuck = property(lambda self: self.shared.stuck, lambda self, value: setattr(self.shared, "stuck", value))
@@ -360,7 +363,7 @@ class Collector:
         hot |= set(board_read.starts(state, chat))  # Waiting for 开始 on a launch card: 等我 as a question is.
         hot |= self.family_live(state, chat, family)  # A turn of one runs or asks (the board does not list them).
         hot |= core_subagents.active_topic_ids(state)  # R2/R4: keep parent topic hot while any subagent runs.
-        hot |= core_council.active_topic_ids(state)  # Keep topic hot while a multi-model council is active.
+        hot |= self.active_councils  # Keep topic hot while a multi-model council is active.
         with self.shared.lock:
             asked = set(self.shared.dirty)  # Taken off once this look went through: one given up leaves them to the next.
         touched = asked | back
@@ -482,14 +485,34 @@ class Collector:
         ``look_rev``), the 到点回来看 by topic and the 代发 drafts by topic (``folder``: each folder listed again only when it changed),
         and ``chat``'s 置顶 (core/topic_pins.py: one small file; without ``chat``, as the last look read them)."""
         if chat is not None:
-            self.pinned = topic_pins.read(state, chat)
-            self.archived = core_web_archive.read_chat(state, chat)["archived"]
+            self.pinned = self._cached_file(("pinned", str(chat)), topic_pins.path(state), lambda: topic_pins.read(state, chat))
+            self.archived = self._cached_file(("archived", str(chat)), core_web_archive.path(state),
+                                              lambda: core_web_archive.read_chat(state, chat)["archived"])
+            self.ended = self._cached_file(("ended", str(chat)), web_ended.path(state),
+                                           lambda: self._read_ended_chat(state, chat))
+        self.active_councils = core_council.active_topic_ids(state)
         from covey.core import project_proposals
 
         self.look_rev = web_sync.rev([projects.enabled(), project_proposals.enabled(), core_web_archive.enabled(), revisits.enabled(),
                                       owner_send.enabled(), turn_source.enabled(), pins.laid(), self.images is not None, self.menu()])
         self.later = self.folder(Path(state) / revisits.FOLDER, stamps_by_name) if revisits.enabled() else {}
         self.drafts = self.folder(owner_send_records.folder(state), drafts_by_topic) if owner_send.enabled() else {}
+
+    def _cached_file(self, cache_key, file_path, reader):
+        stamp = file_stamp(file_path)
+        kept = self._file_cache.get(cache_key)
+        if kept is not None and kept[0] == stamp:
+            return kept[1]
+        value = reader()
+        self._file_cache[cache_key] = (stamp, value)
+        return value
+
+    @staticmethod
+    def _read_ended_chat(state, chat) -> dict:
+        rows = read_object(web_ended.path(state)).get(chat)
+        if not isinstance(rows, dict):
+            return {}
+        return {k: v for k, v in rows.items() if isinstance(v, dict)}
 
     def folder(self, path, make) -> dict:
         """``make(the folder's *.json files)``, made again only when the folder changed or FOLDER_SECONDS after it was last made (every
@@ -518,7 +541,7 @@ class Collector:
         questions = [row for _, row in directory_store(state / "questions").query(chat_id=chat, topic_id=topic)]
         if any(row.get("status", "pending") in OPEN_QUESTIONS for row in questions):
             return None
-        if topic in core_subagents.active_topic_ids(state) or topic in core_council.active_topic_ids(state):
+        if topic in core_subagents.active_topic_ids(state) or topic in self.active_councils:
             return None
         from covey.core import project_proposals, topic_gist
 
@@ -533,7 +556,7 @@ class Collector:
         involved = sorted((cid, web_sync.rev(record)) for cid, record in self.collab_now.items()
                           if topic in parties(record)) if topic in self.collab_topics else []
         joined = sorted((pid, projects.joined_at(record, topic)) for pid, record in self.projects.items() if projects.joined_at(record, topic))
-        ended_entry = web_ended.entry(state, chat, topic)
+        ended_entry = self.ended.get(topic, {})
         sub_stamp = [(r.get("thread_id"), r.get("status"), r.get("file_mtime_ns"), r.get("file_size"),
                       r.get("last_activity_at"), r.get("ended_at"))
                      for r in core_subagents.list_persisted(state, topic)]
@@ -555,7 +578,7 @@ class Collector:
             return None
         if any(record.get("status") in RUNNING or record.get("status") == board_read.START for record in records):
             return None
-        if topic in core_subagents.active_topic_ids(state) or topic in core_council.active_topic_ids(state) or self.live_subagents(topic) > 0:
+        if topic in core_subagents.active_topic_ids(state) or topic in self.active_councils or self.live_subagents(topic) > 0:
             return None
         if any(record.get("status") not in ENDED and run_start(timings_of(record)) is not None
                and not isinstance(timings_of(record).get("execution_finished"), (int, float)) for record in records):
@@ -581,7 +604,7 @@ class Collector:
         involved = sorted((cid, web_sync.rev(record)) for cid, record in self.collab_now.items()
                           if topic in parties(record)) if topic in self.collab_topics else []
         joined = sorted((pid, projects.joined_at(record, topic)) for pid, record in self.projects.items() if projects.joined_at(record, topic))
-        ended_entry = web_ended.entry(state, chat, topic)
+        ended_entry = self.ended.get(topic, {})
         sub_stamp = [(r.get("thread_id"), r.get("status"), r.get("file_mtime_ns"), r.get("file_size"),
                       r.get("last_activity_at"), r.get("ended_at"))
                      for r in core_subagents.list_persisted(state, topic)]
@@ -835,7 +858,7 @@ class Collector:
         # 终结 on the page (core/web_ended.py): 已停止 until a newer task, whatever the board's switches.
         if not (butler or project) and body["tone"] in web_ended.ENDABLE:
             newest = max(records, key=lambda r: int(r.get("job_id") or 0), default=None)
-            if web_ended.holds(web_ended.entry(state, chat, topic), newest):
+            if web_ended.holds(self.ended.get(topic, {}), newest):
                 body["tone"], body["ended"] = "cancelled", True
         if self.board is not None and not (butler or project):
             body["board"] = self.board.get(topic, "")
