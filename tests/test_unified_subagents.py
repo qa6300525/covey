@@ -345,6 +345,44 @@ class UnifiedSubagentsTests(unittest.TestCase):
         self.assertEqual(data2["subagents"][0]["status"], "completed")
         self.assertIn("12 处引用", data2["subagents"][0]["conclusion"])
 
+    def test_persisted_directory_index_caches_by_mtime_and_invalidates_on_write(self):
+        import os as _os
+
+        t1, t2 = "topic-cache-1", "topic-cache-2"
+        core_subagents.record_event(
+            self.state, topic_id=t1, parent_thread_id="p1", agent_id="a1",
+            data={"name": "子1", "status": "running", "started_at": 1000},
+        )
+        core_subagents.record_event(
+            self.state, topic_id=t2, parent_thread_id="p2", agent_id="a2",
+            data={"name": "子2", "status": "completed", "started_at": 1001, "ended_at": 1002},
+        )
+
+        # Warm the directory index once, then verify repeated reads do NOT rescan the directory.
+        core_subagents.list_persisted(self.state)
+        scandir_calls = 0
+        orig_scandir = _os.scandir
+
+        def counting_scandir(path="."):
+            nonlocal scandir_calls
+            scandir_calls += 1
+            return orig_scandir(path)
+
+        with patch("covey.core.subagents.os.scandir", side_effect=counting_scandir):
+            for _ in range(20):
+                self.assertEqual(core_subagents.active_topic_ids(self.state), {t1})
+                self.assertEqual(len(core_subagents.list_persisted(self.state, t1)), 1)
+                self.assertEqual(len(core_subagents.list_persisted(self.state, t2)), 1)
+            self.assertEqual(scandir_calls, 0)
+
+            # Updating a subagent invalidates the cache and returns the fresh state immediately.
+            core_subagents.record_event(
+                self.state, topic_id=t1, parent_thread_id="p1", agent_id="a1",
+                data={"name": "子1", "status": "completed", "ended_at": 1010, "summary": "done"},
+            )
+            self.assertEqual(core_subagents.active_topic_ids(self.state), set())
+            self.assertEqual(scandir_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

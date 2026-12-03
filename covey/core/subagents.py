@@ -44,6 +44,8 @@ _LOCK = threading.Lock()
 _META_CACHE: dict[str, tuple[int, dict[str, Any] | None]] = {}
 # Cached persisted subagent JSON files: path_str -> ((mtime_ns, size), rec_dict | None)
 _PERSISTED_FILE_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any] | None]] = {}
+# Cached subagents directory snapshot: state_str -> (dir_mtime_ns, all_records, by_topic, active_topics)
+_PERSISTED_DIR_CACHE: dict[str, tuple[int, list[dict[str, Any]], dict[str, list[dict[str, Any]]], set[str]]] = {}
 # Cached full rollout parse: path_str -> ((mtime_ns, size), parsed_dict)
 _PARSE_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
 # Throttle full sessions directory listing and cache per-day directory snapshots by mtime.
@@ -162,10 +164,11 @@ extract_artifacts = _extract_artifacts
 
 
 def invalidate_topic_cache(state_dir: Path | str, topic_id: str | None = None) -> None:
-    """Clear cached topic subagent sync snapshots so live invited subagent updates push immediately."""
+    """Clear cached topic subagent sync snapshots and directory index so live updates push immediately."""
     s_str = str(state_dir)
     t_str = str(topic_id or "")
     with _LOCK:
+        _PERSISTED_DIR_CACHE.pop(s_str, None)
         for k in [k for k in _TOPIC_SYNC_CACHE if k[0] == s_str and (not t_str or k[1] == t_str)]:
             _TOPIC_SYNC_CACHE.pop(k, None)
 
@@ -1135,15 +1138,25 @@ def _read_persisted_record(path: Path, st: os.stat_result | None = None) -> dict
     return dict(rec) if rec is not None else None
 
 
-def list_persisted(state_dir: Path | str, topic_id: str | None = None) -> list[dict[str, Any]]:
+def _load_persisted_index(state_dir: Path | str) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], set[str]]:
+    """Directory-mtime-cached index of ``<state_dir>/subagents/*.json``."""
+    s_str = str(state_dir)
     sdir = _subagents_dir(state_dir)
-    if not sdir.is_dir():
-        return []
+    try:
+        dir_mtime_ns = os.stat(sdir).st_mtime_ns
+    except OSError:
+        with _LOCK:
+            _PERSISTED_DIR_CACHE.pop(s_str, None)
+        return [], {}, set()
+    with _LOCK:
+        cached = _PERSISTED_DIR_CACHE.get(s_str)
+        if cached is not None and cached[0] == dir_mtime_ns:
+            return cached[1], cached[2], cached[3]
     out: list[dict[str, Any]] = []
     try:
         entries = list(os.scandir(sdir))
     except OSError:
-        return []
+        return [], {}, set()
     for entry in entries:
         name = entry.name
         if not name.endswith(".json") or name.endswith(".turns.json") or name.startswith("."):
@@ -1155,11 +1168,27 @@ def list_persisted(state_dir: Path | str, topic_id: str | None = None) -> list[d
         rec = _read_persisted_record(Path(entry.path), st)
         if not rec:
             continue
-        if topic_id is not None and rec.get("topic_id") != topic_id:
-            continue
         out.append(rec)
     out.sort(key=lambda r: (int(r.get("started_at") or 0), str(r.get("thread_id") or "")))
-    return out
+    by_topic: dict[str, list[dict[str, Any]]] = {}
+    active: set[str] = set()
+    for rec in out:
+        tid = str(rec.get("topic_id") or "")
+        if tid:
+            by_topic.setdefault(tid, []).append(rec)
+            if rec.get("status") in ACTIVE_STATUSES:
+                active.add(tid)
+    with _LOCK:
+        if len(_PERSISTED_DIR_CACHE) > 64:
+            _PERSISTED_DIR_CACHE.clear()
+        _PERSISTED_DIR_CACHE[s_str] = (dir_mtime_ns, out, by_topic, active)
+    return out, by_topic, active
+
+
+def list_persisted(state_dir: Path | str, topic_id: str | None = None) -> list[dict[str, Any]]:
+    all_recs, by_topic, _ = _load_persisted_index(state_dir)
+    rows = all_recs if topic_id is None else by_topic.get(topic_id, ())
+    return [dict(r) for r in rows]
 
 
 def topic_session_ids(state_dir: Path | str, topic_id: str, records: list[dict[str, Any]] | None = None) -> set[str]:
@@ -1306,7 +1335,8 @@ def sync_topic_subagents(
 
 def active_topic_ids(state_dir: Path | str) -> set[str]:
     """Topics that currently have an active (running/preparing/waiting) persisted subagent."""
-    return {str(r["topic_id"]) for r in list_persisted(state_dir) if r.get("topic_id") and r.get("status") in ACTIVE_STATUSES}
+    _, _, active = _load_persisted_index(state_dir)
+    return set(active)
 
 
 def _fmt_ts(ts: int) -> str:

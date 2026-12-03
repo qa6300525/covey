@@ -216,6 +216,7 @@ class Collector:
         self.archived = {}  # This look's 归档 of the chat (core/web_archive.py read_chat): topic id -> archive entry.
         self.ended = {}  # This look's 终结 of the chat (core/web_ended.py): topic id -> end record.
         self.active_councils = set()  # Topics with an active multi-model council, read once per look.
+        self.active_subagents = set()  # Topics with an active persisted subagent, read once per look.
         self._file_cache = {}  # name -> (file_stamp, parsed_value) for chat-level JSON files.
 
     # What the two collectors share, as attributes of each.
@@ -362,7 +363,7 @@ class Collector:
         hot = {row.get("topic_id") for row in (*running, *asking) if row.get("topic_id")}
         hot |= set(board_read.starts(state, chat))  # Waiting for 开始 on a launch card: 等我 as a question is.
         hot |= self.family_live(state, chat, family)  # A turn of one runs or asks (the board does not list them).
-        hot |= core_subagents.active_topic_ids(state)  # R2/R4: keep parent topic hot while any subagent runs.
+        hot |= self.active_subagents  # R2/R4: keep parent topic hot while any subagent runs.
         hot |= self.active_councils  # Keep topic hot while a multi-model council is active.
         with self.shared.lock:
             asked = set(self.shared.dirty)  # Taken off once this look went through: one given up leaves them to the next.
@@ -491,6 +492,7 @@ class Collector:
             self.ended = self._cached_file(("ended", str(chat)), web_ended.path(state),
                                            lambda: self._read_ended_chat(state, chat))
         self.active_councils = core_council.active_topic_ids(state)
+        self.active_subagents = core_subagents.active_topic_ids(state)
         from covey.core import project_proposals
 
         self.look_rev = web_sync.rev([projects.enabled(), project_proposals.enabled(), core_web_archive.enabled(), revisits.enabled(),
@@ -541,7 +543,7 @@ class Collector:
         questions = [row for _, row in directory_store(state / "questions").query(chat_id=chat, topic_id=topic)]
         if any(row.get("status", "pending") in OPEN_QUESTIONS for row in questions):
             return None
-        if topic in core_subagents.active_topic_ids(state) or topic in self.active_councils:
+        if topic in self.active_subagents or topic in self.active_councils:
             return None
         from covey.core import project_proposals, topic_gist
 
@@ -578,7 +580,7 @@ class Collector:
             return None
         if any(record.get("status") in RUNNING or record.get("status") == board_read.START for record in records):
             return None
-        if topic in core_subagents.active_topic_ids(state) or topic in self.active_councils or self.live_subagents(topic) > 0:
+        if topic in self.active_subagents or topic in self.active_councils or self.live_subagents(topic) > 0:
             return None
         if any(record.get("status") not in ENDED and run_start(timings_of(record)) is not None
                and not isinstance(timings_of(record).get("execution_finished"), (int, float)) for record in records):
