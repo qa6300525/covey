@@ -783,6 +783,24 @@ class SuggestionLayoutTest(TidyCase):
         projects.record_path(self.state, made).unlink()  # Gone: no 去专项.
         self.assertEqual(self.tidy.web_view()["proposals"][0]["project"], "")
 
+    def test_web_tidy_decide_under_card_lanes_collecting_settles_state_and_defers_card_patch(self):
+        from covey.app import card_lanes
+
+        record, _pid, _members = self.split_run()
+        pid_split = record["view"]["rows"][0]["proposal"]
+        self.app.messenger.patch_card.reset_mock()
+        with card_lanes.collecting() as later:
+            state, words = Ops(self.env).run({"kind": "tidy_decide", "op_id": "oc1",
+                                              "payload": {"proposal": pid_split, "choice": "decline"}})
+        self.assertEqual(state, "done", words)
+        self.assertIn("不用", words)
+        self.assertEqual(proposals.read_proposal(self.state, pid_split)["state"], proposals.DECLINED)
+        self.assertEqual(self.tidy.web_view()["proposals"][0]["state"], "declined")
+        self.assertEqual(self.app.messenger.patch_card.call_count, 0)  # Card redraw deferred until after /sync/ack.
+        self.assertEqual(len(later), 1)
+        card_lanes.run_follow_ups(later, self.app.runtime.log)
+        self.assertEqual(self.app.messenger.patch_card.call_count, 1)
+
 
 class PendingTest(TidyCase):
     """The owner, 2026-11-18 23:17-23:19: 怎么可能没有专项呢 / 为啥现在我点了整理专项说不需要呢 — a proposal still waiting is
