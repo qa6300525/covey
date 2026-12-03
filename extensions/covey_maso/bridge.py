@@ -241,6 +241,8 @@ class Turn:
         self.last_reasoning_at = 0.0
         self.last_output_at = 0.0
         self.subagents = {}
+        self.subagent_usage = {}  # agent_id -> {msg_id: (prompt, completion, cached)}
+        self.subagent_content = {}  # agent_id -> latest assistant content
 
     def usage(self):
         if self.counts and all(value is not None for value in self.counts.values()):
@@ -262,20 +264,54 @@ class Turn:
             payload["context_window"] = self.context_window
         return payload
 
-    def _ensure_subagent(self, agent_id, name, ts):
+    def _ensure_subagent(self, agent_id, name, ts, *, description="", parent_id=""):
         info = self.subagents.get(agent_id)
         if info is None:
             info = {"name": str(name or agent_id)[:80], "started_at": ts, "status": "running"}
+            if description:
+                info["description"] = str(description).strip()
+            if parent_id and parent_id != self.root:
+                info["parent_id"] = parent_id
             self.subagents[agent_id] = info
             self.emit("agent_state", {"id": agent_id, **info})
-        elif name and info["name"] == agent_id and str(name) != info["name"]:
-            info["name"] = str(name)[:80]
-            self.emit("agent_state", {"id": agent_id, **info})
+        else:
+            changed = False
+            if name and info["name"] == agent_id and str(name) != info["name"]:
+                info["name"] = str(name)[:80]
+                changed = True
+            if description and len(str(description).strip()) > len(str(info.get("description") or "")):
+                info["description"] = str(description).strip()
+                changed = True
+            if parent_id and parent_id != self.root and not info.get("parent_id"):
+                info["parent_id"] = parent_id
+                changed = True
+            if changed:
+                self.emit("agent_state", {"id": agent_id, **info})
         return info
+
+    def _emit_subagent_usage(self):
+        agents = {}
+        for sid, msgs in self.subagent_usage.items():
+            inp = sum(v[0] for v in msgs.values())
+            out = sum(v[1] for v in msgs.values())
+            cached = sum(v[2] for v in msgs.values())
+            info = self.subagents.get(sid) or {}
+            agents[sid] = {
+                "name": info.get("name") or sid,
+                "level": 2 if info.get("parent_id") else 1,
+                "input_tokens": inp,
+                "cache_read_tokens": cached,
+                "cache_write_tokens": 0,
+                "output_tokens": out,
+            }
+        if agents:
+            self.emit("subtask_usage", {"agents": agents, "unreported": 0, "pending": 0})
 
     def _receive_subagent(self, agent_id, event, data, ts):
         if event == "agent_start":
-            self._ensure_subagent(agent_id, data.get("agent_name"), ts)
+            desc = str(data.get("prompt") or data.get("task") or data.get("description") or "").strip()
+            pid = str(data.get("parent_agent_id") or "").strip()
+            self._ensure_subagent(agent_id, data.get("agent_name"), ts, description=desc, parent_id=pid)
         elif event == "tool_use":
             call_id = data.get("tool_call_id")
             if isinstance(call_id, str) and call_id:
@@ -289,17 +325,36 @@ class Turn:
                 meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
                 extra = {"exit_code": meta["exit_code"]} if type(meta.get("exit_code")) is int else {}
                 self.steps.finish(call_id, ok, ts, **extra)
+        elif event == "post_llm_response":
+            self._ensure_subagent(agent_id, data.get("agent_name"), ts)
+            content = data.get("content")
+            if isinstance(content, str) and content.strip():
+                self.subagent_content[agent_id] = content.strip()
+            msg_id = data.get("id")
+            usage = data.get("usage") or {}
+            inp, out = usage.get("prompt_tokens"), usage.get("completion_tokens")
+            if isinstance(msg_id, str) and msg_id and type(inp) is int and type(out) is int and inp >= 0 and out >= 0:
+                cached = usage.get("cached_tokens")
+                cached_int = cached if type(cached) is int and cached >= 0 else 0
+                self.subagent_usage.setdefault(agent_id, {})[msg_id] = (inp, out, cached_int)
+                self._emit_subagent_usage()
         elif event == "agent_end":
             info = self._ensure_subagent(agent_id, data.get("agent_name"), ts)
             reason = data.get("stop_reason")
             status = "completed" if reason == "completed" else ("interrupted" if reason == "aborted" else "errored")
             info["status"] = status
             info["ended_at"] = ts
+            summary = str(data.get("last_message") or self.subagent_content.get(agent_id) or "").strip()
+            if summary:
+                info["summary"] = summary
             self.emit("agent_state", {"id": agent_id, **info})
         elif event == "agent_error":
             info = self._ensure_subagent(agent_id, data.get("agent_name"), ts)
             info["status"] = "errored"
             info["ended_at"] = ts
+            summary = str(data.get("error") or data.get("message") or "").strip()
+            if summary:
+                info["summary"] = summary
             self.emit("agent_state", {"id": agent_id, **info})
 
     def _append_stream_text(self, chunk, offset):

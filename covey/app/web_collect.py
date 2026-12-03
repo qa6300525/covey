@@ -776,9 +776,18 @@ class Collector:
         # on a launch card that can still start it (``form``, its record).
         form = board_read.launch_form(state, topic, chat) if latest and latest.get("status") == board_read.START else {}
         starts = bool(form)
-        # 在做 only because its @-model subagents run (data contract v37 subagents_only): no turn of the main model is queued or
-        # runs, nothing waits for the owner. What he says meanwhile is queued behind their handover (app/web_ops.py say).
-        subagents_only = (not (butler or project) and self.live_subagents(topic) > 0
+        sub_cards, sub_turns_map = ([], {})
+        if not (butler or project):
+            try:
+                parent_sids = core_subagents.topic_session_ids(state, topic, records)
+                sub_cards, sub_turns_map = core_subagents.sync_topic_subagents(state, topic, parent_sids)
+            except (OSError, ValueError):  # never block topic sync
+                sub_cards, sub_turns_map = [], {}
+        live_cards = sum(1 for card in sub_cards if card.get("status") in core_subagents.ACTIVE_STATUSES)
+        live_sub = max(live_cards, self.live_subagents(topic))
+        # 在做 only because its subagents run (data contract v37 subagents_only): no turn of the main model is queued or
+        # runs, nothing waits for the owner.
+        subagents_only = (not (butler or project) and live_sub > 0
                           and not any(record.get("status") in RUNNING for record in records)
                           and not (starts or any(board_read.asks(row) for row in questions)))
         word = self.word(records, latest, questions, starts, subagents=subagents_only)
@@ -858,21 +867,12 @@ class Collector:
         joined = projects.joined_at(self.projects.get(found.id) or {}, topic) if found is not None and project is None else None
         if joined:
             body["joined_at"] = joined
-        sub_cards, sub_turns_map = ([], {})
-        if not (butler or project):
-            try:
-                parent_sids = core_subagents.topic_session_ids(state, topic, records)
-                sub_cards, sub_turns_map = core_subagents.sync_topic_subagents(state, topic, parent_sids)
-            except (OSError, ValueError):  # never block topic sync
-                sub_cards, sub_turns_map = [], {}
         if sub_cards:
             body["subagents"] = sub_cards
-        live_cards = sum(1 for card in sub_cards if card.get("status") in core_subagents.ACTIVE_STATUSES)
-        if live_cards:  # Data contract v37: the subagents that are 在做, whether the main model runs or not.
-            body["subagents_live"] = live_cards
+        if live_sub:  # Data contract v37: the subagents that are 在做, whether the main model runs or not.
+            body["subagents_live"] = live_sub
         if subagents_only:
             body["subagents_only"] = True
-            body["subagents_live"] = max(live_cards, self.live_subagents(topic))
         if not butler:
             try:
                 raw_councils = core_council.list_councils(state, topic)

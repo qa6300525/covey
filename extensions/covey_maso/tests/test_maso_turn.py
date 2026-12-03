@@ -189,6 +189,37 @@ class MasoTurnTest(unittest.TestCase):
         snapshots = [d["text"] for k, d in emitted if k == "answer_snapshot"]
         self.assertEqual(snapshots[-1], "已完成排查。")
 
+    def test_subagent_emits_description_summary_and_subtask_usage_without_polluting_root(self):
+        from covey_maso.bridge import Turn
+
+        emitted = []
+        turn = Turn("root", "in-1", emit=lambda kind, data: emitted.append((kind, data)))
+        turn.receive("message_injected", {"agent_id": "root", "injected": [{"id": "in-1"}], "ts": 200.0})
+        turn.receive("agent_start", {
+            "agent_id": "worker-2", "agent_name": "测试分析师",
+            "prompt": "只读分析测试覆盖率", "parent_agent_id": "root", "ts": 201.0,
+        })
+        turn.receive("post_llm_response", {
+            "agent_id": "worker-2", "agent_name": "测试分析师", "id": "sub-msg-1",
+            "content": "覆盖率 92%",
+            "usage": {"prompt_tokens": 800, "completion_tokens": 120, "cached_tokens": 300},
+            "ts": 202.0,
+        })
+        turn.receive("agent_end", {
+            "agent_id": "worker-2", "agent_name": "测试分析师",
+            "stop_reason": "completed", "last_message": "分析结论：核心路径全覆盖", "ts": 203.0,
+        })
+        self.assertIsNone(turn.usage())  # Root usage stays untouched
+        agent_events = [d for k, d in emitted if k == "agent_state"]
+        self.assertEqual(agent_events[0].get("description"), "只读分析测试覆盖率")
+        self.assertEqual(agent_events[-1].get("status"), "completed")
+        self.assertEqual(agent_events[-1].get("summary"), "分析结论：核心路径全覆盖")
+        sub_usages = [d for k, d in emitted if k == "subtask_usage"]
+        self.assertEqual(len(sub_usages), 1)
+        self.assertEqual(sub_usages[0]["agents"]["worker-2"]["input_tokens"], 800)
+        self.assertEqual(sub_usages[0]["agents"]["worker-2"]["output_tokens"], 120)
+        self.assertEqual(sub_usages[0]["agents"]["worker-2"]["cache_read_tokens"], 300)
+
     def test_run_emits_trace_finished_on_completion_and_failure(self):
         from covey_maso import bridge
         from covey.core.harness import RunCallbacks, RunRequest

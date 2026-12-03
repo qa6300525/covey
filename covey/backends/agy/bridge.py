@@ -229,6 +229,88 @@ def tool_summary(home, conversation, index, parameters):
     return None
 
 
+SENDER_UUID_RE = re.compile(r"sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.I)
+
+
+def _scan_json_objects(payload: bytes, *, max_bytes: int = SUMMARY_BYTES, max_tries: int = SUMMARY_TRIES) -> list[dict]:
+    if not isinstance(payload, (bytes, bytearray)):
+        return []
+    text = bytes(payload[:max_bytes]).decode("utf-8", "replace")
+    decoder = json.JSONDecoder()
+    found, at, tried = [], text.find("{"), 0
+    while at != -1 and tried < max_tries:
+        tried += 1
+        try:
+            obj = decoder.raw_decode(text, at)[0]
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict):
+            found.append(obj)
+        at = text.find("{", at + 1)
+    return found
+
+
+def subagent_invoke_info(home, conversation, index) -> dict | None:
+    """Read an invoke_subagent step's Prompt, Role, TypeName and created conversationId from agy's local WAL db."""
+    if not home or not isinstance(conversation, str) or not UUID_RE.fullmatch(conversation) or type(index) is not int:
+        return None
+    path = Path(home) / CONVERSATIONS / f"{conversation}.db"
+    try:
+        if not path.is_file():
+            return None
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
+            row = db.execute("SELECT step_payload FROM steps WHERE idx = ?", (index,)).fetchone()
+    except (sqlite3.Error, OSError, ValueError):
+        return None
+    if not row or not isinstance(row[0], (bytes, bytearray)):
+        return None
+    out = {}
+    for obj in _scan_json_objects(row[0]):
+        if isinstance(obj.get("Prompt"), str) and obj["Prompt"].strip() and not out.get("prompt"):
+            out["prompt"] = obj["Prompt"].strip()
+        if isinstance(obj.get("Role"), str) and obj["Role"].strip() and not out.get("role"):
+            out["role"] = obj["Role"].strip()
+        if isinstance(obj.get("TypeName"), str) and obj["TypeName"].strip() and not out.get("type_name"):
+            out["type_name"] = obj["TypeName"].strip()
+        cid = obj.get("conversationId") or obj.get("conversation_id")
+        if isinstance(cid, str) and UUID_RE.fullmatch(cid) and not out.get("conversation_id"):
+            out["conversation_id"] = cid
+    return out or None
+
+
+def subagent_message_info(home, conversation, index) -> dict | None:
+    """Read a system_message step's sender subagent conversationId and message body from agy's local WAL db."""
+    if not home or not isinstance(conversation, str) or not UUID_RE.fullmatch(conversation) or type(index) is not int:
+        return None
+    path = Path(home) / CONVERSATIONS / f"{conversation}.db"
+    try:
+        if not path.is_file():
+            return None
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
+            row = db.execute("SELECT step_payload FROM steps WHERE idx = ?", (index,)).fetchone()
+    except (sqlite3.Error, OSError, ValueError):
+        return None
+    if not row or not isinstance(row[0], (bytes, bytearray)):
+        return None
+    payload = row[0]
+    text = bytes(payload[:SUMMARY_BYTES]).decode("utf-8", "replace")
+    m = SENDER_UUID_RE.search(text)
+    if not m:
+        return None
+    sender = m.group(1)
+    message = ""
+    for obj in _scan_json_objects(payload):
+        msg = obj.get("Message") or obj.get("message")
+        if isinstance(msg, str) and msg.strip():
+            message = msg.strip()
+            break
+    if not message:
+        marker = text.find("content=")
+        if marker >= 0:
+            message = text[marker + len("content="):].split("\x00", 1)[0].strip()
+    return {"conversation_id": sender, "message": message}
+
+
 SERVERS_OPEN, SERVERS_CLOSE = b"<mcp_servers>", b"</mcp_servers>"
 GEN_ROWS = 16
 
@@ -366,17 +448,167 @@ class AntigravityEventAdapter:
         # waits for the running step instead of stopping it (AgyControl.steer).
         self.control = None
         self.open = set()  # The step keys the control was told are running (``step_started``) and not yet ended.
+        self.subagents = {}  # confirmed subagent conversation_id -> agent_state dict
+        self.pending_subagent_steps = {}  # unconfirmed conversation_id -> [(step, now)] until invoke/system_message confirms it
+        self.subagent_texts = {}  # subagent conversation_id -> {step_key: accumulated text}
+        self.subagent_usage = {}  # subagent conversation_id -> {"input_tokens", "output_tokens", "cache_read_tokens"}
 
     @property
     def tools(self):
         return self.steps.steps
 
+    def _subagent_db_path(self, sub_id: str) -> str:
+        if not self.home or not UUID_RE.fullmatch(sub_id):
+            return ""
+        candidate = Path(self.home) / CONVERSATIONS / f"{sub_id}.db"
+        try:
+            resolved = candidate.resolve()
+            return str(resolved)
+        except OSError:
+            return str(candidate)
+
+    def _upsert_subagent(self, sub_id, now, *, name="", role="", description="", status="running", summary="", ended_at=None):
+        sub_id = str(sub_id or "").strip()
+        if not sub_id:
+            return None
+        cur = self.subagents.get(sub_id)
+        if cur is None:
+            cur = {"id": sub_id, "name": str(name or role or sub_id[:8])[:80], "started_at": now, "status": status}
+            if role:
+                cur["role"] = str(role)[:80]
+            if description:
+                cur["description"] = str(description).strip()
+            if self.model:
+                cur["model"] = self.model
+            db_path = self._subagent_db_path(sub_id)
+            if db_path:
+                cur["rollout_path"] = db_path
+            if summary:
+                cur["summary"] = str(summary).strip()
+            if ended_at is not None:
+                cur["ended_at"] = ended_at
+            self.subagents[sub_id] = cur
+            self.emit("agent_state", cur.copy())
+            pending = self.pending_subagent_steps.pop(sub_id, None) or []
+            for p_step, p_now in pending:
+                self._apply_subagent_step(sub_id, p_step, p_now)
+            return cur
+        changed = False
+        if name and cur.get("name") in ("", "子任务", sub_id, sub_id[:8]):
+            cur["name"] = str(name)[:80]
+            changed = True
+        if role and not cur.get("role"):
+            cur["role"] = str(role)[:80]
+            changed = True
+        if description and len(str(description).strip()) > len(str(cur.get("description") or "")):
+            cur["description"] = str(description).strip()
+            changed = True
+        if summary and len(str(summary).strip()) > len(str(cur.get("summary") or "")):
+            cur["summary"] = str(summary).strip()
+            changed = True
+        if status and status != cur.get("status"):
+            if not (cur.get("status") in {"completed", "errored", "interrupted"} and status == "running"):
+                cur["status"] = status
+                changed = True
+        if ended_at is not None and not cur.get("ended_at"):
+            cur["ended_at"] = ended_at
+            changed = True
+        if changed:
+            self.emit("agent_state", cur.copy())
+        return cur
+
+    def _emit_subagent_usage(self):
+        agents = {}
+        for sid, counts in self.subagent_usage.items():
+            info = self.subagents.get(sid) or {}
+            agents[sid] = {
+                "name": info.get("name") or sid[:8],
+                "level": 1,
+                "input_tokens": counts["input_tokens"],
+                "cache_read_tokens": counts["cache_read_tokens"],
+                "cache_write_tokens": 0,
+                "output_tokens": counts["output_tokens"],
+            }
+        if agents:
+            self.emit("subtask_usage", {"agents": agents, "unreported": 0, "pending": 0})
+
+    def _record_invoke_subagent(self, step, parameters, info, index, now):
+        sub_info = step.get("subagent_info") if isinstance(step.get("subagent_info"), dict) else {}
+        listed = sub_info.get("subagents") if isinstance(sub_info.get("subagents"), list) else []
+        first = listed[0] if listed and isinstance(listed[0], dict) else {}
+        db_info = subagent_invoke_info(self.home, self.conversation, index) if self.home else None
+        db_info = db_info or {}
+        sub_id = str(db_info.get("conversation_id") or first.get("conversation_id") or first.get("id") or "").strip()
+        if not sub_id:
+            return
+        name = str(first.get("role") or db_info.get("role") or parameters.get("Role") or first.get("type_name")
+                   or db_info.get("type_name") or parameters.get("TypeName") or "").strip()
+        role = str(first.get("type_name") or db_info.get("type_name") or parameters.get("TypeName") or "").strip()
+        desc = str(db_info.get("prompt") or parameters.get("Prompt") or "").strip()
+        state = step.get("state")
+        failed = ended(state) and (state != "DONE" or bool(info.get("error")))
+        if failed:
+            self._upsert_subagent(sub_id, now, name=name, role=role, description=desc, status="errored",
+                                  summary=str(info.get("error") or ""), ended_at=now)
+        else:
+            self._upsert_subagent(sub_id, now, name=name, role=role, description=desc, status="running")
+
+    def _apply_subagent_step(self, sub_id, step, now):
+        kind, index = step.get("step_type"), step.get("step_index")
+        skey = f"sub-{sub_id[:8]}-{self.segment}-{index}"
+        if kind == "tool":
+            info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+            native = str(step.get("tool_name") or info.get("name") or "tool")
+            parameters = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+            detail = tool_detail(tool_inputs(parameters), DETAIL_KEYS, "")[:DETAIL_CHARS]
+            if skey not in self.steps:
+                self.steps.start(skey, TOOL_NAMES.get(native, native), detail, now, child_id=sub_id)
+            state = step.get("state")
+            if ended(state):
+                self.steps.finish(skey, state == "DONE" and not info.get("error"), now)
+        elif kind == "agent_response":
+            delta = step.get("text_delta")
+            if isinstance(delta, str) and delta:
+                bucket = self.subagent_texts.setdefault(sub_id, {})
+                bucket[skey] = bucket.get(skey, "") + delta
+            if step.get("state") == "DONE":
+                counts = usage_counts(step.get("usage"))
+                if counts is not None:
+                    out_t, uncached, read_t = counts
+                    acc = self.subagent_usage.setdefault(sub_id, {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0})
+                    acc["input_tokens"] += (uncached or 0) + (read_t or 0)
+                    acc["output_tokens"] += (out_t or 0)
+                    acc["cache_read_tokens"] += (read_t or 0)
+                    self._emit_subagent_usage()
+
+    def accept_subagent(self, step, now):
+        """Handle a subagent's own step_update (conversation_id != root).
+        Only subagents confirmed by invoke_subagent or system_message are published; earlier steps are buffered."""
+        if not isinstance(step, dict):
+            return
+        sub_id = str(step.get("conversation_id") or "").strip()
+        if not sub_id:
+            return
+        if sub_id not in self.subagents:
+            buf = self.pending_subagent_steps.setdefault(sub_id, [])
+            if len(buf) < 200:
+                buf.append((step, now))
+            return
+        self._apply_subagent_step(sub_id, step, now)
+
     def accept(self, row, now):
         if row.get("event") == "result":
+            res = row.get("result") if isinstance(row.get("result"), dict) else {}
             if not self.counted and self.fresh:  # No model request said its usage: the turn's total, untimed.
-                res = row.get("result") if isinstance(row.get("result"), dict) else {}
                 turns = res.get("num_turns")
                 self.add_usage(res.get("usage"), single_request=turns in (None, 1))
+            ok = res.get("status") == "SUCCESS"
+            for sid, info in list(self.subagents.items()):
+                if info.get("status") == "running":
+                    texts = self.subagent_texts.get(sid) or {}
+                    last_txt = "".join(texts.values()).strip() if texts else ""
+                    self._upsert_subagent(sid, now, status="completed" if ok else "errored",
+                                          summary=last_txt, ended_at=now)
             return
         step = row.get("step_update")
         if row.get("event") != "step_update" or not isinstance(step, dict):
@@ -399,6 +631,11 @@ class AntigravityEventAdapter:
                                single_request=True)
         elif kind == "system_message":
             self.notes.to_notes(now)  # A subagent came back: what the model wrote before it is a progress note.
+            if ended(step.get("state")):
+                msg_info = subagent_message_info(self.home, self.conversation, index) if self.home else None
+                if msg_info and msg_info.get("conversation_id"):
+                    self._upsert_subagent(msg_info["conversation_id"], now, status="completed",
+                                          summary=msg_info.get("message") or "", ended_at=now)
         elif kind in ("tool", "subagent"):
             info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
             native = str(step.get("tool_name") or info.get("name") or "tool")
@@ -407,6 +644,8 @@ class AntigravityEventAdapter:
                 self.notes.to_notes(now)
                 self.steps.start(key, TOOL_NAMES.get(native, native),
                                  self.detail(key, native, parameters, index, step.get("subagent_info")), now)
+            if kind == "subagent" or native == "invoke_subagent":
+                self._record_invoke_subagent(step, parameters, info, index, now)
             state = step.get("state")
             if not ended(state):
                 if self.control is not None and key not in self.open:
@@ -922,6 +1161,10 @@ class StreamRows:
                 pass  # Only StallWatch reads it.
             if step.get("conversation_id") not in (None, self.sid):
                 # A subagent's steps carry their own conversation; never the root's answer.
+                try:
+                    self.adapter.accept_subagent(step, time.time())
+                except Exception:
+                    pass
                 return
             index = step.get("step_index")
             if type(index) is int:
