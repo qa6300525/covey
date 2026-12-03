@@ -220,6 +220,45 @@ class MasoTurnTest(unittest.TestCase):
         self.assertEqual(sub_usages[0]["agents"]["worker-2"]["output_tokens"], 120)
         self.assertEqual(sub_usages[0]["agents"]["worker-2"]["cache_read_tokens"], 300)
 
+    def test_root_waits_for_async_subagents_and_captures_task_prompt(self):
+        from covey_maso.bridge import Turn
+
+        emitted = []
+        turn = Turn("root", "in-1", emit=lambda kind, data: emitted.append((kind, data)))
+        turn.receive("message_injected", {"agent_id": "root", "injected": [{"id": "in-1"}], "ts": 300.0})
+        turn.receive("tool_use", {
+            "agent_id": "root", "tool_call_id": "c-task", "tool": "Task",
+            "args": {"description": "check readme", "tasks": [{"subagent_name": "readme_checker", "prompt": "统计 README 行数"}]},
+            "ts": 301.0,
+        })
+        turn.receive("agent_start", {"agent_id": "readme_checker-1a2b", "agent_name": "readme_checker", "ts": 301.5})
+        turn.receive("post_llm_response", {"agent_id": "root", "id": "m-wait", "content": "等待子 Agent 返回。", "ts": 302.0})
+        turn.receive("turn_end", {"agent_id": "root", "outcome": "completed", "message_id": "m-wait", "ts": 302.1})
+        # Root goes IDLE while subagent is still running -> must NOT finish yet!
+        self.assertIsNone(turn.receive("agent_end", {
+            "agent_id": "root", "stop_reason": "completed", "last_message": "等待子 Agent 返回。", "ts": 302.2,
+        }))
+        # Subagent runs tool, reports via SendMessage, finishes
+        turn.receive("tool_use", {
+            "agent_id": "readme_checker-1a2b", "agent_name": "readme_checker", "tool_call_id": "sub-c1",
+            "tool": "SendMessage", "args": {"agent_id": "root", "message": "README 共 188 行"}, "ts": 305.0,
+        })
+        turn.receive("agent_end", {
+            "agent_id": "readme_checker-1a2b", "agent_name": "readme_checker", "stop_reason": "completed", "ts": 306.0,
+        })
+        # Subagent wakes root via message_injected -> must NOT raise identity_mismatch
+        turn.receive("message_injected", {"agent_id": "root", "injected": [{"id": "wake-msg-1"}], "ts": 306.5})
+        turn.receive("post_llm_response", {"agent_id": "root", "id": "m-final", "content": "子 Agent 统计 README 共 188 行。", "ts": 308.0})
+        turn.receive("turn_end", {"agent_id": "root", "outcome": "completed", "message_id": "m-final", "ts": 308.1})
+        ans = turn.receive("agent_end", {
+            "agent_id": "root", "stop_reason": "completed", "last_message": "子 Agent 统计 README 共 188 行。", "ts": 308.2,
+        })
+        self.assertEqual(ans, ("m-final", "子 Agent 统计 README 共 188 行。"))
+        agent_events = [d for k, d in emitted if k == "agent_state"]
+        self.assertEqual(agent_events[0].get("description"), "统计 README 行数")
+        self.assertEqual(agent_events[-1].get("status"), "completed")
+        self.assertEqual(agent_events[-1].get("summary"), "README 共 188 行")
+
     def test_run_emits_trace_finished_on_completion_and_failure(self):
         from covey_maso import bridge
         from covey.core.harness import RunCallbacks, RunRequest

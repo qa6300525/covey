@@ -243,6 +243,8 @@ class Turn:
         self.subagents = {}
         self.subagent_usage = {}  # agent_id -> {msg_id: (prompt, completion, cached)}
         self.subagent_content = {}  # agent_id -> latest assistant content
+        self.pending_task_prompts = {}  # subagent_name -> prompt captured from Task/Fork args
+        self.waiting_subagents = False  # True when root entered IDLE waiting for async subagents to finish
 
     def usage(self):
         if self.counts and all(value is not None for value in self.counts.values()):
@@ -264,12 +266,45 @@ class Turn:
             payload["context_window"] = self.context_window
         return payload
 
+    def _match_pending_prompt(self, agent_id, name):
+        for candidate in (str(name or "").strip(), str(agent_id or "").strip()):
+            if not candidate:
+                continue
+            if candidate in self.pending_task_prompts:
+                return self.pending_task_prompts[candidate]
+            base = re.sub(r"-[0-9a-f]{4,}$", "", candidate)
+            if base in self.pending_task_prompts:
+                return self.pending_task_prompts[base]
+        return ""
+
+    def _capture_task_prompts(self, tool_name, args):
+        if not isinstance(args, dict):
+            return
+        tname = str(tool_name or "").strip().lower()
+        if tname == "task" and isinstance(args.get("tasks"), list):
+            for item in args["tasks"]:
+                if isinstance(item, dict) and item.get("subagent_name") and item.get("prompt"):
+                    self.pending_task_prompts[str(item["subagent_name"]).strip()] = str(item["prompt"]).strip()
+        elif tname == "fork" and args.get("prompt"):
+            key = str(args.get("agent_name") or "").strip()
+            if key:
+                self.pending_task_prompts[key] = str(args["prompt"]).strip()
+        elif tname == "exec" and isinstance(args.get("code"), str) and "Task" in args["code"]:
+            code = args["code"]
+            for m in re.finditer(r'subagent_name\s*:\s*["\']([^"\']+)["\']', code):
+                sname = m.group(1).strip()
+                window = code[max(0, m.start() - 600):m.end() + 600]
+                pm = re.search(r'prompt\s*:\s*["\']([^"\']{4,600})["\']', window)
+                if pm and sname not in self.pending_task_prompts:
+                    self.pending_task_prompts[sname] = pm.group(1).strip()
+
     def _ensure_subagent(self, agent_id, name, ts, *, description="", parent_id=""):
+        desc = str(description or "").strip() or self._match_pending_prompt(agent_id, name)
         info = self.subagents.get(agent_id)
         if info is None:
             info = {"name": str(name or agent_id)[:80], "started_at": ts, "status": "running"}
-            if description:
-                info["description"] = str(description).strip()
+            if desc:
+                info["description"] = desc
             if parent_id and parent_id != self.root:
                 info["parent_id"] = parent_id
             self.subagents[agent_id] = info
@@ -279,8 +314,8 @@ class Turn:
             if name and info["name"] == agent_id and str(name) != info["name"]:
                 info["name"] = str(name)[:80]
                 changed = True
-            if description and len(str(description).strip()) > len(str(info.get("description") or "")):
-                info["description"] = str(description).strip()
+            if desc and len(desc) > len(str(info.get("description") or "")):
+                info["description"] = desc
                 changed = True
             if parent_id and parent_id != self.root and not info.get("parent_id"):
                 info["parent_id"] = parent_id
@@ -316,8 +351,13 @@ class Turn:
             call_id = data.get("tool_call_id")
             if isinstance(call_id, str) and call_id:
                 self._ensure_subagent(agent_id, data.get("agent_name"), ts)
+                args = data.get("args")
+                if str(data.get("tool") or "").strip().lower() == "sendmessage" and isinstance(args, dict):
+                    msg = str(args.get("message") or "").strip()
+                    if msg:
+                        self.subagent_content[agent_id] = msg
                 self.steps.start(call_id, _normalize_tool_name(data.get("tool")),
-                                 _extract_tool_detail(data.get("args")), ts, child_id=agent_id)
+                                 _extract_tool_detail(args), ts, child_id=agent_id)
         elif event == "tool_result":
             call_id = data.get("tool_call_id")
             if isinstance(call_id, str) and call_id in self.steps:
@@ -371,6 +411,10 @@ class Turn:
             if self.input_id in ids:
                 self.injected = True
                 self.sent_at = ts
+            elif self.injected and self.waiting_subagents:
+                # A finished async subagent woke the root agent via SendMessage.
+                self.waiting_subagents = False
+                self.sent_at = ts
             elif self.injected:
                 raise ReplyError("会话在运行期间收到其他输入", "identity_mismatch")
             return
@@ -419,6 +463,7 @@ class Turn:
             elif self.stream_text:
                 self.stream_text = ""
                 self.emit("answer_snapshot", {"text": ""})
+            self._capture_task_prompts(data.get("tool"), data.get("args"))
             call_id = data.get("tool_call_id")
             if isinstance(call_id, str) and call_id:
                 self.steps.start(call_id, _normalize_tool_name(data.get("tool")),
@@ -467,6 +512,13 @@ class Turn:
         elif event == "agent_end":
             if data.get("stop_reason") != "completed":
                 raise ReplyError("MASO 主任务没有完成", "root_incomplete")
+            if any(info.get("status") == "running" for info in self.subagents.values()):
+                # Root entered IDLE while async subagents are still running; keep listening until they report back.
+                self.waiting_subagents = True
+                if self.notes.held:
+                    self.notes.to_notes(ts)
+                self.stream_text = ""
+                return None
             text = data.get("last_message")
             if not isinstance(text, str) or not text.strip() or not self.message_id:
                 raise ReplyError("MASO 没有已确认的主回复", "output_missing")
