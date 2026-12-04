@@ -57,7 +57,7 @@
 .cv .search-panel .col { width: 100%; }
 
 .cv.m .search-dialog {
-  /* 顶层浮层独自避开安全区，不能依赖页面顶栏的留白。 */
+  /* Top-layer dialogs reserve their own safe area, independently of page headers. */
   --search-height: calc(var(--vvh, 100dvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom));
 
   top: calc(var(--vvt, 0px) + env(safe-area-inset-top));
