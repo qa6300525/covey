@@ -129,7 +129,8 @@ def run_mode_of(workdir):
         return "direct"
 
 
-def switch_topic(topics, ctx, chat, form, name, model, effort, work_mode="", *, place=None, redaction=None):
+def switch_topic(topics, ctx, chat, form, name, model, effort, work_mode="", *, place=None, redaction=None,
+                 reason=""):
     """Rebind the topic to `name`/`model`/`effort` in `work_mode` ("" the default) and, with ``place``
     ({workspace, workdir, run_mode, branch}), in another directory; returns (outgoing, incoming) bindings.
     A new work mode or place alone is a switch too: like any, it starts a fresh session. ``redaction``
@@ -145,9 +146,9 @@ def switch_topic(topics, ctx, chat, form, name, model, effort, work_mode="", *, 
         if (topic.get("harness_id") != form["harness_id"]
                 or topic.get("binding_revision", 1) != form["binding_revision"]):
             raise ValueError("话题配置已变化，请在最新的任务卡上重新打开换配置")
-        reason = busy_reason(topics, ctx, chat)
-        if reason:
-            raise ValueError(reason)
+        busy = busy_reason(topics, ctx, chat)
+        if busy:
+            raise ValueError(busy)
         redacting = topic.get(REDACTION_KEY) is True
         redaction = redacting if redaction is None else redaction
         rebind = (place is not None or (name, model, effort, work_mode) != (
@@ -197,7 +198,8 @@ def switch_topic(topics, ctx, chat, form, name, model, effort, work_mode="", *, 
             topic.pop("work_mode", None)
         set_redaction(topic, redaction)
         topic.setdefault("switches", []).append({"at": time.time(), "revision": revision, "job_id": form.get("job_id"),
-                                                 "from": outgoing, "to": incoming})
+                                                 "from": outgoing, "to": incoming,
+                                                 **({"reason": reason} if reason else {})})
         write_json(topic_dir / "topic.json", topic, ensure_ascii=False, indent=2)
     if place:
         touch_workspace(ctx.state_dir, ctx.default_workdir, place["workspace"])

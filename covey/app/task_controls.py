@@ -573,22 +573,46 @@ class TaskControls(Redelivery):
         found = subagent_recovery.collect(self.harness, ctx, record)
         return {"subagents": found} if found else {}
 
-    def requeue(self, ctx, chat_id, message_id, record, *, automatic=0):
+    def retry_after_fallback(self, ctx: BridgeContext, chat_id: str, message_id: str, record: dict,
+                             fallback_info: dict) -> str:
+        """Queue a continuation turn on the newly switched fallback binding after resource exhaustion."""
+        with topic_lock(ctx):
+            active = self.runtime.jobs.topic_jobs(ctx.topic_id, chat_id)
+            if active:
+                return "本话题还有运行或排队的任务，未自动接续。"
+            fresh = find_job_record(ctx.state_dir, record["key"])
+            if not fresh or fresh.get("retried_by"):
+                return "本话题任务已重试，未重复入队。"
+            decided = recovery.classify(fresh, saved=lambda: has_saved_reply(ctx, fresh), native_live_question=lambda: any(
+                row.get("native_live_question") is True for _, row in directory_store(ctx.state_dir / "questions").query(
+                    job_id=fresh["job_id"], topic_id=ctx.topic_id, chat_id=chat_id)))
+            if decided.kind != recovery.REQUEUE:
+                return "该任务不适合自动重新执行。"
+            return self.requeue(ctx, chat_id, message_id, fresh, automatic=1, fallback_info=fallback_info)
+
+    def requeue(self, ctx, chat_id, message_id, record, *, automatic=0, fallback_info=None):
         """Queue the recorded task again with its recorded model settings, under the topic's
-        current binding (a click on a stale card was refused before this)."""
+        current binding (a click on a stale card was refused before this). When ``fallback_info`` is given,
+        the task continues under the topic's newly switched fallback model and budget."""
         self.runtime.refuse_new_job()  # Not in a task runner (its retries are bot_only): before anything is written.
-        kind = auto_retry.kind_of(record) if automatic else ""
+        kind = auto_retry.AUTO_FALLBACK if fallback_info else (auto_retry.kind_of(record) if automatic else "")
         if automatic and not kind:
             return "自动重试记录缺少有效类型，请手动检查并继续。"
         history = recent_history(ctx.history_path)
-        counts = auto_retry.chain_counts(record, automatic)
+        counts = ({name: 0 for name in auto_retry.COUNTS} if fallback_info
+                  else auto_retry.chain_counts(record, automatic))
         try:
-            model, effort = strict_recorded_model_settings(record, native_default_model=self.harness.spec.native_default_model)
-            model, effort = self.models.effort_preset(ctx, model, effort)
+            if fallback_info:
+                model, effort = self.models.effort_preset(ctx, ctx.model or "", ctx.effort or "")
+                work_mode = ""
+            else:
+                model, effort = strict_recorded_model_settings(record, native_default_model=self.harness.spec.native_default_model)
+                model, effort = self.models.effort_preset(ctx, model, effort)
+                work_mode = recorded_work_mode(record)
         except ValueError as exc:
             return "无法重试：" + str(exc)
         job = ReplyJob(job_id=self.runtime.jobs.next_id(), user_text=str(record.get("user_text") or ""),
-                       model=model, effort=effort, model_settings_snapshot=True, work_mode=recorded_work_mode(record),
+                       model=model, effort=effort, model_settings_snapshot=True, work_mode=work_mode,
                        prompt_text=str(record.get("prompt_text") or "") or None,
                        recovery_context={
                            "previous_status":record.get("status"),"previous_result":record.get("final_text"),
@@ -613,7 +637,11 @@ class TaskControls(Redelivery):
             # A continuation of such a retry (检查并继续, an automatic retry): still on its older model, its subagents
             # too, and never retried after a refusal (app/policy_retry.py eligible).
             job.policy_retry = dict(record["policy_retry"])
-        queued = auto_retry.queued_line(kind, automatic) if automatic else "重试已入队"
+        if fallback_info:
+            job.auto_fallback = dict(fallback_info)
+            queued = f"原模型资源不可用，已自动切换至 {fallback_info.get('label') or '备用模型'} 接着做"
+        else:
+            queued = auto_retry.queued_line(kind, automatic) if automatic else "重试已入队"
         # A quiet butler turn's (core/placement.py Row.quiet, D1): no card of its own yet (one at the top level
         # is its recovery card), its card held back as the first turn's was, its reactions on the owner's message.
         # A lead's never has a card (Row.task_card), whatever an older release sent for the turn it retries.

@@ -59,7 +59,8 @@ WHY_WORDS = {"no session": "原来的配置还没有会话", "not supported": "�
              "policy refusal": "原会话被安全拒绝停过", "policy fallback": "原会话因官方模型降级停过",
              "policy retry": "原会话是安全拒绝后的重试", "session blocked": "原会话已禁止续接",
              "rewind pending": "更换时还有一步回退没做完", "no redaction record": "这次更换早于交接摘要功能",
-             "device": "原会话在设备上", "workdir missing": "原来的工作目录不在了", "redaction unknown": "读不出脱敏设置"}
+             "device": "原会话在设备上", "workdir missing": "原来的工作目录不在了", "redaction unknown": "读不出脱敏设置",
+             "auto fallback": "原模型资源不可用，已跳过原模型摘要"}
 SUMMARY_PROMPT = (
     "[Bridge 交接请求] 本话题马上换到另一个模型接着做，它看不到这段会话。请为它写一份简短的交接摘要："
     "不要调用任何工具，不要继续做任务，只回复摘要本身。用本话题对话所用的语言写，不超过 1500 字，分这几块："
@@ -340,6 +341,8 @@ class SwitchHandoff:
         workdir = Path(str(old.get("workdir") or ctx.workdir))
         if not old.get("session_id"):
             why = "no session"
+        elif switch.get("reason") == "auto_fallback":
+            why = "auto fallback"
         elif not callable(summarize) or app.harness.context is None:
             why = "not supported"
         elif ready is not None and not ready():
