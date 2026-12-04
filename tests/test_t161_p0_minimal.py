@@ -1,7 +1,6 @@
-"""Regression tests for T161 minimal P0 fixes (exit cleanup isolation, atomic tidy split rollback, and MASO council read-only)."""
+"""Regression tests for T161 minimal P0 fixes (runner finish error propagation, atomic tidy split rollback, and MASO council read-only)."""
 from __future__ import annotations
 
-import json
 import tempfile
 import threading
 import unittest
@@ -20,45 +19,62 @@ from covey.core.topics import topic_file
 
 
 class T161MinimalP0Test(unittest.TestCase):
-    def test_runner_finish_writes_done_and_exit_even_when_intermediate_step_raises(self):
+    def _finish_fixture(self, root: Path):
+        run_dir = root / "run"
+        run_dir.mkdir()
+        gateway = SimpleNamespace(runtime=SimpleNamespace(log=lambda _: None))
+        steering = SimpleNamespace(settle_held_at_end=mock.Mock())
+        app = SimpleNamespace(
+            harness=SimpleNamespace(context=SimpleNamespace(state_dir=root, workdir=root, topic_id="t1", chat_id="c1")),
+            steering=steering,
+        )
+        job = SimpleNamespace(interrupted=False, job_id=1, chat_id="c1", topic_id="t1", workdir=root)
+        setup = SimpleNamespace(
+            gateway=gateway, app=app, job=job, ctx=app.harness.context,
+            started=0.0, previous_timing=None, previous_card_locks=None,
+        )
+        inbox = SimpleNamespace(
+            before=0, stop=threading.Event(),
+            thread=SimpleNamespace(join=lambda timeout=5: None),
+            woken=(None, None),
+        )
+        return run_dir, setup, inbox
+
+    def test_runner_finish_propagates_mark_exit_failure_without_swallowing(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            run_dir = root / "run"
-            run_dir.mkdir()
-            logs = []
-            gateway = SimpleNamespace(runtime=SimpleNamespace(log=logs.append))
-            steering = SimpleNamespace(
-                settle_held_at_end=mock.Mock(side_effect=RuntimeError("boom in settle_held"))
-            )
-            app = SimpleNamespace(
-                harness=SimpleNamespace(context=SimpleNamespace(state_dir=root, workdir=root, topic_id="t1", chat_id="c1")),
-                steering=steering,
-            )
-            job = SimpleNamespace(interrupted=False, job_id=1, chat_id="c1", topic_id="t1", workdir=root)
-            setup = SimpleNamespace(
-                gateway=gateway, app=app, job=job, ctx=app.harness.context,
-                started=0.0, previous_timing=None, previous_card_locks=None,
-            )
-            inbox = SimpleNamespace(
-                before=0, stop=threading.Event(),
-                thread=SimpleNamespace(join=lambda timeout=5: None),
-                woken=(None, None),
-            )
+            run_dir, setup, inbox = self._finish_fixture(Path(tmp))
             with mock.patch.object(runner, "_wait_background"), \
                  mock.patch.object(runner.runner_ipc, "release_wake"), \
-                 mock.patch.object(runner.runner_ipc, "take_inbox", side_effect=RuntimeError("boom in take_inbox")), \
-                 mock.patch.object(runner, "context_for_job", return_value=app.harness.context), \
+                 mock.patch.object(runner.runner_ipc, "take_inbox"), \
+                 mock.patch.object(runner, "context_for_job", return_value=setup.ctx), \
+                 mock.patch.object(runner, "mark_exit", side_effect=OSError("disk full")), \
                  mock.patch.object(runner.timing, "end"), \
                  mock.patch.object(runner.timing, "flush"), \
                  mock.patch.object(runner.timing, "configure"), \
                  mock.patch.object(runner, "configure_card_locks"):
-                runner._finish(setup, run_dir, inbox, "finished")
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    runner._finish(setup, run_dir, inbox, "finished")
 
             self.assertTrue((run_dir / "done.json").is_file())
-            self.assertTrue((run_dir / "exit.json").is_file())
-            self.assertEqual(json.loads((run_dir / "exit.json").read_text())["status"], "finished")
-            self.assertTrue(any("take_inbox" in line for line in logs))
-            self.assertTrue(any("settle_held" in line for line in logs))
+            self.assertFalse((run_dir / "exit.json").exists())
+
+    def test_runner_finish_propagates_intermediate_step_failure_without_faking_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, setup, inbox = self._finish_fixture(Path(tmp))
+            with mock.patch.object(runner, "_wait_background"), \
+                 mock.patch.object(runner.runner_ipc, "release_wake"), \
+                 mock.patch.object(runner.runner_ipc, "take_inbox", side_effect=RuntimeError("boom in take_inbox")), \
+                 mock.patch.object(runner, "context_for_job", return_value=setup.ctx), \
+                 mock.patch.object(runner.timing, "end"), \
+                 mock.patch.object(runner.timing, "flush"), \
+                 mock.patch.object(runner.timing, "configure"), \
+                 mock.patch.object(runner, "configure_card_locks"):
+                with self.assertRaisesRegex(RuntimeError, "boom in take_inbox"):
+                    runner._finish(setup, run_dir, inbox, "finished")
+
+            self.assertTrue((run_dir / "done.json").is_file())
+            self.assertFalse((run_dir / "exit.json").exists())
+            setup.app.steering.settle_held_at_end.assert_not_called()
 
 
     def test_tidy_split_rolls_back_topics_to_original_project_when_create_fails(self):

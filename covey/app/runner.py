@@ -251,33 +251,27 @@ def _serve(setup, directory) -> _Inbox:
 
 
 def _finish(setup, directory, inbox, status) -> None:
-    """How the runner ends, in this order; each step is isolated so an intermediate error never skips
-    done.json or exit.json. Clicks are still served meanwhile: this process owns the card. Its last card writes
-    first; then the bridge may free the topic (done.json) while the uploads finish; then the inbox stops."""
+    """How the runner ends, in this order; a step that raises ends it there, leaving the ones after it undone.
+    Clicks are still served meanwhile: this process owns the card. Its last card writes first; then the bridge
+    may free the topic (done.json) while the uploads finish; then the inbox stops and what came last is served."""
     gateway, app, job, ctx, before = setup.gateway, setup.app, setup.job, setup.ctx, inbox.before
     if job.interrupted and status == "finished":
         status = "interrupted"  # The Bridge's "task runner ended" line says so.
-    for name, step in (
-            ('wait_cards', lambda: _wait_background(before, uploads=False)),
-            ('mark_done', lambda: mark_done(directory, status)),
-            ('wait_uploads', lambda: _wait_background(before)),
-            ('stop_inbox', inbox.stop.set),
-            ('join_inbox', lambda: inbox.thread.join(timeout=5)),
-            ('release_wake', lambda: runner_ipc.release_wake(inbox.woken)),
-            ('take_inbox', lambda: runner_ipc.take_inbox(gateway, app, job, ctx, directory)),
+    for step in (
+            lambda: _wait_background(before, uploads=False),
+            lambda: mark_done(directory, status),
+            lambda: _wait_background(before),
+            inbox.stop.set,
+            lambda: inbox.thread.join(timeout=5),
+            lambda: runner_ipc.release_wake(inbox.woken),
+            lambda: runner_ipc.take_inbox(gateway, app, job, ctx, directory),
             # One held as the job left the registry (its process_reply_job settled those before): marked before
             # exit.json, so the Bridge's finish_detached queues the butler's.
-            ('settle_held', lambda: app.steering.settle_held_at_end(context_for_job(app.harness.context, job), job)),
-            ('wait_final', lambda: _wait_background(before)),
-            ('mark_exit', lambda: mark_exit(directory, status)),
-            ('timing_end', lambda: timing.end(setup.started)),
-            ('timing_flush', timing.flush),
-            ('timing_restore', lambda: timing.configure(setup.previous_timing)),
-            ('card_locks', lambda: configure_card_locks(setup.previous_card_locks))):
-        try:
-            step()
-        except Exception as exc:  # noqa: BLE001 - done.json and exit.json must still be written
-            try:
-                gateway.runtime.log(f'task runner finish step {name} failed: {type(exc).__name__}')
-            except Exception:  # noqa: BLE001
-                pass
+            lambda: app.steering.settle_held_at_end(context_for_job(app.harness.context, job), job),
+            lambda: _wait_background(before),
+            lambda: mark_exit(directory, status),
+            lambda: timing.end(setup.started),
+            timing.flush,
+            lambda: timing.configure(setup.previous_timing),
+            lambda: configure_card_locks(setup.previous_card_locks)):
+        step()
