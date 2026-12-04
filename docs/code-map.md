@@ -50,6 +50,7 @@
 | `app/compact_runner.py` | The butler's idle compaction runner: `bin/covey_runner.py --compact-only` |
 | `app/compaction.py` | The butler's compaction requests: its next turn compacts its native session first |
 | `app/council_cards.py` | 讨论聊天室串内实况卡控制器（cards/council_card.py）：单张原位更新话题串内讨论卡，承接飞书串内插话、决断与停止点击，不向私聊顶层刷屏。 |
+| `app/council_shared.py` | 多模型讨论与受邀子 Agent 共用的只读话题事实提取、脱敏门禁与同话题发起互斥锁。 |
 | `app/detached.py` | Run each task in its own process so a bridge restart or deploy does not stop it |
 | `app/device_files.py` | Files between the hub and a device's topic, always through the device program |
 | `app/devices.py` | Devices at the app's edge |
@@ -69,6 +70,7 @@
 | `app/held_notes.py` | A message sent while several questions wait for answers is kept, not refused |
 | `app/idle_compaction.py` | The butler's compaction while it is idle: the owner no longer waits for it |
 | `app/interaction.py` | Backend event dispatch and task-card callbacks |
+| `app/invited_subagents.py` | 话题内 @模型 可写受邀子 Agent 批次执行、停止、分批交接与待发队列门禁。 |
 | `app/job_dispatch.py` | Running a dequeued job (process_reply_job |
 | `app/judge_gateway.py` | The small model's one-shot questions through a model gateway the owner names |
 | `app/knowledge_collect.py` | A topic's turn writes what the owner asked it to remember |
@@ -86,7 +88,7 @@
 | `app/memory_panel.py` | The 设置 card's 记忆 tab, shown when COVEY_MEMORY=1 |
 | `app/memory_turn.py` | What a turn reads of the owner's memory, for app/runs.py |
 | `app/menu_panel.py` | A card the bot menu sends to the owner's private chat: no topic, no job, one card a menu click |
-| `app/model_council.py` | 话题内多模型讨论执行引擎（app/model_council.py）：在已有话题中并行邀请 1–3 个只读模型进行 1 轮独立评审或 2 轮交叉互评，并将原始讨论汇总回当前话题主模型继续定稿。 |
+| `app/model_council.py` | 话题内多模型讨论执行引擎（app/model_council.py）：在已有话题中并行邀请 1–3 个只读模型进行 1 轮独立评审、2 轮交叉互评或主持讨论室，并将讨论汇总回当前话题主模型继续定稿。 |
 | `app/model_picker.py` | The launch card's choices |
 | `app/model_probe.py` | Lightweight per-model availability probing (gateway HTTP ping or minimal CLI turn) into core/model_health.py |
 | `app/model_usage.py` | What each chat chose on the model selects: the order they list models in, and each model's usual budget |
