@@ -182,6 +182,20 @@ class WebSemanticSearchTest(unittest.TestCase):
         self.assertEqual(parsed["scanned"], 1)
         self.assertIn("degraded", parsed)
 
+    def test_semantic_search_propagates_programming_type_error(self) -> None:
+        self._seed_topic(
+            "topic_bug",
+            number=11,
+            title="调用签名回归测试",
+            job_id=21,
+            user_text="测试参数错误不吞错",
+            final_text="完成",
+        )
+        with mock.patch("covey.app.web_semantic_search.track_judge.tools", return_value=("fake", None)), \
+             mock.patch("covey.app.web_semantic_search.track_judge.ask", side_effect=TypeError("unexpected keyword")):
+            with self.assertRaisesRegex(TypeError, "unexpected keyword"):
+                web_semantic_search.semantic_search(self.ops, self.state, self.chat, {"query": "签名回归"})
+
     def test_semantic_search_rejects_invalid_query(self) -> None:
         with self.assertRaises(ValueError):
             web_semantic_search.semantic_search(self.ops, self.state, self.chat, {"query": "   "})

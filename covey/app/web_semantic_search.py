@@ -304,10 +304,7 @@ def semantic_search(ops, state_dir: Path, chat: str, payload: dict) -> str:
             limit=SEMANTIC_SECONDS,
             cwd=state_dir,
         )
-        parsed = project_sorter.first_object(project_sorter.answer(raw), "hits")
-        if not isinstance(parsed, dict) or not isinstance(parsed.get("hits"), list):
-            raise ValueError("小模型返回格式无法解析")
-    except (Failed, ValueError, KeyError, TypeError, OSError) as exc:
+    except (Failed, OSError) as exc:
         ops.runtime.log(f"web semantic_search degraded: {type(exc).__name__}")
         return json.dumps(
             {
@@ -315,6 +312,18 @@ def semantic_search(ops, state_dir: Path, chat: str, payload: dict) -> str:
                 "hits": [],
                 "scanned": len(candidates),
                 "degraded": f"语义搜索暂时不可用（{type(exc).__name__}）",
+            },
+            ensure_ascii=False,
+        )
+    parsed = project_sorter.first_object(project_sorter.answer(raw), "hits")
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("hits"), list):
+        ops.runtime.log("web semantic_search degraded: invalid_json")
+        return json.dumps(
+            {
+                "query": query,
+                "hits": [],
+                "scanned": len(candidates),
+                "degraded": "语义搜索暂时不可用（返回格式无法解析）",
             },
             ensure_ascii=False,
         )
