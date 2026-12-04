@@ -25,7 +25,7 @@ from __future__ import annotations
 import re
 import time
 
-from covey.cards.elements import card, chevron, collapsible, fold, grey, item, json_size, md, text_button
+from covey.cards.elements import card, chevron, collapsible, fold, grey, item, json_size, md, text_button, unframed
 from covey.core.checkpoint import change_summary, delivery_commits, short_commit
 from covey.cards.ui import ASK_ID, ASK_META
 from covey.cards.facts import context_text, start_text, token_total, usage_figures
@@ -445,7 +445,22 @@ def details(parts) -> list:
         word = title or DETAIL_WORDS.get(str(part.get("element_id") or ""), "")
         if word and word not in words:
             words.append(word)
-    return [*shown, collapsible(DETAILS_ID, " · ".join(words or ["更多"]) + "（点开看）", parts, quiet=True, spacing="6px")]
+    return [*shown, collapsible(DETAILS_ID, " · ".join(words or ["更多"]) + "（点开看）", unframed(parts), quiet=True, spacing="6px")]
+
+
+def with_facts_rule(before, tail) -> list:
+    """``tail`` with a hairline rule before ``FACTS_ID`` when ``before`` holds answer content and no bordered fold sits
+    right above ``FACTS_ID``, separating answer prose from footer metadata without adding a double border."""
+    items = [element for element in tail or () if element]
+    if not before or not items:
+        return items
+    at = next((i for i, e in enumerate(items) if isinstance(e, dict) and e.get("element_id") == FACTS_ID), None)
+    if at is None:
+        return items
+    above = items[at - 1] if at > 0 else before[-1]
+    if isinstance(above, dict) and above.get("tag") in ("collapsible_panel", "hr"):
+        return items
+    return [*items[:at], {"tag": "hr"}, *items[at:]]
 
 
 def tail(files=None, inputs=(), outputs=(), link="", change=None, notes=(), buttons=()):

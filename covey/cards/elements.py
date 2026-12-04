@@ -58,14 +58,14 @@ def panel_header(icon, title, subtitle="", tags=(), *, color="blue"):
         head["text_tag_list"] = [{"tag": "text_tag", "text": plain(text), "color": color} for text, color in tags[:3]]
     head["template"] = "default"
     head["icon"] = {"tag": "standard_icon", "token": PANEL_ICONS.get(icon, icon), "color": color}
-    head["padding"] = "10px 14px 0px 14px"
+    head["padding"] = "10px 12px 0px 12px"
     return head
 
 
 def styled_panel(head, elements, summary, *, spacing="6px"):
     """A menu panel: ``head`` from panel_header over ``elements``. Tight:
-    6px between elements, 14px at the sides."""
-    return card(elements, summary, default_width=True, update_multi=True, padding="6px 14px 12px 14px",
+    6px between elements, 12px at the sides."""
+    return card(elements, summary, default_width=True, update_multi=True, padding="6px 12px 12px 12px",
                 spacing=spacing, header=head)
 
 
@@ -242,6 +242,22 @@ def collapsible(element_id, title, elements, *, expanded=False, boxed=False, qui
     panel["padding"] = padding or ("4px 12px 6px 12px" if boxed else "8px 8px 8px 8px")
     panel["elements"] = elements
     return panel
+
+
+def unframed(elements):
+    """``elements`` for the inside of a framed fold: a copy whose folds have no border of their own (docs/ui.md: no
+    frame inside a frame), their padding as it was. Nested ones too. Option tiles keep theirs: a border says which is
+    chosen."""
+    def strip(value):
+        if isinstance(value, list):
+            return [strip(part) for part in value]
+        if not isinstance(value, dict):
+            return value
+        built = {key: strip(part) for key, part in value.items()}
+        if built.get("tag") == "collapsible_panel":
+            built.pop("border", None)
+        return built
+    return strip(elements)
 
 
 def markdown_panel(element_id, title, content, *, content_id="", size="normal_v2", **look):

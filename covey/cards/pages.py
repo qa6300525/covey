@@ -238,12 +238,15 @@ def drawer(summary, *, row=None, words=(), label="", element_id=None, tail=(), u
     under the first card's row (the owner's words that open, its head's other blocks), the part (``label`` grey
     before it on the first, as cards/review.py reply_shown; ``element_id`` its ID on each), ``tail`` under the last;
     ``summary``, the chat list's preview, with the page after it."""
+    from covey.cards.answer_card import with_facts_rule
+
     def draw(part, n, total, last):
         page = f"{n}/{total}" if total > 1 else ""
         head = [row(page)] if row else ([note(f"分 {total} 张发 · {page}")] if page else [])
         text = labelled(part, label) if n == 1 and label else part
         body = [md(text, element_id=element_id)] if part else []
-        elements = copy.deepcopy([*head, *(words if n == 1 else ()), *body, *(tail if last else ())])
+        ending = with_facts_rule(body, tail) if last else ()
+        elements = copy.deepcopy([*head, *(words if n == 1 else ()), *body, *ending])
         look = dict(padding=BODY_PADDING, spacing=BODY_SPACING) if row else {}
         return banded(card(elements, f"{summary}（{page}）" if page else summary, update_multi=update_multi, **look))
     return draw

@@ -55,14 +55,14 @@ def drive_artifact_panel(paths, record, topic_id, ledger=None, *, element_id="ta
     panel = markdown_panel(element_id, title, "\n".join(lines), quiet=True)
     if note:
         # Its own element: a line right after the list would join the last list item.
-        panel['elements'].append(md(note, size='normal_v2'))
+        panel['elements'].append(md(note, size='notation'))
     # An upload cut off by a restart never reports back, so the uploading state offers a retry too.
     # A file that could not be uploaded can be fixed and retried from the same card.
     retry = bool(status in (None, "failed") or left)
     panel['expanded'] = bool(status == "failed" or (left and not uploading)) if fold_uploading else retry
     if retry:
         panel['elements'].append(callback_button('重新上传', {'kind': 'bridge_artifact_upload', 'topic_id': topic_id,
-                                                             'job_id': record['job_id']}))
+                                                             'job_id': record['job_id']}, size='small'))
     return panel
 
 

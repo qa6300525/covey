@@ -24,8 +24,8 @@ lead's speaker row, as the lead's answers have (cards/ui.py speaker_row, docs/ui
 - ``pj_triage``, ``pj_mem``, ``pj_lib``: the 分流记录, 专项记忆 and 资料库 folds (closed), drawn only with rows; each row of
   the last two has a 删 button, and a row of the first that the lead answered for the owner a 不对 button (``triage_rows``);
 - ``pj_io``: the grey 输入/输出 box (cards/answer_card.py ``box``);
-- ``pj_btns``: 补充 (``pj_steer``), 换配置 (``pj_switch``: the lead's Harness, model and budget, app/harness_switch.py's card
-  with the project named, ``SWITCH_LEAD``), 停止专项 (``pj_stop``, while the project is at work), 不要专项 (``pj_down``).
+- ``pj_btns``: at most three bordered buttons: 补充 (``pj_steer``), 换配置 (``pj_switch``: the lead's Harness, model and budget, app/harness_switch.py's card
+  with the project named, ``SWITCH_LEAD``), 停止专项 (``pj_stop``, while the project is at work); ``pj_btns_more`` under it: 打开网页 (``pj_web``, when ``page_url`` is set) and 不要专项 (``pj_down``) as text buttons.
 
 Two cards of the project's own more, with COVEY_PROJECT_ASK=1 (``ask_card``, ``asked_card``): the one a guard's pause sends the owner,
 a message of its own where the project's card is (``pa_why`` the reason in a sentence, ``pa_note``, ``pa_btns``: 继续 ``pa_go``,
@@ -37,13 +37,14 @@ Two more cards of one line: ``settled_card`` (the project is done: ``pj_line``, 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from urllib.parse import quote
 
 from covey.cards import answer_card, ui
 from covey.cards.answer_card import literal_text
 from covey.cards.topic_actions import SWITCH_OPEN
 from covey.cards.elements import (CARD_BYTES, CARD_NODES, button_row, card, collapsible, fits, grey, item, md, note,
                                   panel_header, styled_panel, text_button, topic_button)
-from covey.core import look
+from covey.core import look, web_sync
 
 HEAD_CHARS = 30
 REASON_CHARS = 16  # Of a guard's reason in the header's tag (停住了 · token 用完了).
@@ -288,20 +289,42 @@ def library_rows(project) -> list:
             for (name, *rest) in project.library]
 
 
+MAIN_BUTTONS = 3  # Bordered buttons of the card's row; 打开网页 and 不要专项 go under them as text (docs/ui.md 6).
+WEB_PATH = "/projects/{}"  # The web page's 专项页 (docs/web.md 专项页): its key is the project's id.
+
+
+def web_link(project_id) -> dict | None:
+    """「打开网页」 to the project's page on the web page (``page_url`` + WEB_PATH), a text button on the card's second row;
+    None without the page (or a ``page_url`` with a query or fragment)."""
+    url = web_sync.page_url()
+    if not url or "?" in url or "#" in url or not project_id:
+        return None
+    return {**ui.link_button("打开网页", url.rstrip("/") + WEB_PATH.format(quote(str(project_id), safe=""))), "element_id": "pj_web"}
+
+
 def buttons(project) -> list:
     """补充 and 换配置 (the lead's Harness, model and budget: 换配置's own kind, the project named, SWITCH_LEAD) until the project
     is done, 停止专项 while it is at work, 不要专项 until it is done: the lead's topic id and the project's id are what a click
-    carries (the click routes to the lead's topic, which the card's message belongs to)."""
+    carries (the click routes to the lead's topic, which the card's message belongs to). At most MAIN_BUTTONS bordered
+    buttons in the first row (``pj_btns``); 不要专项 (and 打开网页 when ``page_url`` is set) is a text button on a row of its own
+    under it (``pj_btns_more``)."""
+    web = web_link(project.project_id)
     if project.status == DONE:
-        return []
+        return [button_row([web], "pj_btns_more")] if web else []
     value = {"project_id": project.project_id, "topic_id": project.lead_topic}
-    row = [topic_button("补充", element_id="pj_steer", value={"kind": STEER_KIND, **value}),
-           topic_button("换配置", element_id="pj_switch", value={"kind": SWITCH_OPEN, "topic_id": project.lead_topic,
-                                                                 SWITCH_LEAD: project.project_id})]
+    steer = topic_button("补充", element_id="pj_steer", value={"kind": STEER_KIND, **value})
+    switch = topic_button("换配置", element_id="pj_switch", value={"kind": SWITCH_OPEN, "topic_id": project.lead_topic,
+                                                                 SWITCH_LEAD: project.project_id})
+    row = [steer, switch]
     if project.status in AT_WORK:
         row.append(topic_button("停止专项", element_id="pj_stop", tone="danger", value={"kind": STOP_KIND, **value}))
-    row.append(topic_button("不要专项", element_id="pj_down", value={"kind": DOWN_KIND, **value}))
-    return [button_row(row, "pj_btns")]
+    quiet = [topic_button("不要专项", element_id="pj_down", value={"kind": DOWN_KIND, **value})]
+    if len(row) > MAIN_BUTTONS:
+        row.remove(switch)
+        quiet.insert(0, switch)
+    if web:
+        quiet.insert(0, web)
+    return [button_row(row, "pj_btns"), button_row([{**one, "type": "text"} for one in quiet], "pj_btns_more")]
 
 
 def summary(project) -> str:

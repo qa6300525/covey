@@ -429,6 +429,6 @@ def _drawn(view, now, shown, notice=""):
     head = {"title": plain("看板"), "subtitle": plain("私聊里在推进的事"),
             "text_tag_list": [{"tag": "text_tag", "text": plain(text), "color": color} for text, color in tags[:3]],
             "template": "default", "icon": {"tag": "standard_icon", "token": ICON, "color": "blue"},
-            "padding": "10px 14px 0px 14px"}
+            "padding": "10px 12px 0px 12px"}
     summary = "看板 · " + " · ".join(text for text, _ in tags)
     return ui.styled(styled_panel(head, elements, summary, spacing="8px"))

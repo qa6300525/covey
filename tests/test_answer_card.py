@@ -46,6 +46,45 @@ class AnswerCardTests(unittest.TestCase):
         self.assertEqual(inline_one_line_code(text), "记录在：\n`notes/runs/a/`\n```bash\na\nb\n```\n`run`\n"
                                                      "```\nhas `tick`\n```\n```\nopen")
         self.assertIn("`notes/runs/a/`", answer_card(text, "✅ T1 · x")["body"]["elements"][0]["content"])
+        long_cmd = "```bash\npython3 -B scripts/deploy_bridge.py --workdir /data/workspace --commit abcdef12\n```"
+        self.assertEqual(inline_one_line_code(long_cmd), long_cmd)
+        long_path = "```\n/Users/bytedance/Documents/ChatGPT/covey/reports/Covey-上游主分支优化对照与吸收评估.md\n```"
+        self.assertEqual(
+            inline_one_line_code(long_path),
+            "`/Users/bytedance/Documents/ChatGPT/covey/reports/Covey-上游主分支优化对照与吸收评估.md`",
+        )
+
+    def test_card_spacing_preserves_image_syntax_in_examples_and_links(self):
+        samples = (
+            ("Example: `![plot](/absolute/plot.png)`", "Example: `![plot](/absolute/plot.png)`"),
+            ("```markdown\n![plot](/absolute/plot.png)\n```", "`![plot](/absolute/plot.png)`"),
+            ("![plot](https://example.invalid/plot.png)", "![plot](https://example.invalid/plot.png)"),
+        )
+        for source, expected in samples:
+            with self.subTest(source=source):
+                built = answer_card(source, "Image example")
+                self.assertEqual(built["body"]["elements"][0]["content"], expected)
+
+    def test_reply_body_tidies_spacing_while_preserving_full_copyable_paths_and_commits(self):
+        from covey.cards.review import reply_body, tidy_card_markdown
+
+        sha = "d7b8355352062ae8df3b66f042a5facd7d97d325"
+        path = "/data/workspace/misc/runs/20261204-demo-9532bac7/r1-ff-precheck/report.md"
+        raw = (f"已快进到 {sha}，预检通过。\n"
+               "- 第一条要点。\n"
+               "### 细节\n"
+               "表头前\n"
+               "| a | b |\n| - | - |\n| 1 | 2 |\n"
+               f"输出在 `{path}`。\n"
+               f"```\n{sha}\n{path}\n```")
+        out = reply_body(raw)
+        # Spacing tidied and minor headings bolded, WITHOUT lossy shortening of full paths or 40-char commit SHAs.
+        self.assertIn(f"已快进到 {sha}，预检通过。\n\n- 第一条要点。", out)
+        self.assertIn("- 第一条要点。\n\n### **细节**", out)
+        self.assertIn("表头前\n\n| a | b |", out)
+        self.assertIn(f"`{path}`", out)
+        self.assertNotIn("…/", out)
+        self.assertEqual(tidy_card_markdown("下面两点：\n- 一\n- 二\n\n\n\n结尾"), "下面两点：\n- 一\n- 二\n\n结尾")
 
     def test_the_task_card_s_preview_is_the_outcome_and_time_the_answer_card_s_the_lead(self):
         # Both read "✅ T325 · 1102 回流" under the topic in the chat (2026-11-02 review).

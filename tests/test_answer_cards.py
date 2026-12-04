@@ -490,8 +490,8 @@ class CardTest(unittest.TestCase):
         self.assertIn("用时", relay["body"]["elements"][-2]["content"].replace("\u2060", ""))
         self.assertNotIn("进话题", json.dumps(relay, ensure_ascii=False))
         self.assertNotIn("进话题", json.dumps(built, ensure_ascii=False))
-        # Without artifacts: the box alone; a plain answer card without a tail as before.
-        self.assertEqual(ids(answer_card("好了", "s", tail(None, ["Claude Code"], []))), ["answer_reply", FACTS_ID])
+        # Without artifacts: a hairline separates the answer from facts; a plain answer card without a tail as before.
+        self.assertEqual(ids(answer_card("好了", "s", tail(None, ["Claude Code"], []))), ["answer_reply", None, FACTS_ID])
         self.assertNotIn("update_multi", answer_card("好了", "s").get("config", {}))
 
     def test_a_reply_too_long_for_a_card_goes_as_markdown_and_a_relay_held_before_is_an_answer_card(self):

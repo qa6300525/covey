@@ -61,7 +61,7 @@ def top_card(label, to_label, url=""):
                         f"有一条以你的身份发给{to_label or '别人'}的草稿，等你确认", [(TOP_TAG, "orange")], color="orange")
     link = md(f"[到话题里看 ›]({url})" if url else "在话题里的这张草稿上确认", size="notation")
     return card([link], f"{label + ' · ' if label else ''}代发草稿等你确认", default_width=True, update_multi=True,
-                padding="6px 14px 12px 14px", header=head)
+                padding="6px 12px 12px 12px", header=head)
 
 
 def masked(text) -> str:

@@ -315,7 +315,7 @@ def build_stream_card(
         },
         "body": {
             # A slim card with its speaker's row is spaced as every card that opens with one (docs/ui.md 5.3).
-            "padding": "6px 14px 12px 14px" if (slim and not headed(elements)) or job is None else BODY_PADDING,
+            "padding": "6px 12px 12px 12px" if (slim and not headed(elements)) or job is None else BODY_PADDING,
             "vertical_spacing": "8px" if (slim and not headed(elements)) or job is None else BODY_SPACING,
             "elements": elements
         },
