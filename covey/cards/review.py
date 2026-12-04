@@ -502,7 +502,7 @@ def answer_card(text: str, summary: str, tail: list | tuple = (), head: list | t
     ``words_fold``). The answer whole (``reply_shown``), a leading "## 结论" left out. ``tail``: what follows the answer (cards/answer_card.py tail: 产物 and the 输入/输出 lines), a card
     that can be updated then (its 产物 once uploaded). None when it would not fit one card message; it then goes as
     Markdown."""
-    from covey.cards.answer_card import with_facts_rule, words_fold
+    from covey.cards.answer_card import origin_note, with_facts_rule, words_fold
 
     headed = bool(head)
     meta, head = split_ask(head)  # The "你问" block goes into the speaker's row (cards/ui.py speaker_row).
@@ -512,7 +512,9 @@ def answer_card(text: str, summary: str, tail: list | tuple = (), head: list | t
     elements = [*head, *answer, *with_facts_rule(answer if body.strip() else (), tail)]
     if meta:
         quoted = role_of(meta.get("who")) == "butler"  # The butler's row quotes his words itself.
-        words = [] if quoted else [part for part in (words_fold(meta),) if part]
+        is_lead = role_of(meta.get("who")) == "lead" or str(meta.get("web_label") or "").strip() == "打开网页"
+        lead_web = origin_note(meta) if is_lead else None
+        words = [] if quoted else [part for part in (lead_web, words_fold(meta)) if part]
         built = banded(card([speaker_row(meta), *words, *elements], summary, update_multi=bool(tail),
                             padding=BODY_PADDING, spacing=BODY_SPACING))
     else:

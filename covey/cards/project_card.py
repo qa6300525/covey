@@ -296,10 +296,10 @@ WEB_PATH = "/projects/{}"  # The web page's 专项页 (docs/web.md 专项页): i
 def web_link(project_id) -> dict | None:
     """「打开网页」 to the project's page on the web page (``page_url`` + WEB_PATH), a text button on the card's second row;
     None without the page (or a ``page_url`` with a query or fragment)."""
-    url = web_sync.page_url()
-    if not url or "?" in url or "#" in url or not project_id:
+    url = web_sync.project_url(project_id)
+    if not url:
         return None
-    return {**ui.link_button("打开网页", url.rstrip("/") + WEB_PATH.format(quote(str(project_id), safe=""))), "element_id": "pj_web"}
+    return {**ui.link_button("打开网页", url), "element_id": "pj_web"}
 
 
 def buttons(project) -> list:
@@ -406,6 +406,9 @@ def ask_card(name, why, *, project_id, lead_topic, note=""):
         topic_button("继续", element_id="pa_go", tone="primary", value={"kind": ASK_KINDS["continue"], **value}),
         topic_button("收尾", element_id="pa_wrap", value={"kind": ASK_KINDS["finish"], **value}),
         topic_button("停止", element_id="pa_stop", tone="danger", value={"kind": ASK_KINDS["stop"], **value})], "pa_btns"))
+    web = web_link(project_id)
+    if web:
+        elements.append(button_row([web], "pj_btns_more"))
     return styled_panel(head, elements, f"{stopped.word} · {clipped(name, HEAD_CHARS)}：{clipped(why, 40)}")
 
 

@@ -172,5 +172,107 @@ class PaddingNestedBorderAndOriginPreservationTest(unittest.TestCase):
         self.assertIn("[在全图里看 ↗](https://example.invalid/projects/p1/graph?sel=t152)", origin["content"])
 
 
+class FeishuQuietProjectWebEntryTest(unittest.TestCase):
+    """When COVEY_FEISHU_QUIET=1 suppresses standalone project cards, every Feishu card surface representing a project
+    (the lead's top-level question card, answer card, pause ask_card, and the 看板's project blocks) carries 「打开网页」
+    straight to /projects/<id>."""
+
+    def test_lead_question_answer_pause_and_board_cards_carry_project_web_entry_under_feishu_quiet(self):
+        from types import SimpleNamespace
+        from covey.app import answer_cards as app_answer_cards, question_display
+        from covey.cards import board, review
+        from covey.core import butler, projects as core_projects
+
+        folder = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR") or None)
+        self.addCleanup(folder.cleanup)
+        state = Path(folder.name) / "state"
+        state.mkdir(parents=True, exist_ok=True)
+        prev_state = butler.configure_state(state)
+        self.addCleanup(butler.configure_state, prev_state)
+        cfg = Path(folder.name) / "web.json"
+        cfg.write_text(json.dumps({"page_url": "https://bytedance.feishuapp.com/app/app_demo"}))
+
+        pid = "06b8466ff89d"
+        chat = "oc_owner"
+        proj_rec = core_projects.new_record(chat_id=chat, name="Covey协作体验改造", project_id=pid)
+        lead_topic = proj_rec["lead_topic_id"]
+        core_projects.create(state, proj_rec)
+        lead_tdir = state / "topics" / lead_topic
+        lead_tdir.mkdir(parents=True, exist_ok=True)
+        (lead_tdir / "topic.json").write_text(json.dumps({"chat_id": chat, "project": {"id": pid, "role": "lead"}}))
+
+        with mock.patch.dict(os.environ, {
+            "COVEY_BUTLER": "1",
+            "COVEY_MANAGED": "1",
+            "COVEY_PROJECTS": "1",
+            "COVEY_FEISHU_QUIET": "1",
+            web_sync.ENV: "1",
+            web_sync.CONFIG_ENV: str(cfg),
+        }):
+            # 1. Lead wake-up / project_ask job builds ask_block with project web link
+            lead_job = {
+                "job_id": 3478,
+                "job_key": f"lead-{pid}-58",
+                "topic_id": lead_topic,
+                "chat_id": chat,
+                "message_id": f"lead-{pid}-58",
+                "created_at": 1796400215.0,
+            }
+            ask = app_answer_cards.asked(state, lead_job, doing="waiting")
+            q_rec = {
+                "token": "246e96940a3015f8",
+                "topic_id": lead_topic,
+                "chat_id": chat,
+                "job_id": 3478,
+                "blocking": True,
+                "status": "pending",
+                "at_top": True,
+                "mirror_ask": ask,
+                "questions": [{"id": "q1", "header": "专项卡实点", "question": "你看到的「打开网页」按钮显示完整吗？"}],
+            }
+            ctx = SimpleNamespace(state_dir=state)
+            q_card = question_display.top_card(ctx, q_rec)
+            q_web = find_element(q_card, "pj_web")
+            self.assertIsNotNone(q_web)
+            self.assertEqual((q_web["text"]["content"], q_web["type"]), ("打开网页", "text"))
+            self.assertEqual(q_web["behaviors"][0]["default_url"],
+                             f"https://bytedance.feishuapp.com/app/app_demo/projects/{pid}")
+
+            # 2. Pre-existing pending question record whose saved mirror_ask lacked web_url is enriched on repaint
+            legacy_ask = {**ask, "_ask": {k: v for k, v in ask["_ask"].items() if k not in ("project_id", "web_url", "web_label")}}
+            legacy_card = question_display.top_card(ctx, {**q_rec, "mirror_ask": legacy_ask})
+            legacy_web = find_element(legacy_card, "pj_web")
+            self.assertIsNotNone(legacy_web)
+            self.assertEqual(legacy_web["behaviors"][0]["default_url"],
+                             f"https://bytedance.feishuapp.com/app/app_demo/projects/{pid}")
+
+            # 3. Lead top-level answer card also carries pj_web
+            ans_card = review.answer_card("三线改动已上线。", "Covey协作体验改造 · 有结果", head=[ask])
+            ans_web = find_element(ans_card, "pj_web")
+            self.assertIsNotNone(ans_web)
+            self.assertEqual(ans_web["behaviors"][0]["default_url"],
+                             f"https://bytedance.feishuapp.com/app/app_demo/projects/{pid}")
+
+            # 4. Guard pause ask_card (still sent in FEISHU_QUIET=1) carries pj_web
+            pause_card = pc.ask_card("Covey协作体验改造", "token 用到上限", project_id=pid, lead_topic=lead_topic)
+            pause_web = find_element(pause_card, "pj_web")
+            self.assertIsNotNone(pause_web)
+            self.assertEqual(pause_web["behaviors"][0]["default_url"],
+                             f"https://bytedance.feishuapp.com/app/app_demo/projects/{pid}")
+
+            # 5. Bot-menu 看板 project block carries 打开网页 button & fallback open_url when Feishu project card url is ''
+            b_card = board.board_card({
+                "waiting": [], "stale": [], "running": [], "done": [],
+                "projects": [{"id": pid, "name": "Covey协作体验改造", "goal": "协作体验升级",
+                              "waiting": 1, "stopped": 0, "stuck": 0, "running": 1,
+                              "url": "", "web": web_sync.project_url(pid)}],
+                "stamp": "00:45",
+                "web": web_sync.page_url(),
+            })
+            b_json = json.dumps(b_card, ensure_ascii=False)
+            self.assertIn(f"https://bytedance.feishuapp.com/app/app_demo/projects/{pid}", b_json)
+            self.assertGreaterEqual(b_json.count('"content": "打开网页"'), 2)  # Project block + board footer
+
+
 if __name__ == "__main__":
     unittest.main()

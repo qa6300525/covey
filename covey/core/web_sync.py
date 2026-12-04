@@ -85,6 +85,16 @@ def page_url(path=None) -> str:
     return url if page_url_ok(url) else ""
 
 
+def project_url(project_id, path=None) -> str:
+    """The web page's deep link for ``project_id`` (``/projects/<id>``), with COVEY_WEB=1 and a configured ``page_url``
+    without query or fragment; '' otherwise. Reads no key; never raises."""
+    base = page_url(path).rstrip("/")
+    project = str(project_id or "").strip()
+    if not base or "?" in base or "#" in base or not project:
+        return ""
+    return f"{base}/projects/{quote(project, safe='')}"
+
+
 def topic_url(topic_id, *, project_id="", path=None) -> str:
     """The web page's deep link for ``topic_id`` (in its project's graph when ``project_id`` is given, else its
     topic page), with COVEY_WEB=1 and a configured ``page_url``; '' otherwise. Reads no key; never raises."""

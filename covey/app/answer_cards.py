@@ -339,14 +339,17 @@ def asked(state_dir, record, *, topic_id="", at=(), profile=None, fetch=None, lo
 
 
 def topic_origin_meta(state_dir, topic_id, chat_id="", log=None) -> dict:
-    """Scope and web deep-link fields for ``ask_block`` of a listed topic; {} for butler/lead or on error."""
+    """Scope and web deep-link fields for ``ask_block`` of a listed topic or a project's lead; {} for butler or on error."""
     if not topic_id:
         return {}
     try:
+        from covey.core import projects
         from covey.core.board_read import listed, topic_origin
 
         if chat_id and not listed(topic_id, chat_id):
-            return {}
+            found_proj = projects.topic_project(state_dir, topic_id) if projects.enabled() else None
+            if found_proj is None or found_proj.role != projects.LEAD:
+                return {}
         found = topic_origin(state_dir, topic_id)
         return {k: v for k, v in found.items() if k in ("scope", "project_id", "web_url", "web_label") and v}
     except Exception as exc:  # noqa: BLE001 - the block goes without extra origin meta

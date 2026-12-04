@@ -258,7 +258,7 @@ def project_state(project) -> str:
 
 def project_block(project):
     """A live project: its name, its own state (``project_state``), its goal and how its topics stand; 继续 when a guard
-    paused it (PROJECT_GO_KIND)."""
+    paused it (PROJECT_GO_KIND) and 打开网页 when ``project['web']`` points to ``/projects/<id>``."""
     stand, state = stand_words(project), project_state(project)
     left = [md(f"**{literal_text(project.get('name') or '专项')}**" + (f"　{state}" if state else "")
                + (f"　{grey(stand)}" if stand else ""), size="normal_v2")]
@@ -266,10 +266,12 @@ def project_block(project):
         left.append(md(grey("目标：" + one_line(project["goal"])), size="notation"))
     go = [button(GO, tone="primary", value={"kind": PROJECT_GO_KIND, "project": project["id"]})] \
         if project.get("halted") and project.get("id") else []
+    actions = [*go, *([link_button(WEB, project["web"])] if project.get("web") else [])]
+    target = project.get("url") or project.get("web") or ""
     return {"tag": "interactive_container", "width": "fill", "padding": "8px 10px 8px 10px", "corner_radius": "8px",
             "background_style": "grey-50", "has_border": True, "border_color": "grey-200", "vertical_spacing": "2px",
-            "elements": [body(left, go)], **({"behaviors": [{"type": "open_url", "default_url": project["url"]}]}
-                                             if project.get("url") else {})}
+            "elements": [body(left, actions)], **({"behaviors": [{"type": "open_url", "default_url": target}]}
+                                                  if target else {})}
 
 
 def project_line(project):
@@ -278,7 +280,8 @@ def project_line(project):
     name = literal_text(project.get("name") or "专项")
     word = ("收起" if project.get("folded") else look.word("stopped") if project.get("halted")
             else look.word("cancelled") if project.get("cancelled") else stand_words(project) or look.word("running"))
-    return md((f"[{name}]({project['url']})" if project.get("url") else name) + " " + grey("· " + word), size="normal_v2")
+    target = project.get("url") or project.get("web") or ""
+    return md((f"[{name}]({target})" if target else name) + " " + grey("· " + word), size="normal_v2")
 
 
 def revisit_blocks(rows, shown=SHOWN):

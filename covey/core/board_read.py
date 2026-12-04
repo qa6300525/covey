@@ -134,15 +134,20 @@ def topic_origin(state, topic_id) -> dict:
         return empty
     root = Path(state)
     scope = project_id = web_label = ""
+    is_lead = False
     try:
         found = projects.topic_project(root, topic_id) if projects.enabled() else None
-        if found is not None and found.role == projects.MEMBER:
+        if found is not None and found.role == projects.LEAD:
+            is_lead = True
+            pname = " ".join(str(projects.read_record(root, found.id).get("name") or "").split())
+            scope, project_id, web_label = pname, found.id, "打开网页"
+        elif found is not None and found.role == projects.MEMBER:
             pname = " ".join(str(projects.read_record(root, found.id).get("name") or "").split())
             if pname:
                 scope, project_id, web_label = pname, found.id, "在全图里看 ↗"
             else:
                 project_id, web_label = found.id, "在全图里看 ↗"
-        if not scope:
+        if not scope and not is_lead:
             ws = " ".join(str(load_topic(root, topic_id).get("workspace_name") or "").split())
             if ws:
                 scope = ws
@@ -153,9 +158,9 @@ def topic_origin(state, topic_id) -> dict:
         essence = " ".join(str(topic_gist.read(root, topic_id).get("essence") or "").split())
     except (OSError, ValueError, TypeError):
         essence = ""
-    url = web_sync.topic_url(topic_id, project_id=project_id)
+    url = web_sync.project_url(project_id) if is_lead else web_sync.topic_url(topic_id, project_id=project_id)
     if url and not web_label:
-        web_label = "在全图里看 ↗" if project_id else "在网页看 ↗"
+        web_label = "打开网页" if is_lead else ("在全图里看 ↗" if project_id else "在网页看 ↗")
     return {"scope": scope, "project_id": project_id, "essence": essence, "web_url": url, "web_label": web_label}
 
 

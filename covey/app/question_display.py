@@ -54,8 +54,15 @@ def top_card(ctx, record, files=None):
 
 def top_fit(ctx, record, files=None):
     """``top_card`` as cards/question_cards.py mirror_fit draws it: the card, and whether it holds all of it."""
+    ask = record.get("mirror_ask")
+    if isinstance(ask, dict) and isinstance(ask.get("_ask"), dict) and not ask["_ask"].get("web_url") and record.get("topic_id"):
+        from covey.app.answer_cards import topic_origin_meta
+
+        extra = topic_origin_meta(ctx.state_dir, str(record["topic_id"]), str(record.get("chat_id") or ""))
+        if extra:
+            ask = {**ask, "_ask": {**ask["_ask"], **extra}}
     return mirror_fit(record, topic_label(ctx.state_dir, record["topic_id"]), record.get("mirror_output") or "",
-                      ask=record.get("mirror_ask"), files=files)
+                      ask=ask, files=files)
 
 
 QUESTION_CARD, QUESTION_COPY = "问题卡", "问题卡副本"
