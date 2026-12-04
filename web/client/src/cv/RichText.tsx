@@ -1,4 +1,4 @@
-import React, { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
+import React, { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef } from 'react';
 import { EditorContent, useEditor, type Editor } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import { Markdown } from '@tiptap/markdown';
@@ -230,8 +230,9 @@ export const RichText = forwardRef<
     ro.observe(dom);
     return () => ro.disconnect();
   }, [editor]);
-  // 外面换了字（发出后清空、换对话、“先问一句”清掉）：整段换掉，不触发 onChange
-  useEffect(() => {
+  // 外面换了字（发出后清空、换对话、“先问一句”清掉）：整段换掉，不触发 onChange。
+  // 用 useLayoutEffect 早于父组件 Composer 的测高 layout effect 执行，避免发完长消息清空后高度滞留半屏。
+  useLayoutEffect(() => {
     if (!editor || value === last.current) return;
     last.current = value;
     editor.commands.setContent(value, { contentType: 'markdown', emitUpdate: false });

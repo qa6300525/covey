@@ -14,6 +14,8 @@ interface RoomRoundProps {
   butlerKey: string | null;
   /** 回答所在的话题（发到私聊的话题结论要它的 T 号和标题） */
   topic: SnapshotTopic | undefined;
+  /** 仅在运行中传入实时话题快照，供展示阶段进展且不影响已完成轮次的 memo */
+  liveTopic?: SnapshotTopic;
   /** 停住的这一轮还能不能点按钮：是这位最近的一条回答，而且它没在做、没在等你 */
   actionable: boolean;
   onQuote: (t: RoomTurn) => void;
@@ -23,7 +25,7 @@ interface RoomRoundProps {
 }
 
 /** 大厅、专项页里的一轮：你说的几句（带去向）和回答；发到私聊的话题结论收成一行 */
-const RoomRoundInner: React.FC<RoomRoundProps> = ({ owner, agent, hl, names, butlerKey, topic, actionable, onQuote, switchTo, onSwitch }) => {
+const RoomRoundInner: React.FC<RoomRoundProps> = ({ owner, agent, hl, names, butlerKey, topic, liveTopic, actionable, onQuote, switchTo, onSwitch }) => {
   const who: Speaker | null = agent ? speaker(agent, names, butlerKey) : null;
   if (agent && who?.kind === 'topic') {
     return <RelayTurn t={agent} topic={topic} hl={hl === agent.seq} onQuote={() => onQuote(agent)} />;
@@ -47,6 +49,7 @@ const RoomRoundInner: React.FC<RoomRoundProps> = ({ owner, agent, hl, names, but
           avatar={<RoleAvatar who={who} />}
           onQuote={() => onQuote(agent)}
           roomKey={agent.key}
+          liveTopic={liveTopic}
           hideBody={stopWords(agent)}
           fail={agent.status === 'failed' && agent.failure ? (
             <FailBox
@@ -77,5 +80,6 @@ export const RoomRound = React.memo(RoomRoundInner, (prev: RoomRoundProps, next:
   if (prev.owner.length !== next.owner.length || prev.owner.some((o: TurnView, i: number) => o !== next.owner[i])) return false;
   if (hlIn(prev.hl, prev.owner, prev.agent) !== hlIn(next.hl, next.owner, next.agent)) return false;
   return prev.names === next.names && prev.butlerKey === next.butlerKey && prev.topic === next.topic
+    && prev.liveTopic === next.liveTopic
     && prev.actionable === next.actionable && prev.onQuote === next.onQuote && prev.switchTo === next.switchTo && prev.onSwitch === next.onSwitch;
 });

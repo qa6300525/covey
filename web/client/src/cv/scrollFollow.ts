@@ -123,6 +123,16 @@ export const clickedResize = (s: Follow, m: Metrics): Follow => (s.follow && dis
 /** 「回到最新」按钮：没在跟随，而且下面还有东西 */
 export const showLatest = (s: Follow, m: Metrics): boolean => !s.follow && !s.homing && distance(m) > 1;
 
+/** 上下两条边（视口坐标）：滚动区、问题卡 */
+export interface Edges {
+  top: number;
+  bottom: number;
+}
+
+/** 问题卡露在滚动区的可视区里（哪怕只露出上沿一截）时不画「回到最新」，避免悬浮按钮压住问题卡上沿 */
+export const questionInView = (panel: Edges | null, view: Edges): boolean =>
+  !!panel && panel.top < view.bottom - 1 && panel.bottom > view.top + 1;
+
 /** 键盘上哪些键是往上、往下看 */
 export const keyDir = (key: string, shift: boolean = false): 'up' | 'down' | null => {
   if (key === 'ArrowUp' || key === 'PageUp' || key === 'Home' || (key === ' ' && shift)) return 'up';

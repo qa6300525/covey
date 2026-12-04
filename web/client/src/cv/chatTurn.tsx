@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Pencil, RotateCcw } from 'lucide-react';
-import type { TurnAnswer, TurnView } from '@shared/api.interface';
+import type { SnapshotTopic, TurnAnswer, TurnView } from '@shared/api.interface';
 import { AnswerFoot } from './AnswerFoot';
 import { ArtifactFold } from './ArtifactFold';
 import { Md } from './Md';
@@ -239,7 +239,9 @@ const AgentTurnInner: React.FC<{
   roomKey?: string;
   /** 这一轮所在的话题（记忆的「不对」发给它，v34）；大厅里的轮次自己带 topic_key */
   topicKey?: string;
-}> = ({ turn, hl, who, avatar, fail, hideBody, onQuote, roomKey, topicKey }) => {
+  /** 运行中所属话题的实时快照（用于负责人/管家刚开始执行、尚无步骤时补足阶段提示） */
+  liveTopic?: SnapshotTopic;
+}> = ({ turn, hl, who, avatar, fail, hideBody, onQuote, roomKey, topicKey, liveTopic }) => {
   const live: boolean = turn.status === 'running';
   const stopped: boolean = turn.status === 'stopped';
   const now: number = useTick(live ? 1000 : 3600000);
@@ -315,7 +317,11 @@ const AgentTurnInner: React.FC<{
       {live ? (
         <div className="typing">
           <span className="dots"><i /><i /><i /></span>
-          {turn.stopping ? STOPPING_WORD : turn.steps?.length ? '正在做' : '在做…'}
+          {turn.stopping
+            ? STOPPING_WORD
+            : liveTopic?.progress?.phase || liveTopic?.running?.plan_doing
+              ? `${turn.steps?.length ? '正在做' : '在做'} · ${liveTopic.progress?.phase || liveTopic.running?.plan_doing}`
+              : turn.steps?.length ? '正在做' : '在做…'}
         </div>
       ) : null}
       {turn.notes?.length ? <Notes notes={turn.notes} topicKey={turn.topic_key ?? topicKey} jobId={turn.job_id} /> : null}

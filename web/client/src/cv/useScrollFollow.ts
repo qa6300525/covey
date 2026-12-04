@@ -60,6 +60,8 @@ export function useScrollFollow({
   const box = useRef<HTMLDivElement>(null);
   const fs = useRef<F.Follow>(F.start(true));
   const [latest, setLatest] = useState<boolean>(false);
+  // 问题卡露在可视区里时不画「回到最新」，避免窄屏下悬浮按钮盖住问题卡上沿
+  const [askSeen, setAskSeen] = useState<boolean>(false);
   const restored = useRef<boolean>(false);
   const [hl, setHl] = useState<number | null>(null);
   const clickAt = useRef<number>(0);
@@ -78,7 +80,10 @@ export function useScrollFollow({
 
   const syncLatest = (): void => {
     const el: HTMLDivElement | null = box.current;
-    if (el) setLatest(F.showLatest(fs.current, metrics(el)));
+    if (!el) return;
+    setLatest(F.showLatest(fs.current, metrics(el)));
+    const panel: HTMLElement | null = el.querySelector<HTMLElement>('#a-question');
+    setAskSeen(F.questionInView(panel ? panel.getBoundingClientRect() : null, el.getBoundingClientRect()));
   };
 
   const unfollowAndSync = (): void => {
@@ -288,6 +293,7 @@ export function useScrollFollow({
   return {
     box,
     latest,
+    askSeen,
     hl,
     onScroll,
     onWheel,

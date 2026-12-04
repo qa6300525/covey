@@ -25,7 +25,7 @@ import { mergeCollabs } from '@client/src/cv/collab';
 import { ASIDE_TURNS_MS, subagentPollMs, type TurnsUse } from '@client/src/cv/pollPlan';
 import { applyPendingJoins } from '@client/src/cv/joinPlan';
 import { askCounts, asks } from '@client/src/cv/projectData';
-import { turnAt } from '@client/src/cv/room';
+import { mergeOlderRoom, mergeRoomResponse, olderRoomBefore, type RoomWithFloor } from '@client/src/data/roomFloor';
 import { trackOp, waitOutbox } from '@client/src/cv/sendOp';
 
 /** 空闲时默认轮询间隔；运行中或刚发完指令 15s 内自动切换到高频丝滑轮询 */
@@ -172,45 +172,35 @@ export const ROOM_KEY = ['room'] as const;
  */
 export const roomKey = (project?: string | null): readonly unknown[] => (project ? [...ROOM_KEY, 'project', project] : ROOM_KEY);
 
-function mergeRoomResponse(prev: RoomResponse | undefined, res: RoomResponse): RoomResponse {
-  if (!prev || prev.butler_key !== res.butler_key) return res;
-  const byKey = new Map<string, TurnView>(prev.turns.map((t: TurnView) => [t.key, t]));
-  for (const t of res.turns) byKey.set(t.key, t);
-  const collabs = prev.collabs || res.collabs ? mergeCollabs(prev.collabs, res.collabs) : undefined;
-  const { has_more: _hm, ...rest } = { ...res, turns: [...byKey.values()], cursor: res.cursor ?? prev.cursor, ...(collabs?.length ? { collabs } : {}) };
-  return prev.has_more === undefined ? rest : { ...rest, has_more: prev.has_more };
-}
-
-function olderRoomBefore(prev: RoomResponse | undefined): number | null {
-  if (!prev || !prev.turns.length) return null;
-  let min = Infinity;
-  for (const t of prev.turns) {
-    const at: number = turnAt(t);
-    if (at > 0 && at < min) min = at;
-  }
-  return Number.isFinite(min) ? min : null;
-}
-
 /** 大厅的几路轮次：按 cursor 增量取，按 key 合并（同一轮的新内容覆盖旧的），发件取最新的。第一次只取最近 ROOM_FIRST 条（K3），往上翻再取。
  * project：专项页的负责人对话只取这个专项的（T1144） */
 export function useRoomTurns(enabled = true, project: string | null = null) {
   const qc: QueryClient = useQueryClient();
   const key: readonly unknown[] = roomKey(project);
-  return useQuery<RoomResponse>({
+  return useQuery<RoomWithFloor>({
     queryKey: key,
-    queryFn: async (): Promise<RoomResponse> => {
-      const prev: RoomResponse | undefined = qc.getQueryData<RoomResponse>(key);
+    queryFn: async (): Promise<RoomWithFloor> => {
+      const prev: RoomWithFloor | undefined = qc.getQueryData<RoomWithFloor>(key);
       const after: string | null = prev?.cursor ?? null;
       const res: RoomResponse = await fetchRoom(after, after ? { project } : { limit: ROOM_FIRST, project });
-      return mergeRoomResponse(qc.getQueryData<RoomResponse>(key) ?? prev, res);
+      return mergeRoomResponse(qc.getQueryData<RoomWithFloor>(key) ?? prev, res);
     },
     enabled,
     refetchInterval: (q) => {
       const d = q.state.data;
+      const runningInSnap: boolean = (() => {
+        const snap: SnapshotResponse | undefined = qc.getQueryData<SnapshotResponse>(SNAPSHOT_KEY);
+        if (!snap) return false;
+        const busy = (t: SnapshotTopic): boolean => t.state === '在做' || t.tone === 'running';
+        return project
+          ? snap.topics.some((t: SnapshotTopic) => t.kind === 'lead' && t.project_key === project && busy(t))
+          : snap.topics.some((t: SnapshotTopic) => (t.kind === 'butler' || t.kind === 'lead') && busy(t));
+      })();
       const active =
-        !!d &&
-        (d.turns.some((t: TurnView) => t.status === 'running') ||
-          d.outbox.some((o) => o.state === 'new'));
+        runningInSnap ||
+        (!!d &&
+          (d.turns.some((t: TurnView) => t.status === 'running') ||
+            d.outbox.some((o) => o.state === 'new')));
       return active || isActionBurstWindow() ? FAST_ROOM_MS : POLL_MS;
     },
     staleTime: 2000,
@@ -227,20 +217,15 @@ export function loadOlderRoom(qc: QueryClient, project: string | null = null): P
   if (inFlight) return inFlight;
   const key: readonly unknown[] = roomKey(project);
   const run = async (): Promise<boolean> => {
-    const cur: RoomResponse | undefined = qc.getQueryData<RoomResponse>(key);
+    const cur: RoomWithFloor | undefined = qc.getQueryData<RoomWithFloor>(key);
     if (!cur || cur.has_more !== true) return false;
     const before: number | null = olderRoomBefore(cur);
     if (before === null) {
-      qc.setQueryData<RoomResponse>(key, (c: RoomResponse | undefined) => (c ? { ...c, has_more: false } : c));
+      qc.setQueryData<RoomWithFloor>(key, (c: RoomWithFloor | undefined) => (c ? { ...c, has_more: false } : c));
       return false;
     }
     const res: RoomResponse = await fetchRoom(null, { limit: ROOM_FIRST, before, project });
-    qc.setQueryData<RoomResponse>(key, (c: RoomResponse | undefined) => {
-      if (!c) return c;
-      const byKey = new Map<string, TurnView>(res.turns.map((t: TurnView) => [t.key, t]));
-      for (const t of c.turns) byKey.set(t.key, t);
-      return { ...c, turns: [...byKey.values()], has_more: res.has_more === true && res.turns.length > 0 };
-    });
+    qc.setQueryData<RoomWithFloor>(key, (c: RoomWithFloor | undefined) => mergeOlderRoom(c, res));
     return res.turns.length > 0;
   };
   const p: Promise<boolean> = run().catch(() => false).finally(() => roomOlder.delete(id));
@@ -252,11 +237,11 @@ export function loadOlderRoom(qc: QueryClient, project: string | null = null): P
 export function prefetchRoom(qc: QueryClient): void {
   void qc.prefetchQuery({
     queryKey: ROOM_KEY,
-    queryFn: async (): Promise<RoomResponse> => {
-      const prev: RoomResponse | undefined = qc.getQueryData<RoomResponse>(ROOM_KEY);
+    queryFn: async (): Promise<RoomWithFloor> => {
+      const prev: RoomWithFloor | undefined = qc.getQueryData<RoomWithFloor>(ROOM_KEY);
       const after: string | null = prev?.cursor ?? null;
       const res: RoomResponse = await fetchRoom(after, after ? {} : { limit: ROOM_FIRST });
-      return mergeRoomResponse(qc.getQueryData<RoomResponse>(ROOM_KEY) ?? prev, res);
+      return mergeRoomResponse(qc.getQueryData<RoomWithFloor>(ROOM_KEY) ?? prev, res);
     },
     staleTime: 5000,
     gcTime: KEEP_MS,

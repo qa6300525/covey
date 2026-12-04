@@ -391,8 +391,6 @@
 .cv input,.cv textarea,.cv button{font:inherit;color:inherit}
 .cv .scroll{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain}
 .cv .feed{overflow-y:auto;justify-content:flex-start}
-.cv .feed>.col{margin-top:auto}
-.cv .feed.top>.col{margin-top:0}
 .cv .composer textarea{width:100%;background:transparent;border:0;outline:0;resize:none;line-height:1.6;padding:2px;max-height:160px}
 .cv .mcomp textarea{width:100%;background:transparent;border:0;outline:0;resize:none;line-height:1.5;padding:0;max-height:120px}
 .cv .composer textarea::placeholder{color:var(--t3)}
@@ -762,6 +760,10 @@ a.rtl-nm:hover span:last-child{color:var(--accent-t)}
 @media (hover:hover){.cv .btn.txt:hover{color:var(--t1);border-color:transparent}}
 .cv .dot[class*="tone-"]{background:var(--c);animation:none;box-shadow:none}
 .cv .dot.tone-waiting,.cv .dot.tone-stopped{animation:nb-breathe 2.4s ease-in-out infinite}
+.cv .dot.tone-running,.cv .a-side .a-project-avatar i.tone-running{width:10px;height:10px;background:transparent;border:2px solid color-mix(in srgb,var(--run) 26%,transparent);border-top-color:var(--run);border-right-color:var(--run);animation:spin 1.1s linear infinite}
+.cv .a-side .a-tlogo .dot.tone-running,.cv .a-side .a-project-avatar i.tone-running{background:var(--side);box-shadow:0 0 0 2px var(--side)}
+.cv .a-side.mini .a-tlogo .dot.tone-running{width:9px;height:9px}
+.cv .pill .dot.tone-running{width:8px;height:8px;border-width:1.5px}
 .cv .dot.tone-stuck{box-shadow:0 0 0 2px color-mix(in srgb,var(--c) 30%,transparent)}
 .cv .pill[class*="tone-"]{gap:4px;font-weight:400;box-shadow:none;background:color-mix(in srgb,var(--c) 12%,transparent);color:var(--c)}
 .cv .pill[class*="tone-"] svg{width:12px;height:12px}
@@ -846,6 +848,7 @@ a.rtl-nm:hover span:last-child{color:var(--accent-t)}
 }
 @media (prefers-reduced-motion:reduce){
   .cv .dot.tone-waiting,.cv .dot.tone-stopped,.cv .nb-act{animation:none!important}
+  .cv .dot.tone-running,.cv .a-side .a-project-avatar i.tone-running{animation:none!important;border:0;background:var(--run)}
 }
 .cv .mdans{max-width:none;margin:0}
 .cv .mdans .prose{font-size:14px;line-height:1.7}

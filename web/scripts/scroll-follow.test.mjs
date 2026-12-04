@@ -239,3 +239,23 @@ test('手机抽屉点「话题」打开时回到顶部，不再强制跳到中�
   assert.doesNotMatch(shell, /getElementById\(`side-\$\{ui\.focus\}`\)\?\.scrollIntoView/u, '不再按 ui.focus=topics 把抽屉滚到中段 #side-topics');
   assert.match(shell, /if \(!drawer \|\| !open\) return;[\s\S]*?if \(scroller\.current\) scroller\.current\.scrollTop = 0;[\s\S]*?\}, \[drawer, open, ui\.focus\]\);/u, '仅在手机抽屉打开切换时回到顶部，不依赖快照刷新');
 });
+
+test('问题卡露在可视区里不画「回到最新」；短对话不贴底留白；运行态旋转加载环与降级齐备（T162）', () => {
+  const view = { top: 52, bottom: 660 };
+  assert.equal(F.questionInView(null, view), false, '没有问题卡照旧');
+  assert.equal(F.questionInView({ top: 640, bottom: 980 }, view), true, '只露出上沿 20px');
+  assert.equal(F.questionInView({ top: 100, bottom: 500 }, view), true, '整块在可视区里');
+  assert.equal(F.questionInView({ top: -400, bottom: 300 }, view), true, '长问题卡只看到中间一段');
+  assert.equal(F.questionInView({ top: 700, bottom: 1000 }, view), false, '问题卡还在下方：按钮照常');
+  assert.equal(F.questionInView({ top: 660, bottom: 1000 }, view), false, '上沿正好贴底边不算露出');
+  assert.equal(F.questionInView({ top: -300, bottom: 52 }, view), false, '问题卡已滚出上方');
+
+  const hook = readFileSync(join(CV, 'useScrollFollow.ts'), 'utf8');
+  const conv = readFileSync(join(CV, 'Conversation.tsx'), 'utf8');
+  const css = readFileSync(join(CV, 'covey.css'), 'utf8');
+  assert.match(hook, /setAskSeen\(F\.questionInView\(/u);
+  assert.match(conv, /\{latest && !askSeen \?/u);
+  assert.doesNotMatch(css, /\.cv \.feed>\.col\{margin-top:auto\}/u, '去掉短对话贴底留白');
+  assert.match(css, /\.cv \.dot\.tone-running[\s\S]*?animation:spin/u, '恢复运行态旋转加载环');
+  assert.match(css, /prefers-reduced-motion:reduce[\s\S]*?\.cv \.dot\.tone-running/u, '保留减少动效降级');
+});
