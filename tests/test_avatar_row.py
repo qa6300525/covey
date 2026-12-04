@@ -184,7 +184,7 @@ class RowTest(unittest.TestCase):
         body = built["body"]["elements"]
         # The row (a link back to his message), the answer, the lines: no grey block, no 看你那句 › at the end, and no
         # line of his words (the butler's row quotes them itself).
-        self.assertEqual(["interactive_container", "markdown", "markdown"], [element["tag"] for element in body])
+        self.assertEqual(["interactive_container", "markdown", "hr", "markdown"], [element["tag"] for element in body])
         self.assertEqual(URL, link_of(body[0]))
         self.assertNotIn("看你那句", json.dumps(built, ensure_ascii=False))
         self.assertEqual([], holders(built))

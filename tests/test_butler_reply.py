@@ -559,7 +559,7 @@ class SlimCardTest(Case):
         self.assertEqual((head["element_id"], head["content"]), (ROW_ID, "**迁移账单 · 负责人**"))
         # No speaker known (a card sent before had no row): as before; a topic's card keeps its title row.
         job.card_speaker = None
-        self.assertEqual(build_stream_card(" ", "任务", stream_runtime(), job=job)["body"]["padding"], "6px 14px 12px 14px")
+        self.assertEqual(build_stream_card(" ", "任务", stream_runtime(), job=job)["body"]["padding"], "6px 12px 12px 12px")
         topic = sample_job(topic_id="a" * 32, chat_id=CHAT, card_speaker={"who": "管家", "avatar": ""})
         self.assertEqual(build_stream_card(" ", "任务", stream_runtime(), job=topic)["body"]["elements"][0]["element_id"],
                          "task_head")
