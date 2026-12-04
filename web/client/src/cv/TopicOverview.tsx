@@ -40,10 +40,11 @@ export function useProgressView(topicKey: string): ProgressView {
   // v31：协助方答咨询的那几行不算这个话题自己的进度和结论（它自己的“有结果”和最近交付不变）
   const turns: TurnView[] = (data?.turns ?? []).filter((t: TurnView) => !isHelperTurn(t));
   const agents: TurnView[] = turns.filter((t: TurnView) => t.role !== 'owner' && t.role !== 'event');
-  const live: TurnView | undefined = agents.find((t: TurnView) => t.status === 'running');
+  const live: TurnView | undefined = [...agents].reverse().find((t: TurnView) => t.status === 'running');
   const last: TurnView | undefined = lastAgent(turns);
-  const withPlan: TurnView | undefined = live?.plan?.length ? live : [...agents].reverse().find((t: TurnView) => t.plan?.length);
-  const plan: PlanItem[] = withPlan?.plan ?? [];
+  // 顶部状态、步骤与展开详情严格取当前会话最新一条任务，不跨轮回退借用更早历史任务的步骤
+  const latestTurn: TurnView | undefined = live ?? last;
+  const plan: PlanItem[] = latestTurn?.plan ?? [];
   const progress: TopicProgress | undefined = topic?.progress ?? (data?.topic as SnapshotTopic | undefined)?.progress;
   const total: number = progress?.plan_total ?? plan.length;
   const done: number = progress?.plan_total ? (progress.plan_done ?? 0) : plan.filter((p: PlanItem) => p.state === 'done').length;

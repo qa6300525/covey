@@ -259,3 +259,11 @@ test('问题卡露在可视区里不画「回到最新」；短对话不贴底�
   assert.match(css, /\.cv \.dot\.tone-running[\s\S]*?animation:spin/u, '恢复运行态旋转加载环');
   assert.match(css, /prefers-reduced-motion:reduce[\s\S]*?\.cv \.dot\.tone-running/u, '保留减少动效降级');
 });
+
+test('手机话题页顶部进度栏与对话区不共用同级 key，且按当前会话最新任务取步骤（T162）', () => {
+  const page = readFileSync(join(CV, 'TopicPage.tsx'), 'utf8');
+  const ov = readFileSync(join(CV, 'TopicOverview.tsx'), 'utf8');
+  assert.match(page, /<MobileStatus\s+key=\{`mstat:\$\{key\}`\}\s+topicKey=\{key\}\s*\/>/u, 'MobileStatus 需使用独立前缀 key，避免与同级 Conversation 冲突导致残留叠加');
+  assert.match(page, /<Conversation\s+key=\{`conv:\$\{key\}`\}/u, 'Conversation 需使用独立前缀 key');
+  assert.match(ov, /const latestTurn:\s*TurnView \| undefined = live \?\? last;\s*const plan:\s*PlanItem\[\] = latestTurn\?\.plan \?\? \[\];/u, '进度步骤仅取当前会话最新任务，不跨轮借用旧任务步骤');
+});
