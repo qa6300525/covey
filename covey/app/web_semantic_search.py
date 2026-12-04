@@ -11,6 +11,7 @@ import time
 
 from covey.app import butler_search, project_sorter, track_judge
 from covey.core import board_read, butler, collab, projects, redaction, topic_gist
+from covey.core import env as cenv
 from covey.core.jobs import jobs_dir
 from covey.app.track_standby import Failed
 from covey.core.state import epoch_seconds, read_object
@@ -249,9 +250,11 @@ def _pinpoint_seq(state_dir: Path, topic_key: str, artifact_hint: str, query: st
     return best_seq if best_score >= 2 else None
 
 
-def _judge_tools(ops) -> tuple:
+def _judge_tools(ops, *, claude_only: bool = False) -> tuple:
     topics = getattr(ops.env, "topics", None)
     apps = getattr(topics, "apps", None) or {}
+    if claude_only:
+        apps = {"claude": apps.get("claude")}
     return track_judge.tools(apps)
 
 
@@ -294,7 +297,8 @@ def semantic_search(ops, state_dir: Path, chat: str, payload: dict) -> str:
         catalog_rows.append(row)
 
     req_payload = {"query": query, "limit": limit, "catalog": catalog_rows}
-    backend, ctx = _judge_tools(ops)
+    model = cenv.get("COVEY_WEB_SEMANTIC_CLAUDE_MODEL", "").strip()
+    backend, ctx = _judge_tools(ops, claude_only=bool(model))
     try:
         raw = track_judge.ask(
             SYSTEM,
@@ -303,6 +307,9 @@ def semantic_search(ops, state_dir: Path, chat: str, payload: dict) -> str:
             ctx=ctx,
             limit=SEMANTIC_SECONDS,
             cwd=state_dir,
+            model=model or track_judge.MODEL,
+            # An explicit search route must not be replaced by the shared judge gateway.
+            environ={} if model else None,
         )
     except (Failed, OSError) as exc:
         ops.runtime.log(f"web semantic_search degraded: {type(exc).__name__}")

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -15,6 +17,7 @@ from covey.core import projects, redaction, topic_gist
 from covey.core.web_sync import Ledger
 from covey.core.jobs import upsert_job_record
 from covey.app.track_standby import Failed
+from covey.backends.claude.bridge import ClaudeBackend
 from covey.core.state import write_json
 from covey.core.topics import topic_file
 
@@ -163,6 +166,45 @@ class WebSemanticSearchTest(unittest.TestCase):
         self.assertEqual(hit["seq"], 2)
         self.assertIn("mobile-scroll-fix.log", hit["artifacts"])
         self.assertIn("滚动", hit["reason"])
+
+    def test_search_model_uses_only_claude_and_overrides_shared_gateway(self) -> None:
+        self._seed_topic(
+            "topic_one", number=10, title="搜索模型选择", job_id=20,
+            user_text="搜索专用模型", final_text="完成",
+        )
+        ctx = SimpleNamespace(backend_cmd=["claude"], options={}, state_dir=self.state, workdir=self.state, device="")
+        claude = SimpleNamespace(harness=SimpleNamespace(backend=ClaudeBackend(), context=ctx))
+        envelope = json.dumps({"result": json.dumps({"hits": [{"index": 1}]})})
+        with mock.patch.dict(os.environ, {
+            "COVEY_WEB_SEMANTIC_CLAUDE_MODEL": "example/light-model",
+            "COVEY_JUDGE_GATEWAY": "example:shared-model",
+        }):
+            for enabled in (True, False):
+                with self.subTest(claude_enabled=enabled):
+                    web_semantic_search.clear_cache()
+                    # The native choice must not receive a Claude-compatible route name.
+                    self.ops.env.topics.apps = {"codex": mock.Mock()}
+                    if enabled:
+                        self.ops.env.topics.apps["claude"] = claude
+                    with mock.patch("covey.app.track_judge.run", return_value=envelope) as run, \
+                         mock.patch("covey.app.track_judge.judge_gateway.ask", return_value=envelope) as gateway, \
+                         mock.patch("covey.app.track_judge.ask_native") as native:
+                        result = json.loads(web_semantic_search.semantic_search(
+                            self.ops, self.state, self.chat, {"query": "搜索模型"},
+                        ))
+                    gateway.assert_not_called()
+                    native.assert_not_called()
+                    if enabled:
+                        self.assertNotIn("degraded", result)
+                        self.assertEqual(result["hits"][0]["topic_key"], "topic_one")
+                        run.assert_called_once()
+                        argv = run.call_args.args[0]
+                        self.assertEqual(argv[argv.index("--model") + 1], "example/light-model")
+                        self.assertEqual(run.call_args.args[-1], 25)
+                    else:
+                        run.assert_not_called()
+                        self.assertIn("degraded", result)
+            self.assertEqual(os.environ["COVEY_JUDGE_GATEWAY"], "example:shared-model")
 
     def test_semantic_search_degrades_gracefully_when_model_fails(self) -> None:
         self._seed_topic(
