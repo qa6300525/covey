@@ -32,8 +32,9 @@ body {
 /* 底部标签栏占的高度只在这里定：输入框和各页滚动区的下边距都用 --tabbar，不各写各的数。
    键盘弹出时标签栏收起，是 0。手机版式跟脚本的判断走（.cv.m，宽度 <1024px），不再另按 767px 分 */
 .cv.m {
-  --tabbar: 60px;
-  --safe-top: env(safe-area-inset-top);
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --tabbar: calc(53px + var(--safe-bottom));
 }
 
 /* 顶上有“显示的是旧数据”那一条时，刘海的留白由它来留，下面的顶栏不再留一遍 */
@@ -243,34 +244,15 @@ body {
 
 /* ---------- 3. 底部 TabBar：轻盈高帧率切换 + 紧凑贴底 ---------- */
 .cv.m .nb-tabs {
-  height: auto;
+  height: var(--tabbar);
   min-height: 52px;
-  padding: 5px 4px 10px;
+  padding: 4px 4px calc(4px + var(--safe-bottom));
   background: color-mix(in srgb, var(--s1) 96%, transparent);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   border-top: 1px solid var(--line);
   box-shadow: 0 -2px 14px -8px rgb(0 0 0 / 12%);
   transition: transform 0.18s var(--ease), opacity 0.14s var(--ease);
-}
-
-/* iOS 主屏幕 PWA 下 bottom:0 上方常由系统额外留出底部安全区；
-   用同色 ::after 向下无缝延展覆盖底缝，同时收紧内边距让图标自然贴近底部 */
-.cv.m .nb-tabs::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 100%;
-  height: 60px;
-  background: var(--s1);
-  pointer-events: none;
-}
-
-@media (display-mode: standalone) {
-  .cv.m .nb-tabs {
-    padding: 4px 4px 4px;
-  }
 }
 
 .cv.m .nb-tabs a,
@@ -362,7 +344,7 @@ body {
 
 .cv.m.kb-open .mcomp {
   margin-bottom: 0;
-  padding-bottom: 10px;
+  padding-bottom: 8px;
 }
 
 .cv.m .mcomp .in {

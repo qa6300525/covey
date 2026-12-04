@@ -259,3 +259,15 @@ test('问题卡露在可视区里不画「回到最新」；短对话不贴底�
   assert.match(css, /\.cv \.dot\.tone-running[\s\S]*?animation:spin/u, '恢复运行态旋转加载环');
   assert.match(css, /prefers-reduced-motion:reduce[\s\S]*?\.cv \.dot\.tone-running/u, '保留减少动效降级');
 });
+
+test('手机端 PWA 静态声明 black-translucent，底栏与输入框共享 --safe-bottom / --tabbar 且无底部错位缝隙（T162）', () => {
+  const idx = readFileSync(join(CV, '..', '..', 'index.html'), 'utf8');
+  const selfIdx = readFileSync(join(CV, '..', '..', 'selfhost', 'index.html'), 'utf8');
+  const mob = readFileSync(join(CV, 'mobile-native.css'), 'utf8');
+  assert.match(idx, /name="apple-mobile-web-app-status-bar-style"\s+content="black-translucent"/u, '静态 HTML 需声明 black-translucent 避免 iOS PWA 底部少 59pt');
+  assert.match(selfIdx, /name="apple-mobile-web-app-status-bar-style"\s+content="black-translucent"/u, '自托管 HTML 同步声明 black-translucent');
+  assert.match(mob, /--safe-bottom:\s*env\(safe-area-inset-bottom,\s*0px\);[\s\S]*?--tabbar:\s*calc\(53px \+ var\(--safe-bottom\)\);/u, '--tabbar 与底部安全区联动');
+  assert.match(mob, /\.cv\.m \.nb-tabs\s*\{[\s\S]*?height:\s*var\(--tabbar\);[\s\S]*?padding:\s*4px 4px calc\(4px \+ var\(--safe-bottom\)\);/u, '底栏高度与 --tabbar 精确一致');
+  assert.match(mob, /\.cv\.m\.kb-open\s*\{[\s\S]*?--tabbar:\s*0px;/u, '键盘弹起时 --tabbar 归零');
+  assert.doesNotMatch(mob, /\.cv\.m \.nb-tabs::after/u, '不再依赖易被裁切的伪元素遮底缝');
+});
