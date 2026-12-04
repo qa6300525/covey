@@ -25,6 +25,7 @@ STAGE_WORDS = {
     "framing": "① 主持人拆解议题",
     "opening": "② 各自盲态立论",
     "debate": "③ 短气泡交锋",
+    "tiebreaker": "③ 分歧仲裁",
     "interject_reply": "③ 回应你的插话",
     "awaiting_owner": "④ 等你插话或拍板决断",
     "synthesizing": "⑤ 主模型收敛决断中",

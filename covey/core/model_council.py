@@ -19,6 +19,7 @@ MAX_ROUNDS = 2
 MAX_KEPT_PER_TOPIC = 8
 ENTRY_BODY_CHARS = 16000
 MESSAGE_BODY_CHARS = 12000
+CONTEXT_FILE_CHARS = 48000
 MAX_MESSAGES = 80
 MODES = ("classic", "chatroom")
 ACTIVE_STATUSES = ("running", "awaiting_owner", "synthesizing")
@@ -245,6 +246,8 @@ def make_council(
     moderator_key: str = "",
     moderator_model: str = "",
     moderator_custom: bool = False,
+    context_file: str = "",
+    tiebreakers: list[dict[str, str]] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     ts = time.time() if now is None else float(now)
@@ -297,6 +300,18 @@ def make_council(
         "owner_queue": [],
         "guest_sessions": {},
         "card": {},
+        "context_file": str(context_file or ""),
+        "tiebreakers": [
+            {
+                "key": str(t["key"]),
+                "harness": str(t.get("harness") or ""),
+                "harness_title": str(t.get("harness_title") or t.get("harness") or ""),
+                "model": str(t.get("model") or ""),
+                "label": str(t.get("label") or t["key"]),
+            }
+            for t in (tiebreakers or ())
+            if isinstance(t, dict) and t.get("key")
+        ],
         "participants": [
             {
                 "key": str(p["key"]),

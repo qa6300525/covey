@@ -493,5 +493,340 @@ class ChatroomCouncilTests(unittest.TestCase):
             self.assertEqual(after["status"], "stopped")
 
 
+class CheckpointCouncilAndTiebreakerTests(unittest.TestCase):
+    def test_agy_long_model_mapping_and_synthesis_prompt_carries_council_id(self) -> None:
+        self.assertEqual(app_mc._normalize_agy_long_model("gemini-4-carbon", 100), "gemini-4-carbon-low")
+        self.assertEqual(app_mc._normalize_agy_long_model("gemini-4-carbon-high", 15000), "gemini-4-carbon-low")
+        self.assertEqual(app_mc._normalize_agy_long_model("gemini-4-carbon-medium", 15000), "gemini-4-carbon-low")
+        self.assertEqual(app_mc._normalize_agy_long_model("gemini-4-carbon-medium", 500), "gemini-4-carbon-medium")
+        self.assertEqual(app_mc._normalize_agy_long_model("gemini-4-neon-low", 30000), "gemini-4-neon-low")
+
+        chat_rec = core_mc.make_council(
+            council_id="mc-cp-demo123",
+            topic_id="t1",
+            message_id="cp-mc-cp-demo123",
+            prompt="看题讨论",
+            participants=[{"key": "codex:gpt-6.2-astra", "harness": "codex", "model": "gpt-6.2-astra", "label": "GPT-6.2"}],
+            rounds=1,
+            mode="chatroom",
+        )
+        core_mc.append_message(chat_rec, role="guest", speaker_key="codex:gpt-6.2-astra", speaker_label="GPT-6.2", stage="opening", body="verdict: issue")
+        p_chat = app_mc._synthesis_prompt(chat_rec)
+        self.assertIn("mc-cp-demo123", p_chat)
+        self.assertIn("councils/mc-cp-demo123.json", p_chat)
+
+        classic_rec = core_mc.make_council(
+            council_id="mc-classic-456",
+            topic_id="t1",
+            message_id="web-1",
+            prompt="经典讨论",
+            participants=[{"key": "codex:gpt-6.2-astra", "harness": "codex", "model": "gpt-6.2-astra", "label": "GPT-6.2"}],
+            rounds=1,
+            mode="classic",
+        )
+        p_classic = app_mc._synthesis_prompt(classic_rec)
+        self.assertIn("mc-classic-456", p_classic)
+        self.assertIn("councils/mc-classic-456.json", p_classic)
+
+    def test_context_file_skips_framing_and_tiebreaker_runs_on_disagreement_with_skip_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            workdir = root / "repo"
+            workdir.mkdir(parents=True, exist_ok=True)
+            topic_id = "case_topic_01"
+            chat_id = "oc_chat_case"
+            tdir = state / "topics" / topic_id
+            tdir.mkdir(parents=True, exist_ok=True)
+            history_path = tdir / "history.jsonl"
+            history_path.write_text('{"role": "user", "content": "看一道 RLCR 题"}\n', encoding="utf-8")
+            write_topic(
+                state,
+                {"topic_id": topic_id},
+                topic_id=topic_id,
+                chat_id=chat_id,
+                root_id="om_case_root",
+                harness_id="codex",
+                model="gpt-6.2-astra",
+                workdir=str(workdir),
+                workspace_name="covey",
+            )
+
+            # Build a 24KB evidence pack (> 5500 BRIEF_CHARS) with a distinct tail marker
+            tail_marker = "TAIL_EVIDENCE_MARKER_24KB"
+            ev_file = root / "evidence_pack.txt"
+            ev_file.write_text(("A" * 22000) + "\n" + tail_marker + "\n", encoding="utf-8")
+
+            enqueued: list[dict] = []
+
+            class FakeSubmission:
+                def event_context(self, _ctx, _evt):
+                    return SimpleNamespace(topic_id=topic_id, history_path=history_path)
+
+                def enqueue_chat_job(self, where, text, chat, msg_id, *, prompt_content="", sender_id=""):
+                    enqueued.append({"topic_id": where.topic_id, "text": text, "msg_id": msg_id})
+                    return SimpleNamespace(job_id=9701)
+
+            base_ctx = BridgeContext(
+                profile="prof_test",
+                workspace_name="covey",
+                default_workdir=workdir,
+                workdir=workdir,
+                state_dir=state,
+                history_path=history_path,
+                session_path=tdir / "session_id",
+                sessions_dir=state / "sessions",
+                model="gpt-6.2-astra",
+                effort="medium",
+                timeout=60,
+                backend_cmd=["codex"],
+                skip_permissions=True,
+                options={},
+            )
+            host_app = SimpleNamespace(
+                spec=SimpleNamespace(name="codex"),
+                submission=FakeSubmission(),
+                harness=SimpleNamespace(context=base_ctx, backend=None),
+            )
+            runtime = SimpleNamespace(
+                in_runner=False,
+                owner_open_id="ou_owner",
+                jobs=SimpleNamespace(topic_jobs=lambda tid, chat: []),
+                log=lambda msg: None,
+            )
+            env = SimpleNamespace(
+                state_dir=state,
+                runtime=runtime,
+                topics=SimpleNamespace(apps={"codex": host_app}, default="codex"),
+                council_cards=None,
+            )
+
+            rec = core_mc.make_council(
+                council_id="mc-case-tb-1",
+                topic_id=topic_id,
+                message_id="cp-mc-case-tb-1",
+                prompt="评审 RLCR 题目 238d90a7 是否属于过严误杀",
+                participants=[
+                    {"key": "codex:gpt-6.2-astra", "harness": "codex", "model": "gpt-6.2-astra", "label": "GPT-6.2 Astra"},
+                    {"key": "agy:gemini-4-neon-low", "harness": "agy", "model": "gemini-4-neon-low", "label": "Gemini 4 Neon"},
+                ],
+                rounds=1,
+                angle="critique",
+                mode="chatroom",
+                auto_decide=True,
+                context_file=str(ev_file),
+                tiebreakers=[
+                    {"key": "claude:auto/claude-opus-5-5", "harness": "claude", "model": "auto/claude-opus-5-5", "label": "Claude Opus 5.5"},
+                    {"key": "agy:gemini-4-carbon-low", "harness": "agy", "model": "gemini-4-carbon-low", "label": "Gemini 4 Carbon"},
+                ],
+            )
+            core_mc.save_council(state, topic_id, rec)
+
+            seen_calls: list[tuple[str, str, str]] = []
+
+            def fake_ask(_env, _state, harness, model, _sys, prompt, **_kwargs):
+                seen_calls.append((harness, model, prompt))
+                if model == "gpt-6.2-astra":
+                    return True, "verdict: pass\n模型短板，测试合理。", ""
+                if model == "gemini-4-neon-low":
+                    return True, "verdict: issue\nverifier_strict 过严误杀。", ""
+                if model == "auto/claude-opus-5-5":
+                    return False, "", "quota_exhausted"
+                if model == "gemini-4-carbon-low":
+                    return True, "仲裁结论：verdict: issue（断言耦合而非过严，放宽会导致旧代码误过）。", ""
+                return False, "", "unknown"
+
+            with (
+                patch.object(app_mc, "_run_moderator_framing", side_effect=AssertionError("framing should be skipped when context_file is set")),
+                patch.object(app_mc, "ask_council_model", side_effect=fake_ask),
+            ):
+                app_mc._run_council_bg(
+                    env, host_app, state, chat_id, topic_id, "看题测试", workdir, "ou_owner", rec, app_mc.threading.Event(), None
+                )
+
+            # Verify full >22KB evidence pack reached Round 1 without 5500-char clipping
+            r1_prompts = [p for h, m, p in seen_calls if m in ("gpt-6.2-astra", "gemini-4-neon-low")]
+            self.assertEqual(len(r1_prompts), 2)
+            for p in r1_prompts:
+                self.assertIn(tail_marker, p)
+
+            # Verify tiebreaker ran in order: claude skipped (quota_exhausted), carbon succeeded
+            saved = core_mc.load_council(state, topic_id, "mc-case-tb-1")
+            assert saved is not None
+            tb_msgs = [m for m in saved["messages"] if m.get("stage") == "tiebreaker"]
+            self.assertEqual(len(tb_msgs), 2)
+            self.assertEqual(tb_msgs[0]["speaker_key"], "claude:auto/claude-opus-5-5")
+            self.assertEqual(tb_msgs[0]["status"], "skipped")
+            self.assertEqual(tb_msgs[1]["speaker_key"], "agy:gemini-4-carbon-low")
+            self.assertEqual(tb_msgs[1]["status"], "done")
+            self.assertIn("断言耦合", tb_msgs[1]["body"])
+
+            # auto_decide=True enqueued synthesis carrying council_id
+            self.assertEqual(len(enqueued), 1)
+            self.assertIn("mc-case-tb-1", enqueued[0]["text"])
+            self.assertIn("councils/mc-case-tb-1.json", enqueued[0]["text"])
+
+            # Verify Feishu card renders tiebreaker stage word cleanly
+            view_tb = {**core_mc.web_view(saved), "topic_key": topic_id, "stage": "tiebreaker", "status": "running"}
+            card_json = json.dumps(view_cc.council_card(view_tb), ensure_ascii=False)
+            self.assertIn("分歧仲裁", card_json)
+
+    def test_after_runner_checkpoint_handoff_is_idempotent_and_tolerates_cooldown_or_missing_models(self) -> None:
+        from covey.app import detached
+        from covey.core import model_health
+        from covey.core.jobs import job_key, upsert_job_record
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            workdir = root / "repo"
+            workdir.mkdir(parents=True, exist_ok=True)
+            topic_id = "member_topic_case"
+            chat_id = "oc_chat_case2"
+            tdir = state / "topics" / topic_id
+            tdir.mkdir(parents=True, exist_ok=True)
+            history_path = tdir / "history.jsonl"
+            history_path.write_text("", encoding="utf-8")
+            write_topic(
+                state,
+                {"topic_id": topic_id},
+                topic_id=topic_id,
+                chat_id=chat_id,
+                root_id="om_root_case2",
+                harness_id="codex",
+                model="gpt-6.2-astra",
+                workdir=str(workdir),
+                workspace_name="covey",
+                title="看题话题",
+            )
+
+            # Put gemini-4-neon-low into cooldown; codex:gpt-6.2-astra remains healthy
+            model_health.observe(state, "agy", "gemini-4-neon-low", status="failed", error="quota_exhausted", cooldown=True)
+
+            msg_id = "om_turn_done_1"
+            jkey = job_key(msg_id, 42)
+            cp_path = state / "checkpoints" / f"{jkey}.json"
+            cp_path.parent.mkdir(parents=True, exist_ok=True)
+            cp_path.write_text(
+                json.dumps(
+                    {
+                        "phase": "证据已就绪，交由原生讨论室",
+                        "council": {
+                            "council_id": "rlcr-238d90a7",
+                            "prompt": "请盲审 RLCR 题 238d90a7",
+                            "models": ["codex:gpt-6.2-astra", "agy:gemini-4-neon-low", "missing:nonexistent"],
+                            "tiebreakers": ["claude:auto/claude-opus-5-5", "agy:gemini-4-carbon"],
+                            "mode": "chatroom",
+                            "rounds": 2,
+                            "angle": "critique",
+                            "auto_decide": True,
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            upsert_job_record(
+                state,
+                msg_id,
+                job_id=42,
+                topic_id=topic_id,
+                chat_id=chat_id,
+                status="done",
+                checkpoint_path=str(cp_path),
+            )
+
+            class FakeSubmission:
+                def event_context(self, _ctx, _evt):
+                    return SimpleNamespace(topic_id=topic_id, history_path=history_path)
+
+                def enqueue_chat_job(self, where, text, chat, mid, *, prompt_content="", sender_id=""):
+                    return SimpleNamespace(job_id=9801)
+
+            base_ctx = BridgeContext(
+                profile="prof_test",
+                workspace_name="covey",
+                default_workdir=workdir,
+                workdir=workdir,
+                state_dir=state,
+                history_path=history_path,
+                session_path=tdir / "session_id",
+                sessions_dir=state / "sessions",
+                model="gpt-6.2-astra",
+                effort="medium",
+                timeout=60,
+                backend_cmd=["codex"],
+                skip_permissions=True,
+                options={},
+            )
+            codex_app = SimpleNamespace(
+                spec=SimpleNamespace(name="codex"),
+                submission=FakeSubmission(),
+                harness=SimpleNamespace(context=base_ctx, backend=None),
+            )
+            touched: list[str] = []
+            refreshed: list[tuple[str, str]] = []
+            cards_ctrl = SimpleNamespace(
+                refresh=lambda _ctx, tid, cid, **_kw: refreshed.append((tid, cid)),
+                after_runner=lambda gw, jb, cx: app_mc.after_runner(gw, jb, cx),
+            )
+            runtime = SimpleNamespace(
+                in_runner=False,
+                owner_open_id="ou_owner",
+                jobs=SimpleNamespace(topic_jobs=lambda tid, chat: []),
+                log=lambda msg: None,
+            )
+            topics = SimpleNamespace(apps={"codex": codex_app}, default="codex")
+            env = SimpleNamespace(
+                state_dir=state,
+                runtime=runtime,
+                topics=topics,
+                council_cards=cards_ctrl,
+                web_touch=lambda tid: touched.append(tid),
+            )
+            gateway = SimpleNamespace(runtime=runtime, topics=topics, butler_env=env, council_cards=cards_ctrl)
+            job_obj = SimpleNamespace(job_id=42, message_id=msg_id, topic_id=topic_id, chat_id=chat_id)
+
+            fake_catalog = {
+                "codex:gpt-6.2-astra": {"harness": "codex", "model": "gpt-6.2-astra", "display_name": "GPT-6.2 Astra"},
+                "agy:gemini-4-neon-low": {"harness": "agy", "model": "gemini-4-neon-low", "display_name": "Gemini 4 Neon"},
+                "agy:gemini-4-carbon-low": {"harness": "agy", "model": "gemini-4-carbon-low", "display_name": "Gemini 4 Carbon"},
+                "claude:auto/claude-opus-5-5": {"harness": "claude", "model": "auto/claude-opus-5-5", "display_name": "Claude Opus 5.5"},
+            }
+            bg_started: list[dict] = []
+
+            class DummyThread:
+                def __init__(self, target=None, args=(), **_kw):
+                    bg_started.append({"target": target, "args": args})
+
+                def start(self):
+                    return None
+
+            with (
+                patch("covey.app.launch_models.available_models", return_value=fake_catalog),
+                patch("covey.app.web_launch.base_app", return_value=(codex_app, base_ctx)),
+                patch.object(app_mc.threading, "Thread", DummyThread),
+            ):
+                detached.council_after(gateway, job_obj, base_ctx)
+                # Second call must be strictly idempotent
+                detached.council_after(gateway, job_obj, base_ctx)
+
+            self.assertEqual(len(bg_started), 1)
+            cid = "mc-cp-rlcr-238d90a7"
+            saved = core_mc.load_council(state, topic_id, cid)
+            assert saved is not None
+            # Only non-cooling, catalog-present model survived (codex:gpt-6.2-astra)
+            self.assertEqual([p["key"] for p in saved["participants"]], ["codex:gpt-6.2-astra"])
+            # Tiebreakers resolved (including alias agy:gemini-4-carbon -> agy:gemini-4-carbon-low)
+            self.assertEqual(
+                [t["key"] for t in saved["tiebreakers"]],
+                ["claude:auto/claude-opus-5-5", "agy:gemini-4-carbon-low"],
+            )
+            self.assertEqual(saved["auto_decide"], True)
+            self.assertEqual(saved["angle"], "critique")
+            self.assertIn(topic_id, touched)
+            self.assertIn((topic_id, cid), refreshed)
+
+
 if __name__ == "__main__":
     unittest.main()

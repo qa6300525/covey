@@ -400,6 +400,7 @@ def after_job(gateway, app, job, ctx) -> None:
     butler_asks.answered(gateway, job, ctx)  # The butler's answer to a topic's ask: a line in that topic's thread.
     collab_after(gateway, job, ctx)  # 协作: an ask settled, a continuation's end, a turn's collab_ask (COVEY_COLLAB=1).
     butler_relay.after_runner(gateway, job, ctx)  # A butler card's quote, a project's receipt, 到点回来看.
+    council_after(gateway, job, ctx)  # Checkpoint-requested native council handoff.
 
 
 def end_stranded(gateway, ctx) -> None:
@@ -450,6 +451,14 @@ def collab_after(gateway, job, ctx) -> None:
     feature = getattr(gateway, "collab", None)
     if feature is not None:
         feature.after_runner(job, ctx)
+
+
+def council_after(gateway, job, ctx) -> None:
+    """Native multi-model council's part of a runner's end (app/council_cards.py CouncilCards.after_runner, attached
+    in app/unified.py): a done turn whose checkpoint asks for ``council`` opens one idempotently. Never raises."""
+    feature = getattr(gateway, "council_cards", None)
+    if feature is not None and callable(getattr(feature, "after_runner", None)):
+        feature.after_runner(gateway, job, ctx)
 
 
 def device_notice(record, job_id, directory) -> str:
