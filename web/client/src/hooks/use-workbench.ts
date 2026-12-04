@@ -386,8 +386,8 @@ export const useSearch = (q: string) =>
     staleTime: 10000,
   });
 
-const SEMANTIC_WAIT_FIRST_MS = 9000;
-const SEMANTIC_WAIT_TOTAL_MS = 22000;
+const SEMANTIC_WAIT_FIRST_MS = 10000;
+const SEMANTIC_WAIT_TOTAL_MS = 30000;
 
 export const useSemanticSearch = (q: string) => {
   const trimmed: string = q.trim();

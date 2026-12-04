@@ -15,14 +15,14 @@ from covey.core.jobs import jobs_dir
 from covey.app.track_standby import Failed
 from covey.core.state import epoch_seconds, read_object
 from covey.core.store import directory_store
-from covey.core.topics import topic_file
+from covey.core.topics import topic_file, topic_title
 
 DEFAULT_LIMIT = 8
 MAX_LIMIT = 15
 DIRECT_MAX = 250       # Topics <= this are all sent directly to the small model.
 CANDIDATE_MAX = 80     # Pre-filtered candidates sent when topics exceed DIRECT_MAX.
 RECENT_KEEP = 30       # Always keep the newest topics in the candidate pool when pre-filtering.
-SEMANTIC_SECONDS = 18  # Hard timeout for one semantic rerank call.
+SEMANTIC_SECONDS = 25  # Hard timeout for one semantic rerank call (live Claude CLI ~12-13s for ~160 topics).
 CACHE_TTL = 60.0       # Seconds to reuse an identical query's result.
 CACHE_MAX = 32
 TITLE_CHARS = 60
@@ -97,20 +97,17 @@ def _topic_artifacts(turns: list[dict]) -> list[str]:
     return names
 
 
-def _topic_project_map(state_dir: Path) -> dict[str, str]:
-    """topic_id -> project_id for projects in state_dir; empty dict on error."""
-    mapping: dict[str, str] = {}
+def _topic_project_id(state_dir: Path, topic_id: str) -> str | None:
+    """Return the project id owning ``topic_id`` (if any)."""
     try:
-        for proj in projects.list_projects(state_dir) or ():
-            pid = str(proj.get("id") or "")
-            if not pid:
-                continue
-            for tid in proj.get("topics") or ():
-                if tid:
-                    mapping[str(tid)] = pid
+        found = projects.topic_project(state_dir, topic_id)
+        if found is None:
+            return None
+        pid = getattr(found, "id", None) or (found.get("id") if isinstance(found, dict) else found if isinstance(found, str) else "")
+        return str(pid) or None
     except Exception:  # noqa: BLE001 - best-effort enrichment
         pass
-    return mapping
+    return None
 
 
 def _build_catalog(state_dir: Path, chat: str) -> list[dict]:
@@ -129,18 +126,17 @@ def _build_catalog(state_dir: Path, chat: str) -> list[dict]:
         return False
 
     directory_store(jobs_dir(state_dir)).query(keep, chat_id=chat)
-    proj_map = _topic_project_map(state_dir)
     items: list[dict] = []
 
     for tid, turns in by_topic.items():
-        if _redacted(state_dir, tid):
+        if _redacted(state_dir, tid) or projects.is_lead_topic(state_dir, tid, chat):
             continue
         turns.sort(key=board_read.job_number)
         meta = read_object(topic_file(state_dir, tid)) or {}
         number = meta.get("number") if isinstance(meta.get("number"), int) else meta.get("topic_number")
         if not isinstance(number, int):
             number = None
-        raw_title = str(meta.get("title") or "").strip()
+        raw_title = str(topic_title(state_dir, tid) or meta.get("title") or "").strip()
         if not raw_title:
             first_u = str(turns[0].get("user_text") or turns[0].get("prompt_text") or "").strip()
             raw_title = " ".join(first_u.split())[:TITLE_CHARS]
@@ -179,7 +175,7 @@ def _build_catalog(state_dir: Path, chat: str) -> list[dict]:
                 "number": number,
                 "title": raw_title or (f"T{number}" if number else tid[:8]),
                 "workspace": workspace,
-                "project_key": proj_map.get(tid) or None,
+                "project_key": _topic_project_id(state_dir, tid),
                 "gist": gist_text,
                 "summary": summary,
                 "artifacts": artifacts,
@@ -306,6 +302,7 @@ def semantic_search(ops, state_dir: Path, chat: str, payload: dict) -> str:
             backend=backend,
             ctx=ctx,
             limit=SEMANTIC_SECONDS,
+            cwd=state_dir,
         )
         parsed = project_sorter.first_object(project_sorter.answer(raw), "hits")
         if not isinstance(parsed, dict) or not isinstance(parsed.get("hits"), list):

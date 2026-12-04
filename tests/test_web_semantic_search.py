@@ -9,7 +9,10 @@ import unittest
 from unittest import mock
 
 from covey.app import butler_search, web_semantic_search
-from covey.core import redaction, topic_gist
+from covey.app.web_ops import Ops
+from covey.app.web_sync import WebSync
+from covey.core import projects, redaction, topic_gist
+from covey.core.web_sync import Ledger
 from covey.core.jobs import upsert_job_record
 from covey.app.track_standby import Failed
 from covey.core.state import write_json
@@ -126,6 +129,7 @@ class WebSemanticSearchTest(unittest.TestCase):
         captured_payloads: list[dict] = []
 
         def fake_ask(system, data, **kwargs):
+            self.assertEqual(kwargs.get("cwd"), self.state)
             captured_payloads.append(json.loads(data))
             inner = json.dumps(
                 {
@@ -181,6 +185,98 @@ class WebSemanticSearchTest(unittest.TestCase):
     def test_semantic_search_rejects_invalid_query(self) -> None:
         with self.assertRaises(ValueError):
             web_semantic_search.semantic_search(self.ops, self.state, self.chat, {"query": "   "})
+
+    def test_web_ops_to_slow_inbox_ack_preserves_full_json_payload(self) -> None:
+        import threading
+
+        ledger = Ledger(self.state)
+        ledger.take("op-sem-1", "semantic_search")
+        long_json = json.dumps(
+            {
+                "query": "手机打开停在中间",
+                "scanned": 158,
+                "hits": [
+                    {
+                        "topic_key": f"tk-{i}",
+                        "number": 160 + i,
+                        "title": "标题" * 15,
+                        "seq": 2,
+                        "reason": "语义命中说明" * 8,
+                        "artifacts": ["a.log", "b.py"],
+                        "at": 1700000000.0,
+                    }
+                    for i in range(6)
+                ],
+            },
+            ensure_ascii=False,
+        )
+        self.assertGreater(len(long_json), 1000)
+
+        acks: list[tuple] = []
+
+        class _FakeClient:
+            def request(self, method, path, body=None):
+                acks.append((method, path, body))
+                return {"ok": True}
+
+        class _FakeRuntime:
+            class _Access:
+                def owner_chat(self):
+                    return "oc_owner"
+
+            access = _Access()
+
+            def log(self, msg):
+                pass
+
+        class _FakeEnv:
+            state_dir = self.state
+            runtime = _FakeRuntime()
+            topics = None
+
+        sync = object.__new__(WebSync)
+        sync.ops = Ops(_FakeEnv())
+        sync.runtime = _FakeRuntime()
+        sync.client = _FakeClient()
+        sync.wake = threading.Event()
+        sync._in_flight_lock = threading.Lock()
+        sync._in_flight_ops = {"op-sem-1"}
+        sync.touch_soon = lambda t: None
+
+        with mock.patch("covey.app.web_semantic_search.semantic_search", return_value=long_json):
+            sync._run_slow_inbox_op(
+                ledger,
+                {"kind": "semantic_search", "payload": {"query": "手机打开停在中间"}},
+                "op-sem-1",
+                42,
+                "semantic_search",
+            )
+
+        saved = ledger.get("op-sem-1")
+        self.assertEqual(saved["message"], "semantic_search ok")
+        ack_msg = acks[0][2]["results"][0]["message"]
+        self.assertEqual(ack_msg, long_json)
+        self.assertEqual(len(json.loads(ack_msg)["hits"]), 6)
+
+    def test_lead_topic_is_excluded_from_catalog(self) -> None:
+        proj = projects.new_record(chat_id=self.chat, name="专项A", goal="目标")
+        lead_tid = projects.lead_topic_id(self.chat, proj["id"])
+        write_json(projects.record_path(self.state, proj["id"]), proj)
+        self._seed_topic(
+            lead_tid,
+            number=999,
+            title="[Bridge 唤醒] 收件箱有新回执",
+            job_id=30,
+            user_text="[Bridge 唤醒] 收件箱有新回执",
+            final_text="ok",
+        )
+        meta = json.loads(topic_file(self.state, lead_tid).read_text(encoding="utf-8"))
+        meta["project"] = projects.project_field(proj["id"], projects.LEAD)
+        meta["chat_id"] = self.chat
+        write_json(topic_file(self.state, lead_tid), meta)
+        with mock.patch.dict("os.environ", {"COVEY_PROJECTS": "1"}):
+            items = web_semantic_search._build_catalog(self.state, self.chat)
+        self.assertEqual(items, [])
 
 
 if __name__ == "__main__":
