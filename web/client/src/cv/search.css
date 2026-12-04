@@ -57,11 +57,14 @@
 .cv .search-panel .col { width: 100%; }
 
 .cv.m .search-dialog {
-  top: var(--vvt, 0px);
+  /* 顶层浮层独自避开安全区，不能依赖页面顶栏的留白。 */
+  --search-height: calc(var(--vvh, 100dvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+
+  top: calc(var(--vvt, 0px) + env(safe-area-inset-top));
   bottom: auto;
   width: min(720px, calc(100vw - 16px));
-  height: min(620px, calc(var(--vvh, 100dvh) - 24px));
-  margin-top: max(12px, calc((var(--vvh, 100dvh) - 620px) / 2));
+  height: min(620px, calc(var(--search-height) - 24px));
+  margin-top: max(12px, calc((var(--search-height) - 620px) / 2));
   border-radius: 12px;
 }
 
