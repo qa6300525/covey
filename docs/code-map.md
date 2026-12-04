@@ -204,6 +204,7 @@
 | `app/web_quota.py` | Publish the configured Resource Quota collector's display data |
 | `app/web_room.py` | What the web page's room needs beside the butler's and the leads' turns |
 | `app/web_said.py` | Who said a topic's owner line and the words the web page shows for it |
+| `app/web_semantic_search.py` | 网页语义搜索: build a compact topic catalog (title, gist, artifacts) and rerank via the small judge model |
 | `app/web_session.py` | 会话体检 on the web page |
 | `app/web_settings.py` | 网页工作台的设置页 (docs/web.md, COVEY_WEB=1 |
 | `app/web_switch.py` | 网页换配置 (docs/web.md, COVEY_WEB=1 |

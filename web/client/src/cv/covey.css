@@ -445,6 +445,13 @@
 .cv .a-shit{display:block;width:100%;text-align:left;color:inherit}
 .cv .a-shit .tl1 b{color:var(--t1);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cv .a-sst{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--t2);flex:none}
+.cv .a-ssem-ico{width:13px;height:13px;color:var(--accent-t);align-self:center;flex:none}
+.cv .a-ssem-note{font-size:11.5px;color:var(--t3);margin-left:4px;display:inline-flex;align-items:center}
+.cv .a-sreason{color:var(--t2)}
+.cv .a-sart-row,.cv .a-sart-list{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:4px}
+.cv .a-sart{display:inline-flex;align-items:center;gap:4px;font:11.5px var(--mono);color:var(--t1);background:var(--s2);border:1px solid var(--line);border-radius:6px;padding:1px 6px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cv .a-sart svg{width:12px;height:12px;color:var(--t3);flex:none}
+.cv .a-sart-path{font:11.5px var(--mono);color:var(--t3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
 @media (max-width:767px){
   .cv .a-sdk{display:none}
   .cv .wfg,.cv .wfax{grid-template-columns:1fr}

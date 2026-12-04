@@ -8,6 +8,7 @@ import type {
   ReportResponse,
   RoomResponse,
   SearchHit,
+  SemanticSearchResponse,
   SettingsResponse,
   TidyResponse,
   StatsResponse,
@@ -25,7 +26,7 @@ import { ASIDE_TURNS_MS, subagentPollMs, type TurnsUse } from '@client/src/cv/po
 import { applyPendingJoins } from '@client/src/cv/joinPlan';
 import { askCounts, asks } from '@client/src/cv/projectData';
 import { turnAt } from '@client/src/cv/room';
-import { trackOp } from '@client/src/cv/sendOp';
+import { trackOp, waitOutbox } from '@client/src/cv/sendOp';
 
 /** 空闲时默认轮询间隔；运行中或刚发完指令 15s 内自动切换到高频丝滑轮询 */
 export const POLL_MS = 2500;
@@ -384,6 +385,52 @@ export const useSearch = (q: string) =>
     placeholderData: keepPreviousData,
     staleTime: 10000,
   });
+
+const SEMANTIC_WAIT_FIRST_MS = 9000;
+const SEMANTIC_WAIT_TOTAL_MS = 22000;
+
+export const useSemanticSearch = (q: string) => {
+  const trimmed: string = q.trim();
+  const isTopicNumber: boolean = /^t\s*\d{1,6}$/iu.test(trimmed);
+  return useQuery<SemanticSearchResponse>({
+    queryKey: ['semantic-search', trimmed],
+    queryFn: async ({ signal }): Promise<SemanticSearchResponse> => {
+      const opId: string = newOpId();
+      const deadline: number = Date.now() + SEMANTIC_WAIT_TOTAL_MS;
+      const first = await postOutbox(
+        { op_id: opId, kind: 'semantic_search', payload: { query: trimmed, limit: 8 } },
+        { waitMs: SEMANTIC_WAIT_FIRST_MS, signal },
+      );
+      let state = first.state;
+      let message = first.message ?? '';
+      if (state !== 'done' && state !== 'failed') {
+        const st = await waitOutbox(opId, { ms: Math.max(0, deadline - Date.now()), signal });
+        if (!st || (st.state !== 'done' && st.state !== 'failed')) {
+          return { query: trimmed, hits: [], scanned: 0, degraded: '语义搜索超时，请稍后重试' };
+        }
+        state = st.state;
+        message = st.message ?? '';
+      }
+      if (state === 'failed') {
+        return { query: trimmed, hits: [], scanned: 0, degraded: message || '语义搜索失败' };
+      }
+      try {
+        const parsed = JSON.parse(message) as SemanticSearchResponse;
+        return {
+          query: parsed.query || trimmed,
+          hits: Array.isArray(parsed.hits) ? parsed.hits : [],
+          scanned: typeof parsed.scanned === 'number' ? parsed.scanned : 0,
+          ...(parsed.degraded ? { degraded: parsed.degraded } : {}),
+        };
+      } catch {
+        return { query: trimmed, hits: [], scanned: 0, degraded: '语义搜索结果格式异常' };
+      }
+    },
+    enabled: trimmed.length >= 2 && !isTopicNumber,
+    staleTime: 60000,
+    retry: false,
+  });
+};
 
 export const useSendOutbox = () => {
   const qc: QueryClient = useQueryClient();

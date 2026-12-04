@@ -29,6 +29,7 @@ import {
   type ReportResponse,
   type RunningNow,
   type SearchHit,
+  type SearchHitSource,
   type StatsResponse,
   type UsageResponse,
   type StepView,
@@ -116,6 +117,8 @@ interface SnapTopicRow {
   councils: unknown;
   queued_inputs: unknown;
 }
+import { parseSearchQuery, type ParsedSearchQuery } from './search-query';
+
 interface SearchRow {
   topic_key: string;
   number: number | null;
@@ -127,6 +130,10 @@ interface SearchRow {
   by: string | null;
   snippet: string;
   at: number;
+  source?: SearchHitSource;
+  artifact_name?: string | null;
+  artifact_path?: string | null;
+  artifact_link?: string | null;
 }
 interface TurnRow {
   key: string;
@@ -1183,41 +1190,90 @@ export class WorkbenchQueryService {
     };
   }
 
-  /** 在话题标题和轮次正文里不分大小写找（用 position 而不是 ILIKE，免得转义 % _） */
+  /** 在产物、话题标题、话题要点和轮次正文里不分大小写找（用 position 而不是 ILIKE，免得转义 % _；支持飞书链接提取 token 与路径尾两段回退） */
   async search(q: string, limit: number, node = ''): Promise<SearchHit[]> {
-    const needle: string = q.trim().toLowerCase();
-    if (!needle) return [];
+    const parsed: ParsedSearchQuery | null = parseSearchQuery(q);
+    if (!parsed) return [];
+    const needle: string = parsed.needle;
+    const tail: string = parsed.tail;
     const n: number = Math.min(Math.max(Math.floor(limit) || 30, 1), 100);
-    const [bodyRes, titleRes] = await Promise.all([
+    const hasTail: boolean = tail.length > 0;
+    const matchExpr = (expr: ReturnType<typeof sql.raw>) =>
+      hasTail
+        ? sql`(position(${needle} in lower(${expr})) > 0 or position(${tail} in lower(${expr})) > 0)`
+        : sql`position(${needle} in lower(${expr})) > 0`;
+    const posExpr = (expr: ReturnType<typeof sql.raw>) =>
+      hasTail
+        ? sql`(case when position(${needle} in lower(${expr})) > 0 then position(${needle} in lower(${expr})) else position(${tail} in lower(${expr})) end)`
+        : sql`position(${needle} in lower(${expr}))`;
+    const ART_HAYSTACK = sql.raw(`(coalesce(a->>'name', '') || ' ' || coalesce(a->>'path', '') || ' ' || coalesce(a->>'link', ''))`);
+    const GIST_HAYSTACK = sql.raw(`(coalesce(t.data->'gist'->>'essence', '') || ' ' || coalesce(t.data->'gist'->>'goal', '') || ' ' || coalesce(t.data->'gist'->>'involves', ''))`);
+    const TITLE_COL = sql.raw(`t.title`);
+
+    const [artifactRes, bodyRes, titleRes, gistRes] = await Promise.all([
       this.db.execute(sql`select t.key as topic_key, t.number, t.title, coalesce(nullif(t.data->>'kind', ''), 'topic') as kind,
           t.project_key, u.seq, u.role, u.data->>'by' as by,
-          substring(${SHOWN} from greatest(position(${needle} in lower(${SHOWN})) - 40, 1) for 100) as snippet,
+          coalesce(nullif(a->>'path', ''), nullif(a->>'link', ''), a->>'name', '') as snippet,
+          a->>'name' as artifact_name, a->>'path' as artifact_path, a->>'link' as artifact_link,
+          'artifact'::text as source,
+          coalesce(case when jsonb_typeof(u.data->'ended_at') = 'number' then (u.data->>'ended_at')::float8 end,
+            case when jsonb_typeof(u.data->'started_at') = 'number' then (u.data->>'started_at')::float8 end,
+            extract(epoch from u._updated_at)) as at
+        from turns u
+        join topics t on t.key = u.topic_key
+        cross join lateral jsonb_array_elements(
+          case when jsonb_typeof(u.data->'artifacts') = 'array' then u.data->'artifacts' else '[]'::jsonb end
+        ) as a
+        where ${matchExpr(ART_HAYSTACK)} and ${onNode('t', node)}
+        order by at desc limit ${n}`),
+      this.db.execute(sql`select t.key as topic_key, t.number, t.title, coalesce(nullif(t.data->>'kind', ''), 'topic') as kind,
+          t.project_key, u.seq, u.role, u.data->>'by' as by,
+          substring(${SHOWN} from greatest(${posExpr(SHOWN)} - 40, 1) for 100) as snippet,
+          'message'::text as source,
           coalesce(case when jsonb_typeof(u.data->'ended_at') = 'number' then (u.data->>'ended_at')::float8 end,
             case when jsonb_typeof(u.data->'started_at') = 'number' then (u.data->>'started_at')::float8 end,
             extract(epoch from u._updated_at)) as at
         from turns u join topics t on t.key = u.topic_key
-        where position(${needle} in lower(${SHOWN})) > 0 and ${onNode('t', node)}
+        where ${matchExpr(SHOWN)} and ${onNode('t', node)}
         order by at desc limit ${n}`),
       this.db.execute(sql`select t.key as topic_key, t.number, t.title, coalesce(nullif(t.data->>'kind', ''), 'topic') as kind,
-          t.project_key, null::int as seq, null::text as role, null::text as by, t.title as snippet, t.updated_at as at
-        from topics t where position(${needle} in lower(t.title)) > 0 and ${onNode('t', node)}
+          t.project_key, null::int as seq, null::text as role, null::text as by, t.title as snippet,
+          'topic'::text as source, t.updated_at as at
+        from topics t where ${matchExpr(TITLE_COL)} and ${onNode('t', node)}
+        order by t.updated_at desc limit ${n}`),
+      this.db.execute(sql`select t.key as topic_key, t.number, t.title, coalesce(nullif(t.data->>'kind', ''), 'topic') as kind,
+          t.project_key, null::int as seq, null::text as role, null::text as by,
+          substring(${GIST_HAYSTACK} from greatest(${posExpr(GIST_HAYSTACK)} - 40, 1) for 100) as snippet,
+          'gist'::text as source, t.updated_at as at
+        from topics t where t.data->'gist' is not null and ${matchExpr(GIST_HAYSTACK)} and ${onNode('t', node)}
         order by t.updated_at desc limit ${n}`),
     ]);
-    // 搜的是 T 号（T514）：那个话题本身排第一；其余按标题命中的话题在前、消息在后，各自按时间新到旧
+    // 搜的是 T 号（T514）：那个话题本身排第一；其次产物命中、标题/要点命中、对话正文，各自按时间新到旧
     const tNum: RegExpMatchArray | null = /^t\s*(\d{1,6})$/u.exec(needle);
     const numberRows: SearchRow[] = tNum
       ? asRows<SearchRow>(
           await this.db.execute(sql`select t.key as topic_key, t.number, t.title, coalesce(nullif(t.data->>'kind', ''), 'topic') as kind,
-              t.project_key, null::int as seq, null::text as role, t.title as snippet, t.updated_at as at
+              t.project_key, null::int as seq, null::text as role, t.title as snippet, 'topic'::text as source, t.updated_at as at
             from topics t where t.number = ${Number(tNum[1])} and coalesce(nullif(t.data->>'kind', ''), 'topic') = 'topic'
               and ${onNode('t', node)}
             order by t.updated_at desc limit 1`),
         )
       : [];
     const byAt = (a: SearchRow, b: SearchRow): number => num(b.at) - num(a.at);
-    const seen = new Set<string>(numberRows.map((r: SearchRow) => r.topic_key));
-    const titles: SearchRow[] = asRows<SearchRow>(titleRes).filter((r: SearchRow) => !seen.has(r.topic_key)).sort(byAt);
-    const rows: SearchRow[] = [...numberRows, ...titles, ...asRows<SearchRow>(bodyRes).sort(byAt)];
+    const seenArt = new Set<string>();
+    const artifacts: SearchRow[] = asRows<SearchRow>(artifactRes)
+      .sort(byAt)
+      .filter((r: SearchRow) => {
+        const k = `${r.topic_key}:${r.seq ?? ''}:${r.artifact_name ?? ''}:${r.artifact_path ?? ''}`;
+        if (seenArt.has(k)) return false;
+        seenArt.add(k);
+        return true;
+      });
+    const seenTopic = new Set<string>(numberRows.map((r: SearchRow) => r.topic_key));
+    const titles: SearchRow[] = asRows<SearchRow>(titleRes).filter((r: SearchRow) => !seenTopic.has(r.topic_key)).sort(byAt);
+    titles.forEach((r: SearchRow) => seenTopic.add(r.topic_key));
+    const gists: SearchRow[] = asRows<SearchRow>(gistRes).filter((r: SearchRow) => !seenTopic.has(r.topic_key)).sort(byAt);
+    const rows: SearchRow[] = [...numberRows, ...artifacts, ...titles, ...gists, ...asRows<SearchRow>(bodyRes).sort(byAt)];
     return rows.slice(0, n).map(
       (r: SearchRow): SearchHit => ({
         topic_key: r.topic_key,
@@ -1228,8 +1284,12 @@ export class WorkbenchQueryService {
         seq: r.seq,
         role: r.role,
         by: r.by ?? null,
-        snippet: r.snippet.replace(/\s+/gu, ' ').trim(),
+        snippet: (r.snippet || '').replace(/\s+/gu, ' ').trim(),
         at: num(r.at),
+        source: r.source ?? (r.seq === null ? 'topic' : 'message'),
+        ...(r.artifact_name ? { artifact_name: r.artifact_name } : {}),
+        ...(r.artifact_path ? { artifact_path: r.artifact_path } : {}),
+        ...(r.artifact_link ? { artifact_link: r.artifact_link } : {}),
       }),
     );
   }
@@ -1451,6 +1511,15 @@ export class WorkbenchQueryService {
       if (str(req.topic_key) || str(req.project_key)) throw new BadRequestException(`${kind} 不带 topic_key、project_key`);
       const p: string = str(payload.path).trim();
       if (!p || p.length > 1024) throw new BadRequestException(`${kind} 的 path 不合法`);
+      return;
+    }
+    if (kind === 'semantic_search') {
+      if (str(req.topic_key) || str(req.project_key)) throw new BadRequestException('semantic_search 不带 topic_key、project_key');
+      const q: string = str(payload.query).trim();
+      if (!q || Array.from(q).length > 500) throw new BadRequestException('semantic_search 的 query 要是 1–500 字的文字');
+      if (payload.limit !== undefined && (!Number.isInteger(payload.limit) || (payload.limit as number) < 1 || (payload.limit as number) > 15)) {
+        throw new BadRequestException('semantic_search 的 limit 要是 1–15 的整数');
+      }
       return;
     }
     if (kind === 'settings') {

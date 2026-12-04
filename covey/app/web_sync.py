@@ -870,7 +870,7 @@ class WebSync:
         except Exception as exc:  # noqa: BLE001 - next pass still reconciles
             self.runtime.log(f"web prune rewound turns failed topic={topic_key[:12]}: {type(exc).__name__}")
 
-    SLOW_INBOX_KINDS = frozenset({"settings", "tidy", "tidy_decide", "quota_refresh", "quota_config"})
+    SLOW_INBOX_KINDS = frozenset({"settings", "tidy", "tidy_decide", "quota_refresh", "quota_config", "semantic_search"})
     FAST_INBOX_KINDS = frozenset({"file_preview", "file_open"})
 
     @staticmethod
@@ -895,7 +895,12 @@ class WebSync:
             ran = time.monotonic()
             with card_lanes.collecting() as later:
                 state, message = self.ops.run(row)
-            ledger.finish(op_id, state, message)
+            raw_message = None
+            if kind_name == "semantic_search" and state == "done":
+                raw_message = message
+                ledger.finish(op_id, state, "semantic_search ok")
+            else:
+                ledger.finish(op_id, state, message)
             run_ms = (time.monotonic() - ran) * 1000
             if row.get("topic_key"):
                 touched.append(str(row["topic_key"]))
@@ -917,7 +922,7 @@ class WebSync:
                 "seq": seq,
                 "op_id": op_id,
                 "state": saved["state"],
-                "message": saved["message"],
+                "message": raw_message if raw_message is not None else saved["message"],
             }]})
             ledger.acked([op_id])
             self.runtime.log(
