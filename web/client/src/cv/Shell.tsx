@@ -728,7 +728,14 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
   };
   const touchRef = React.useRef<{ x: number; y: number; t0: number; active: boolean; locked: boolean }>({ x: 0, y: 0, t0: 0, active: false, locked: false });
   useEffect(() => {
-    if (drawer && open && ui.focus) document.getElementById(`side-${ui.focus}`)?.scrollIntoView({ block: 'start' });
+    if (!drawer || !open) return;
+    // 手机端点击底栏「话题」或菜单打开抽屉时，应从抽屉顶部展示（不跳到中段的 #side-topics）；
+    // 仅在显式聚焦专项区域时定位到 #side-projects，其余打开抽屉统一回到顶部。
+    if (ui.focus === 'projects') {
+      document.getElementById('side-projects')?.scrollIntoView({ block: 'start' });
+      return;
+    }
+    if (scroller.current) scroller.current.scrollTop = 0;
   }, [drawer, open, ui.focus]);
   const topics: SnapshotTopic[] = data.topics.filter((t: SnapshotTopic) => t.kind === 'topic');
   const pins: SnapshotTopic[] = pinnedTopics(topics.filter((t: SnapshotTopic) => !t.archived));
