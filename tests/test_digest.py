@@ -713,16 +713,16 @@ class BoardTests(UnifiedCase):
 
     def test_a_stopped_topic_opens_its_task_card_and_says_what_comes_next(self):
         """看板走查 1 and 3 (2026-11-19): 停住了 and 可能卡住 rows open their task card (去任务卡), where 检查并继续 and 看看 are;
-        a lead's stop says who stopped it."""
+        a guard's stop says who stopped it."""
         self.app.digest.url = lambda ctx, topic, card="": f"https://applink.example/{topic}/{card}"
         write_topic(self.state, {"topic_number": 530}, topic_id="lead")
         upsert_job_record(self.state, "j-lead", job_id=11, status="cancelled", chat_id=CHAT, topic_id="lead",
-                          card_message_id="om_lead", harness_id="claude", cancel_requested_by="lead",
+                          card_message_id="om_lead", harness_id="claude", cancel_requested_by="guard",
                           timings={"backend_started": self.now - 900, "execution_finished": self.now - 600})
         with mock.patch("time.time", return_value=self.now):
             self.press("ev1")
         text = json.dumps(self.card(), ensure_ascii=False)
-        self.assertIn("专项负责人停了它", text)
+        self.assertIn("专项护栏停了它", text)
         self.assertIn("去任务卡", text)
         self.assertIn("https://applink.example/lead/om_lead", text)
 
@@ -936,11 +936,11 @@ class BoardTests(UnifiedCase):
             self.press("ev1")
         card = self.card()
         stopped = [e for e in card["body"]["elements"] if e.get("tag") == "interactive_container" and "T528" in json.dumps(e, ensure_ascii=False)]
-        self.assertTrue(stopped)  # The lead's stop: 停住了, a row of its own.
+        self.assertFalse(stopped)  # The lead explicitly ended it; it no longer needs attention.
         fold, = [e for e in card["body"]["elements"] if e.get("element_id") == "board_done"]
         self.assertIn("T527", json.dumps(fold, ensure_ascii=False))  # The owner's own: 已停止, in the fold.
         self.assertIn("已停止", json.dumps(fold, ensure_ascii=False))
-        self.assertNotIn("T528", json.dumps(fold, ensure_ascii=False))
+        self.assertIn("T528", json.dumps(fold, ensure_ascii=False))
 
     def test_the_button_under_an_answered_question_sends_the_board_to_the_owner_only(self):
         """去看板 (cards/board.py OPEN_KIND): a new 看板 card, as the menu's item sends one; keyed by the click's event."""

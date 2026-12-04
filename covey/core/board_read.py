@@ -681,7 +681,7 @@ class Asks:
 
 def stopped_results(found: Groups, off=()) -> dict:
     """停住了 among ``found``'s results: topic -> the job record of a result that stopped (core/look.py record_tone: failed,
-    interrupted, or stopped by someone other than the owner), seen or not, not a topic in ``off``. The owner's own stop is
+    interrupted, or stopped by neither the owner nor the lead), seen or not, not a topic in ``off``. Their explicit stop is
     已停止, background: not in it."""
     return {topic: record for topic, (record, _, _) in found.results.items()
             if topic not in off and look.record_tone(record) == "stopped"}

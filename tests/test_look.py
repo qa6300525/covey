@@ -61,23 +61,29 @@ class ToneTest(unittest.TestCase):
             self.assertEqual(look.tone(status, **kw), want, (status, kw))
 
     def test_who_stopped(self):
-        """The owner's own stops are 已停止; the lead's, the guard's and 代答's are 停住了, as an unknown one is."""
+        """The owner and lead end a task; guard, proxy and unknown stops still need attention."""
         for by, want in (("card", "cancelled"), ("word", "cancelled"), ("web", "cancelled"), ("project", "cancelled"),
                          (jobs.RECALLED, "cancelled"),
-                         ("lead", "stopped"), ("guard", "stopped"), ("proxy", "stopped"), ("", "stopped")):
+                         ("lead", "cancelled"), ("guard", "stopped"), ("proxy", "stopped"), ("", "stopped")):
             record = {"status": "cancelled", "cancel_requested_by": by}
             self.assertEqual(look.record_tone(record), want, by)
         self.assertLessEqual(look.OWNER_STOPS, jobs.STOP_SOURCES)
         self.assertEqual(look.record_tone({"status": "cancelled", "never_started": True}), "cancelled")
         self.assertEqual(look.record_tone({"status": "cancelled", "merged_into_job_id": 3}), "cancelled")
         self.assertEqual(look.record_tone({"status": "cancelled", "never_started": True, "cancel_requested_by": "lead"}),
-                         "stopped")
+                         "cancelled")
 
     def test_pressing(self):
         self.assertEqual(look.pressing({"running": 3, "result": 1, "stopped": 1}), "stopped")
         self.assertEqual(look.pressing(["running", "waiting"]), "waiting")
         self.assertEqual(look.pressing({"done": 4, "queued": 1}), None)
         self.assertEqual(look.pressing({}), None)
+
+    def test_lead_stop_is_ended_without_becoming_an_owner_stop(self):
+        record = {"status": "cancelled", "cancel_requested_by": "lead"}
+        self.assertEqual(look.record_tone(record), "cancelled")
+        self.assertIs(look.owner_stopped(record), False)
+        self.assertNotIn("lead", look.OWNER_STOPS)
 
     def test_band_steps_are_too_fine_to_see(self):
         """The owner, 2026-11-19: stripes of 3% showed; 1% did not. Each row lighter than the one above, by at most 1%,

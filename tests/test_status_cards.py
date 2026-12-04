@@ -106,8 +106,9 @@ class LinesTest(Base):
         stopped = {**done, "status": "cancelled", "status_message": "用户停止了任务", "cancel_requested_by": "card"}
         self.assertEqual(lines(self.state, "oc_dm", self.row("result", stopped), NOW)[1:4:2],
                          ("cancelled", "原因：用户停止了任务"))
-        # Stopped by the lead, or by no one known: 停住了 (docs/ui.md 10.6), not the owner's 已停止.
-        for by in ({"cancel_requested_by": "lead"}, {}):
+        self.assertEqual(lines(self.state, "oc_dm", self.row("result", {**stopped, "cancel_requested_by": "lead"}), NOW)[1], "cancelled")
+        # Guard and unknown stops still need attention (docs/ui.md 10.6).
+        for by in ({"cancel_requested_by": "guard"}, {}):
             record = {**done, "status": "cancelled", "status_message": "任务已停止", **by}
             self.assertEqual(lines(self.state, "oc_dm", self.row("result", record), NOW)[1], "stopped")
         asked = {"topic_id": "tq", "job_id": 1, "created_at": NOW - 60,

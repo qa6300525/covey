@@ -1106,8 +1106,8 @@ class Collector:
     def tone(records, latest, questions, unseen, progress, starts=False, *, subagents=False) -> str:
         """The topic's state as a core/look.py STATES key (data contract v5 ``tone``): the page colours by it, and says
         its word. As ``word`` reads the records, and more: 可能卡住 for a running turn that may be stuck, 有结果 for an
-        ended one not seen (``unseen``) and 做完 once seen, 停住了 for a failed one and for one stopped by anyone but the
-        owner (core/look.py owner_stopped), 已停止 for his own; running while only its @-model subagents run
+        ended one not seen (``unseen``) and 做完 once seen, 停住了 for a failed one or an abnormal stop,
+        已停止 for the owner's or lead's explicit stop (core/look.py record_tone); running while only its @-model subagents run
         (``subagents``, v37)."""
         if starts or any(board_read.asks(row) for row in questions):  # 等我, as ``word``.
             return "waiting"

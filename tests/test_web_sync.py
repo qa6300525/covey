@@ -1583,6 +1583,25 @@ class BoardGroupTest(WebCase):
         data = self.stopped(seen=False)
         self.assertEqual((data["tone"], data["board"]), ("stopped", "stopped"))
 
+    def test_lead_ended_topics_do_not_ask_but_guard_stops_and_questions_do(self):
+        from covey.core import board_read
+
+        for topic, number, by in (("t112", 112, "lead"), ("t086", 86, "lead"),
+                                  ("guard", 8, "guard"), ("waiting", 9, "lead")):
+            self.topic(topic=topic, number=number, status="cancelled")
+            write_job(self.state, f"k-{topic[:4]}", cancel_requested_by=by,
+                      timings={"backend_started": T0 - 60, "execution_finished": T0 - 10})
+        self.question(topic_id="waiting")
+        self.sync.push_once(T0)
+        topics = {item["key"]: item["data"] for item in self.web.items("topic")}
+        for topic in ("t112", "t086"):
+            self.assertEqual((topics[topic]["tone"], topics[topic]["board"]), ("cancelled", "cancelled"))
+        self.assertEqual((topics["guard"]["tone"], topics["guard"]["board"]), ("stopped", "stopped"))
+        self.assertEqual((topics["waiting"]["tone"], topics["waiting"]["board"]), ("waiting", "waiting"))
+        found = board_read.read(self.state, CHAT, T0)
+        groups = board_read.groups(found.questions, found.jobs, found.seen, T0)
+        self.assertEqual(set(board_read.stopped_results(groups)), {"guard"})
+
     def test_without_the_board_there_is_no_board_field(self):
         os.environ.pop("COVEY_PINNED_OVERVIEW")
         self.topic()

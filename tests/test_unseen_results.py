@@ -167,7 +167,7 @@ class AsksTest(unittest.TestCase):
         self.topics = {}
         for number, status, fields in ((11, "waiting_user", {}),
                                        (12, "failed", {}),
-                                       (13, "cancelled", {"cancel_requested_by": "lead"}),
+                                       (13, "cancelled", {"cancel_requested_by": "guard"}),
                                        (14, "cancelled", {"cancel_requested_by": "card"}),  # The owner's: not counted.
                                        (15, "running", {"last_activity_at": now - 3 * HOUR}),  # Quiet three hours.
                                        (16, "running", {"last_activity_at": now - 60}),

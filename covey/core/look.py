@@ -7,7 +7,7 @@ own (cards/board.py LOOKS), so that it can move here without a change (tests/tes
 
 - ``tone``: a record's status (and whether its result was seen, whether it may be stuck, who stopped it) as a key of
   STATES. A failed, interrupted, timed-out or refused turn is 停住了, the reason on its second line; one the
-  owner stopped himself is 已停止, background.
+  owner or lead explicitly ended is 已停止, background.
 - ``owner_stopped``: whether a cancelled record was stopped by the owner, from ``cancel_requested_by``
   (core/jobs.py STOP_SOURCES); one cancelled while queued is his. An older running one without it is not known to be.
 - ``pressing``: the most pressing state there is (``PRESSING``): what a summary leads with; ``ACT_KEYS`` the states of
@@ -154,8 +154,10 @@ def tone(status, *, seen=False, stuck=False, by_owner=None) -> str:
 
 
 def record_tone(record, *, seen=False, stuck=False) -> str:
-    """``tone`` of a job record."""
+    """``tone`` of a job record. A lead's explicit end is 已停止, without changing owner-only behavior."""
     record = record or {}
+    if record.get("status") == "cancelled" and record.get("cancel_requested_by") == "lead":
+        return "cancelled"
     return tone(str(record.get("status") or ""), seen=seen, stuck=stuck, by_owner=owner_stopped(record))
 
 

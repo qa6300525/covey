@@ -741,7 +741,7 @@ class ClickTest(DispatchCase):
 
 class StatusWordsTest(unittest.TestCase):
     """B8 (T647): the card says the words of core/look.py STATES, as every card does (docs/glossary.md 状态词): no 失败, 已停,
-    已完成, 执行失败, 任务中断 or 等你回答; a stop the owner did not make himself is 停住了 (docs/ui.md 10.6)."""
+    已完成, 执行失败, 任务中断 or 等你回答; owner/lead stops are ended, other stops need attention (docs/ui.md 10.6)."""
 
     def test_each_state_says_the_words_every_card_says(self):
         from support.records import state_dir
@@ -751,11 +751,12 @@ class StatusWordsTest(unittest.TestCase):
             return dispatch_cards.status_of(state, {"topic_id": "t"}, {"job_id": 1, **job}, now)
         self.assertEqual(status(status="done"), (view.DONE, "做完了"))
         self.assertEqual(status(status="waiting_user"), (view.WAITING, "有问题要你定"))
-        for job in ({"status": "failed"}, {"status": "interrupted"}, {"status": "cancelled", "cancel_requested_by": "lead"},
+        for job in ({"status": "failed"}, {"status": "interrupted"}, {"status": "cancelled", "cancel_requested_by": "guard"},
                     {"status": "cancelled"}):
             word, why = status(**job)
             self.assertEqual(word, "停住了", job)
             self.assertTrue(why and why != "停住了", job)  # Why, as the 看板 says it (core/board_read.py ended_line).
         self.assertEqual(status(status="cancelled", cancel_requested_by="card")[0], "已停止")
+        self.assertEqual(status(status="cancelled", cancel_requested_by="lead")[0], "已停止")
         self.assertEqual(status(status="failed", status_message="后端退出"), ("停住了", "后端退出"))
         self.assertEqual((view.FAILED, view.STOPPED), ("停住了", "已停止"))

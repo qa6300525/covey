@@ -175,14 +175,14 @@ class CardTests(unittest.TestCase):
         self.assertNotIn("button", str(card))
 
     def test_how_tasks_ended_tells_who_stopped_them(self):
-        # The owner's own stop is 已停止; the lead's, the guard's and 代答's are 停住了 with the failed and interrupted.
+        # The owner and lead explicitly end tasks; failed and interrupted tasks still need attention.
         records = [job(status="cancelled", cancel_requested_by="card", **ran()),
                    job(status="cancelled", cancel_requested_by="lead", **ran()), job(status="failed"),
                    job(status="interrupted"), job(status="waiting_user"), job(status="queued", **ran())]
         summary = summarize(records, NOW, TITLES)
-        self.assertEqual(dict(summary["ended"]), {"cancelled": 1, "stopped": 3, "waiting": 1, "queued": 1})
+        self.assertEqual(dict(summary["ended"]), {"cancelled": 2, "stopped": 2, "waiting": 1, "queued": 1})
         from covey.cards.weekly_usage import ended_line
-        self.assertEqual(ended_line(summary), "等你 1 · 排队 1 · 停住了 3 · 已停止 1")
+        self.assertEqual(ended_line(summary), "等你 1 · 排队 1 · 停住了 2 · 已停止 2")
 
     def test_a_day_without_tokens_is_a_bar_of_nothing_and_no_tokens_no_trend(self):
         from covey.cards.weekly_usage import trend
