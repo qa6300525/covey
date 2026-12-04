@@ -624,6 +624,9 @@ class Digest:
                          + [(row["topic"], "") for entry in pending for row in entry["rows"]])
         for entry in found:
             entry["url"] = urls.get((entry.pop("lead"), ""), "")
+            web_url = web_sync.project_url(entry["id"])
+            if web_url:
+                entry["web"] = web_url
         for entry in pending:
             for row in entry["rows"]:
                 row["url"] = urls.get((row["topic"], ""), "")
@@ -658,6 +661,9 @@ class Digest:
                          + [(row["topic"], "") for entry in pending for row in entry["rows"]])
         for entry in halted:
             entry["url"] = urls.get((entry.pop("lead"), ""), "")
+            web_url = web_sync.project_url(entry["id"])
+            if web_url:
+                entry["web"] = web_url
         for entry in pending:
             for row in entry["rows"]:
                 row["url"] = urls.get((row["topic"], ""), "")

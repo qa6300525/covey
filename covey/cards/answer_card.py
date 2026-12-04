@@ -593,13 +593,20 @@ WORDS_LINE = 24  # Characters of the owner's words the one line shows (one line 
 
 
 def origin_note(meta):
-    """The compact breadcrumb/deep-link line under a top-level card's speaker row: workspace scope when not already in
-    the project speaker title, plus a direct link to the web graph/topic page when COVEY_WEB has a page_url; None when
-    neither applies."""
+    """The compact breadcrumb/deep-link line under a top-level card's speaker row: for a project's lead (whose project card
+    is suppressed in COVEY_FEISHU_QUIET=1), an 「打开网页」 text button (``pj_web``) straight to ``/projects/<id>``; for a
+    topic, workspace scope when not already in the speaker title plus a direct link to the web graph/topic page when
+    COVEY_WEB has a page_url; None when neither applies."""
+    from covey.cards.elements import button_row
+    from covey.cards.ui import link_button, role_of
+
     meta = meta or {}
     scope = " ".join(str(meta.get("scope") or "").split())
     project_id = " ".join(str(meta.get("project_id") or "").split())
     web_url = str(meta.get("web_url") or "").strip()
+    if (role_of(meta.get("who")) == "lead" or str(meta.get("web_label") or "").strip() == "打开网页") and web_url:
+        label = " ".join(str(meta.get("web_label") or "").split()) or "打开网页"
+        return button_row([{**link_button(label, web_url), "element_id": "pj_web"}], ORIGIN_ID)
     web_label = " ".join(str(meta.get("web_label") or "").split()) or ("在全图里看 ↗" if project_id else "在网页看 ↗")
     items = []
     if scope and not project_id:
