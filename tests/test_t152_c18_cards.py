@@ -1,0 +1,176 @@
+"""T152 c18 Feishu narrow-screen card absorption & customization preservation tests:
+- Narrow-screen row button stacking (ui.stacked / ui.beside / ui.topic_row)
+- Project card 3-bordered button cap, pj_btns_more text row, direct web link (pj_web), and preserved 48h cold-topic fold
+- Recovery card result_actions flow wrapping and 3-bordered button cap (复制诊断 always text)
+- 12px side padding across all cards, unframed nested collapsible panels, hairline rule before answer_facts, artifact panel sizing
+- Preserved top-level origin_note deep-links and full copyable paths / 40-char commit SHAs
+- Action table routing compatibility for bordered and text-demoted buttons"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from support import REPO  # noqa: E402
+
+from covey.app.card_actions import ACTIONS  # noqa: E402
+from covey.cards import answer_card, artifact_panels, elements, project_card as pc, relay_card, ui  # noqa: E402
+from covey.cards.elements import find_element  # noqa: E402
+from covey.cards.recovery import OTHER_HARNESS, REPORT_KIND, SWITCH_MODEL, result_actions  # noqa: E402
+from covey.cards.topic_actions import SWITCH_OPEN  # noqa: E402
+from covey.core import web_sync  # noqa: E402
+
+BUTTON = ui.row_button("去回答", tone="primary", url="https://example.invalid/t1")
+
+
+def buttons_of(element):
+    return [column["elements"][0] for column in element["columns"]]
+
+
+def framed(element):
+    return element.get("tag") == "collapsible_panel" and bool(element.get("border"))
+
+
+class NarrowRowStackingTest(unittest.TestCase):
+    def test_topic_row_with_buttons_stacks_under_words_on_narrow_screen(self):
+        row = ui.topic_row("waiting", "T505 优化 Bootstrap", "要你定：6 件事", url="https://example.invalid/t505", buttons=[BUTTON])
+        outer = row["elements"][0]
+        self.assertEqual(outer["flex_mode"], "stretch")
+        words, right = outer["columns"]
+        self.assertEqual((words["width"], right["width"]), ("weighted", "auto"))
+        inner = words["elements"][0]
+        self.assertEqual((inner["tag"], inner["flex_mode"], len(inner["columns"])), ("column_set", "none", 2))
+        self.assertEqual(right["elements"], [BUTTON])
+
+    def test_topic_row_without_buttons_keeps_non_stacking_row(self):
+        row = ui.topic_row("running", "T505 优化 Bootstrap", "现在：在审", url="https://example.invalid/t505")
+        outer = row["elements"][0]
+        self.assertEqual((outer["flex_mode"], [column["width"] for column in outer["columns"]]), ("none", ["auto", "weighted"]))
+
+    def test_beside_stacks_buttons_when_present(self):
+        row = ui.beside([ui.md("提议")], [BUTTON, ui.row_button("不管了", tone="text", value={})])
+        self.assertEqual(row["flex_mode"], "stretch")
+        self.assertEqual([column["width"] for column in row["columns"]], ["weighted", "auto"])
+        self.assertEqual(ui.beside([ui.md("提议")], [])["flex_mode"], "none")
+
+
+class ProjectCardButtonsWebAndColdFoldTest(unittest.TestCase):
+    def project(self, status=pc.RUNNING, **fields):
+        return pc.Project(project_id="pj/1", lead_topic="f" * 32, name="迁移", status=status, **fields)
+
+    def test_three_bordered_buttons_and_text_more_row_with_web_link(self):
+        with mock.patch.dict(os.environ, {web_sync.ENV: "0"}, clear=False):
+            card = pc.project_card(self.project())
+        first, second = find_element(card, "pj_btns"), find_element(card, "pj_btns_more")
+        self.assertEqual([b["text"]["content"] for b in buttons_of(first)], ["补充", "换配置", "停止专项"])
+        self.assertEqual([b["type"] for b in buttons_of(first)], ["default", "default", "danger"])
+        self.assertEqual([(b["text"]["content"], b["type"]) for b in buttons_of(second)], [("不要专项", "text")])
+        self.assertEqual(find_element(card, "pj_down")["value"]["kind"], pc.DOWN_KIND)
+
+        folder = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR") or None)
+        self.addCleanup(folder.cleanup)
+        cfg = Path(folder.name) / "web.json"
+        cfg.write_text(json.dumps({"page_url": "https://example.invalid/app/x/"}))
+        with mock.patch.dict(os.environ, {web_sync.ENV: "1", web_sync.CONFIG_ENV: str(cfg)}):
+            with_web = pc.project_card(self.project())
+            done_with_web = pc.project_card(self.project(status=pc.DONE))
+        more = buttons_of(find_element(with_web, "pj_btns_more"))
+        self.assertEqual([(b["text"]["content"], b["type"]) for b in more], [("打开网页", "text"), ("不要专项", "text")])
+        self.assertEqual(more[0]["element_id"], "pj_web")
+        self.assertEqual(more[0]["behaviors"][0]["default_url"], "https://example.invalid/app/x/projects/pj%2F1")
+        done_more = buttons_of(find_element(done_with_web, "pj_btns_more"))
+        self.assertEqual([b["element_id"] for b in done_more], ["pj_web"])
+        self.assertIsNone(find_element(done_with_web, "pj_btns"))
+
+    def test_cold_member_auto_fold_is_preserved(self):
+        hot = pc.Member(topic_id="a1b2c3000000", status=pc.RUNNING, label="T101", title="活跃改造")
+        cold = pc.Member(topic_id="d4e5f6000000", status=pc.STOPPED, label="T102", title="48h冷话题", cold=True)
+        card = pc.project_card(self.project(members=(hot, cold)))
+        self.assertIsNotNone(find_element(card, "pt_a1b2c3_r"))
+        self.assertIsNone(find_element(card, "pt_d4e5f6_s"))
+        ended = find_element(card, "pj_ended")
+        self.assertIn("已收起 1 个", ended["header"]["title"]["content"])
+
+
+class RecoveryRowAndActionRoutingTest(unittest.TestCase):
+    def test_recovery_row_wraps_and_caps_bordered_buttons_at_three(self):
+        row = result_actions("t" * 16, 7, "现在重试", stop_kind="bridge_auto_retry_stop",
+                             follow_ups=(SWITCH_MODEL, OTHER_HARNESS), route=("claude", 3))
+        self.assertEqual((row["element_id"], row["flex_mode"]), ("result_actions", "flow"))
+        self.assertEqual({col["width"] for col in row["columns"]}, {"auto"})
+        shown = buttons_of(row)
+        self.assertEqual([(b["text"]["content"], b["type"]) for b in shown],
+                         [("现在重试", "default"), ("停止自动重试", "default"), ("换个模型", "default"), ("换个 Harness", "text")])
+        self.assertEqual([b["value"]["kind"] for b in shown],
+                         ["bridge_job_retry", "bridge_auto_retry_stop", SWITCH_OPEN, SWITCH_OPEN])
+        self.assertTrue(shown[3]["value"]["other"])
+
+        diag_row = result_actions("t" * 16, 7, "检查并继续", follow_ups=("diagnose", "split"))
+        diag_shown = buttons_of(diag_row)
+        self.assertEqual([(b["text"]["content"], b["type"]) for b in diag_shown],
+                         [("检查并继续", "default"), ("看原因", "default"), ("拆小再试", "default"), ("复制诊断", "text")])
+        self.assertEqual(diag_shown[3]["value"]["kind"], REPORT_KIND)
+        self.assertNotIn('"weighted"', json.dumps(diag_row))
+
+    def test_all_project_and_recovery_callback_kinds_remain_registered(self):
+        from covey.app.auto_retry import CANCEL_KIND
+
+        proj = pc.Project(project_id="p1", lead_topic="f" * 32, name="专项", status=pc.RUNNING)
+        proj_rows = pc.buttons(proj)
+        rec_row = result_actions("t" * 16, 7, "检查并继续", stop_kind=CANCEL_KIND,
+                                 follow_ups=("diagnose", "split", SWITCH_MODEL, OTHER_HARNESS), route=("claude", 3))
+        for btn in [*buttons_of(proj_rows[0]), *buttons_of(proj_rows[1]), *buttons_of(rec_row)]:
+            if "value" in btn:
+                kind = btn["value"]["kind"]
+                self.assertTrue(kind == SWITCH_OPEN or kind in ACTIONS, f"Unregistered button kind: {kind}")
+
+
+class PaddingNestedBorderAndOriginPreservationTest(unittest.TestCase):
+    def test_panel_sides_are_12px_and_no_card_pads_sides_by_14px(self):
+        head = elements.panel_header("usage", "用量")
+        built = elements.styled_panel(head, [elements.md("x")], "用量")
+        self.assertEqual(built["header"]["padding"], "10px 12px 0px 12px")
+        self.assertEqual(built["body"]["padding"], "6px 12px 12px 12px")
+        found = []
+        for path in sorted((REPO / "covey" / "cards").glob("*.py")):
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if re.search(r"padding\W+\d+px \d+px \d+px \d+px", line) and re.search(r"\d+px 14px", line):
+                    found.append(f"{path.name}:{number}")
+        self.assertEqual(found, [])
+
+    def test_unframed_strips_nested_fold_borders_and_subtask_trace_panel_is_borderless(self):
+        files = elements.markdown_panel(answer_card.ARTIFACTS_ID, "产物 2 个 · a.md 等", "- a\n- b", quiet=True)
+        change = {"commit": "a6bc148d38ce8c230e96e", "deployed": "第 98 代", "verified": "全量通过"}
+        parts = answer_card.tail(files, inputs=["Claude Code"], outputs=["用时 5秒"], change=change)
+        outer = next(p for p in parts if isinstance(p, dict) and p.get("element_id") == answer_card.DETAILS_ID)
+        self.assertTrue(framed(outer))
+        self.assertFalse([p for p in outer["elements"] if framed(p)])
+        # No double <hr> right below collapsible relay_details.
+        self.assertFalse([p for p in parts if isinstance(p, dict) and p.get("tag") == "hr"])
+        source = (REPO / "covey" / "cards" / "trace_view.py").read_text(encoding="utf-8")
+        self.assertRegex(source, r'markdown_panel\("sub_".*border=False\)')
+
+    def test_artifact_panel_note_and_retry_button_sizes_and_origin_deep_link_preserved(self):
+        panel = artifact_panels.drive_artifact_panel(["/abs/report.md"], {"job_id": 9}, "t1", ledger=None)
+        self.assertEqual(panel["elements"][1]["text_size"], "notation")
+        self.assertEqual(panel["elements"][2]["size"], "small")
+
+        ask = answer_card.ask_block("帮我看下", who="T152 我想和你探讨一下", doing="done",
+                                    scope="covey", project_id="p1",
+                                    web_url="https://example.invalid/projects/p1/graph?sel=t152",
+                                    web_label="在全图里看 ↗")
+        built, _ = relay_card.relay_card("T152", relay_card.DONE, text="已完成。", inputs=["AGY"], outputs=["用时 2秒"], ask=ask)
+        origin = find_element(built, answer_card.ORIGIN_ID)
+        self.assertIsNotNone(origin)
+        self.assertIn("[在全图里看 ↗](https://example.invalid/projects/p1/graph?sel=t152)", origin["content"])
+
+
+if __name__ == "__main__":
+    unittest.main()

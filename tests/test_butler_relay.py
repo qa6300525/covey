@@ -115,7 +115,8 @@ class CardTest(unittest.TestCase):
         reply = "先说结论。\n\n" + "细节。" * 300 + "\n\n## 逐层结果\n\n最后一段。"
         card, text = relay_card("T410", DONE, text=reply, inputs=["Claude Code"], outputs=[], url="https://x/t410")
         # The speaker's row says whose it is: the T number its badge, the state as a tag (cards/ui.py speaker_row).
-        row, fold, foot, hint = card["body"]["elements"]
+        row, fold, rule, foot, hint = card["body"]["elements"]
+        self.assertEqual("hr", rule["tag"])
         self.assertNotIn("header", card)
         self.assertEqual("<font color='white'>**T410**</font>", badge_words(row))
         self.assertTrue(row_line(row).startswith("<text_tag color='green'>有结果</text_tag>"))
@@ -134,7 +135,8 @@ class CardTest(unittest.TestCase):
 
     def test_a_short_reply_is_the_card_s_body_without_a_heading_over_it(self):
         card, text = relay_card("T410", DONE, text=REPLY, inputs=["Claude Code"], outputs=[])
-        row, reply, foot, _ = card["body"]["elements"]
+        row, reply, rule, foot, _ = card["body"]["elements"]
+        self.assertEqual("hr", rule["tag"])
         self.assertEqual("两种做法都行，先用第一种。", reply["content"])  # No "## 结论" row, no band saying it again.
         self.assertEqual(REPLY, text)
 

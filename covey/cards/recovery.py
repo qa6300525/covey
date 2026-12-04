@@ -7,7 +7,7 @@ import datetime as _dt
 import json
 from types import SimpleNamespace
 
-from covey.cards.elements import card, column_button, fold, grey, markdown_panel, md, plain
+from covey.cards.elements import BUTTON_SPACING, card, fold, grey, markdown_panel, md, plain, topic_button
 from covey.cards.streaming import task_head
 from covey.cards.topic_actions import SWITCH_OPEN, switch_panel
 from covey.cards.ui import BODY_PADDING, BODY_SPACING, banded
@@ -79,25 +79,39 @@ def offers_switch(elements) -> bool:
     return f'"kind": "{SWITCH_OPEN}"' in json.dumps(list(elements), ensure_ascii=False)
 
 
+MAIN_BUTTONS = 3  # Bordered buttons of the row ``result_actions`` draws; any more are text buttons (docs/ui.md 6).
+ACTIONS_ID = "result_actions"
+
+
 def result_actions(topic_id, job_id, label, *, stop_kind="", follow_ups=(), route=None):
     """The row after a failed task's answer: ``label`` (检查并继续, 现在重试, 重新投递结果; "" for none), with
     ``stop_kind`` 停止自动重试, then ``follow_ups`` (FOLLOW_UPS: 看原因, with 复制诊断 after it, 拆小再试; SWITCH_MODEL:
     换个模型 and OTHER_HARNESS: 换个 Harness, both with the topic's ``route``, its (harness_id, binding_revision), and left
-    out without one)."""
+    out without one). The first MAIN_BUTTONS are bordered, the rest (and 复制诊断) text buttons; a click carries the same
+    kind and value whichever look it has."""
     value = {"topic_id": topic_id, "job_id": job_id}
-    columns = [column_button(label, {"kind": RETRY_KIND, **value})] if label else []
+    buttons = [(label, {"kind": RETRY_KIND, **value})] if label else []
     if stop_kind:
-        columns.append(column_button("停止自动重试", {"kind": stop_kind, **value}))
+        buttons.append(("停止自动重试", {"kind": stop_kind, **value}))
     for name in follow_ups:
         if name in FOLLOW_UPS:
-            columns.append(column_button(FOLLOW_UPS[name][0], {"kind": FOLLOW_UPS[name][1], **value}))
+            buttons.append((FOLLOW_UPS[name][0], {"kind": FOLLOW_UPS[name][1], **value}))
             if name == "diagnose":
-                columns.append(column_button(REPORT_LABEL, {"kind": REPORT_KIND, **value}))
+                buttons.append((REPORT_LABEL, {"kind": REPORT_KIND, **value}))
         elif name in (SWITCH_MODEL, OTHER_HARNESS) and route:
-            columns.append(column_button(SWITCH_LABEL if name == SWITCH_MODEL else OTHER_LABEL, {
+            buttons.append((SWITCH_LABEL if name == SWITCH_MODEL else OTHER_LABEL, {
                 "kind": SWITCH_OPEN, **value, "harness_id": route[0], "binding_revision": route[1],
                 **({"other": True} if name == OTHER_HARNESS else {})}))
-    return {"tag": "column_set", "element_id": "result_actions", "columns": columns}
+    # At most MAIN_BUTTONS bordered buttons (复制诊断 never counts: it is a help for whoever fixes it); the rest are text
+    # buttons after them, in the order they came. The row wraps (flow), each column as wide as its label: four equal
+    # columns of a topic's side panel (300 px) ran past the card's edge.
+    main = [one for one in buttons if one[0] != REPORT_LABEL][:MAIN_BUTTONS]
+    shown = [one for one in buttons if one in main] + [one for one in buttons if one not in main]
+    columns = [{"tag": "column", "width": "auto",
+                "elements": [{**topic_button(text, value=click), **({} if (text, click) in main else {"type": "text"})}]}
+               for text, click in shown]
+    return {"tag": "column_set", "element_id": ACTIONS_ID, "flex_mode": "flow", "horizontal_spacing": BUTTON_SPACING,
+            "columns": columns}
 
 
 def failure_details(text):

@@ -394,13 +394,20 @@ def bold_minor_headings(text: str) -> str:
     return "\n".join(lines)
 
 
-_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})[^`]*")
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})([^`]*)")
+KEEP_FENCED = ("metrics", "figure", "ui", "diff", "patch")
+ONE_LINE_INLINE_CHARS = 60  # Longer multi-word commands stay fenced instead of turning into multi-line inline blobs.
+_HEADING_START = re.compile(r" {0,3}#{1,6}[ \t]+\S")
+_TABLE_LINE = re.compile(r" {0,3}\|.*\|[ \t]*$")
+_LIST_START = re.compile(r"(?:[-*+]|\d{1,9}[.)])[ \t]+\S")
+_NON_PROSE = re.compile(r" {0,3}(?:[-*+][ \t]+|\d{1,9}[.)][ \t]+|>|#{1,6}[ \t]+|\||</?(?:details|summary)\b|[-*_]{3,}[ \t]*$)")
+_CARD_IMAGE = re.compile(r"!\[[^\]]*\]\(([^)\t\n\f\r ]+)\)")
 
 
 def inline_one_line_code(text: str) -> str:
-    """``text`` with each fenced block of a single line as inline code on a line of its own: a card numbers
-    a code block's lines, and a lone path read "1 runs/…". A line with a backtick
-    keeps its block."""
+    """``text`` with each short or single-token fenced block of one line as inline code on a line of its own: a card
+    numbers a code block's lines, and a lone path read "1 runs/…". Long multi-word commands and lines with backticks
+    keep their fence."""
     lines, out, i = text.split("\n"), [], 0
     while i < len(lines):
         opening = _FENCE.fullmatch(lines[i])
@@ -411,10 +418,51 @@ def inline_one_line_code(text: str) -> str:
         fence = opening.group(1)
         close = re.compile(r" {0,3}" + re.escape(fence[0]) + "{" + str(len(fence)) + r",}[ \t]*")
         end = next((j for j in range(i + 1, len(lines)) if close.fullmatch(lines[j])), len(lines))
-        code = lines[i + 1].strip() if end == i + 2 < len(lines) else ""
-        out.extend([f"`{code}`"] if code and "`" not in code else lines[i:end + 1])
+        kept = (opening.group(2).strip().split() or [""])[0].lower() in KEEP_FENCED
+        code = lines[i + 1].strip() if end == i + 2 < len(lines) and not kept else ""
+        inline = bool(code) and "`" not in code and (len(code) <= ONE_LINE_INLINE_CHARS or not any(ch.isspace() for ch in code))
+        out.extend([f"`{code}`"] if inline else lines[i:end + 1])
         i = end + 1
     return "\n".join(out)
+
+
+def tidy_card_markdown(text: str) -> str:
+    """Ensure clean spacing around tables, section headings and prose-to-list breaks on cards, collapse excess blank
+    lines and drop non-``img_`` local image tags, leaving fenced code blocks untouched."""
+    lines, out, fence, blanks = text.split("\n"), [], "", 0
+    for line in lines:
+        marker = re.match(r" {0,3}(```+|~~~+)", line)
+        if fence:
+            out.append(line)
+            if marker and marker.group(1).startswith(fence):
+                fence = ""
+            continue
+        if marker:
+            fence = marker.group(1)
+            blanks = 0
+            out.append(line)
+            continue
+        if "![" in line:
+            line = _CARD_IMAGE.sub(lambda m: m.group(0) if m.group(1).startswith("img_") else "", line)
+        if not line.strip():
+            if out and blanks == 0:
+                out.append("")
+                blanks = 1
+            continue
+        prev = out[-1] if out else ""
+        prev_stripped = prev.strip()
+        if prev_stripped:
+            need_gap = (
+                (_TABLE_LINE.match(line) and not _TABLE_LINE.match(prev))
+                or (_TABLE_LINE.match(prev) and not _TABLE_LINE.match(line))
+                or (_HEADING_START.match(line) and not _HEADING_START.match(prev) and not prev_stripped.startswith(">"))
+                or (_LIST_START.match(line) and not _NON_PROSE.match(prev) and not prev_stripped.endswith((":", "：")))
+            )
+            if need_gap:
+                out.append("")
+        out.append(line)
+        blanks = 0
+    return "\n".join(out).strip("\n")
 
 
 FOLD_ID = "relay_reply"
@@ -422,8 +470,9 @@ TABLE_RULE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
 
 
 def reply_body(text) -> str:
-    """A turn's reply as a card shows it: its line ends as \\n, one-line code inline, its small headings bold."""
-    return bold_minor_headings(inline_one_line_code(str(text or "").replace("\r\n", "\n").strip()))
+    """A turn's reply as a card shows it: normalized line ends, short or single-token one-line code inline (keeping
+    full copyable paths and commit SHAs intact), tidy block spacing and small headings bold."""
+    return bold_minor_headings(tidy_card_markdown(inline_one_line_code(str(text or "").replace("\r\n", "\n").strip())))
 
 
 def reply_size(text):
@@ -456,14 +505,14 @@ def answer_card(text: str, summary: str, tail: list | tuple = (), head: list | t
     ``words_fold``). The answer whole (``reply_shown``), a leading "## 结论" left out. ``tail``: what follows the answer (cards/answer_card.py tail: 产物 and the 输入/输出 lines), a card
     that can be updated then (its 产物 once uploaded). None when it would not fit one card message; it then goes as
     Markdown."""
-    from covey.cards.answer_card import words_fold
+    from covey.cards.answer_card import with_facts_rule, words_fold
 
     headed = bool(head)
     meta, head = split_ask(head)  # The "你问" block goes into the speaker's row (cards/ui.py speaker_row).
     body = drop_part_heading(reply_body(text))
     answer = reply_shown(body, ANSWER_ID) if body.strip() else (
         [] if headed else [{"tag": "markdown", "content": "", "text_size": "normal_v2"}])
-    elements = [*head, *answer, *tail]
+    elements = [*head, *answer, *with_facts_rule(answer if body.strip() else (), tail)]
     if meta:
         quoted = role_of(meta.get("who")) == "butler"  # The butler's row quotes his words itself.
         words = [] if quoted else [part for part in (words_fold(meta),) if part]

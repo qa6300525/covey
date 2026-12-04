@@ -7,7 +7,7 @@ to its topic, and on the merged card to the butler (MERGED_HINT). ``relay_pages`
 over several (cards/pages.py)."""
 from __future__ import annotations
 
-from covey.cards.answer_card import ORIGIN_ID, change_element, check_element, details, facts_element, origin_note, words_fold
+from covey.cards.answer_card import ORIGIN_ID, change_element, check_element, details, facts_element, origin_note, with_facts_rule, words_fold
 from covey.cards.elements import card, grey, json_size, md, note
 from covey.cards.review import ANSWER_CARD_BYTES, FOLD_ID, answer_lead, drop_part_heading, reply_body, reply_shown
 from covey.cards.ui import BODY_PADDING, BODY_SPACING, banded, container, speaker_row, split_ask, topic_badge
@@ -106,7 +106,7 @@ def relay_card(label, outcome, *, text="", question="", reason="", inputs=None, 
         # the rest to look up in one fold (an older release's 改动 string among it), then the foot, 独立复核 under it, and
         # where a reply goes (T647 P1-A2, A3).
         parts = details([files, change_element(None if line else shown_change), check_element(shown_change), *(notes or ())])
-        tail = [*parts, *([ending] if ending else []), *(buttons or ()), reply_hint(label)]
+        tail = with_facts_rule(reply, [*parts, *([ending] if ending else []), *(buttons or ()), reply_hint(label)])
         built = banded(card([row, *said, *reply, *tail], lead, update_multi=True, **style))
         # A long 改动 fold may take a card past its limit (as cards/review.py answer_card): the reply goes on
         # several cards, its parts under the last or after them (``relay_pages``, app/relay_send.py send_once).

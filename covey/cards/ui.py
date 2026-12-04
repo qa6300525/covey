@@ -18,7 +18,7 @@ no card here is sent by itself, the cards that move to this look use these parts
   they are shown whole (the owner, 2026-11-22).
 - ``topic_row``: one topic, the same wherever a card lists topics (the 看板, 手上的事, 早晚汇总, the 专项卡): its T number
   as its badge (``topic_badge``, the colour every card gives that topic), a state's dot and word, its title bold with ›,
-  a line in words, grey figures; buttons at the right; the whole opens ``url``. ``topic_ref`` is the same topic in a line
+  a line in words, grey figures; buttons at the right on a computer and under the words on a narrow screen (``stacked``); the whole opens ``url``. ``topic_ref`` is the same topic in a line
   of text (a fold's rows, a list of T numbers): its T number a link.
 
 Colours a card defines itself (``config.style.color``: the band's, a badge's) are put there by ``styled`` or
@@ -113,15 +113,27 @@ def row_button(label, *, tone="", value=None, url="") -> dict:
             "behaviors": behaviors}
 
 
-def beside(left, buttons) -> dict:
-    """``left`` (elements) filling the width, ``buttons`` side by side at its right, all centred on the row."""
-    columns = [{"tag": "column", "width": "weighted", "weight": 1, "vertical_align": "center", "vertical_spacing": "2px",
-                "elements": left}]
+def stacked(inner, buttons, *, align="center") -> dict:
+    """``inner`` (one element, or a list of them) filling the width, ``buttons`` (elements) as wide as they need at its right
+    on a computer; the row's own ``flex_mode`` is "stretch", so on a narrow screen (a topic's side panel, the phone) Feishu
+    puts the columns one under the other, in order, each on a whole line: the text keeps the card's whole width and the
+    buttons stand under it (docs/ui.md 4 话题行). Without ``buttons`` the text alone, as ``side_by_side`` draws it."""
+    elements = list(inner) if isinstance(inner, (list, tuple)) else [inner]
+    columns = [{"tag": "column", "width": "weighted", "weight": 1, "vertical_align": align, "vertical_spacing": "2px",
+                "elements": elements}]
     if buttons:
-        columns.append({"tag": "column", "width": "auto", "vertical_align": "center", "elements": [
-            {"tag": "column_set", "flex_mode": "none", "horizontal_spacing": "6px",
-             "columns": [{"tag": "column", "width": "auto", "elements": [one]} for one in buttons]}]})
-    return {"tag": "column_set", "flex_mode": "none", "horizontal_spacing": "8px", "columns": columns}
+        columns.append({"tag": "column", "width": "auto", "vertical_align": align, "elements": list(buttons)})
+    return {"tag": "column_set", "flex_mode": "stretch" if buttons else "none", "horizontal_spacing": "8px",
+            "columns": columns}
+
+
+def beside(left, buttons) -> dict:
+    """``left`` (elements) filling the width, ``buttons`` side by side at its right, all centred on the row; on a narrow
+    screen the buttons go under ``left`` (``stacked``)."""
+    if not buttons:
+        return stacked(left, ())
+    return stacked(left, [{"tag": "column_set", "flex_mode": "none", "horizontal_spacing": "6px",
+                           "columns": [{"tag": "column", "width": "auto", "elements": [one]} for one in buttons]}])
 
 
 def side_by_side(left, right, *, align="top") -> dict:
@@ -307,7 +319,7 @@ def topic_row(key, head, line="", figures=(), *, url="", buttons=(), element_id=
     """One topic (docs/ui.md 4 话题行): ``head`` ("T31 title") with its T number as the topic's badge (``topic_badge``,
     opening ``url`` too) and the title after ``key``'s dot and word, bold, › when it opens ``url``; a head without a T
     number (管家, 专项「名」· 负责人) has no badge and is bold whole. Then ``line`` in words and ``figures`` grey;
-    ``buttons`` (elements) at the right. The state's word comes before the title (docs/ui.md 8): a long title is what is
+    ``buttons`` (elements) at the right (under the words when the screen is narrow). The state's word comes before the title (docs/ui.md 8): a long title is what is
     cut. ``element_id``: the row's, for a card that names its elements (the 专项卡)."""
     number, title = split_number(head)
     badge = topic_badge(number, url=url) if number else None
@@ -318,9 +330,11 @@ def topic_row(key, head, line="", figures=(), *, url="", buttons=(), element_id=
     shown = " ｜ ".join(literal(part) for part in figures if part)
     if shown:
         left.append(md(grey(shown), size="notation"))
-    row = side_by_side(left, list(buttons), align="center")
+    row = side_by_side(left, [], align="center")
     if badge:  # The badge first, at the top of the row: as tall as the first line and the dot beside it.
         row["columns"].insert(0, {"tag": "column", "width": "auto", "vertical_align": "top", "elements": [badge]})
+    if buttons:  # Stacked outside badge + words: on a narrow screen the buttons go under both, the badge stays beside the title.
+        row = stacked(row, list(buttons))
     box = container([row], padding="6px 4px 6px 4px", radius="8px", url=url)
     if element_id:
         box["element_id"] = element_id

@@ -247,7 +247,7 @@ def head(subtitle, found):
     return {"title": plain(TITLE), "subtitle": plain(subtitle),
             "text_tag_list": [{"tag": "text_tag", "text": plain(text), "color": color} for text, color in found[:3]],
             "template": "default", "icon": {"tag": "standard_icon", "token": ICON, "color": "blue"},
-            "padding": "10px 14px 0px 14px"}
+            "padding": "10px 12px 0px 12px"}
 
 
 def preview(counts, empty=None) -> str:

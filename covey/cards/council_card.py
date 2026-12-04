@@ -158,7 +158,7 @@ def council_card(view: dict[str, Any], *, web_url: str = "") -> dict[str, Any]:
         f"讨论聊天室 · {title} · {state_word}",
         default_width=True,
         update_multi=True,
-        padding="6px 14px 12px 14px",
+        padding="6px 12px 12px 12px",
         spacing="6px",
         header=head,
     )

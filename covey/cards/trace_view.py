@@ -581,7 +581,7 @@ class TraceView:
             content = (CHILD_STEPS_BELOW if self.children.get(sid, {}).get("steps")
                        else CHILD_NO_EVENTS)
         title = f"{time.strftime('%H:%M:%S', time.localtime(agent['started_at']))} · {agent['name']} · {status} · {elapsed:.1f} 秒"
-        return markdown_panel("sub_" + hashlib.sha256(sid.encode()).hexdigest()[:16], title, content[:2400], size="notation")
+        return markdown_panel("sub_" + hashlib.sha256(sid.encode()).hexdigest()[:16], title, content[:2400], size="notation", border=False)
 
     def _elements(self, running, cost=TRACE_COST):
         """(elements, lines) of the panel, oldest first: the oldest operations' details hidden first when there is
