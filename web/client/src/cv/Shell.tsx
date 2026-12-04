@@ -506,6 +506,8 @@ const SideSearch: React.FC<{ mini: boolean }> = ({ mini }) => {
   const nav = useNavigate();
   const loc = useLocation();
   const ref = React.useRef<HTMLInputElement>(null);
+  const composingRef = React.useRef<boolean>(false);
+  const timerRef = React.useRef<number | null>(null);
   const [value, setValue] = useState<string>('');
   const { data } = useSnapshot();
   // 输入的是 T 号、快照里唯一命中这个话题时回车直达；多机同号时交给搜索页挑
@@ -532,11 +534,17 @@ const SideSearch: React.FC<{ mini: boolean }> = ({ mini }) => {
     return () => window.removeEventListener('keydown', on);
   }, [mini]);
   useEffect(() => {
+    if (composingRef.current) return undefined;
     const q: string = value.trim();
     const id: number = window.setTimeout(() => {
-      if (q) nav(`/search?q=${encodeURIComponent(q)}`, { replace: loc.pathname === '/search' });
+      timerRef.current = null;
+      if (q && !composingRef.current) nav(`/search?q=${encodeURIComponent(q)}`, { replace: loc.pathname === '/search', state: { fromTyping: true } });
     }, 300);
-    return () => window.clearTimeout(id);
+    timerRef.current = id;
+    return () => {
+      window.clearTimeout(id);
+      if (timerRef.current === id) timerRef.current = null;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value]);
   if (mini) {
@@ -552,6 +560,18 @@ const SideSearch: React.FC<{ mini: boolean }> = ({ mini }) => {
       <input
         ref={ref}
         value={value}
+        onCompositionStart={() => {
+          composingRef.current = true;
+          if (timerRef.current !== null) {
+            window.clearTimeout(timerRef.current);
+            timerRef.current = null;
+          }
+        }}
+        onCompositionEnd={(e: React.CompositionEvent<HTMLInputElement>) => {
+          composingRef.current = false;
+          const q: string = e.currentTarget.value.trim();
+          if (q) nav(`/search?q=${encodeURIComponent(q)}`, { replace: loc.pathname === '/search', state: { fromTyping: true } });
+        }}
         onChange={(e: React.ChangeEvent<HTMLInputElement>) => setValue(e.target.value)}
         onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => {
           if (e.key === 'Escape') {
@@ -559,13 +579,22 @@ const SideSearch: React.FC<{ mini: boolean }> = ({ mini }) => {
             e.currentTarget.blur();
             return;
           }
-          if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+          if (e.key !== 'Enter' || e.nativeEvent.isComposing || composingRef.current || e.keyCode === 229) return;
+          if (timerRef.current !== null) {
+            window.clearTimeout(timerRef.current);
+            timerRef.current = null;
+          }
           const t: SnapshotTopic | undefined = direct();
           if (t) {
             e.preventDefault();
             setValue('');
             nav(`/topics/${encodeURIComponent(t.key)}`);
-          } else if (value.trim()) nav(`/search?q=${encodeURIComponent(value.trim())}`, { replace: loc.pathname === '/search' });
+          } else if (value.trim()) {
+            nav(`/search?q=${encodeURIComponent(value.trim())}`, {
+              replace: loc.pathname === '/search',
+              state: { fromTyping: false, semanticSubmit: Date.now() },
+            });
+          }
         }}
         placeholder="搜索话题、对话或 T 号"
         aria-label="搜索"

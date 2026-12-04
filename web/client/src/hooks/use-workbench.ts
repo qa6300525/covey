@@ -389,7 +389,7 @@ export const useSearch = (q: string) =>
 const SEMANTIC_WAIT_FIRST_MS = 10000;
 const SEMANTIC_WAIT_TOTAL_MS = 30000;
 
-export const useSemanticSearch = (q: string) => {
+export const useSemanticSearch = (q: string, { enabled = true }: { enabled?: boolean } = {}) => {
   const trimmed: string = q.trim();
   const isTopicNumber: boolean = /^t\s*\d{1,6}$/iu.test(trimmed);
   return useQuery<SemanticSearchResponse>({
@@ -426,7 +426,7 @@ export const useSemanticSearch = (q: string) => {
         return { query: trimmed, hits: [], scanned: 0, degraded: '语义搜索结果格式异常' };
       }
     },
-    enabled: trimmed.length >= 2 && !isTopicNumber,
+    enabled: enabled && trimmed.length >= 2 && !isTopicNumber,
     staleTime: 60000,
     retry: false,
   });

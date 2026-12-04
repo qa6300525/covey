@@ -1,5 +1,5 @@
 import React, { useEffect } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { ArrowRight, FileText, Sparkles } from 'lucide-react';
 import type { SearchHit, SemanticSearchHit, SnapshotTopic } from '@shared/api.interface';
@@ -30,9 +30,11 @@ const semanticPath = (h: SemanticSearchHit): string => {
 /** 搜索：T 号直达；产物、话题、对话字面秒出，同时并发跑小模型语义匹配 */
 const SearchPage: React.FC = () => {
   const [params] = useSearchParams();
+  const loc = useLocation();
   const term: string = (params.get('q') ?? '').trim();
+  const fromTyping: boolean = Boolean((loc.state as { fromTyping?: boolean } | null)?.fromTyping);
   const { data, isFetching, isPlaceholderData, isError, error, refetch } = useSearch(term);
-  const sem = useSemanticSearch(term);
+  const sem = useSemanticSearch(term, { enabled: !fromTyping });
   // 换了词、新结果还没回来：下面还是上一个词的结果，标出来并变淡，不当成这个词的
   const old: boolean = isPlaceholderData && isFetching;
   const failed: boolean = isError && !isFetching;
@@ -49,9 +51,10 @@ const SearchPage: React.FC = () => {
   const topicHits: SearchHit[] = hits.filter((h: SearchHit) => h.source === 'topic' || h.source === 'gist' || (h.source === undefined && h.seq === null));
   const msgHits: SearchHit[] = hits.filter((h: SearchHit) => h.source === 'message' || (h.source === undefined && h.seq !== null));
   const semanticEnabled: boolean = term.length >= 2 && num === null;
-  const semanticHits: SemanticSearchHit[] = semanticEnabled ? (sem.data?.hits ?? []) : [];
-  const semanticLoading: boolean = semanticEnabled && sem.isFetching;
-  const semanticDegraded: string = semanticEnabled ? (sem.isError ? errorText(sem.error) : (sem.data?.degraded ?? '')) : '';
+  const semanticActive: boolean = semanticEnabled && !fromTyping;
+  const semanticHits: SemanticSearchHit[] = semanticActive ? (sem.data?.hits ?? []) : [];
+  const semanticLoading: boolean = semanticActive && sem.isFetching;
+  const semanticDegraded: string = semanticActive ? (sem.isError ? errorText(sem.error) : (sem.data?.degraded ?? '')) : '';
   const literalTotal: number = hits.length + directs.length;
   const total: number = literalTotal + semanticHits.length;
 
@@ -128,8 +131,9 @@ const SearchPage: React.FC = () => {
               <h3 className="a-ssec">
                 <Sparkles className="a-ssem-ico" />语义匹配
                 {semanticHits.length ? <em>{semanticHits.length}</em> : null}
+                {!semanticActive ? <span className="a-ssem-note">按回车启动语义匹配</span> : null}
                 {semanticLoading ? <span className="a-ssem-note">正在语义召回…</span> : null}
-                {!semanticLoading && semanticDegraded ? (
+                {semanticActive && !semanticLoading && semanticDegraded ? (
                   <span className="a-ssem-note">
                     {semanticDegraded}
                     <button type="button" className="btn sm" style={{ marginLeft: 8 }} onClick={() => void sem.refetch()}>重试</button>
