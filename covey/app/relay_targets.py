@@ -163,6 +163,14 @@ def awaited_target(state_dir, job):
         return None
     reply_to = relay_quote(state_dir, lead_key)
     if not reply_to:
+        # Web dispatch has no Feishu owner message or lead task card to quote.
+        answer = str(lead_job.get("answer_message_id") or "")
+        reply_to = answer if answer.startswith("om_") else ""
+    if not reply_to:
+        project_ref = projects.topic_project(state_dir, lead_topic)
+        project = projects.read_record(state_dir, project_ref.id) if project_ref is not None else {}
+        reply_to = projects.card_message(project)
+    if not reply_to:
         return None
     return {"chat_id": str(record.get("chat_id") or chat), "reply_to": reply_to,
             "label": topic_label(Path(state_dir), topic_id) or "话题", "token": token, "kind": kind,

@@ -315,6 +315,31 @@ class PushTest(WebCase):
         topic = next(each["data"] for each in self.web.items("topic") if each["key"] == TOPIC)
         self.assertEqual(topic["last_seq"], 2)
 
+    def test_a_running_turn_keeps_its_tone_when_another_turn_is_queued(self):
+        self.topic(status="running", lines=(("user", "做一下"),))
+        write_job(self.state, "k-next", topic_id=TOPIC, chat_id=CHAT, job_id=8,
+                  status="queued", message_id="lead-next", model="opus", created_at=T0 + 1)
+        self.sync.push_once(T0 + 2)
+        topic = next(each["data"] for each in self.web.items("topic") if each["key"] == TOPIC)
+        self.assertEqual(topic["tone"], "running")
+        live = [each["data"] for each in self.web.items("turn") if each["data"]["status"] == "running"]
+        self.assertEqual([turn["job_id"] for turn in live], ["7"])
+
+    def test_a_waiting_turn_with_an_answer_and_new_queued_words_has_only_one_agent_turn(self):
+        self.topic(status="waiting_user", lines=(("user", "做一下"),))
+        self.question(job_id=7)
+        history = self.state / "topics" / TOPIC / "history.jsonl"
+        append_history(history, "assistant", "方案已准备好，等你选择", {"job_id": 7})
+        write_job(self.state, "k-next", topic_id=TOPIC, chat_id=CHAT, job_id=8,
+                  status="queued", message_id="web-next", model="opus", created_at=T0 + 1)
+        append_history(history, "user", "下一件事", {"message_id": "web-next"})
+        self.sync.push_once(T0 + 2)
+        turns = [each["data"] for each in self.web.items("turn")]
+        agents = [turn for turn in turns if turn["role"] == "agent"]
+        self.assertEqual([(turn["job_id"], turn["body"]) for turn in agents], [("7", "方案已准备好，等你选择")])
+        self.assertEqual(len(turns), 3)
+        self.assertEqual(len(self.web.items("question")), 1)
+
     def test_a_topic_that_left_the_chat_is_deleted_on_a_full_look(self):
         self.topic()
         self.sync.push_once(T0)

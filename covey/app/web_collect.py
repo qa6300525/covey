@@ -1111,7 +1111,9 @@ class Collector:
         (``subagents``, v37)."""
         if starts or any(board_read.asks(row) for row in questions):  # 等我, as ``word``.
             return "waiting"
-        live = next((record for record in reversed(records) if record.get("status") in RUNNING), None)
+        live = next((record for record in reversed(records) if record.get("status") in LIVE), None)
+        if live is None:
+            live = next((record for record in reversed(records) if record.get("status") in RUNNING), None)
         if live is not None:
             return look.record_tone(live, stuck=bool((progress or {}).get("maybe_stuck")))
         if subagents:
@@ -1219,9 +1221,12 @@ class Collector:
             or next((r for r in reversed(records) if r.get("status") == "waiting_user" and not board_read.set_aside(r, questions)), None)
             or next((r for r in reversed(records) if r.get("status") == "queued"), None)
         )
-        if (job is not None and job.get("status") in RUNNING and rows and rows[-1].get("role") != "user"
-                and str(rows[-1].get("job_id") or "") == str(job.get("job_id"))):
-            job = None  # Its answer is the last line already, its record not yet ended: no second, running turn of it.
+        if job is not None:
+            jid = str(job.get("job_id") or "")
+            if (any(entry_job is job or (jid and entry_job is not None and str(entry_job.get("job_id") or "") == jid)
+                    for _, _, entry_job in entries)
+                    or (jid and rows and rows[-1].get("role") != "user" and str(rows[-1].get("job_id") or "") == jid)):
+                job = None  # Its answer is already present, including waiting_user and a later queued owner line.
         if job is not None:
             queued_owners = [t for t in out if t.get("role") == "owner" and t.get("status") == "queued"]
             if queued_owners and job.get("status") != "queued":

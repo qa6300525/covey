@@ -665,6 +665,36 @@ class AwaitedDeliverTest(AwaitedCase):
 
     deliver = DeliverTest.deliver
 
+    def web_lead_turn(self, answer=""):
+        self.lead_turn("web-lead1")
+        upsert_job_record(self.state, job_key("web-lead1", 7), card_message_id="", answer_message_id=answer)
+        from covey.core import projects
+        write_json(projects.record_path(self.state, self.PID),
+                   {"id": self.PID, "chat_id": CHAT, "card": {"message_id": "om_project"}})
+
+    def test_a_web_dispatched_result_quotes_the_leads_answer_once(self):
+        self.web_lead_turn("om_lead_answer")
+        job = self.job(progress=SimpleNamespace())
+        send = self.deliver(job)
+        send.assert_called_once()
+        saved = read_object(butler_relay.relay_path(self.state, job_key("main-t1", 9)))
+        self.assertEqual(saved["reply_to"], "om_lead_answer")
+        self.assertEqual(send.call_args.kwargs["reply_to_message_id"], "")
+        self.assertIn("两种做法都行", json.dumps(send.call_args.kwargs["card"], ensure_ascii=False))
+        self.deliver(job).assert_not_called()
+
+    def test_a_web_dispatched_result_before_the_leads_answer_quotes_the_project_card(self):
+        self.web_lead_turn()
+        send = self.deliver(self.job(progress=SimpleNamespace()))
+        send.assert_called_once()
+        saved = read_object(butler_relay.relay_path(self.state, job_key("main-t1", 9)))
+        self.assertEqual(saved["reply_to"], "om_project")
+        self.assertEqual(send.call_args.kwargs["reply_to_message_id"], "")
+
+    def test_a_web_dispatched_answer_not_delivered_is_not_relayed(self):
+        self.web_lead_turn("om_lead_answer")
+        self.deliver(self.job(progress=SimpleNamespace()), sent=False).assert_not_called()
+
     def test_a_done_member_turn_the_owner_waits_for_sends_its_conclusion(self):
         self.lead_turn("main-lead1")
         send = self.deliver(self.job(progress=SimpleNamespace()))
