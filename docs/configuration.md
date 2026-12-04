@@ -306,6 +306,8 @@ python3 -B bin/covey_service.py set --state-dir "$STATE_DIR" \
 
 ### 小模型判断
 
+网页语义搜索可单独设 `COVEY_WEB_SEMANTIC_CLAUDE_MODEL=<完整模型名>`，通过已启用的 Claude Code 调用该模型（含其兼容网关的完整路由名）。只对搜索覆盖下述共享选择；不改变其他小模型功能。未配置或留空时沿用共享选择。详见[网页工作台](web.md#搜索专用模型)。
+
 整理专项、“我本来想找你的事”（`COVEY_PATROL`）、同时做几件事的分流、晚间的“你反复说的”和任务卡上的“看看”都是一问一答的小判断：给一段 JSON，要一行 JSON，不用工具、不留会话，到点连进程组一起杀掉。它们去哪问由 `app/track_judge.py` 的 `tools` 和 `ask` 定，和管家用哪个 Harness 无关：
 
 1. 设了 `COVEY_JUDGE_GATEWAY=<网关名>:<模型>`：问这个模型网关，Claude Code 开着也一样（以前只在没有 Claude Code 时才用它）。
@@ -508,6 +510,7 @@ python3 -B bin/covey_service.py set --state-dir "$STATE_DIR" \
 | `COVEY_JUDGE_GATEWAY` | `app/judge_gateway.py`（`configured`；`app/track_judge.py` 的 `ask`、`judge` 先看它，整理专项 `app/project_sorter.py`、“我本来想找你的事” `app/patrol_judge.py`、同时做几件事 `app/track_judge.py`、晚间候选 `app/memory_candidates.py`、“看看” `app/stuck_check.py` 的小模型判断都经它） | 空：不用网关，判断去 Claude Code，没有时去 Codex 或 Antigravity（[小模型判断](#小模型判断)）；`<网关名>:<模型>`（如 `acme:claude-haiku-4-5`）：这些判断都一次 HTTP 请求问这个网关的这个模型，Claude Code 开着也一样（以前只在没有 Claude Harness 时用），协议按网关目录缓存里这个模型的，没有时只给 dsh 用的网关走 Anthropic Messages、其余走 OpenAI Responses。网关名或模型写错、没有密钥、超时、非 200 都记成这次判断失败的原因 | 否 |
 | `COVEY_TRACK_JUDGE_MS` | `app/track_judge.py`（`limit_ms`） | 3000：小模型硬上限（毫秒，200 到 10000），超过按新开一件；问的是 Codex 或 Antigravity 自己的命令行时不设默认 10000（它们一次要 6 到 12 秒），设了就按设的 | 否 |
 | `COVEY_JUDGE_CODEX_MODEL` | `backends/codex/judge.py`（`choose`：没有 Claude Code 时小模型判断问 Codex 用的模型） | 空：轻量的判断用账号模型目录里 id 或说明写着轻量的第一个（如 `gpt-6-luna`），最低一档思考；整理专项用 Codex 自己的默认模型、`medium`。写一个目录里有的模型 id 就都用它（目录里没有的不用） | 否 |
+| `COVEY_WEB_SEMANTIC_CLAUDE_MODEL` | `app/web_semantic_search.py`（`semantic_search`） | 空：沿用共享小模型选择；完整模型名：仅网页语义搜索通过已启用的 Claude Code 调用该模型，覆盖搜索对 `COVEY_JUDGE_GATEWAY` 的使用；未启用 Claude 时搜索失败，不改用其他后端。不是原生 Codex/Antigravity 的选模参数 | 否 |
 | `COVEY_JUDGE_AGY_MODEL` | `backends/agy/judge.py`（`choose`：没有 Claude Code 和 Codex 时小模型判断问 Antigravity 用的模型） | 空：轻量的判断用保存的模型目录里名字带 flash、lite 这类词的第一个（如 `gemini-3.8-flash`），最低一档；整理专项用 agy 自己的默认。写一个 `agy models` 列出的 id（带档位，如 `gemini-3.8-flash-low`）就都用它 | 否 |
 | `COVEY_TRACK_JUDGE_WARM` | `app/track_judge.py`（`warm_enabled`；`Tracks.handle` 经 `warm` 调用，进程在 `app/track_standby.py`） | 空：开，收到管家消息时提前起好一个待命的 Claude Code 进程（空闲 10 分钟或 Bridge 停止时结束）；`0`、`off`、`false`、`no` 关，每次现起，慢约 1 秒 | 否 |
 | `COVEY_TRACK_JUDGE_HEDGE` | `app/track_judge.py`（`hedge`；`warm` 据此多留几个待命进程，`judge` 同时问它们，进程在 `app/track_standby.py`） | 2：同一问同时交给几个待命进程（1 到 3），第一个能用的答案算数；只在待命开着、通道是 `claude` 时有用 | 否 |
