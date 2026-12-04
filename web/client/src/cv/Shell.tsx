@@ -23,7 +23,7 @@ import { setBadgeStyle, setCollapsed, setMenu, setPalette, useUi, type UiState }
 import { notePath } from './navBack';
 import { BADGE_STYLES, PALETTES, paletteMeta } from './palettes';
 import { listTone } from './topicText';
-import { askNumbers, asks, askSum, byProjectStart, haltWords, isHalted, stoppedSet, type Asks } from './projectData';
+import { askNumbers, asks, askSum, byProjectStart, haltWords, isEarlierProject, isHalted, QUIET_DAYS, stoppedSet, type Asks } from './projectData';
 import { TopicDragOn, topicDragProps, useJoinDrop } from './ProjectJoin';
 import { joinable } from './joinPlan';
 import { canDo } from './v34';
@@ -279,7 +279,7 @@ interface SideProject {
   waiting: number;
   stopped: number;
   running: number;
-  last: number;
+  earlier: boolean;
 }
 
 /** 组里先列要紧的（等你、停住、在做），再补最近的，凑到 SHOW_IN_GROUP 个；其余收成“其余 N 个话题” */
@@ -468,8 +468,6 @@ const ProjectGroup: React.FC<{
   );
 };
 
-/** 安静的专项：没有等你、停住、在做的话题，且三天没动静（或已经做完、收起） */
-const QUIET_DAYS = 3;
 /** 最近话题先画 LOOSE_PAGE 个，滚到离底部不到 LOOSE_AHEAD 像素时再画 LOOSE_PAGE 个（数据都在快照里，只是少画些行） */
 const LOOSE_PAGE = 50;
 const LOOSE_AHEAD = 320;
@@ -499,8 +497,6 @@ const LoadMore: React.FC<{ root: React.RefObject<HTMLDivElement>; at: number; le
     </button>
   );
 };
-
-const p2done = (status: string, quietLong: boolean): boolean => ['做完', '收起', '已取消'].includes(status) || quietLong;
 
 const SideSearch: React.FC<{ mini: boolean }> = ({ mini }) => {
   const nav = useNavigate();
@@ -779,22 +775,21 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
   const running: number = topics.filter((t: SnapshotTopic) => toneOf(t) === 'running').length;
   const ids = new Set<string>(data.projects.map((p: SnapshotProject) => p.key));
   const groups: SideProject[] = data.projects.map((p: SnapshotProject): SideProject => {
-    const own: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key && !t.archived).sort(byRecent);
+    const members: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key);
+    const own: SnapshotTopic[] = members.filter((t: SnapshotTopic) => !t.archived).sort(byRecent);
     return {
       p,
       topics: own,
       waiting: own.filter((t: SnapshotTopic) => isWaiting(t) || qKeys.has(t.key)).length,
       stopped: own.filter((t: SnapshotTopic) => stoppedKeys.has(t.key)).length,
       running: own.filter(isRunning).length,
-      last: Math.max(p.updated_at, ...own.map((t: SnapshotTopic) => t.updated_at)),
+      earlier: isEarlierProject(p, members, qKeys, now),
     };
   });
-  const quiet = (x: SideProject): boolean =>
-    !x.waiting && !x.stopped && !x.running && !isHalted(x.p) && p2done(x.p.status, now - x.last > QUIET_DAYS * 86400);
   // 专项按开的时间固定排，话题有进展不挪位置（byProjectStart）；专项里的话题照旧按动静排（ProjectGroup）
   const byStart = (a: SideProject, b: SideProject): number => byProjectStart(a.p, b.p);
-  const live: SideProject[] = groups.filter((x: SideProject) => !quiet(x)).sort(byStart);
-  const old: SideProject[] = groups.filter(quiet).sort(byStart);
+  const live: SideProject[] = groups.filter((x: SideProject) => !x.earlier).sort(byStart);
+  const old: SideProject[] = groups.filter((x: SideProject) => x.earlier).sort(byStart);
   const hot = (t: SnapshotTopic): boolean => isWaiting(t) || isRunning(t) || qKeys.has(t.key) || stoppedKeys.has(t.key);
   const loose: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => !t.project_key || !ids.has(t.project_key)).sort(byRecent);
   const archivedTopics: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => !!t.archived).sort(byRecent);

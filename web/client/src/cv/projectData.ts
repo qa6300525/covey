@@ -1,7 +1,7 @@
 import type { ReportResponse, ReportTurn, SettingsAsks, SnapshotProject, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
 import { cacheShare, closedAt, sinceOf } from './reportData';
 import { PRESSING, type ToneKey } from './look.gen';
-import { byAsked, byNumberDesc, byRecent, isWaiting, toneOf } from './lib';
+import { byAsked, byNumberDesc, byRecent, isRunning, isWaiting, toneOf } from './lib';
 import { isStopped } from './topicText';
 
 /* ---- 专项自己停住的口径（covey core/projects.py pause_tone、halted；docs/ui.md 2.2：护栏停住的专项是“停住了”的红） ----
@@ -20,6 +20,15 @@ export function haltWords(p: Pick<SnapshotProject, 'status' | 'status_reason'>):
  * 不看话题的动静和专项状态：话题有进展、有题等你时专项不挪位置，那些靠角标和色条看；专项里的话题照旧按动静排 */
 type ProjectOrd = Pick<SnapshotProject, 'key' | 'started_at'>;
 export const byProjectStart = (a: ProjectOrd, b: ProjectOrd): number => (b.started_at ?? 0) - (a.started_at ?? 0) || a.key.localeCompare(b.key);
+
+export const QUIET_DAYS = 3;
+
+/** 侧栏更早的专项：用全体成员判断活跃度，归档只隐藏话题，不改变专项分区。 */
+export function isEarlierProject(p: SnapshotProject, members: SnapshotTopic[], qKeys: ReadonlySet<string>, now: number): boolean {
+  const active = members.some((t: SnapshotTopic) => isWaiting(t) || qKeys.has(t.key) || isStopped(t, now) || isRunning(t));
+  const last = Math.max(p.updated_at, ...members.map((t: SnapshotTopic) => t.updated_at));
+  return !active && !isHalted(p) && (['做完', '收起', '已取消'].includes(p.status) || now - last > QUIET_DAYS * 86400);
+}
 
 /** 专项名下面那行灰字：目标；没写目标时用 Covey 给的一句状态说明（有问题等你回答、没有新的事）。
  * 停住的不用：原因已经在胶囊上（停住了 · token 用完了），你自己停的那句是内部的“主人停止”，不给人看 */

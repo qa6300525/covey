@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { topicArchiveShape } from '../server/modules/workbench/workbench.v4.ts';
 import { applyOptimistic, optimisticTopic, pullPlan, undoOptimistic } from '../client/src/cv/opTrack.ts';
-import { asks } from '../client/src/cv/projectData.ts';
+import { asks, isEarlierProject } from '../client/src/cv/projectData.ts';
 import { topicsView } from '../client/src/cv/topicsList.ts';
 
 const topic = (key, n, extra = {}) => ({
@@ -74,4 +74,41 @@ test('网页看板 asks 与手机话题列表：活跃列表排除已归档话�
   // 搜索时仍能搜到已归档话题
   const searched = topicsView(snap, a, [], 'all', '话题2', (t) => t.tone, (t) => t.state);
   assert.deepEqual(searched.sections[0].rows.map((r) => r.key), ['k2']);
+});
+
+test('已完成专项的唯一停住话题归档后，专项保持原分区、成员归属不变，目标话题不再计入待处理', () => {
+  const now = 1_800_000_000;
+  const p = { key: 'p1', status: '做完', updated_at: now - 1200 };
+  const stopped = topic('t1', 1, { project_key: p.key, tone: 'stopped', board: 'stopped', updated_at: now - 1800 });
+  const other = topic('t2', 2, { project_key: p.key });
+  const snap = { topics: [stopped, other], projects: [p], questions: [] };
+  const earlier = (s) => isEarlierProject(s.projects[0], s.topics, new Set(), now);
+  assert.equal(earlier(snap), false);
+  assert.equal(asks(snap, now).stopped.length, 1);
+
+  const archived = applyOptimistic(snap, { kind: 'topic_archive', topic_key: stopped.key, payload: { archived: true } }).snap;
+  assert.equal(earlier(archived), false, '归档不能把整个专项移入更早分区');
+  assert.strictEqual(archived.projects, snap.projects);
+  assert.strictEqual(archived.topics[1], other);
+  assert.deepEqual(archived.topics.map((t) => t.project_key), ['p1', 'p1']);
+  assert.deepEqual(archived.topics.filter((t) => !t.archived).map((t) => t.key), ['t2']);
+  assert.equal(asks(archived, now).stopped.length, 0);
+
+  const restored = applyOptimistic(archived, { kind: 'topic_archive', topic_key: stopped.key, payload: { archived: false } }).snap;
+  assert.equal(earlier(restored), false);
+  assert.deepEqual(restored.topics, snap.topics);
+  assert.equal(asks(restored, now).stopped.length, 1);
+});
+
+test('归档唯一近期话题不改变专项分区；实际闲置、结项和护栏停止仍按原规则分区', () => {
+  const now = 1_800_000_000;
+  const p = { key: 'p1', status: '在做', updated_at: now - 4 * 86400 };
+  const recent = topic('t1', 1, { project_key: p.key, updated_at: now - 60 });
+  const snap = { topics: [recent], projects: [p], questions: [] };
+  assert.equal(isEarlierProject(p, snap.topics, new Set(), now), false);
+  const archived = applyOptimistic(snap, { kind: 'topic_archive', topic_key: recent.key, payload: { archived: true } }).snap;
+  assert.equal(isEarlierProject(p, archived.topics, new Set(), now), false);
+  assert.equal(isEarlierProject(p, archived.topics, new Set(), now + 4 * 86400), true);
+  assert.equal(isEarlierProject({ ...p, status: '做完' }, archived.topics, new Set(), now), true);
+  assert.equal(isEarlierProject({ ...p, status: '停住', status_reason: 'token 用完了' }, archived.topics, new Set(), now + 4 * 86400), false);
 });
