@@ -1229,7 +1229,7 @@ function useMobileNativeShell(desktop: boolean, palette: UiState['palette'], lig
     }
     themeMeta.content = bg;
     const statusMeta: HTMLMetaElement | null = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
-    if (statusMeta) statusMeta.content = light ? 'default' : 'black-translucent';
+    if (statusMeta) statusMeta.content = 'black-translucent';
   }, [palette, light]);
 
   useEffect(() => {
