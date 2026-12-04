@@ -1,6 +1,7 @@
-"""MASO Cowork Desktop sessions used by ordinary Covey topics."""
+"""MASO Cowork Desktop sessions used by Covey topics (with native supplements and strict read-only support)."""
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import queue
@@ -13,10 +14,11 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from covey.core.harness import (BackendConfig, BackendRuntime, HARNESS_REGISTRY, HarnessCapabilities, HarnessSpec, TOOL_LIMIT,
-                                turn_context_note)
+from covey.core.harness import (CONSULT, LOOK, READ, TOOL_LIMIT, BackendConfig, BackendRuntime, HARNESS_REGISTRY,
+                                HarnessCapabilities, HarnessSpec, turn_context_note)
 from covey.core.reply_state import ReplyError, ReplyState
-from covey.core.state import write_private_text
+from covey.core.state import read_object, write_json, write_private_text
+from covey.core.steer import SteerRefused, refuse_steer, steer_text
 from covey.core.steps import AnswerNotes, Steps
 from covey.core.text import tool_detail
 from covey.core.ttft import FirstToken
@@ -24,6 +26,35 @@ from covey.core.ttft import FirstToken
 
 MASO_SPEC = HarnessSpec("maso", "MASO Cowork", "MASO Cowork", "maso-lark", "COVEY_MASO",
                         "maso-lark-bridge", "maso_session", re.compile(r"[\w-]+:[\w-]+", re.ASCII), None)
+
+READ_LIMITS = frozenset({READ, LOOK, CONSULT})
+READ_ONLY_AGENT = "CoveyReadOnly"
+READ_ONLY_TOOLS = ("Read", "Glob", "Grep")
+READ_ONLY_DESCRIPTION = "Covey strict read-only agent (Read, Glob, Grep only)"
+READ_ONLY_PROMPT = (
+    "You are a read-only inspection agent. Inspect local files using Read, Glob, and Grep only. "
+    "Never modify files, execute shell commands, or send network requests."
+)
+READ_ONLY_CARD = (
+    f"name: {READ_ONLY_AGENT}\n"
+    f'description: "{READ_ONLY_DESCRIPTION}"\n'
+    "allowed_tools:\n"
+    "  - Read\n"
+    "  - Glob\n"
+    "  - Grep\n"
+    "only_allowed_tools: true\n"
+    "system_prompt: prompt.md\n"
+)
+READ_ONLY_RUNTIME_OPTIONS = {
+    "code_mode_tools.enabled": False,
+    "cron.enabled": False,
+    "send_message.enabled": False,
+    "worker_create_session.enabled": False,
+}
+READ_ONLY_SESSIONS_FILE = "maso-readonly-sessions.json"
+DIGEST_LIMIT = 24000
+DIGEST_HISTORY_ITEMS = 80
+DIGEST_ENTRY_CHARS = 600
 
 
 class MasoSessionStore:
@@ -51,17 +82,35 @@ def get(port, path):
 def send_json(port, method, path, body):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     try:
-        conn.request(method, path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+        payload = json.dumps(body).encode() if body is not None else None
+        headers = {"Content-Type": "application/json"} if payload is not None else {}
+        conn.request(method, path, payload, headers)
         response = conn.getresponse()
+        raw = response.read(256 * 1024)
         if not 200 <= response.status < 300:
             raise ReplyError(f"MASO {path} HTTP {response.status}")
-        return json.load(response)
+        return json.loads(raw.decode("utf-8", "replace")) if raw.strip() else {}
     finally:
         conn.close()
 
 
 def post(port, path, body):
     return send_json(port, "POST", path, body)
+
+
+def _post_status(port, path, body, timeout=10):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request("POST", path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        raw = response.read(64 * 1024).decode("utf-8", "replace")
+        try:
+            payload = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            payload = {"error": raw}
+        return response.status, payload if isinstance(payload, dict) else {}
+    finally:
+        conn.close()
 
 
 EVENTS = {
@@ -159,18 +208,58 @@ def _classify_probe_error(status: int, error: str) -> str:
 
 
 def _probe_post(port, path, body, timeout):
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    return _post_status(port, path, body, timeout=timeout)
+
+
+def _ensure_readonly_agent(port, maso_dir):
+    """Ensure MASO has a strict declarative agent with ``only_allowed_tools: true`` (Read, Glob, Grep only)."""
+    agent_dir = Path(maso_dir) / "agents" / READ_ONLY_AGENT
+    card_path = agent_dir / "agent-card.yaml"
+    prompt_path = agent_dir / "prompt.md"
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    if not card_path.is_file() or card_path.read_text(encoding="utf-8") != READ_ONLY_CARD:
+        write_private_text(card_path, READ_ONLY_CARD)
+    if not prompt_path.is_file() or prompt_path.read_text(encoding="utf-8") != READ_ONLY_PROMPT:
+        write_private_text(prompt_path, READ_ONLY_PROMPT)
+    # Trigger MASO server's SubAgentStore rescan; SubAgentStore.save preserves ``only_allowed_tools: true``.
+    send_json(port, "PUT", f"/api/sub-agents/{READ_ONLY_AGENT}", {
+        "description": READ_ONLY_DESCRIPTION,
+        "allowed_tools": list(READ_ONLY_TOOLS),
+        "prompt": READ_ONLY_PROMPT,
+    })
+
+
+def _readonly_markers_path(ctx):
+    session_path = getattr(ctx, "session_path", None)
+    return Path(session_path).parent / READ_ONLY_SESSIONS_FILE if session_path is not None else None
+
+
+def _read_readonly_markers(ctx) -> set[str]:
+    path = _readonly_markers_path(ctx)
+    if path is None or not path.is_file():
+        return set()
+    saved = read_object(path)
+    items = saved.get("sessions") if isinstance(saved, dict) else None
+    return {str(item) for item in items if isinstance(item, str) and item} if isinstance(items, list) else set()
+
+
+def _record_readonly_marker(ctx, pointer: str) -> None:
+    path = _readonly_markers_path(ctx)
+    if path is None:
+        return
+    known = sorted(_read_readonly_markers(ctx) | {pointer})
+    write_json(path, {"sessions": known[-32:]}, ensure_ascii=False)
+
+
+def _session_is_strict_readonly(port, pointer: str) -> bool:
+    if not MASO_SPEC.session_pattern.fullmatch(str(pointer or "")):
+        return False
+    session, _ = pointer.split(":", 1)
     try:
-        conn.request("POST", path, json.dumps(body).encode(), {"Content-Type": "application/json"})
-        response = conn.getresponse()
-        raw = response.read(64 * 1024).decode("utf-8", "replace")
-        try:
-            payload = json.loads(raw) if raw.strip() else {}
-        except ValueError:
-            payload = {"error": raw}
-        return response.status, payload if isinstance(payload, dict) else {}
-    finally:
-        conn.close()
+        info = get(port, f"/api/sessions/{session}/status")
+    except Exception:  # noqa: BLE001 - fail closed when status cannot be verified
+        return False
+    return isinstance(info, dict) and info.get("agent_name") == READ_ONLY_AGENT
 
 
 @contextmanager
@@ -219,11 +308,112 @@ def subscribe(port, path):
         conn.close()
 
 
+class MasoControl:
+    """Live RunHandle for a running MASO turn: native ``next_turn`` supplements without restarting."""
+    native_blocking_questions = False
+    supports_steer = True
+    awaiting_answer = False
+
+    def __init__(self, port, path, root, input_id):
+        self.port = port
+        self.path = path
+        self.root = root
+        self.lock = threading.RLock()
+        self.accepting = False
+        self.closing = False
+        self.steers = {}  # steer_id -> bridge event_id (registered; late injection still recognized)
+        self.confirmed_pending = set()  # steer_ids confirmed 2xx by MASO and awaiting message_injected
+        self.accepted_inputs = [input_id]
+
+    def mark_ready(self):
+        with self.lock:
+            if not self.closing:
+                self.accepting = True
+
+    def steer(self, text, event_id):
+        with self.lock:
+            refuse_steer(text, closing=self.closing, ready=self.accepting, label="MASO")
+            steer_id = str(uuid.uuid4())
+            message = steer_text(text)
+            self.steers[steer_id] = event_id
+        try:
+            status, receipt = _post_status(
+                self.port,
+                self.path + "/messages",
+                {"agent_id": self.root, "message_id": steer_id, "content": message, "send_timing": "next_turn"},
+                timeout=10,
+            )
+        except (OSError, http.client.HTTPException):
+            # Delivery uncertain: keep steer_id registered in case MASO received it, and never auto-replay (rule 6).
+            raise RuntimeError("MASO 补充送达未确认，不会自动重发") from None
+        if status in (400, 404, 409, 410, 422):
+            with self.lock:
+                self.steers.pop(steer_id, None)
+            raise SteerRefused("MASO 当前不能接收补充；请在本轮结束后发送下一轮要求")
+        if not 200 <= status < 300:
+            raise RuntimeError(f"MASO 补充送达未确认（HTTP {status}），不会自动重发")
+        msg = receipt.get("message") if isinstance(receipt, dict) else None
+        if not isinstance(msg, dict) or msg.get("id") != steer_id or msg.get("agent_id") != self.root:
+            raise RuntimeError("MASO 补充回执不匹配，不会自动重发")
+        with self.lock:
+            if steer_id in self.steers and steer_id not in self.accepted_inputs:
+                self.confirmed_pending.add(steer_id)
+
+    def consume_injected(self, ids):
+        matched_events = []
+        with self.lock:
+            for item_id in ids:
+                self.confirmed_pending.discard(item_id)
+                if item_id in self.steers:
+                    matched_events.append(self.steers.pop(item_id))
+                    if item_id not in self.accepted_inputs:
+                        self.accepted_inputs.append(item_id)
+        return matched_events
+
+    def try_begin_close(self) -> bool:
+        """Close the control once no confirmed supplement awaits injection; unconfirmed errors never block."""
+        with self.lock:
+            if self.confirmed_pending:
+                return False
+            self.closing = True
+            self.accepting = False
+            return True
+
+    def boundary_ids(self) -> tuple[str, ...]:
+        with self.lock:
+            return tuple(self.accepted_inputs)
+
+    def answer(self, request_id, answers):
+        raise SteerRefused("MASO 没有原生问题")
+
+    def reject_question(self, request_id, reason):
+        raise SteerRefused("MASO 没有原生问题")
+
+    def wait_for_answer(self, question):
+        pass
+
+    def close(self):
+        with self.lock:
+            self.closing = True
+            self.accepting = False
+            pending = list(self.steers)
+            self.steers.clear()
+            self.confirmed_pending.clear()
+        encoded_root = urllib.parse.quote(self.root, safe="")
+        for steer_id in pending:
+            encoded_id = urllib.parse.quote(steer_id, safe="")
+            with contextlib.suppress(Exception):
+                send_json(self.port, "DELETE", f"{self.path}/messages/pending/{encoded_id}?agent_id={encoded_root}", None)
+        with contextlib.suppress(Exception):
+            post(self.port, self.path + "/control", {"action": "abort", "agent_id": self.root})
+
+
 class Turn:
-    def __init__(self, root, input_id, emit=None):
+    def __init__(self, root, input_id, emit=None, control=None):
         self.root = root
         self.input_id = input_id
         self.emit = emit or (lambda kind, data: None)
+        self.control = control
         self.steps = Steps(self.emit)
         self.notes = AnswerNotes(self.emit)
         self.ttft = FirstToken(self.emit, TTFT_SOURCE)
@@ -423,15 +613,32 @@ class Turn:
         ts = _timestamp(data.get("ts"), now)
         agent_id = data.get("agent_id")
         if agent_id == self.root and event == "message_injected":
-            ids = [item["id"] for item in data["injected"]]
+            ids = [item["id"] for item in data.get("injected") or () if isinstance(item, dict) and "id" in item]
+            matched_steers = self.control.consume_injected(ids) if self.control is not None else []
             if self.input_id in ids:
                 self.injected = True
                 self.sent_at = ts
-            elif self.injected and (self.waiting_subagents or self.subagents):
+            if matched_steers:
+                self.injected = True
+                self.waiting_subagents = False
+                self.sent_at = ts
+                self.message_id = None
+                if self.notes.held:
+                    self.notes.to_notes(ts)
+                elif self.stream_text:
+                    self.stream_text = ""
+                    self.emit("answer_snapshot", {"text": ""})
+                for event_id in matched_steers:
+                    self.emit("steer_read", {"event_id": event_id})
+                return
+            if self.input_id in ids:
+                return
+            if self.injected and (self.waiting_subagents or self.subagents):
                 # A subagent woke or messaged the root agent via SendMessage.
                 self.waiting_subagents = False
                 self.sent_at = ts
-            elif self.injected:
+                return
+            if self.injected:
                 raise ReplyError("会话在运行期间收到其他输入", "identity_mismatch")
             return
         if not self.injected:
@@ -538,6 +745,12 @@ class Turn:
                     self.notes.to_notes(ts)
                 self.stream_text = ""
                 return None
+            if self.control is not None and not self.control.try_begin_close():
+                # A native supplement was accepted just before IDLE; wait for MASO to inject and answer it.
+                if self.notes.held:
+                    self.notes.to_notes(ts)
+                self.stream_text = ""
+                return None
             text = data.get("last_message")
             if not isinstance(text, str) or not text.strip() or not self.message_id:
                 raise ReplyError("MASO 没有已确认的主回复", "output_missing")
@@ -549,7 +762,11 @@ class Turn:
 class MasoBackend(BackendRuntime):
     def capabilities(self, ctx):
         # A session stopped with action=abort goes on in its next turn, so a stopped turn keeps it.
-        return HarnessCapabilities(system_instructions=True, managed_system_instructions=True,
+        # steering / steer_reads: native ``send_timing="next_turn"`` messages and SSE ``message_injected`` receipts.
+        # read_only / collab: strict ``CoveyReadOnly`` agent (``only_allowed_tools: true`` -> Read, Glob, Grep only)
+        # plus read-only ``session_digest`` over ``/api/sessions/<id>/history``.
+        return HarnessCapabilities(steering=True, steer_reads=True, collab=True, read_only=True,
+                                   system_instructions=True, managed_system_instructions=True,
                                    resume_interrupted=True, model_requests=True)
 
     def local_preflight(self, ctx):
@@ -609,22 +826,95 @@ class MasoBackend(BackendRuntime):
         return ("需要主人回答时，用本任务检查点的 requires_user、question 和 questions 提问，然后结束本轮；"
                 "回答由飞书话题带回下一轮。",)
 
+    def session_digest(self, ctx, session_id, limit=DIGEST_LIMIT):
+        """Read-only conversation digest of ``session_id`` from MASO HTTP history for ``collab_channel``."""
+        pointer = str(session_id or "").strip()
+        if not MASO_SPEC.session_pattern.fullmatch(pointer):
+            return ""
+        session, root = pointer.split(":", 1)
+        port = (getattr(ctx, "options", None) or {}).get("maso_port", 19009)
+        encoded_root = urllib.parse.quote(root, safe="")
+        try:
+            payload = get(port, f"/api/sessions/{session}/history?limit={DIGEST_HISTORY_ITEMS}&agent_id={encoded_root}")
+        except Exception:  # noqa: BLE001 - collab falls back to the topic's history record
+            return ""
+        messages = payload.get("messages") if isinstance(payload, dict) else None
+        if not isinstance(messages, list) or not messages:
+            return ""
+        lines = []
+        for item in messages:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "")
+            if role == "user":
+                text = " ".join(str(item.get("content") or "").split())[:DIGEST_ENTRY_CHARS]
+                if text:
+                    lines.append(f"[收到] {text}")
+            elif role == "assistant":
+                calls = item.get("tool_calls")
+                if isinstance(calls, list):
+                    for call in calls[:6]:
+                        if isinstance(call, dict):
+                            fn = call.get("function") if isinstance(call.get("function"), dict) else call
+                            tname = _normalize_tool_name(fn.get("name") or call.get("tool"))
+                            detail = _extract_tool_detail(fn.get("arguments") or call.get("args"))[:180]
+                            lines.append(f"[工具] {tname}" + (f": {detail}" if detail else ""))
+                text = " ".join(str(item.get("content") or "").split())[:DIGEST_ENTRY_CHARS]
+                if text:
+                    lines.append(f"[回复] {text}")
+        if not lines:
+            return ""
+        kept, used = [], 0
+        for line in reversed(lines):
+            cost = len(line) + 1
+            if used + cost > limit and kept:
+                break
+            kept.append(line)
+            used += cost
+        kept.reverse()
+        return "\n".join(kept)[:limit]
+
     def run(self, request):
         ctx = request.context
-        if ctx.options.get(TOOL_LIMIT) or ctx.options.get("mcp_config"):
-            raise ValueError("MASO 首版只支持普通话题")
+        opts = ctx.options or {}
+        limit = opts.get(TOOL_LIMIT)
+        if limit not in (None, "", *READ_LIMITS) or (opts.get("mcp_config") and limit != CONSULT):
+            raise ValueError("MASO 当前只支持普通话题和只读模式")
+        read_only = limit in READ_LIMITS
         request.check_cancelled()
-        port = ctx.options["maso_port"]
+        port = opts["maso_port"]
         input_id = request.inputs.run_id or str(uuid.uuid4())
         state = ReplyState({"harness_id": "maso", "harness_label": "MASO"}, request.inputs.run_id, request.publish)
         state.invalidate()
-        pointer = request.session_id
+
+        incoming_pointer = request.session_id
+        pointer = incoming_pointer
+        readonly_markers = _read_readonly_markers(ctx)
+        if read_only:
+            maso_dir = getattr(ctx, "sessions_dir", None) or MasoSessionStore().sessions_dir(ctx.workdir)
+            _ensure_readonly_agent(port, maso_dir)
+            if limit == CONSULT or not pointer or pointer not in readonly_markers or not _session_is_strict_readonly(port, pointer):
+                pointer = None
+        elif pointer and pointer in readonly_markers:
+            # Never send a writable turn into a strict read-only session created for an earlier READ/LOOK turn.
+            pointer = None
+
+        preserve_writable_pointer = bool(read_only and incoming_pointer and pointer is None and limit != CONSULT)
         if not pointer:
             params = {"working_dir": str(ctx.workdir), "inject_memory": False, "client_token": input_id}
+            if read_only:
+                params.update({
+                    "agent_name": READ_ONLY_AGENT,
+                    "own_memory": False,
+                    "isolation": "shared",
+                    "runtime_options": dict(READ_ONLY_RUNTIME_OPTIONS),
+                })
             if ctx.model and ctx.model != "default":
                 params["model"] = ctx.model
             created = post(port, "/api/sessions", params)
             pointer = created["session_id"] + ":" + created["agent_id"]
+            if read_only:
+                _record_readonly_marker(ctx, pointer)
         if not MASO_SPEC.session_pattern.fullmatch(pointer):
             raise ValueError("无效的 MASO 会话和主 Agent 标识")
         session, root = pointer.split(":")
@@ -633,13 +923,17 @@ class MasoBackend(BackendRuntime):
             context_file = ctx.session_path.parent / f"maso-turn-{session}.txt"
             if not context_file.exists():
                 endpoint = path + "/extra-system-prompt"
-                existing = get(port, endpoint)["extra_system_prompt"] if request.session_id else ""
+                existing = get(port, endpoint)["extra_system_prompt"] if incoming_pointer == pointer and incoming_pointer else ""
                 rules = request.instructions + "\n\n" + turn_context_note(context_file)
                 extra = f"{existing}\n\n{rules}" if existing else rules
                 send_json(port, "PUT", endpoint, {"extra_system_prompt": extra})
             write_private_text(context_file, request.prompt)
-        request.observers.session(pointer)
-        turn = Turn(root, input_id, emit=request.emit)
+
+        reported_pointer = incoming_pointer if preserve_writable_pointer else pointer
+        request.observers.session(reported_pointer)
+        control = MasoControl(port, path, root, input_id)
+        request.observers.control(control)
+        turn = Turn(root, input_id, emit=request.emit, control=control)
         deadline = time.monotonic() + ctx.timeout if ctx.timeout else None
         with subscribe(port, path) as events:
             request.check_cancelled()
@@ -650,6 +944,7 @@ class MasoBackend(BackendRuntime):
                                {"agent_id": root, "message_id": input_id, "content": content})
                 if receipt["message"]["id"] != input_id or receipt["message"]["agent_id"] != root:
                     raise ReplyError("MASO 输入回执不匹配", "identity_mismatch")
+                control.mark_ready()
                 while True:
                     request.check_cancelled()
                     if deadline and time.monotonic() >= deadline:
@@ -667,15 +962,15 @@ class MasoBackend(BackendRuntime):
                         usage = turn.token_event()
                         if usage is not None:
                             request.emit("token_usage", usage)
-                        state.preserve(pointer, (input_id,), (message_id,), text)
-                        return state.finish(text, pointer, "completed", "", identity=True, cleanup=True,
+                        state.preserve(reported_pointer, control.boundary_ids(), (message_id,), text)
+                        return state.finish(text, reported_pointer, "completed", "", identity=True, cleanup=True,
                                             cancel_event=request.inputs.cancel_event, emit=request.emit)
             except ReplyError as exc:
-                return state.result("", pointer, status="failed", code=exc.code)
+                return state.result("", reported_pointer, status="failed", code=exc.code)
             finally:
                 request.emit("trace_finished", {})
                 if sent:
-                    post(port, path + "/control", {"action": "abort", "agent_id": root})
+                    control.close()
 
 
 HARNESS_REGISTRY.register("maso", MasoBackend)

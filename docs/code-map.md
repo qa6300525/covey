@@ -565,7 +565,7 @@
 
 | 文件 | 管什么 |
 | --- | --- |
-| `extensions/covey_maso/bridge.py` | MASO Cowork Desktop sessions used by ordinary Covey topics |
+| `extensions/covey_maso/bridge.py` | MASO Cowork Desktop sessions used by Covey topics (with native supplements and strict read-only support) |
 | `extensions/covey_maso/manifest.py` |  |
 
 ### bin

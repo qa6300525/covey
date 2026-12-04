@@ -846,7 +846,7 @@ def run_council_guest_turn(
         if k not in (TOOL_LIMIT, "mcp_config", "fork_session", "fork_at", "resume_at")
     }
     if harness == "maso":
-        opts = {k: v for k, v in clean_opts.items() if k == "maso_port"}
+        opts = {**{k: v for k, v in clean_opts.items() if k == "maso_port"}, TOOL_LIMIT: READ}
         guest_topic_id = ""
     elif harness == "codex":
         opts = {**clean_opts, TOOL_LIMIT: READ, "sandbox": "read-only"}
