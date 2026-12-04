@@ -264,12 +264,28 @@ class JsonDirectoryStore:
 
     def _selected(self, filters):
         """The names of the records whose indexed fields match ``filters``."""
-        names = set(self.fields)
+        if not filters:
+            return set(self.fields)
+        buckets = []
         for key, value in filters.items():
             if isinstance(value, (set, frozenset)):
-                names &= set().union(*(self.index.get((key, one), set()) for one in value))
+                if not value:
+                    return set()
+                parts = [b for one in value if (b := self.index.get((key, one)))]
+                if not parts:
+                    return set()
+                buckets.append(set().union(*parts) if len(parts) > 1 else parts[0])
             else:
-                names &= self.index.get((key, value), set())
+                bucket = self.index.get((key, value))
+                if not bucket:
+                    return set()
+                buckets.append(bucket)
+        buckets.sort(key=len)
+        names = set(buckets[0])
+        for bucket in buckets[1:]:
+            names &= bucket
+            if not names:
+                break
         return names
 
     def _missing(self, names):
@@ -520,11 +536,7 @@ class JsonDirectoryStore:
                             self._doubt(name)
                         if settle is not None and not doubts:  # Unsettled: the next catch-up reads the same again.
                             settle()
-                        if always or changed:
-                            self._reindex()
                         return
-                    if changed:
-                        self._reindex()
                 paths, again, seen = [self.directory / name for name in doubts], True, []
         finally:
             with self.lock:
@@ -619,7 +631,8 @@ class JsonDirectoryStore:
         process counts as read back once a read begun after it is in (``written``)."""
         if not seen:
             return False, []
-        fingerprints, records = dict(self.fingerprints), dict(self.records)
+        fingerprints, records = self.fingerprints, self.records
+        copied = False
         changed, doubts = False, []
         for name, first, last, fingerprint, record, there in seen:
             was = self.seen.get(name)
@@ -628,6 +641,9 @@ class JsonDirectoryStore:
                 if last >= was[0] and (there, fingerprint) != (held, fingerprints.get(name)):
                     doubts.append(name)
                 continue
+            if not copied:
+                fingerprints, records = dict(fingerprints), dict(records)
+                copied = True
             self.seen[name] = (first, last)
             before = self.fields.get(name)
             if there and fingerprint is not None:
@@ -649,12 +665,37 @@ class JsonDirectoryStore:
                 self.fields[name] = {field: record[field] for field in INDEXED + CARRIED
                                      if isinstance(record.get(field), (str, int))}
                 self.invalid.discard(name)
-            changed = changed or self.fields.get(name) != before
-        self.cache = (fingerprints, records)
+            after = self.fields.get(name)
+            if after != before:
+                self._update_index_entry(name, before, after)
+                changed = True
+        if copied:
+            self.cache = (fingerprints, records)
+            if self.refused:
+                self.refused = {item for item in self.refused if fingerprints.get(item[0]) == item[1]}
+        if changed:
+            self.version += 1
         if self.written:
             for name in [name for name, mark in self.written.items() if self.seen.get(name, (0, 0))[0] > mark]:
                 del self.written[name]
         return changed, doubts
+
+    def _update_index_entry(self, name, before, after):
+        """Incrementally update ``self.index`` for a single record whose fields changed from ``before`` to ``after``."""
+        if before:
+            for field, value in before.items():
+                if field in CARRIED:
+                    continue
+                bucket = self.index.get((field, value))
+                if bucket is not None:
+                    bucket.discard(name)
+                    if not bucket:
+                        del self.index[(field, value)]
+        if after:
+            for field, value in after.items():
+                if field in CARRIED:
+                    continue
+                self.index.setdefault((field, value), set()).add(name)
 
     def _doubt(self, name):
         """Read ``name`` again at the next look: reads of it at about the same time disagreed ROUNDS times over."""

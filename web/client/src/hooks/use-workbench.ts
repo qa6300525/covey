@@ -268,47 +268,47 @@ export function prefetchTurns(qc: QueryClient, key: string): void {
   void qc.prefetchQuery({ queryKey: turnsKey(key), queryFn: () => fetchMerged(qc, key), staleTime: 5000, gcTime: KEEP_MS });
 }
 
-const WARMUP_MAX = 8;
+const WARMUP_MAX = 3;
 
-/** 快照到达时仅对高优先级且 updated_at 有推进的前 WARMUP_MAX 个话题做增量预取，避免排序抖动引发预拉风暴 */
+/** 首屏轻量预取：只预热大厅/设置与最多 WARMUP_MAX 个首屏话题各一次；重型统计/整理按需加载，避免后台轮询放大请求 */
 export function useWarmup(): void {
   const qc: QueryClient = useQueryClient();
   const { data } = useSnapshot();
-  const warmedAt = useRef<Map<string, number>>(new Map());
+  const hasData: boolean = Boolean(data);
+  const butlerKey: string = data?.butler_key ?? '';
+  const warmedKeys = useRef<Set<string>>(new Set());
   const tabsWarmed = useRef<boolean>(false);
   useEffect(() => {
-    if (!data || tabsWarmed.current) return undefined;
+    if (!hasData || tabsWarmed.current) return undefined;
     tabsWarmed.current = true;
     const t1: number = window.setTimeout(() => {
-      if (data.butler_key) prefetchRoom(qc);
-      void qc.prefetchQuery({ queryKey: SETTINGS_KEY, queryFn: fetchSettings, staleTime: 10000, gcTime: KEEP_MS });
-      void qc.prefetchQuery({ queryKey: PEER_SETTINGS_KEY, queryFn: fetchPeerSettings, staleTime: 10000, gcTime: KEEP_MS });
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (butlerKey) prefetchRoom(qc);
+      void qc.prefetchQuery({ queryKey: SETTINGS_KEY, queryFn: fetchSettings, staleTime: 30000, gcTime: KEEP_MS });
+      void qc.prefetchQuery({ queryKey: PEER_SETTINGS_KEY, queryFn: fetchPeerSettings, staleTime: 30000, gcTime: KEEP_MS });
     }, 300);
-    const t2: number = window.setTimeout(() => {
-      void qc.prefetchQuery({ queryKey: ['stats'], queryFn: fetchStats, staleTime: 10000, gcTime: KEEP_MS });
-      void qc.prefetchQuery({ queryKey: TIDY_KEY, queryFn: fetchTidy, staleTime: 5000, gcTime: KEEP_MS });
-    }, 700);
     return () => {
       window.clearTimeout(t1);
-      window.clearTimeout(t2);
     };
-  }, [data, qc]);
+  }, [hasData, butlerKey, qc]);
   const candidates = useMemo(() => {
     const ts: SnapshotTopic[] = [...(data?.topics ?? [])].sort((a: SnapshotTopic, b: SnapshotTopic) => b.updated_at - a.updated_at);
-    // 管家不预取：大厅走 /api/room（上面 prefetchRoom 已经取了），管家的这一路只为放下的题 30 秒取一次；以前它在做时每次快照都预取一遍
+    // 管家不预取：大厅走 /api/room（上面 prefetchRoom 已经取了）
     const ts2: SnapshotTopic[] = ts.filter((t: SnapshotTopic) => t.kind !== 'butler');
     const hot: SnapshotTopic[] = ts2.filter((t: SnapshotTopic) => t.state === '等你' || t.state === '在做' || t.unseen);
-    const rest: SnapshotTopic[] = ts2.filter((t: SnapshotTopic) => !hot.includes(t)).slice(0, 4);
-    return [...hot, ...rest].slice(0, WARMUP_MAX).map((t: SnapshotTopic) => ({ key: t.key, updatedAt: t.updated_at }));
+    const rest: SnapshotTopic[] = ts2.filter((t: SnapshotTopic) => !hot.includes(t)).slice(0, WARMUP_MAX);
+    return [...hot, ...rest].slice(0, WARMUP_MAX).map((t: SnapshotTopic) => t.key);
   }, [data]);
   useEffect(() => {
-    const due = candidates.filter((item) => item.key && warmedAt.current.get(item.key) !== item.updatedAt);
+    if (typeof document !== 'undefined' && document.hidden) return undefined;
+    const due: string[] = candidates.filter((key: string) => key && !warmedKeys.current.has(key));
     if (!due.length) return undefined;
-    const timers: number[] = due.map((item, i: number) =>
+    const timers: number[] = due.map((key: string, i: number) =>
       window.setTimeout(() => {
-        warmedAt.current.set(item.key, item.updatedAt);
-        prefetchTurns(qc, item.key);
-      }, 180 * i),
+        if (typeof document !== 'undefined' && document.hidden) return;
+        warmedKeys.current.add(key);
+        prefetchTurns(qc, key);
+      }, 250 * i),
     );
     return () => timers.forEach((t: number) => window.clearTimeout(t));
   }, [candidates, qc]);

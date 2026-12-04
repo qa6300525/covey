@@ -48,7 +48,7 @@ from covey.app import card_lanes, web_images
 from covey.app.web_collect import Collector, Shared
 from covey.app.web_ops import Ops
 from covey.app.web_push_client import TIMEOUT, Client, Stuck, WebError, Worker
-from covey.core import avatars, queued_inputs, store, topic_pins, web_sync
+from covey.core import avatars, queued_inputs, store, topic_pins, web_archive as core_web_archive, web_sync
 from covey.core.state import epoch_seconds, read_object, write_json
 
 FULL_SECONDS = web_sync.FULL_SECONDS  # A full pass starts this long after the last one ended (its own thread reads it a slice a step).
@@ -77,7 +77,7 @@ INBOX_WAIT_MS = 8000  # Long-poll window on /sync/inbox when idle so page action
 INBOX_QUEUE_WAIT_MS = 400  # Shorter wait when a topic has queued_inputs waiting to drain on job completion.
 PACE_SECONDS = 60.0  # A quick look's and a touch's step times are logged once this often (Pace).
 PACED = ("push",)  # The loops whose step times are logged by loop(); a touch logs its own (from its wake, not its wait).
-PATCHES = ("seen", "dismiss", "topic_pin")
+PATCHES = ("seen", "dismiss", "topic_pin", "topic_archive")
 
 
 class Pace:
@@ -581,6 +581,11 @@ class WebSync:
         self.push_settings(chat, now, full=full)
         passer.mark("tidy")
         self.push_tidy(now, full=full)
+        if passer.pass_done and core_web_archive.enabled():
+            from covey.app import digest as digest_mod
+            archiver = getattr(self.env, "web_archive", None)
+            if archiver is not None and not digest_mod.has_times():
+                archiver.start_daily(self.env.state_dir, chat, now=now)
         passer.mark("images")
         self.push_images(passer, now)
         passer.mark("saving")
@@ -680,8 +685,18 @@ class WebSync:
                 return []
             self.settings_due, self.settings_stamps = False, stamps
             items = [web_sync.item("settings", web_sync.SETTINGS_KEY, builder.snapshot(chat, now))]
-            if full:  # 本周用量 as the card counts it (data contract v15): once a full look, its rev changes as tasks run.
+            from covey.app import web_quota
+            quota_snapshot = web_quota.read_cached(now)
+            if quota_snapshot is not None:
+                items.append(web_sync.item("settings", web_sync.QUOTA_KEY, quota_snapshot))
+            from covey.core import model_pricing
+            p_stamp = model_pricing.stamp(Path(self.env.state_dir))
+            prev_p = getattr(self, "pricing_stamp", p_stamp)
+            self.pricing_stamp = p_stamp
+            if full or p_stamp != prev_p:  # 本周用量: once a full look, or immediately when model pricing changed.
                 items.append(web_sync.item("settings", web_sync.USAGE_KEY, builder.usage(now)))
+                if quota_snapshot is not None:
+                    web_quota.maybe_start_auto_refresh(now=now, log=self.runtime.log)
             return items
         except Exception as exc:  # noqa: BLE001 - logged; the next look tries again
             self.runtime.log(f"web settings not built: {type(exc).__name__}")
@@ -795,6 +810,16 @@ class WebSync:
                 data.pop("pinned_at", None)
             else:
                 data["pinned_at"] = at
+        elif kind == "topic_archive" and data.get("kind") == "topic":
+            chat_id = self.runtime.access.owner_chat()
+            entry = core_web_archive.read_chat(self.env.state_dir, chat_id)["archived"].get(topic)
+            newest_job = core_web_archive.latest_job(self.env.state_dir, chat_id, topic)
+            if core_web_archive.holds(entry, newest_job):
+                data["archived"] = True
+                data["archived_at"] = float(entry.get("at") or 0)
+            else:
+                data.pop("archived", None)
+                data.pop("archived_at", None)
         made = web_sync.item("topic", topic, data)
         if made["rev"] == kept["rev"]:
             return 0
@@ -845,7 +870,7 @@ class WebSync:
         except Exception as exc:  # noqa: BLE001 - next pass still reconciles
             self.runtime.log(f"web prune rewound turns failed topic={topic_key[:12]}: {type(exc).__name__}")
 
-    SLOW_INBOX_KINDS = frozenset({"settings", "tidy", "tidy_decide", "quota_refresh"})
+    SLOW_INBOX_KINDS = frozenset({"settings", "tidy", "tidy_decide", "quota_refresh", "quota_config"})
     FAST_INBOX_KINDS = frozenset({"file_preview", "file_open"})
 
     @staticmethod
@@ -878,7 +903,7 @@ class WebSync:
             self.wake.set()
             began = time.monotonic()
             chat = self.runtime.access.owner_chat()
-            if kind_name in ("settings", "quota_refresh"):
+            if kind_name in ("settings", "quota_refresh", "quota_config"):  # sync updated settings/quota
                 self.settings_due = True
                 if chat:
                     self.push_settings(chat, time.time())
@@ -1013,7 +1038,7 @@ class WebSync:
                     touched.append(opened)
                     self.collector.touch(opened)
                 self.wake.set()  # The quick look builds what the operation touched now, not at its next tick.
-                if kind_name in ("settings", "quota_refresh"):
+                if kind_name in ("settings", "quota_refresh", "quota_config"):  # sync updated settings/quota
                     self.settings_due = wanted = True  # Pushed below, before the ack: the page reads the new settings when it sees done.
                 elif kind_name == "launch":
                     self.settings_due = True  # Preselect refresh runs asynchronously so launch ack is not blocked.

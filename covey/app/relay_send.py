@@ -74,13 +74,14 @@ def linked(state_dir, chat_id, built, text, profile=None, cards=None, skip=()):
     plain. The answer's fold is linked, its opening (the fold's title) too; the card's row is not (a click on it opens
     the topic already), nor its last grey line (HINT_ID, where a reply goes). Unchanged when no link can be told."""
     from covey.app.topic_links import linkify
+    from covey.cards.answer_card import ORIGIN_ID
     from covey.cards.ui import ROW_ID
 
     def link(words):
         return linkify(words, state_dir, chat_id, profile=profile, cards=cards, skip=skip)
     def walk(elements):
         for element in elements or ():
-            if not isinstance(element, dict) or element.get("element_id") in (ROW_ID, HINT_ID):
+            if not isinstance(element, dict) or element.get("element_id") in (ROW_ID, HINT_ID, ORIGIN_ID):
                 continue
             if element.get("tag") == "markdown":
                 element["content"] = link(element.get("content") or "")

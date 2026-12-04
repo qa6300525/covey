@@ -364,7 +364,7 @@ export const Conversation: React.FC<{
     }
     return { groupSubagents: byGroup, unmatchedSubagents: tail };
   }, [mode, subagents, groups]);
-  const councilSignal: string = councils.map((c: CouncilView) => `${c.id}:${c.status}:${c.updated_at ?? 0}`).join(',');
+  const councilSignal: string = councils.map((c: CouncilView) => `${c.id}:${c.status}:${c.stage}:${c.messages?.length ?? 0}:${c.updated_at ?? 0}`).join(',');
   const subagentSignal: string = subagents.map((s) => `${s.thread_id}:${s.status}:${s.step_count}:${s.conclusion.length}`).join(',');
   const clearSelRef = useRef<() => void>(() => {});
   const signal = `${turns.length}:${turns[turns.length - 1]?.body.length ?? 0}:${turns[turns.length - 1]?.steps?.length ?? 0}:${pending.length}:${outbox[0]?.seq ?? 0}:${question?.token ?? ''}:${question?.state ?? ''}:${running}:${councilSignal}:${subagentSignal}`;
@@ -462,6 +462,7 @@ export const Conversation: React.FC<{
 
   const {
     route,
+    councilModal,
     onText,
     sel,
     clearSel,
@@ -493,6 +494,7 @@ export const Conversation: React.FC<{
     collabs,
     collabMap,
     onUnfollow: unfollowAndSync,
+    onFollowBottom: followOnSend,
   });
   clearSelRef.current = () => { if (sel) clearSel(); };
 
@@ -816,6 +818,7 @@ export const Conversation: React.FC<{
           </button>
         ) : null}
       </div>
+      {councilModal}
       <Composer
         key={topicKey}
         topicKey={topicKey}

@@ -1780,6 +1780,29 @@ class QuestionRecoveryTest(QuestionFixture, unittest.TestCase):
         self.assertEqual(self.path.read_text(), text)
 
 
+    def test_already_failed_deferred_job_is_not_rewritten_by_a_restart(self):
+        """A deferred checkpoint-question job already settled as failed must not have its updated_at refreshed on
+        every Bridge restart (T138)."""
+        from covey.core.jobs import job_path, upsert_job_record
+        from covey.app.questions import retry_hint
+
+        key = "job-already-failed"
+        upsert_job_record(self.ctx.state_dir, key, job_id=50, topic_id=self.job.topic_id, chat_id="oc_chat",
+                          status="failed", question_delivery_ok=False,
+                          checkpoint_question_deferred=True, checkpoint_question_registration_pending=True,
+                          checkpoint_question_error="问题登记失败（ValueError）",
+                          status_message=f"问题登记尚未完成；{retry_hint()} 先重投完整结果，再恢复问题控件")
+        p = job_path(self.ctx.state_dir, key)
+        old_iso = "2026-11-30T03:49:54Z"
+        data = json.loads(p.read_text())
+        data["updated_at"] = old_iso
+        p.write_text(json.dumps(data))
+
+        self.recover()
+        after = json.loads(p.read_text())
+        self.assertEqual(after["updated_at"], old_iso)
+
+
 class QuestionRecordTest(unittest.TestCase):
     """update_question, the one way a saved question record changes, and release_user_wait."""
 

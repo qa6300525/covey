@@ -437,12 +437,24 @@ class ButlerIncrementalAndRecoveryRolloverTests(unittest.TestCase):
         self.assertIn("clean.parquet", prompt_reset)
         self.assertIn("transcript-r1.md", prompt_reset)
 
-        # Case C: Web edit_resend rewind at cutoff_time before job #8 -> excludes future_leak.json!
+        # Case C: Web edit_resend rewind at cutoff_time before job #8 -> excludes future_leak.json and future gist/subagents!
+        topic_gist.save(ctx.state_dir, tid, {"essence": "未来要点不该回流"}, now=base_ts + 500)
+        write_json(tdir / "handoff" / "rollover.json", {"version": 1, "at": base_ts + 100, "context_tokens": 250_000})
         session_recovery.record_rewind(ctx.history_path, seq=5, dropped=12, prev_session_id=SID_1, cutoff_time=base_ts + 180)
         _, prompt_rewound = app.runs._turn_message(ctx, j9, None)
         self.assertIn("[历史消息编辑重跑]", prompt_rewound)
         self.assertIn("clean.parquet", prompt_rewound)
         self.assertNotIn("future_leak.json", prompt_rewound)
+        self.assertNotIn("未来要点不该回流", prompt_rewound)
+        # _dead_subagents must also skip ended jobs created after rewound cutoff_time.
+        upsert_job_record(
+            ctx.state_dir, "u8-8", job_id=8, topic_id=tid, chat_id="oc_t", status="failed",
+            created_at=time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(base_ts + 300)),
+        )
+        with mock.patch("covey.app.runs.subagent_recovery.collect") as collect_mock:
+            app.runs._dead_subagents(ctx, j9)
+        if collect_mock.called:
+            self.assertNotEqual(collect_mock.call_args.args[2].get("job_id"), 8)
 
 
 class TopicRolloverThresholdTests(unittest.TestCase):

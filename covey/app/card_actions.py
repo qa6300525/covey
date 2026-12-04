@@ -223,6 +223,7 @@ ACTIONS = {
     "bridge_board_recover": CardAction("在看板上检查并继续", bot_only=True),
     # 你反复说的 on the evening digest (cards/digest.py REMEMBER_KIND, COVEY_MEMORY=1): 记下 writes a principle (app/digest.py).
     "bridge_digest_remember": CardAction("记下或不用汇总里的候选"),
+    "bridge_digest_archive_undo": CardAction("撤销汇总里的网页话题归档"),
     # 飞书应用待补 (cards/app_setup.py): the owner's, in the private chat (app/app_setup.py).
     "bridge_app_setup": CardAction("补齐飞书应用配置"),
     "bridge_app_setup_skip": CardAction("先不补飞书应用配置"),
@@ -238,6 +239,9 @@ ACTIONS = {
     # 停止这次协作 on the 协作卡 (cards/collab_card.py KIND, COVEY_COLLAB=1): the owner's, taken before topic routing
     # (app/collab_cards.py claim); it stops the collaboration's asks and starts no task.
     "bridge_collab_stop": CardAction("停止这次协作"),
+    # 讨论聊天室实况卡（cards/council_card.py）：串内决断与停止按钮，由 app/council_cards.py 认领。
+    "bridge_council_decide": CardAction("请主模型决断", bot_only=True),
+    "bridge_council_stop": CardAction("停止讨论"),
 }
 # 整理专项's cards (cards/project_proposal.py KINDS, COVEY_PROJECT_TIDY): the proposal card, its rename form, the 整理专项 card,
 # 移出 on a topic's card and the 设置 card's 整理专项. The Bridge takes them before topic routing (app/project_tidy.py claim).

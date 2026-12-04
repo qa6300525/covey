@@ -4,6 +4,8 @@ Pure data and atomic JSON persistence; no model invocation or network call lives
 """
 from __future__ import annotations
 
+import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -12,17 +14,34 @@ from covey.core.locks import resource_lock
 from covey.core.state import ensure_private_dir, epoch_seconds, read_json, read_object, write_json
 
 FOLDER = "councils"
-MAX_PARTICIPANTS = 3
+MAX_PARTICIPANTS = 4
 MAX_ROUNDS = 2
 MAX_KEPT_PER_TOPIC = 8
 ENTRY_BODY_CHARS = 16000
-ACTIVE_STATUSES = ("running", "synthesizing")
+MESSAGE_BODY_CHARS = 12000
+MAX_MESSAGES = 80
+MODES = ("classic", "chatroom")
+ACTIVE_STATUSES = ("running", "awaiting_owner", "synthesizing")
 ANGLES = ("balanced", "critique", "architecture")
 ANGLE_LABELS = {
     "balanced": "均等评审",
     "critique": "挑刺与风险",
     "architecture": "架构与落地",
 }
+
+_CACHE_LOCK = threading.Lock()
+_LIST_CACHE: dict[str, tuple[tuple[int, int], tuple[tuple[str, int, int, int], ...], list[dict[str, Any]]]] = {}
+_ACTIVE_RESCAN_SECONDS = 2.0
+# state_key -> (root_stamp, scanned_at, council_topics, dir_sig, running_topics, synth_checks)
+_ACTIVE_CACHE: dict[str, tuple[tuple[int, int], float, tuple[str, ...], tuple[tuple[str, int, int], ...], set[str], list[tuple[str, str]]]] = {}
+
+
+def _invalidate_cache(state_dir: Path | str, topic_id: str | None = None) -> None:
+    state_key = str(Path(state_dir).resolve())
+    with _CACHE_LOCK:
+        _ACTIVE_CACHE.pop(state_key, None)
+        if topic_id is not None:
+            _LIST_CACHE.pop(str(councils_dir(state_dir, topic_id)), None)
 
 
 def councils_dir(state_dir: Path | str, topic_id: str) -> Path:
@@ -50,7 +69,15 @@ def save_council(state_dir: Path | str, topic_id: str, record: dict[str, Any]) -
         current = read_json(path, {})
         # A late worker flush or an owner stop can race the Bridge settling the synthesis.
         if current.get('status') not in ('done', 'stopped', 'failed'):
+            disk_card = current.get('card')
+            if isinstance(disk_card, dict) and disk_card:
+                mem_card = record.get('card') if isinstance(record.get('card'), dict) else {}
+                merged_card = {**disk_card, **{k: v for k, v in mem_card.items() if v not in ("", None, 0)}}
+                if int(disk_card.get("sequence") or 0) > int(merged_card.get("sequence") or 0):
+                    merged_card["sequence"] = int(disk_card["sequence"])
+                record = {**record, "card": merged_card}
             write_json(path, record, ensure_ascii=False)
+    _invalidate_cache(state_dir, topic_id)
     return path
 
 
@@ -64,19 +91,43 @@ def load_council(state_dir: Path | str, topic_id: str, council_id: str) -> dict[
 
 def list_councils(state_dir: Path | str, topic_id: str, *, limit: int = MAX_KEPT_PER_TOPIC) -> list[dict[str, Any]]:
     folder = councils_dir(state_dir, topic_id)
-    if not folder.is_dir():
-        return []
-    rows: list[dict[str, Any]] = []
     try:
-        files = sorted(folder.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        dir_st = folder.stat()
     except OSError:
         return []
-    for path in files[: max(limit * 2, 16)]:
-        data = read_object(path)
+    dir_stamp = (dir_st.st_ino, dir_st.st_mtime_ns)
+    cache_key = str(folder)
+    try:
+        file_entries: list[tuple[str, int, int, int]] = []
+        with os.scandir(folder) as it:
+            for entry in it:
+                if not entry.name.endswith(".json") or entry.name.startswith("."):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                file_entries.append((entry.name, st.st_ino, st.st_mtime_ns, st.st_size))
+    except OSError:
+        return []
+    file_entries.sort(key=lambda item: item[2], reverse=True)
+    sig = tuple(file_entries[: max(limit * 2, 16)])
+    with _CACHE_LOCK:
+        cached = _LIST_CACHE.get(cache_key)
+        if cached is not None and cached[0] == dir_stamp and cached[1] == sig:
+            rows = cached[2]
+            return [dict(r) for r in (rows[-limit:] if len(rows) > limit else rows)]
+    rows = []
+    for name, _, _, _ in sig:
+        data = read_object(folder / name)
         if isinstance(data, dict) and data.get("id"):
             rows.append(data)
     rows.sort(key=lambda r: float(r.get("created_at") or 0.0))
-    return rows[-limit:] if len(rows) > limit else rows
+    with _CACHE_LOCK:
+        if len(_LIST_CACHE) > 256:
+            _LIST_CACHE.clear()
+        _LIST_CACHE[cache_key] = (dir_stamp, sig, rows)
+    return [dict(r) for r in (rows[-limit:] if len(rows) > limit else rows)]
 
 
 def active_topic_ids(state_dir: Path | str) -> set[str]:
@@ -86,34 +137,95 @@ def active_topic_ids(state_dir: Path | str) -> set[str]:
 
     state = Path(state_dir)
     topics_root = state / "topics"
-    if not topics_root.is_dir():
-        return set()
-    active: set[str] = set()
     try:
-        for folder in topics_root.glob(f"*/{FOLDER}"):
-            if not folder.is_dir():
+        root_st = topics_root.stat()
+    except OSError:
+        return set()
+    root_stamp = (root_st.st_ino, root_st.st_mtime_ns)
+    state_key = str(state.resolve())
+
+    # Collect (topic_id, councils_dir_ino, councils_dir_mtime_ns) cheaply via scandir/stat without reading JSON.
+    now_mono = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _ACTIVE_CACHE.get(state_key)
+
+    dir_stamps: list[tuple[str, int, int]] = []
+    if cached is not None and cached[0] == root_stamp and (now_mono - cached[1]) < _ACTIVE_RESCAN_SECONDS:
+        # Fast path: topics_root did not change and rescan window active; only stat known council dirs.
+        council_topics = cached[2]
+        for topic_id in council_topics:
+            try:
+                cst = (topics_root / topic_id / FOLDER).stat()
+            except OSError:
                 continue
-            topic_id = folder.parent.name
+            dir_stamps.append((topic_id, cst.st_ino, cst.st_mtime_ns))
+        scanned_at = cached[1]
+    else:
+        try:
+            with os.scandir(topics_root) as it:
+                for entry in it:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    cdir = Path(entry.path) / FOLDER
+                    try:
+                        cst = cdir.stat()
+                    except OSError:
+                        continue
+                    dir_stamps.append((entry.name, cst.st_ino, cst.st_mtime_ns))
+        except OSError:
+            return set()
+        dir_stamps.sort()
+        council_topics = tuple(t for t, _, _ in dir_stamps)
+        scanned_at = now_mono
+
+    dir_sig = tuple(dir_stamps)
+    if cached is not None and cached[0] == root_stamp and cached[3] == dir_sig:
+        running_topics, synth_checks = cached[4], cached[5]
+        active = set(running_topics)
+        for topic_id, sjid in synth_checks:
+            if topic_id in active:
+                continue
+            jobs = topic_job_records(state, topic_id)
+            sjob = next((r for r in jobs if str(r.get("job_id") or "") == sjid), None)
+            if sjob is None or sjob.get("status") in RUNNING:
+                active.add(topic_id)
+        return active
+
+    running_topics: set[str] = set()
+    synth_checks: list[tuple[str, str]] = []
+    try:
+        for topic_id, _, _ in dir_stamps:
+            folder = topics_root / topic_id / FOLDER
             for path in folder.glob("*.json"):
                 data = read_object(path)
                 if not isinstance(data, dict):
                     continue
                 st = data.get("status")
-                if st == "running":
-                    active.add(topic_id)
+                if st in ("running", "awaiting_owner"):
+                    running_topics.add(topic_id)
                     break
                 if st == "synthesizing":
                     sjid = str(data.get("synth_job_id") or "")
                     if not sjid:
-                        active.add(topic_id)
+                        running_topics.add(topic_id)
                         break
-                    jobs = topic_job_records(state, topic_id)
-                    sjob = next((r for r in jobs if str(r.get("job_id") or "") == sjid), None)
-                    if sjob is None or sjob.get("status") in RUNNING:
-                        active.add(topic_id)
-                        break
+                    synth_checks.append((topic_id, sjid))
     except OSError:
-        return active
+        return running_topics
+
+    with _CACHE_LOCK:
+        if len(_ACTIVE_CACHE) > 32:
+            _ACTIVE_CACHE.clear()
+        _ACTIVE_CACHE[state_key] = (root_stamp, scanned_at, council_topics, dir_sig, set(running_topics), list(synth_checks))
+
+    active = set(running_topics)
+    for topic_id, sjid in synth_checks:
+        if topic_id in active:
+            continue
+        jobs = topic_job_records(state, topic_id)
+        sjob = next((r for r in jobs if str(r.get("job_id") or "") == sjid), None)
+        if sjob is None or sjob.get("status") in RUNNING:
+            active.add(topic_id)
     return active
 
 
@@ -126,11 +238,20 @@ def make_council(
     participants: list[dict[str, str]],
     rounds: int,
     angle: str = "balanced",
+    mode: str = "classic",
+    auto_decide: bool | None = None,
+    moderator_label: str = "",
+    moderator_harness: str = "",
+    moderator_key: str = "",
+    moderator_model: str = "",
+    moderator_custom: bool = False,
     now: float | None = None,
 ) -> dict[str, Any]:
     ts = time.time() if now is None else float(now)
+    mode = mode if mode in MODES else "classic"
     rounds = 2 if int(rounds) >= 2 and len(participants) >= 2 else 1
     angle = angle if angle in ANGLES else "balanced"
+    decide_auto = (mode != "chatroom") if auto_decide is None else bool(auto_decide)
     entries: list[dict[str, Any]] = []
     for rnd in range(1, rounds + 1):
         for p in participants:
@@ -139,8 +260,8 @@ def make_council(
                 "key": str(p["key"]),
                 "harness": str(p.get("harness") or ""),
                 "label": str(p.get("label") or p["key"]),
-                "status": "running" if rnd == 1 else "pending",
-                "started_at": ts if rnd == 1 else None,
+                "status": ("pending" if mode == "chatroom" else "running") if rnd == 1 else "pending",
+                "started_at": (None if mode == "chatroom" else ts) if rnd == 1 else None,
                 "ended_at": None,
                 "seconds": None,
                 "body": "",
@@ -151,10 +272,12 @@ def make_council(
         "topic_key": str(topic_id),
         "message_id": str(message_id),
         "prompt": str(prompt),
+        "mode": mode,
+        "auto_decide": decide_auto,
         "rounds": rounds,
         "angle": angle,
         "status": "running",
-        "stage": "round_1",
+        "stage": "framing" if mode == "chatroom" else "round_1",
         "current_round": 1,
         "created_at": ts,
         "updated_at": ts,
@@ -162,6 +285,18 @@ def make_council(
         "synth_job_id": "",
         "brief": "",
         "error": "",
+        "moderator": {
+            "key": str(moderator_key or ""),
+            "label": str(moderator_label or "主模型"),
+            "harness": str(moderator_harness or ""),
+            "model": str(moderator_model or ""),
+            "custom": bool(moderator_custom),
+        },
+        "agenda": None,
+        "messages": [],
+        "owner_queue": [],
+        "guest_sessions": {},
+        "card": {},
         "participants": [
             {
                 "key": str(p["key"]),
@@ -174,6 +309,66 @@ def make_council(
         ],
         "entries": entries,
     }
+
+
+def append_message(
+    record: dict[str, Any],
+    *,
+    role: str,
+    speaker_key: str = "",
+    speaker_label: str = "",
+    harness: str = "",
+    stage: str = "",
+    rnd: int = 1,
+    reply_to: str = "",
+    target_keys: list[str] | tuple[str, ...] = (),
+    status: str = "done",
+    body: str = "",
+    error: str = "",
+    now: float | None = None,
+    msg_id: str = "",
+) -> dict[str, Any]:
+    """Append a structured chatroom bubble to ``record['messages']`` and return the new bubble dict."""
+    ts = time.time() if now is None else float(now)
+    msgs = record.setdefault("messages", [])
+    seq = len(msgs) + 1
+    mid = str(msg_id or f"m{seq}")
+    item: dict[str, Any] = {
+        "id": mid,
+        "seq": seq,
+        "role": str(role or "guest"),
+        "speaker_key": str(speaker_key or ""),
+        "speaker_label": str(speaker_label or speaker_key or ""),
+        "harness": str(harness or ""),
+        "stage": str(stage or record.get("stage") or ""),
+        "round": int(rnd or 1),
+        "reply_to": str(reply_to or "")[:80],
+        "target_keys": [str(k) for k in (target_keys or ()) if str(k).strip()],
+        "status": str(status or "done"),
+        "body": _clip(body, MESSAGE_BODY_CHARS) if body else "",
+        "error": str(error or "")[:200],
+        "created_at": ts,
+        "ended_at": ts if status in ("done", "failed", "skipped") else None,
+        "seconds": None,
+    }
+    msgs.append(item)
+    if len(msgs) > MAX_MESSAGES:
+        del msgs[:-MAX_MESSAGES]
+    record["updated_at"] = ts
+    return item
+
+
+def update_message(record: dict[str, Any], msg_id: str, **fields: Any) -> None:
+    """Update a chatroom bubble in place by ``msg_id``."""
+    for item in record.get("messages") or ():
+        if isinstance(item, dict) and item.get("id") == msg_id:
+            if "body" in fields and fields["body"] is not None:
+                fields["body"] = _clip(fields["body"], MESSAGE_BODY_CHARS)
+            if "error" in fields and fields["error"] is not None:
+                fields["error"] = str(fields["error"])[:200]
+            item.update(fields)
+            break
+    record["updated_at"] = time.time()
 
 
 SYNTHESIS_END = {'done': 'done', 'continued': 'done', 'failed': 'failed', 'interrupted': 'failed', 'cancelled': 'stopped'}
@@ -243,10 +438,53 @@ def web_view(record: dict[str, Any], *, synth_job: dict[str, Any] | None = None)
             "body": _clip(e.get("body") or ""),
             "error": str(e.get("error") or "")[:200],
         })
+    raw_agenda = record.get("agenda")
+    agenda = None
+    if isinstance(raw_agenda, dict):
+        pts = [str(x).strip()[:200] for x in (raw_agenda.get("focus_points") or ()) if str(x).strip()][:5]
+        title_s = str(raw_agenda.get("title") or "").strip()[:80]
+        sum_s = str(raw_agenda.get("summary") or "").strip()[:1200]
+        if title_s or sum_s or pts:
+            agenda = {"title": title_s, "summary": sum_s, "focus_points": pts}
+
+    raw_mod = record.get("moderator") if isinstance(record.get("moderator"), dict) else {}
+    moderator = {
+        "key": str(raw_mod.get("key") or "")[:96],
+        "label": str(raw_mod.get("label") or "主模型")[:60],
+        "harness": str(raw_mod.get("harness") or "")[:32],
+        "custom": bool(raw_mod.get("custom", False)),
+    }
+
+    messages = []
+    for m in record.get("messages") or ():
+        if not isinstance(m, dict):
+            continue
+        messages.append({
+            "id": str(m.get("id") or ""),
+            "seq": int(m.get("seq") or 0),
+            "role": str(m.get("role") or "guest"),
+            "speaker_key": str(m.get("speaker_key") or ""),
+            "speaker_label": str(m.get("speaker_label") or m.get("speaker_key") or ""),
+            "harness": str(m.get("harness") or ""),
+            "stage": str(m.get("stage") or ""),
+            "round": int(m.get("round") or 1),
+            "reply_to": str(m.get("reply_to") or "")[:80],
+            "target_keys": [str(k) for k in (m.get("target_keys") or ()) if str(k).strip()],
+            "status": str(m.get("status") or "done"),
+            "body": _clip(m.get("body") or "", MESSAGE_BODY_CHARS),
+            "error": str(m.get("error") or "")[:200],
+            "created_at": m.get("created_at"),
+            "ended_at": m.get("ended_at"),
+            "seconds": m.get("seconds"),
+        })
+
+    mode_val = str(record.get("mode") or "classic")
     return {
         "id": str(record.get("id") or ""),
         "message_id": str(record.get("message_id") or ""),
         "prompt": str(record.get("prompt") or "")[:400],
+        "mode": mode_val if mode_val in MODES else "classic",
+        "auto_decide": bool(record.get("auto_decide", mode_val != "chatroom")),
         "rounds": int(record.get("rounds") or 1),
         "angle": str(record.get("angle") or "balanced"),
         "status": status,
@@ -258,6 +496,9 @@ def web_view(record: dict[str, Any], *, synth_job: dict[str, Any] | None = None)
         "synth_job_id": str(record.get("synth_job_id") or ""),
         "brief": str(record.get("brief") or "")[:6000],
         "error": str(record.get("error") or "")[:240],
+        "moderator": moderator,
+        "agenda": agenda,
+        "messages": messages,
         "participants": [
             {
                 "key": str(p.get("key") or ""),

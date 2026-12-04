@@ -168,7 +168,7 @@ class ButlerTools:
                 continue
             if not butler_requests.claim(self.env.state_dir, request.id):
                 continue
-            opens = request.tool in ('topic_start', 'project_topic_start') or (
+            opens = request.tool in ('topic_start', 'project_topic_start', 'project_branch') or (
                 request.tool == 'models_health' and request.args.get('probe'))
             if opens and request.tool in self.handlers:
                 self.opening = threading.Thread(target=self._finish_opening, args=(request,), name='main-tools-probe', daemon=True)

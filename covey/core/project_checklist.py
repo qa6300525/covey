@@ -182,6 +182,40 @@ def gaps(record, receipts) -> list:
     return found
 
 
+COLD_IDLE_SECONDS = 48 * 3600  # Ended topics off the unmet checklist fold away after 48h of inactivity.
+
+
+def active_topics(record) -> set[str]:
+    """Topic ids attached to any unmet checklist item of ``record``."""
+    return {topic for item in items(record) if item["state"] not in MET for topic in topics_of(item)}
+
+
+def is_cold_member(
+    record,
+    topic_id: str,
+    *,
+    last_at: float = 0.0,
+    live: bool = False,
+    unseen: bool = False,
+    now: float | None = None,
+    idle_seconds: float = COLD_IDLE_SECONDS,
+) -> bool:
+    """Whether ``topic_id`` in ``record`` is inactive, off the unmet checklist, and idle past ``idle_seconds``."""
+    if live or unseen or not topic_id:
+        return False
+    if topic_id in active_topics(record):
+        return False
+    joined_map = record.get("joined") if isinstance(record, dict) else None
+    joined_ts = 0.0
+    if isinstance(joined_map, dict) and isinstance(joined_map.get(topic_id), (int, float)):
+        joined_ts = float(joined_map[topic_id])
+    anchor = max(float(last_at or 0.0), joined_ts)
+    if anchor <= 0:
+        return False
+    ts = time.time() if now is None else float(now)
+    return (ts - anchor) >= idle_seconds
+
+
 def unmet(record, receipts) -> tuple:
     """(the items not met, the gaps not closed): what keeps ``record``'s project from being finished."""
     return [item for item in items(record) if item["state"] not in MET], gaps(record, receipts)

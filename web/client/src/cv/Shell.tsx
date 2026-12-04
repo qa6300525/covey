@@ -6,7 +6,8 @@ import { toast } from 'sonner';
 import { Skeleton } from '@/components/ui/skeleton';
 import type { SnapshotProject, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { prefetchRoom, prefetchTurns, useArchiveTopic, useMe, usePeerSettings, useRenameTopic, useSettings, useSnapshot, useWarmup } from '@client/src/hooks/use-workbench';
+import { newOpId, prefetchRoom, prefetchTurns, useArchiveTopic, useMe, usePeerSettings, useRenameTopic, useSettings, useSnapshot, useWarmup } from '@client/src/hooks/use-workbench';
+import { sendOp } from './sendOp';
 import { mergeLaunchWorkspaces } from '@client/src/api/peer';
 import { errorText } from '@client/src/lib/workbench-format';
 import { byRecent, hhmm, isRunning, isWaiting, pref, setPref, staleWords, toneOf, toneWord, topicNumberOf, type ToneKey } from './lib';
@@ -14,6 +15,7 @@ import { Avatar, Dot, useTick } from './ui';
 import { RoleAvatar, TopicBadge } from './RoleAvatar';
 import { MarqueeTitle } from './MarqueeTitle';
 import { FilePreviewDrawer } from './FilePreviewDrawer';
+import { QuotaOrb } from './QuotaOrb';
 // 页面头 Head 在 ./Head（T86 体检 #21a：各页引它不再拖上整个外壳）
 import { SyncDot } from './Head';
 import { themeClass } from './ThemeLayer';
@@ -137,7 +139,7 @@ const TopicRow = React.memo(function TopicRow({
             <Link
               to={`/topics/${encodeURIComponent(t.key)}`}
               className={`a-tp${active ? ' on' : ''}${t.unseen ? ' unseen' : ''}${(!bright && (tn === 'cancelled' || tn === 'idle')) || archived ? ' dim' : ''}`}
-              title={name}
+              title={archived && t.gist?.essence ? `${name}\n要点：${t.gist.essence}` : name}
               aria-label={t.unseen ? `${name}（做完还没看）` : name}
               onMouseEnter={() => prefetchTurns(qc, t.key)}
               onTouchStart={() => prefetchTurns(qc, t.key)}
@@ -401,9 +403,22 @@ const ProjectGroup: React.FC<{
     if (here && !open) setOpen(true);
   }
   const show: boolean = open;
-  const hot = (t: SnapshotTopic): boolean => isWaiting(t) || isRunning(t) || stoppedKeys.has(t.key);
-  const ordered: SnapshotTopic[] = [...x.topics.filter(hot), ...x.topics.filter((t: SnapshotTopic) => !hot(t))];
-  const n: number = Math.max(SHOW_IN_GROUP, x.topics.filter(hot).length);
+  const nowSec: number = Math.floor(Date.now() / 1000);
+  const checklistSet = new Set<string>(p.checklist_topic_keys ?? []);
+  const isCold = (t: SnapshotTopic): boolean => {
+    if (isWaiting(t) || isRunning(t) || t.unseen || checklistSet.has(t.key)) return false;
+    const anchor = Math.max(t.updated_at || 0, t.joined_at ?? 0);
+    return anchor > 0 && (nowSec - anchor) >= 48 * 3600;
+  };
+  const hot = (t: SnapshotTopic): boolean => isWaiting(t) || isRunning(t) || (stoppedKeys.has(t.key) && !isCold(t)) || checklistSet.has(t.key);
+  const activePool: SnapshotTopic[] = x.topics.filter((t: SnapshotTopic) => !isCold(t));
+  const coldPool: SnapshotTopic[] = x.topics.filter(isCold);
+  const ordered: SnapshotTopic[] = [
+    ...activePool.filter(hot),
+    ...activePool.filter((t: SnapshotTopic) => !hot(t)),
+    ...coldPool,
+  ];
+  const n: number = Math.min(activePool.length, Math.max(SHOW_IN_GROUP, activePool.filter(hot).length));
   let list: SnapshotTopic[] = all ? ordered : ordered.slice(0, n);
   if (activeTopic && !list.includes(activeTopic)) list = [...list, activeTopic];
   const lead: SnapshotTopic | undefined = snap.topics.find((t: SnapshotTopic) => t.key === p.lead_topic_key);
@@ -444,7 +459,7 @@ const ProjectGroup: React.FC<{
           {ordered.length > list.length || all ? (
             <button type="button" className="a-more" onClick={() => setAll(!all)}>
               <LogoSpace />
-              {all ? '收起' : `其余 ${ordered.length - list.length} 个话题`}
+              {all ? '收起' : coldPool.length > 0 && list.length === activePool.length ? `已收起 ${coldPool.length} 个闲置话题` : `其余 ${ordered.length - list.length} 个话题`}
             </button>
           ) : null}
         </div>
@@ -616,12 +631,15 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
     setSideW(SIDE_DEF);
     setPref('side_width', String(SIDE_DEF));
   };
+  const qc = useQueryClient();
   const settingsQuery = useSettings();
   const peerSettingsQuery = usePeerSettings();
   const meQuery = useMe();
   const localOps: readonly string[] | undefined = settingsQuery.data?.data?.ops;
   const peerOps: readonly string[] | undefined = peerSettingsQuery.data?.data?.ops;
   const canPinFor = useCallback((t: SnapshotTopic): boolean => canPinTopic(t, localOps, peerOps), [localOps, peerOps]);
+  const canAutoArchive: boolean = canDo(localOps, 'topic_archive');
+  const [scanningArch, setScanningArch] = useState<boolean>(false);
   // 桌面上展开的侧栏里，普通话题能拖到专项上（v38，Covey 认 project_join 才开）；手机抽屉不开，不和滑动、侧栏手势抢
   const dragOn: boolean = !mini && !drawer && canDo(settingsQuery.data?.data?.ops, 'project_join');
   const launchData = settingsQuery.data?.data?.launch;
@@ -654,7 +672,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
       { key: t.key, archived },
       {
         onSuccess: () => {
-          toast.message(archived ? `已归档「${label}」` : `已恢复「${label}」`, {
+          toast.message(archived ? `已归档「${label}」` : `已恢复「${label}」（后续不再自动归档）`, {
             action: {
               label: '撤销',
               onClick: () => archiveTopic({ key: t.key, archived: !archived }),
@@ -678,13 +696,46 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
     setPref('ws.__archived__', archOpen ? '0' : '1');
     setArchOpen(!archOpen);
   };
+  const runArchiveScan = (): void => {
+    if (scanningArch) return;
+    setScanningArch(true);
+    void sendOp({ op_id: newOpId(), kind: 'topic_archive', payload: { scan: true } }, qc).then((r) => {
+      setScanningArch(false);
+      if (r.phase === 'done') {
+        const m = /批次\s+(a[0-9a-f]{8})/u.exec(r.message || '');
+        const batchId: string = m?.[1] ?? '';
+        toast.message(r.message || '闲置话题整理好了', batchId ? {
+          action: {
+            label: '撤销',
+            onClick: () => {
+              void sendOp({ op_id: newOpId(), kind: 'topic_archive', payload: { undo_batch: batchId } }, qc).then((u) => {
+                if (u.phase === 'done') toast.message(u.message || '已撤销本次归档');
+                else toast.error(u.message || '撤销没办成');
+              });
+            },
+          },
+        } : undefined);
+      } else if (r.phase === 'timeout') {
+        toast.message('整理请求还在处理中，稍后自动刷新');
+      } else {
+        toast.error(r.message || '闲置话题整理没办成');
+      }
+    });
+  };
   const toggleIdle = (): void => {
     setPref('ws.__idle__', idleOpen ? '0' : '1');
     setIdleOpen(!idleOpen);
   };
   const touchRef = React.useRef<{ x: number; y: number; t0: number; active: boolean; locked: boolean }>({ x: 0, y: 0, t0: 0, active: false, locked: false });
   useEffect(() => {
-    if (drawer && open && ui.focus) document.getElementById(`side-${ui.focus}`)?.scrollIntoView({ block: 'start' });
+    if (!drawer || !open) return;
+    // 手机端点击底栏「话题」或菜单打开抽屉时，应从抽屉顶部展示（不跳到中段的 #side-topics）；
+    // 仅在显式聚焦专项区域时定位到 #side-projects，其余打开抽屉统一回到顶部。
+    if (ui.focus === 'projects') {
+      document.getElementById('side-projects')?.scrollIntoView({ block: 'start' });
+      return;
+    }
+    if (scroller.current) scroller.current.scrollTop = 0;
   }, [drawer, open, ui.focus]);
   const topics: SnapshotTopic[] = data.topics.filter((t: SnapshotTopic) => t.kind === 'topic');
   const pins: SnapshotTopic[] = pinnedTopics(topics.filter((t: SnapshotTopic) => !t.archived));
@@ -901,14 +952,27 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
               ) : null}
               <div className="sec a-sech" id="side-topics" title={groups.length ? '不属于专项的话题' : undefined}>
                 <span>{topicMode === 'ws' ? '工作区与会话' : '最近话题'} <b className="a-secn">{numbered.length}</b></span>
-                <button
-                  type="button"
-                  className="a-modebtn"
-                  onClick={toggleTopicMode}
-                  title={topicMode === 'ws' ? '切换为按最近时间平铺' : '切换为按工作区分组'}
-                >
-                  {topicMode === 'ws' ? '按时间' : '按工作区'}
-                </button>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  {canAutoArchive && idleNumbered.length > 0 ? (
+                    <button
+                      type="button"
+                      className="a-modebtn"
+                      disabled={scanningArch}
+                      onClick={runArchiveScan}
+                      title="扫描并归档闲置话题（自动补齐要点，随时可恢复）"
+                    >
+                      {scanningArch ? '整理中…' : '整理归档'}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="a-modebtn"
+                    onClick={toggleTopicMode}
+                    title={topicMode === 'ws' ? '切换为按最近时间平铺' : '切换为按工作区分组'}
+                  >
+                    {topicMode === 'ws' ? '按时间' : '按工作区'}
+                  </button>
+                </span>
               </div>
               {topicMode === 'ws' ? (
                 <>
@@ -1427,6 +1491,7 @@ const Shell: React.FC = () => {
         ) : null}
         {desktop ? null : <TabBar />}
       </div>
+      <QuotaOrb />
       <FilePreviewDrawer />
     </div>
   );

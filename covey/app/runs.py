@@ -51,9 +51,9 @@ from covey.core.result import ERROR_CODES, ExecutionOutcome
 from covey.core.saved_results import consume_paused_question_answer, observe_verified_reply
 from covey.core.session_guard import claim_native_session, finish_native_session
 from covey.core.history_storage import recent_history
-from covey.core.state import read_json
+from covey.core.state import epoch_seconds, read_json, read_object
 from covey.core.topics import proxy_topic, read_topic
-from covey.core.trace_store import load_trace
+from covey.core.trace_store import has_compaction_step
 
 MAX_IN_TURN_FAILOVERS = 2
 
@@ -162,12 +162,7 @@ def _job_number(record) -> int:
 def _compacted(state_dir, record) -> bool:
     """Whether the turn of ``record`` had its session compacted (a COMPACTION_STEP in its process snapshot: Claude Code
     and pi report one; Codex reports none). A snapshot that cannot be read counts as compacted."""
-    try:
-        steps = (load_trace(Path(state_dir), record) or {}).get("steps") or {}
-    except (OSError, ValueError):  # when unsure, the rules go whole
-        return True
-    rows = steps.values() if isinstance(steps, dict) else steps
-    return any(isinstance(step, dict) and step.get("name") == COMPACTION_STEP for step in rows)
+    return has_compaction_step(state_dir, record, default_on_error=True)
 
 
 def _shrunk(previous, before) -> bool:
@@ -184,12 +179,36 @@ def _shrunk(previous, before) -> bool:
     return type(earlier) is int and earlier > tokens
 
 
-def resume_rules_whole(ctx, job, topic_id: str, digest: str) -> bool:
+def _session_lost_to_compaction(ctx, job, topic_id: str, *, session_id: str | None = None, compacting: bool = False) -> bool:
+    """Whether this turn is about to compact or follows a turn whose session compacted/shrank."""
+    if compacting:
+        return True
+    session = str(session_id or getattr(job, "session_id", "") or "")
+    number = _job_number({"job_id": getattr(job, "job_id", 0)})
+    if not session or not topic_id:
+        return False
+    earlier = sorted((r for r in topic_job_records(ctx.state_dir, topic_id)
+                      if r.get("status") and 0 < _job_number(r) < number), key=_job_number)
+    if not earlier:
+        return False
+    previous = earlier[-1]
+    if str(previous.get("session_id") or "") != session:
+        return False
+    if _compacted(ctx.state_dir, previous):
+        return True
+    before = next((r for r in reversed(earlier[:-1]) if str(r.get("session_id") or "") == session), None)
+    return _shrunk(previous, before)
+
+
+def resume_rules_whole(ctx, job, topic_id: str, digest: str, *, session_id: str | None = None, compacting: bool = False) -> bool:
     """Whether ``job``'s resumed turn in ordinary topic ``topic_id`` sends the stable part whole: no earlier turn sent it
-    whole in the session ``job`` resumes, it changed since (``digest``), RESUME_RULES_ENV turns have passed, or the
-    previous turn (the topic's latest earlier one with a status) did not end in RESUME_RULES_KEPT, was in another
-    session, had its session compacted or looks compacted from its token counts (``_shrunk``)."""
-    session = str(getattr(job, "session_id", "") or "")
+    whole in the session ``job`` resumes, it changed since (``digest``), RESUME_RULES_ENV turns have passed, this turn
+    is about to compact (``compacting``), or the previous turn (the topic's latest earlier one with a status) did not
+    end in RESUME_RULES_KEPT, was in another session, had its session compacted or looks compacted from its token counts
+    (``_shrunk``)."""
+    if compacting:
+        return True
+    session = str(session_id or getattr(job, "session_id", "") or "")
     number = _job_number({"job_id": getattr(job, "job_id", 0)})
     earlier = sorted((r for r in topic_job_records(ctx.state_dir, topic_id)
                       if r.get("status") and 0 < _job_number(r) < number), key=_job_number)
@@ -277,22 +296,26 @@ class Runs:
             checkpoint=self.checkpoint_rules(ctx, job),
         )
 
-    def _changing_rules(self, ctx: BridgeContext, job: ReplyJob, *, fresh: bool, updated_fixed: str = "") -> str:
+    def _changing_rules(self, ctx: BridgeContext, job: ReplyJob, *, fresh: bool, updated_fixed: str = "",
+                        session_id: str | None = None, compacting: bool = False) -> str:
         """What of the rules changes from turn to turn, for a session with the rest at system level: the memory, the
         principles and the project's memory whole on a new session and when ``_rules_whole`` says so (else one line), the
-        knowledge entries (since the previous turn when resumed), a new session's recent topics, and the rules for
-        writing entries and correcting memory when they apply. When ``fixed_rules`` changed after the session was
-        pinned (``updated_fixed``), the updated fixed rules travel in the turn's context without altering the session's
-        system prompt."""
+        knowledge entries (since the previous turn when resumed, or whole after compaction), a new session's recent
+        topics, and the rules for writing entries and correcting memory when they apply. When ``fixed_rules`` changed
+        after the session was pinned (``updated_fixed``), the updated fixed rules travel in the turn's context without
+        altering the session's system prompt."""
         owner = lambda: self.owner_turn(ctx, job)  # noqa: E731
         memory_text = memory_turn.block(ctx, job, owner_turn=owner)
         principles = self.principles(ctx, job)
         project = project_context.block(ctx, job, resumed=not fresh)
-        whole = self._rules_whole(ctx, job, (updated_fixed, memory_text, principles, project)) or fresh
-        if whole:
-            memory_turn.record(ctx, job, owner, self.runtime.log)  # COVEY_MEMORY=1: the numbers carried.
+        # Always record memory_ids (even when whole=False) so memory_void on a short resumed turn resolves its M-ids.
+        memory_turn.record(ctx, job, owner, self.runtime.log)
+        whole = self._rules_whole(ctx, job, (updated_fixed, memory_text, principles, project),
+                                  session_id=session_id, compacting=compacting) or fresh
+        compacted = not fresh and _session_lost_to_compaction(ctx, job, ordinary_topic(ctx, job),
+                                                              session_id=session_id, compacting=compacting)
         parts = [updated_fixed, memory_text, principles, project] if whole else [RESUME_RULES_SAME]
-        parts.append(knowledge_turn.block(ctx, job, owner_turn=owner, resumed=not fresh))
+        parts.append(knowledge_turn.block(ctx, job, owner_turn=owner, resumed=not (fresh or compacted)))
         if fresh:
             parts.append(workspace_gists.block(ctx, job, owner_turn=owner))
         if knowledge_turn.remembers(ctx, job, owner_turn=owner):
@@ -497,8 +520,9 @@ class Runs:
         else:
             live.system_rules_text = ""
             rules = self.bridge_rules(ctx, job, fresh=fresh)
+        compacting = bool(session_id and self.compaction.will_compact(ctx, session_id))
         prompt = self._with_rules(ctx, job, prompt, rules, fresh=fresh, rules_session=live.rules_session,
-                                  updated_fixed=updated_fixed)
+                                  updated_fixed=updated_fixed, session_id=session_id, compacting=compacting)
         if ctx.options.get(TOOL_LIMIT) == CONSULT:
             # A 协作 ask: no checkpoint file, no context or repository note; its limit's words last.
             prompt += collab_channel.record_note(ctx) + tool_limits.note(ctx)
@@ -859,7 +883,7 @@ class Runs:
                            and not self._limit_refusal(ctx)),
             note=lambda text: self._bridge_note(ctx, job, "bridge-handoff", text),
             show=lambda element: self._handoff_block(ctx, job, element))
-        if not handoff and not proxy_topic(ctx) and not self.slim(ctx, job):
+        if not handoff and not proxy_topic(ctx):
             history_snapshot, handoff = session_recovery.recover_turn(
                 ctx,
                 job,
@@ -871,6 +895,7 @@ class Runs:
                                and not self._limit_refusal(ctx)),
                 note=lambda text: self._bridge_note(ctx, job, "bridge-recovery", text),
                 log=self.runtime.log,
+                rollover_only=self.slim(ctx, job),
             )
         earlier = earlier_history(history_snapshot, job.message_id, user_text)
         if proxy_topic(ctx):
@@ -894,10 +919,12 @@ class Runs:
             "id": f"{key}-{job.job_id}", "title": BRIDGE_NOTE, "text": f"机器人 {at}：{text}"}, None, from_backend=False)
 
     def _with_rules(self, ctx: BridgeContext, job: ReplyJob, prompt: str, rules: str, *,
-                    fresh: bool, rules_session: bool, updated_fixed: str = "") -> str:
+                    fresh: bool, rules_session: bool, updated_fixed: str = "",
+                    session_id: str | None = None, compacting: bool = False) -> str:
         if rules_session:
             # The rules are at system level (fixed_rules); what changes from turn to turn joins the turn's context.
-            return prompt + self._changing_rules(ctx, job, fresh=fresh, updated_fixed=updated_fixed)
+            return prompt + self._changing_rules(ctx, job, fresh=fresh, updated_fixed=updated_fixed,
+                                                 session_id=session_id, compacting=compacting)
         memory_turn.record(ctx, job, lambda: self.owner_turn(ctx, job), self.runtime.log)  # COVEY_MEMORY=1: the numbers carried.
         if fresh:
             prompt = rules + "\n\n" + prompt
@@ -909,9 +936,11 @@ class Runs:
             principles = self.principles(ctx, job)
             # The project's memory too (COVEY_PROJECT_MEMORY=1): one noted after the session started reaches its next turn.
             project = project_context.block(ctx, job, resumed=True)
-            # The knowledge entries (core/knowledge.py) too, only those since the topic's previous turn.
+            # The knowledge entries (core/knowledge.py) too, only those since the topic's previous turn (or whole after compaction).
             owner = lambda: self.owner_turn(ctx, job)  # noqa: E731
-            knowledge_text = knowledge_turn.block(ctx, job, owner_turn=owner, resumed=True)
+            compacted = _session_lost_to_compaction(ctx, job, ordinary_topic(ctx, job),
+                                                    session_id=session_id, compacting=compacting)
+            knowledge_text = knowledge_turn.block(ctx, job, owner_turn=owner, resumed=not compacted)
             remember = knowledge_turn.remembers(ctx, job, owner_turn=owner)
             memory_text = memory_turn.block(ctx, job, owner_turn=owner)
             memory_fix = memory_turn.fix_rule(ctx, job, owner)
@@ -919,7 +948,8 @@ class Runs:
             checkpoint = self.checkpoint_rules(ctx, job, resumed=True)
             # An ordinary topic sends the stable part whole only when it changed, every few turns, or the session may
             # have lost it (resume_rules_whole); the butler's family and the rest send it every turn, as before.
-            whole = self._rules_whole(ctx, job, (workspace, memory_text, principles, project, checkpoint))
+            whole = self._rules_whole(ctx, job, (workspace, memory_text, principles, project, checkpoint),
+                                      session_id=session_id, compacting=compacting)
             if whole:
                 stable = ("\n\n" + workspace + ("\n\n" + memory_text if memory_text else "")
                           + ("\n\n" + principles if principles else "")
@@ -933,7 +963,8 @@ class Runs:
                 + ("\n\n" + MEMORY_FIX_RULE if memory_fix else ""))
         return prompt
 
-    def _rules_whole(self, ctx: BridgeContext, job: ReplyJob, parts) -> bool:
+    def _rules_whole(self, ctx: BridgeContext, job: ReplyJob, parts, *,
+                     session_id: str | None = None, compacting: bool = False) -> bool:
         """Whether a resumed turn sends the stable ``parts`` of its reminder whole; an ordinary topic's turn records
         their digest and the answer in its job record (``rules_digest``, ``rules_whole``). Nothing raises into the turn."""
         topic_id = ordinary_topic(ctx, job)
@@ -941,7 +972,7 @@ class Runs:
             return True
         digest = hashlib.sha256("\n\n".join(part for part in parts if part).encode("utf-8")).hexdigest()
         try:
-            whole = resume_rules_whole(ctx, job, topic_id, digest)
+            whole = resume_rules_whole(ctx, job, topic_id, digest, session_id=session_id, compacting=compacting)
         except Exception as exc:  # noqa: BLE001 - when unsure, the rules go whole
             self.runtime.log(f"resume rules check failed: {type(exc).__name__}")
             whole = True
@@ -989,8 +1020,18 @@ class Runs:
         if job.recovery_context is not None or job.kind != "chat":
             return None
         try:
-            ended = next((r for r in self.harness.topic_records(ctx, job.chat_id)
-                          if r.get("job_id") != job.job_id and r.get("status") in ENDED), None)
+            rewound = read_object(ctx.history_path.parent / "handoff" / session_recovery.REWOUND_FILE)
+            cutoff = rewound.get("cutoff_time") if isinstance(rewound.get("cutoff_time"), (int, float)) else None
+            ended = None
+            for r in self.harness.topic_records(ctx, job.chat_id):
+                if r.get("job_id") == job.job_id or r.get("status") not in ENDED:
+                    continue
+                if cutoff is not None:
+                    created = epoch_seconds(str(r.get("created_at") or ""))
+                    if created is not None and created > cutoff + 1.0:
+                        continue
+                ended = r
+                break
         except (OSError, ValueError, AttributeError):
             return None
         return subagent_recovery.collect(self.harness, ctx, ended) if ended else None

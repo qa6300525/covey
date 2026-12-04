@@ -15,6 +15,33 @@ DETAIL_KEYS = ("command", "file_path", "pattern", "url", "query")
 COMPACT_SLOT = "compact-auto"  # Within-turn compactions: compact-auto-1, compact-auto-2, ...
 
 
+def _result_text(block, row):
+    """Extract plain text from a Claude tool_result block or row.tool_use_result."""
+    content = block.get("content")
+    if isinstance(content, str) and content.strip():
+        return content.strip()
+    if isinstance(content, list):
+        parts = [part.get("text") for part in content if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)]
+        joined = "\n".join(p.strip() for p in parts if p.strip()).strip()
+        if joined:
+            return joined
+    result = row.get("tool_use_result")
+    if isinstance(result, dict):
+        rc = result.get("content")
+        if isinstance(rc, str) and rc.strip():
+            return rc.strip()
+        if isinstance(rc, list):
+            parts = [part.get("text") for part in rc if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)]
+            joined = "\n".join(p.strip() for p in parts if p.strip()).strip()
+            if joined:
+                return joined
+        for key in ("summary", "result", "text"):
+            val = result.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
 def launched_in_background(block, row):
     """An Agent call's result says Claude Code started the subagent in the background, which it also
     does without ``run_in_background`` (S31 K6: two Explore agents read 已完成 · 0.0 秒 at launch).
@@ -120,6 +147,15 @@ class ClaudeEventAdapter:
             agent = self.agents.setdefault(key, {"id": key, "name": "子任务", "started_at": time.time()})
             if agent["name"] == "子任务" and row.get("description"):
                 agent["name"] = str(row["description"])[:80]
+            if not agent.get("description") and isinstance(row.get("description"), str) and row["description"].strip():
+                agent["description"] = row["description"].strip()
+            for field in ("summary", "result"):
+                val = row.get(field)
+                if isinstance(val, str) and val.strip():
+                    agent["summary"] = val.strip()
+                    break
+            if isinstance(row.get("output_file"), str) and row["output_file"].strip():
+                agent["rollout_path"] = row["output_file"].strip()
             if agent.get("status") in {"completed", "errored", "interrupted"} and state == "running":
                 return
             agent.update(status=state)
@@ -172,10 +208,21 @@ class ClaudeEventAdapter:
         if block.get("name") == "Bash" and child is None and isinstance(inputs.get("command"), str):
             self.shells[block["id"]] = {"command": inputs["command"], "background": inputs.get("run_in_background") is True}
         if block.get("name") in {"Agent", "Task"}:
+            extra = {}
+            prompt_text = str(inputs.get("prompt") or "").strip()
+            if prompt_text:
+                extra["description"] = prompt_text
+            role_text = str(inputs.get("subagent_type") or "").strip()
+            if role_text:
+                extra["role"] = role_text
+            model_text = str(inputs.get("model") or "").strip()
+            if model_text:
+                extra["model"] = model_text
             agent = self.agents.setdefault(block["id"], {"id": block["id"],
-                "name": str(inputs.get("description") or "子任务")[:80],
+                "name": str(inputs.get("description") or role_text or "子任务")[:80],
                 "started_at": time.time(), "status": "running", "parent_id": child,
-                "background": inputs.get("run_in_background") is True})
+                "background": inputs.get("run_in_background") is True, **extra})
+            agent.update({k: v for k, v in extra.items() if v and not agent.get(k)})
             self.emit("agent_state", agent.copy())
 
     def foreground_commands(self):
@@ -204,6 +251,9 @@ class ClaudeEventAdapter:
                     agent["background"] = True
                     self.emit("agent_state", agent.copy())  # The trace says it keeps the task open (core/progress.py background_tasks).
             if block.get("is_error") or not agent.get("background"):
+                summary = _result_text(block, row)
+                if summary:
+                    agent["summary"] = summary
                 agent.update(status="errored" if block.get("is_error") else "completed", ended_at=time.time())
                 self.emit("agent_state", agent.copy())
                 self.subtasks.finished(block["tool_use_id"], agent["ended_at"])

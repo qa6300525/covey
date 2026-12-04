@@ -59,6 +59,7 @@ from covey.core.steer import SteerRefused, SteerUncertain
 from covey.core.statuses import RUNNING
 from covey.core.topics import (message_topic, move_topic_message, remember_topic_message, retired_topic,
                                         routed_topic, topic_file)
+from covey.core.trace_store import has_compaction_step
 from covey.feishu.message_parts import collect_message_parts_named, json_object, strip_paragraph_markup
 from covey.feishu.message_request import configure_top_level
 
@@ -391,8 +392,11 @@ def butler_turn(ctx, job, prompt, session_id, compaction, log, harness=None):
         return project_lead.lead_turn(ctx, job, prompt, session_id, log, RELEASE)
     track = butler_tracks.track_of(job.topic_id, job.chat_id) or 0
     # Before the snapshot and the session: an idle compaction under way stops, its request back for this turn's end.
+    # A track starting fresh (not session_id) may fork the root butler's session, so stop root idle compaction too.
     if not track:
         idle_compaction.stop_for_turn(ctx, job, log)
+    elif not session_id:
+        idle_compaction.stop_for_turn(ctx, job, log, topic_id=butler_tracks.root_topic_id(job.chat_id))
     key = job_key(job.message_id, job.job_id)
     ctx = dataclasses.replace(ctx, options={**ctx.options, "compact_instructions": COMPACT_INSTRUCTIONS,
                                             "mcp_config": mcp_config(RELEASE, ctx.state_dir, key, sys.executable)})
@@ -406,15 +410,22 @@ def butler_turn(ctx, job, prompt, session_id, compaction, log, harness=None):
         ctx, prompt, note = track_start(ctx, job, prompt, session_id, harness, log)
     try:
         # A request this turn takes compacts the session first; one left to the idle compaction does not.
-        request = None if track else compaction.request(ctx)
-        # Whole on a new session, after compaction, or on a non-compacting Harness whose last turn reported no
-        # context_tokens (or whose context_tokens dropped, indicating native auto-compaction).
-        unseen_compact = not compaction.supported(ctx) and _unseen_native_compaction(ctx, job.chat_id, key)
+        request = None if track else (compaction.request(ctx) if compaction is not None else None)
+        # Whole on a new session, after compaction (before-turn, idle, or in-turn native auto-compaction), or on a
+        # non-compacting Harness whose last turn reported no context_tokens.
+        unseen_compact = (
+            False if track or not session_id
+            else _unseen_native_compaction(
+                ctx, job.chat_id, key,
+                require_telemetry=not (compaction is not None and compaction.supported(ctx)),
+            )
+        )
         full_snap = (
             bool(track)
             or not session_id
             or unseen_compact
             or (request is not None and not left_for_idle(request))
+            or _snapshot_needs_full(ctx, job.chat_id, key)
         )
         snapshot = take_snapshot(ctx, job.chat_id, key, save=not track, full=full_snap)
     except Exception as exc:  # noqa: BLE001 - the owner's message goes on without it
@@ -625,24 +636,43 @@ def render_snapshot(groups, previous, *, full, at, receipts) -> str:
     return "\n".join((head, *sections))
 
 
-def _unseen_native_compaction(ctx, chat: str, current_key: str) -> bool:
-    """Whether a Harness that the Bridge does not compact lacks context_tokens telemetry on its last turn
-    or experienced a sharp context_tokens drop (native CLI auto-compaction), requiring a full snapshot."""
+def _unseen_native_compaction(ctx, chat: str, current_key: str, *, require_telemetry: bool = True) -> bool:
+    """Whether the previous butler turn suffered an unseen compaction (a trace compaction step or a >30% drop in
+    ``context_tokens``), or—for a Harness the Bridge does not compact (``require_telemetry=True``)—lacked
+    ``context_tokens`` telemetry or did not end cleanly."""
     path = topic_file(ctx.state_dir, butler_topic_id(chat)).parent / SNAPSHOT
     saved = read_object(path)
     last = saved.get("job")
     if not isinstance(last, str) or last == current_key:
-        return True
+        return require_telemetry
     record = read_job_record(job_path(ctx.state_dir, last)) or {}
     if record.get("status") not in GOOD_ENDS:
+        return require_telemetry
+    if has_compaction_step(ctx.state_dir, record, default_on_error=False):
         return True
     tokens = record.get("context_tokens")
     if type(tokens) is not int or tokens <= 0:
-        return True
+        return require_telemetry
     prev_tokens = saved.get("context_tokens")
     if type(prev_tokens) is int and prev_tokens > 0 and tokens < int(prev_tokens * 0.7):
         return True
     return False
+
+
+def _snapshot_needs_full(ctx, chat: str, key: str) -> bool:
+    """Whether ``take_snapshot`` itself will upgrade to a full snapshot (idle compaction since the last snapshot,
+    unsettled previous turn, or missing saved groups), so ``butler_turn`` also sends full ``butler_rules``."""
+    path = topic_file(ctx.state_dir, butler_topic_id(chat)).parent / SNAPSHOT
+    saved = read_object(path)
+    previous = saved.get("groups")
+    if not isinstance(previous, dict):
+        return True
+    last = saved.get("job")
+    last_record = read_job_record(job_path(ctx.state_dir, last)) if isinstance(last, str) and last != key else None
+    settled = isinstance(last_record, dict) and last_record.get("status") in GOOD_ENDS
+    if not settled:
+        return True
+    return idle_compaction.compacted_at(path.parent) > float(saved.get("at") or 0)
 
 
 def take_snapshot(ctx, chat, key, *, full, now=None, save=True) -> str:

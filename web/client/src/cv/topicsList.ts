@@ -27,7 +27,7 @@ export interface ListRow {
 }
 
 export interface ListSection {
-  key: 'pinned' | 'act' | 'running' | 'recent' | 'found';
+  key: 'pinned' | 'act' | 'running' | 'recent' | 'archived' | 'found';
   label: string;
   rows: ListRow[];
 }
@@ -80,8 +80,10 @@ export function topicsView(
   toneOf: (t: SnapshotTopic) => string,
   wordOf: (t: SnapshotTopic) => string,
 ): TopicsView {
-  const g = statusGroups(a, snap, running);
-  const topics: SnapshotTopic[] = snap.topics.filter((t: SnapshotTopic) => t.kind === 'topic');
+  const g = statusGroups(a, snap, running.filter((t: SnapshotTopic) => !t.archived));
+  const allTopics: SnapshotTopic[] = snap.topics.filter((t: SnapshotTopic) => t.kind === 'topic');
+  const topics: SnapshotTopic[] = allTopics.filter((t: SnapshotTopic) => !t.archived);
+  const archivedList: SnapshotTopic[] = allTopics.filter((t: SnapshotTopic) => !!t.archived);
   const seen = new Map<string, SnapshotTopic>(snap.topics.map((t: SnapshotTopic) => [t.key, t]));
   const unseenOf = (key: string): boolean => !!seen.get(key)?.unseen;
   const act: ListRow[] = g.act.map((r: StatusRow) => fromStatus(r, unseenOf(r.key)));
@@ -90,7 +92,7 @@ export function topicsView(
   const listed = new Set<string>([...act, ...run].map((r: ListRow) => r.key).concat(pins.map((t: SnapshotTopic) => t.key)));
   const recentRow = (t: SnapshotTopic): ListRow => ({
     key: t.key, to: `/topics/${encodeURIComponent(t.key)}`, kind: 'topic', tone: toneOf(t), title: t.title,
-    sub: recentSub(t, snap.projects, wordOf(t)), number: t.number, at: t.updated_at, unseen: t.unseen,
+    sub: recentSub(t, snap.projects, t.gist?.essence || wordOf(t)), number: t.number, at: t.updated_at, unseen: t.unseen,
   });
   const byRecent = (x: SnapshotTopic, y: SnapshotTopic): number => y.updated_at - x.updated_at || (y.number ?? 0) - (x.number ?? 0);
   const rest: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => !listed.has(t.key)).sort(byRecent);
@@ -98,7 +100,7 @@ export function topicsView(
   const counts: Record<TopicFilter, number> = { all: topics.length, act: act.length, running: run.length, result: results.length };
   const q: string = query.trim();
   if (q) {
-    const found: ListRow[] = topics.filter((t: SnapshotTopic) => matches(t, q)).sort(byRecent).map(recentRow);
+    const found: ListRow[] = allTopics.filter((t: SnapshotTopic) => matches(t, q)).sort(byRecent).map(recentRow);
     return { sections: [{ key: 'found', label: '找到的话题', rows: found }], counts };
   }
   if (filter === 'act') return { sections: [{ key: 'act', label: '要你处理', rows: act }], counts };
@@ -109,5 +111,6 @@ export function topicsView(
   if (act.length) sections.push({ key: 'act', label: '要你处理', rows: act });
   if (run.length) sections.push({ key: 'running', label: '在做', rows: run });
   sections.push({ key: 'recent', label: sections.length ? '其余话题' : '全部话题', rows: rest.map(recentRow) });
+  if (archivedList.length) sections.push({ key: 'archived', label: '已归档', rows: archivedList.sort(byRecent).map(recentRow) });
   return { sections, counts };
 }

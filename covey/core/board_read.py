@@ -48,7 +48,7 @@ import re
 from pathlib import Path
 
 from covey.core.jobs import jobs_dir, select_job_records, topic_job_records
-from covey.core import avatars, look, projects, turn_words
+from covey.core import avatars, look, projects, topic_gist, turn_words, web_sync
 from covey.core import progress as turn_progress
 from covey.core.butler import is_butler_topic, traits
 from covey.core.collab import is_channel
@@ -58,7 +58,7 @@ from covey.core.state import epoch_seconds, read_object
 from covey.core.statuses import OPEN_FORMS, RUNNING
 from covey.core.store import directory_store
 from covey.core.topic_seen import read_seen, record_reads
-from covey.core.topics import label_title
+from covey.core.topics import label_title, load_topic
 
 PRIORITY = "board-priority.json"
 RESULT_AGE = 3 * 86400  # What ``read`` reaches back; a board result that ended before keep_since: on it this long.
@@ -126,9 +126,43 @@ def top_questions(state, chat) -> list:
             if row.get("topic_id") and not row.get("display_pending") and not listed(row.get("topic_id"), chat)]
 
 
+def topic_origin(state, topic_id) -> dict:
+    """Where ``topic_id`` belongs and what it is about: {scope (project name or workspace), project_id, essence, web_url,
+    web_label}. Reads local records only; never raises."""
+    empty = {"scope": "", "project_id": "", "essence": "", "web_url": "", "web_label": ""}
+    if not topic_id:
+        return empty
+    root = Path(state)
+    scope = project_id = web_label = ""
+    try:
+        found = projects.topic_project(root, topic_id) if projects.enabled() else None
+        if found is not None and found.role == projects.MEMBER:
+            pname = " ".join(str(projects.read_record(root, found.id).get("name") or "").split())
+            if pname:
+                scope, project_id, web_label = pname, found.id, "在全图里看 ↗"
+            else:
+                project_id, web_label = found.id, "在全图里看 ↗"
+        if not scope:
+            ws = " ".join(str(load_topic(root, topic_id).get("workspace_name") or "").split())
+            if ws:
+                scope = ws
+                web_label = web_label or "在网页看 ↗"
+    except (OSError, ValueError, TypeError):
+        pass
+    try:
+        essence = " ".join(str(topic_gist.read(root, topic_id).get("essence") or "").split())
+    except (OSError, ValueError, TypeError):
+        essence = ""
+    url = web_sync.topic_url(topic_id, project_id=project_id)
+    if url and not web_label:
+        web_label = "在全图里看 ↗" if project_id else "在网页看 ↗"
+    return {"scope": scope, "project_id": project_id, "essence": essence, "web_url": url, "web_label": web_label}
+
+
 def speaker_of(state, topic_id, chat) -> str:
     """Who speaks for ``topic_id`` at ``chat``'s top level (core/look.py ``speaker``): 管家, 专项「名」· 负责人, or the
-    topic's T number and title; '' for the butler's topic with the butler off (its answers are a topic's then)."""
+    topic's T number and title (prefixed with its project name and using its 话题要点 essence when available); '' for the
+    butler's topic with the butler off (its answers are a topic's then)."""
     role = traits(topic_id, chat).name
     if role == "butler":
         return look.speaker("butler")
@@ -137,7 +171,11 @@ def speaker_of(state, topic_id, chat) -> str:
     if role in {"butler_off", "lead_off"}:
         return ""
     label, title = label_title(state, topic_id)
-    return look.speaker("topic", label=label, title=title)
+    origin = topic_origin(state, topic_id)
+    shown = origin["essence"] or title
+    if origin["project_id"] and origin["scope"]:
+        shown = f"{origin['scope']} › {shown}" if shown else origin["scope"]
+    return look.speaker("topic", label=label, title=shown)
 
 
 def avatar_of(state, topic_id, chat) -> str:
@@ -177,6 +215,22 @@ def read(state, chat, now, keep=frozenset(), *, summary=False) -> Read:
     jobs = select_job_records(state, lambda record: listed(record.get("topic_id"), chat) and (
         fresh(record, now) or record.get("topic_id") in wanted), chat_id=chat,
         narrow=lambda fields: may_be_read(fields, now, wanted, chat), **({'columns': BOARD_COLUMNS} if summary else {}))
+    running_topics = {r.get("topic_id") for r in jobs if r.get("status") in RUNNING and r.get("topic_id")}
+    latest_read = {}
+    for record in jobs:
+        topic_id = record.get("topic_id") or ""
+        if (topic_id and topic_id not in wanted and topic_id not in running_topics
+                and not unrun(record) and job_number(record) > job_number(latest_read.get(topic_id) or {})):
+            latest_read[topic_id] = record
+    stale_topics = [topic_id for topic_id, record in latest_read.items() if ended_at(record) < now - RESULT_AGE]
+    if stale_topics:
+        jobs = list(jobs)
+        for topic_id in stale_topics:
+            seen_num = job_number(latest_read[topic_id])
+            newer = [r for r in topic_job_records(state, topic_id, chat_id=chat)
+                     if not unrun(r) and job_number(r) > seen_num]
+            if newer:
+                jobs.append(max(newer, key=job_number))
     return Read(questions, jobs, read_seen(state), times(Path(state) / PRIORITY), keep, cells, starts(state, chat, summary=summary))
 
 

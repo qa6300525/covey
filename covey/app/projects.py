@@ -54,7 +54,7 @@ UPGRADE_STEPS = ("record", "lead", "thread", "card", "merged", "route", "receipt
 START_STEPS = ("record", "lead", "card", "receipt")
 GATHER_STEPS = ("record", "lead", "card", "members", "receipt")  # 整理专项's 建专项: topics that are there already.
 JOIN_STEPS = ("record", "lead", "card", "members", "receipt")  # A direct start that takes in existing topics (``topics``).
-KINDS = {"upgrade": UPGRADE_STEPS, "direct": START_STEPS, "tidy": GATHER_STEPS}
+KINDS = {"upgrade": UPGRADE_STEPS, "direct": START_STEPS, "tidy": GATHER_STEPS, "branch": START_STEPS}
 RESUME_TICK = 30.0  # Seconds between two looks for a project whose steps a crash left unfinished.
 RESUME_AFTER = 60.0  # A project written to this recently is still being worked on (by a tool call): left alone.
 RESUME_GIVE_UP = 600.0  # The longest wait between two tries of one project.
@@ -102,7 +102,7 @@ def steps_of(record):
     """The steps of ``record``'s kind (KINDS), None for a record none of ours made; a direct start with ``topics`` has JOIN_STEPS
     (one without has START_STEPS, so the records of a release before them are as finished as they were)."""
     origin = record.get("origin") if isinstance(record.get("origin"), dict) else {}
-    if origin.get("kind") == "direct" and origin.get("topics"):
+    if origin.get("kind") in ("direct", "branch") and origin.get("topics"):
         return JOIN_STEPS
     return KINDS.get(origin.get("kind"))
 
@@ -470,6 +470,7 @@ class Projects:
         if not has_receipt(state, pid, "start"):
             text = (self.handover(state, record) if origin.get("kind") == "upgrade"
                     else self.gathered(state, record) if origin.get("kind") == "tidy"
+                    else self.branched(state, record) if origin.get("kind") == "branch"
                     else self.started(state, record))
             project_lead.add_receipt(state, pid, "start", text, thread=origin.get("topic_id") or "")
             if project_proposals.enabled():
@@ -492,6 +493,121 @@ class Projects:
         if missed:
             text += "\n主人要收、但没挂上的：" + "；".join(missed)
         return text
+
+    @staticmethod
+    def branched(state, record) -> str:
+        """What the lead of a project split/branched from another project is told."""
+        origin = record.get("origin") or {}
+        from_name = str(origin.get("from_name") or origin.get("from_project") or "原专项")
+        seeded = int(origin.get("seeded_count") or 0)
+        parts = [f"从专项「{cut(from_name, 30)}」分出这个新专项，独立推进这件事"]
+        if record.get("goal"):
+            parts.append("目标：" + cut(record["goal"], 200))
+        if origin.get("why"):
+            parts.append("背景：" + cut(origin["why"], 160))
+        if seeded:
+            parts.append(f"已从原专项继承 {seeded} 条长期约定种子记忆")
+        threads = record.get("threads") or ()
+        joined = [topic_line(state, topic) for topic in origin.get("topics") or () if topic in threads]
+        if joined:
+            parts.append("一并转过来的话题（你接手跟进）：" + "；".join(joined))
+        return "；".join(parts)
+
+    def branch(self, request, source_pid: str, source_record: dict, args: dict) -> dict:
+        """Split/branch an independent matter out of ``source_pid`` into a new project with seed memory."""
+        from covey.app import butler_topics
+        from covey.app.project_members import leave_topic
+        from covey.core import project_checklist, project_memory
+
+        env, state = self.env, Path(self.env.state_dir)
+        chat = env.chat()
+        path = butler_opened.record_path(state, request)
+        saved = read_object(path)
+        if saved.get("answer"):
+            return saved["answer"]
+        title = arg_text(args.get("title"), 40)
+        goal = arg_text(args.get("goal"), 2000)
+        why = arg_text(args.get("why"), 200)
+        if not title:
+            return reply(False, "title 不能为空：写清这个新专项的名字。")
+        if not goal:
+            return reply(False, "goal 不能为空：写清这个新专项的目标和完成标准。")
+        raw_topics = args.get("topics") or []
+        if not isinstance(raw_topics, list):
+            return reply(False, "topics 要是话题列表（可不填）。")
+        source_threads = set(source_record.get("threads") or ())
+        active_locked = project_checklist.active_topics(source_record)
+        movable: list[str] = []
+        for ref in raw_topics:
+            found = butler_topics.find_topic(env, chat, ref)
+            if isinstance(found, str):
+                return reply(False, f"topics 里的 {ref}：{found}")
+            tid = found[1].topic_id
+            if tid not in source_threads:
+                label = topic_label(state, tid) or tid[:8]
+                return reply(False, f"{label} 不是当前专项的话题，不能随新专项迁出。")
+            if tid in active_locked:
+                label = topic_label(state, tid) or tid[:8]
+                return reply(False, f"{label} 仍挂在当前专项未完成的目标检查表条目上：先调整检查表，再把它迁去新专项。")
+            if tid not in movable:
+                movable.append(tid)
+
+        pid = project_id("branch", butler_opened.request_token(request))
+        record = projects.read_record(state, pid)
+        room = project_loop.Room(True, "", "")
+        seeded_count = 0
+        if not record:
+            room = project_loop.make_room(state, env.runtime.log)
+            if not room.ok:
+                return reply(False, room.words + "。这次没开出新专项。")
+            src_origin = source_record.get("origin") if isinstance(source_record.get("origin"), dict) else {}
+            ws = arg_text(args.get("workspace"), 80) or str(src_origin.get("workspace") or "")
+            wdir = str(src_origin.get("workdir") or "")
+            for tid in movable:
+                leave_topic(state, source_pid, tid, went=f"分去新专项「{title[:30]}」")
+            made = projects.new_record(
+                chat_id=chat,
+                name=title,
+                goal=goal,
+                project_id=pid,
+                origin={
+                    "kind": "branch",
+                    "request": request.id,
+                    "job_key": request.job_key,
+                    "from_project": source_pid,
+                    "from_name": str(source_record.get("name") or ""),
+                    "workspace": ws,
+                    "workdir": wdir,
+                    "why": why,
+                    "note": f"从专项「{cut(source_record.get('name'), 20)}」分出",
+                    **({"topics": movable} if movable else {}),
+                },
+            )
+            made["steps"] = {"record": round(time.time(), 3)}
+            self.seed_style(made)
+            record, _ = projects.create(state, made)
+            mem_ids = [str(x).strip() for x in (args.get("memory_ids") or ()) if isinstance(x, str) and str(x).strip()]
+            try:
+                seeded = project_memory.seed_from(state, source_pid, pid, entry_ids=mem_ids)
+                seeded_count = len(seeded)
+                if seeded_count:
+                    projects.update(state, pid, lambda d: d["origin"].update(seeded_count=seeded_count))
+            except (OSError, ValueError, KeyError):
+                seeded_count = 0
+
+        done = self.advance(pid)
+        record = projects.read_record(state, pid) or record
+        sent = bool(projects.card_message(record))
+        note = {"request": request.id, "job_key": request.job_key, "chat_id": chat, "project_id": pid, "at": time.time()}
+        moved_labels = [topic_label(state, t) or t[:6] for t in movable if t in (record.get("threads") or ())]
+        text = f"已分出新专项「{record.get('name')}」（{pid}）"
+        if seeded_count:
+            text += f"，已继承 {seeded_count} 条长期约定记忆种子"
+        if moved_labels:
+            text += "，迁入话题：" + "、".join(moved_labels)
+        text += "。" + project_loop.room_words(room)
+        return butler_opened.done(path, note, reply(True, text, project_id=pid, lead_topic_id=record.get("lead_topic_id"),
+                                                    card=sent, finished=done, moved=moved_labels, seeded=seeded_count))
 
     @staticmethod
     def gathered(state, record) -> str:

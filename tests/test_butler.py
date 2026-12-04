@@ -1529,6 +1529,49 @@ class IdleCompactionTest(ButlerUnifiedCase):
         self.assertNotIn('failed', self.request())
         self.assertNotIn('compact_first', self.claude.compaction.turn_context(self.target, self.job, SID).options)
 
+    def test_butler_turn_sends_full_rules_after_idle_or_auto_compaction_and_consumes_rollover(self):
+        from covey.core.trace_store import save_trace
+        from covey.core.jobs import BridgeReplyJob
+
+        snapshot = self.state / 'topics' / BUTLER / session.SNAPSHOT
+        key = job_key('om_1', self.job.job_id)
+        status, _ = self.compact(True)
+        self.assertEqual(status, idle_compaction.DONE)
+        at = idle_compaction.compacted_at(snapshot.parent)
+        snapshot.write_text(json.dumps({'job': key, 'at': at - 10, 'context_tokens': 180_000,
+                                        'groups': session.snapshot_groups(self.ctx, CHAT, time.time())}))
+        nxt = BridgeReplyJob(job_id=2, user_text='看看状态', chat_id=CHAT, message_id='om_2',
+                             topic_id=BUTLER, timeout=0)
+        _, msg = session.butler_turn(self.target, nxt, '看看状态', SID, self.claude.compaction, self.lines.append)
+        self.assertIn('[管家规则]', msg)
+        self.assertNotIn('[管家规则（续接）]', msg)
+
+        # In-turn auto-compaction on Claude butler (trace has 压缩上下文) also sends full rules + full snapshot.
+        upsert_job_record(self.state, job_key('om_2', 2), job_id=2, topic_id=BUTLER, chat_id=CHAT,
+                          status='done', session_id=SID, context_tokens=200_000)
+        save_trace(self.state, job_key('om_2', 2), {'steps': {'c1': {'title': '压缩上下文', 'status': 'done', 'started': time.time()}}})
+        snapshot.write_text(json.dumps({'job': job_key('om_2', 2), 'at': at + 100, 'context_tokens': 180_000,
+                                        'groups': session.snapshot_groups(self.ctx, CHAT, time.time())}))
+        nxt3 = BridgeReplyJob(job_id=3, user_text='继续', chat_id=CHAT, message_id='om_3',
+                              topic_id=BUTLER, timeout=0)
+        _, msg3 = session.butler_turn(self.target, nxt3, '继续', SID, self.claude.compaction, self.lines.append)
+        self.assertIn('[管家规则]', msg3)
+        self.assertIn('：全部]', msg3)
+
+        # Butler on a non-compacting Harness consumes handoff/rollover.json in Runs._turn_message.
+        handoff_dir = self.target.history_path.parent / 'handoff'
+        handoff_dir.mkdir(parents=True, exist_ok=True)
+        (handoff_dir / 'rollover.json').write_text(json.dumps({
+            'version': 1, 'session_id': SID, 'harness_id': 'codex', 'context_tokens': 210_000,
+            'context_window': 380_000, 'at': time.time(),
+        }))
+        self.target.history_path.write_text(json.dumps({'role': 'user', 'content': '早些时候的问题'}) + '\n'
+                                            + json.dumps({'role': 'assistant', 'content': '早些时候的结论'}) + '\n')
+        nxt4 = BridgeReplyJob(job_id=4, user_text='接着干', chat_id=CHAT, message_id='om_4',
+                              topic_id=BUTLER, timeout=0)
+        _, turn_msg = self.claude.runs._turn_message(self.target, nxt4, None)
+        self.assertIn('[上下文滚动精简]', turn_msg)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -17,7 +17,7 @@ from pathlib import Path
 from covey.app import owner_send, pins, project_lead, project_loop, revisits as revisit_rules, topic_links, web_images, web_live_events, web_pairing, web_room, web_said, web_session, web_switch, web_turns
 from covey.core import board_read, collab, collab_records, fast_json, look, model_council as core_council, project_library, project_memory, projects, queued_inputs as core_queued, revisits, store, subagents as core_subagents, topic_first, turn_source, web_ended, web_sync
 from covey.core import owner_send as owner_send_records
-from covey.core import topic_pins
+from covey.core import topic_pins, web_archive as core_web_archive
 from covey.core import memory as core_memory
 from covey.core import progress as turn_progress
 from covey.core.history_storage import history_lines
@@ -213,6 +213,11 @@ class Collector:
         # and the 代发 drafts by topic (``folder``: path -> (the folder's stamp, when listed, what was made of it)).
         self.look_rev, self.later, self.drafts, self.folders = "", {}, {}, {}
         self.pinned = {}  # This look's 置顶 of the chat (core/topic_pins.py read): topic id -> when it was pinned.
+        self.archived = {}  # This look's 归档 of the chat (core/web_archive.py read_chat): topic id -> archive entry.
+        self.ended = {}  # This look's 终结 of the chat (core/web_ended.py): topic id -> end record.
+        self.active_councils = set()  # Topics with an active multi-model council, read once per look.
+        self.active_subagents = set()  # Topics with an active persisted subagent, read once per look.
+        self._file_cache = {}  # name -> (file_stamp, parsed_value) for chat-level JSON files.
 
     # What the two collectors share, as attributes of each.
     stuck = property(lambda self: self.shared.stuck, lambda self, value: setattr(self.shared, "stuck", value))
@@ -358,8 +363,8 @@ class Collector:
         hot = {row.get("topic_id") for row in (*running, *asking) if row.get("topic_id")}
         hot |= set(board_read.starts(state, chat))  # Waiting for 开始 on a launch card: 等我 as a question is.
         hot |= self.family_live(state, chat, family)  # A turn of one runs or asks (the board does not list them).
-        hot |= core_subagents.active_topic_ids(state)  # R2/R4: keep parent topic hot while any subagent runs.
-        hot |= core_council.active_topic_ids(state)  # Keep topic hot while a multi-model council is active.
+        hot |= self.active_subagents  # R2/R4: keep parent topic hot while any subagent runs.
+        hot |= self.active_councils  # Keep topic hot while a multi-model council is active.
         with self.shared.lock:
             asked = set(self.shared.dirty)  # Taken off once this look went through: one given up leaves them to the next.
         touched = asked | back
@@ -481,13 +486,35 @@ class Collector:
         ``look_rev``), the 到点回来看 by topic and the 代发 drafts by topic (``folder``: each folder listed again only when it changed),
         and ``chat``'s 置顶 (core/topic_pins.py: one small file; without ``chat``, as the last look read them)."""
         if chat is not None:
-            self.pinned = topic_pins.read(state, chat)
+            self.pinned = self._cached_file(("pinned", str(chat)), topic_pins.path(state), lambda: topic_pins.read(state, chat))
+            self.archived = self._cached_file(("archived", str(chat)), core_web_archive.path(state),
+                                              lambda: core_web_archive.read_chat(state, chat)["archived"])
+            self.ended = self._cached_file(("ended", str(chat)), web_ended.path(state),
+                                           lambda: self._read_ended_chat(state, chat))
+        self.active_councils = core_council.active_topic_ids(state)
+        self.active_subagents = core_subagents.active_topic_ids(state)
         from covey.core import project_proposals
 
-        self.look_rev = web_sync.rev([projects.enabled(), project_proposals.enabled(), revisits.enabled(), owner_send.enabled(),
-                                      turn_source.enabled(), pins.laid(), self.images is not None, self.menu()])
+        self.look_rev = web_sync.rev([projects.enabled(), project_proposals.enabled(), core_web_archive.enabled(), revisits.enabled(),
+                                      owner_send.enabled(), turn_source.enabled(), pins.laid(), self.images is not None, self.menu()])
         self.later = self.folder(Path(state) / revisits.FOLDER, stamps_by_name) if revisits.enabled() else {}
         self.drafts = self.folder(owner_send_records.folder(state), drafts_by_topic) if owner_send.enabled() else {}
+
+    def _cached_file(self, cache_key, file_path, reader):
+        stamp = file_stamp(file_path)
+        kept = self._file_cache.get(cache_key)
+        if kept is not None and kept[0] == stamp:
+            return kept[1]
+        value = reader()
+        self._file_cache[cache_key] = (stamp, value)
+        return value
+
+    @staticmethod
+    def _read_ended_chat(state, chat) -> dict:
+        rows = read_object(web_ended.path(state)).get(chat)
+        if not isinstance(rows, dict):
+            return {}
+        return {k: v for k, v in rows.items() if isinstance(v, dict)}
 
     def folder(self, path, make) -> dict:
         """``make(the folder's *.json files)``, made again only when the folder changed or FOLDER_SECONDS after it was last made (every
@@ -516,7 +543,7 @@ class Collector:
         questions = [row for _, row in directory_store(state / "questions").query(chat_id=chat, topic_id=topic)]
         if any(row.get("status", "pending") in OPEN_QUESTIONS for row in questions):
             return None
-        if topic in core_subagents.active_topic_ids(state) or topic in core_council.active_topic_ids(state):
+        if topic in self.active_subagents or topic in self.active_councils:
             return None
         from covey.core import project_proposals, topic_gist
 
@@ -525,22 +552,24 @@ class Collector:
             file_stamp(topic_file(state, topic)),
             file_stamp(state / "topics" / topic / "codex_session_id"),
         ]
-        if project_proposals.enabled():
+        archived_entry = self.archived.get(topic)
+        if project_proposals.enabled() or core_web_archive.enabled() or archived_entry:
             files.append(file_stamp(topic_gist.path(state, topic)))
         involved = sorted((cid, web_sync.rev(record)) for cid, record in self.collab_now.items()
                           if topic in parties(record)) if topic in self.collab_topics else []
         joined = sorted((pid, projects.joined_at(record, topic)) for pid, record in self.projects.items() if projects.joined_at(record, topic))
-        ended_entry = web_ended.entry(state, chat, topic)
+        ended_entry = self.ended.get(topic, {})
         sub_stamp = [(r.get("thread_id"), r.get("status"), r.get("file_mtime_ns"), r.get("file_size"),
                       r.get("last_activity_at"), r.get("ended_at"))
                      for r in core_subagents.list_persisted(state, topic)]
-        council_stamp = [(c.get("id"), c.get("status"), c.get("updated_at"))
+        council_stamp = [(c.get("id"), c.get("status"), c.get("stage"), len(c.get("messages") or ()), c.get("updated_at"))
                          for c in core_council.list_councils(state, topic)]
         queue_stamp = [(q.get("id"), q.get("updated_at")) for q in core_queued.list_items(state, topic)]
         return web_sync.rev([records, questions, files, involved, joined, [self.room.relayed_at(record) for record in records],
                              self.board.get(topic, "") if self.board is not None else None, topic in self.unseen,
                              self.later.get(topic), self.drafts.get(topic), self.pinned.get(topic), self.look_rev,
-                             ended_entry, sub_stamp, council_stamp, queue_stamp])
+                             ended_entry, sub_stamp, council_stamp, queue_stamp]
+                            + ([archived_entry] if archived_entry else []))
 
     def hot_inputs(self, state, chat, topic, records):
         """What a hot topic that only waits is built from (``inputs``'s reading, and the stamps of its waiting turns' traces and
@@ -551,7 +580,7 @@ class Collector:
             return None
         if any(record.get("status") in RUNNING or record.get("status") == board_read.START for record in records):
             return None
-        if topic in core_subagents.active_topic_ids(state) or topic in core_council.active_topic_ids(state) or self.live_subagents(topic) > 0:
+        if topic in self.active_subagents or topic in self.active_councils or self.live_subagents(topic) > 0:
             return None
         if any(record.get("status") not in ENDED and run_start(timings_of(record)) is not None
                and not isinstance(timings_of(record).get("execution_finished"), (int, float)) for record in records):
@@ -564,7 +593,8 @@ class Collector:
             file_stamp(topic_file(state, topic)),
             file_stamp(state / "topics" / topic / "codex_session_id"),
         ]
-        if project_proposals.enabled():
+        archived_entry = self.archived.get(topic)
+        if project_proposals.enabled() or core_web_archive.enabled() or archived_entry:
             files.append(file_stamp(topic_gist.path(state, topic)))
         for record in records:
             if record.get("status") in ENDED:
@@ -576,17 +606,18 @@ class Collector:
         involved = sorted((cid, web_sync.rev(record)) for cid, record in self.collab_now.items()
                           if topic in parties(record)) if topic in self.collab_topics else []
         joined = sorted((pid, projects.joined_at(record, topic)) for pid, record in self.projects.items() if projects.joined_at(record, topic))
-        ended_entry = web_ended.entry(state, chat, topic)
+        ended_entry = self.ended.get(topic, {})
         sub_stamp = [(r.get("thread_id"), r.get("status"), r.get("file_mtime_ns"), r.get("file_size"),
                       r.get("last_activity_at"), r.get("ended_at"))
                      for r in core_subagents.list_persisted(state, topic)]
-        council_stamp = [(c.get("id"), c.get("status"), c.get("updated_at"))
+        council_stamp = [(c.get("id"), c.get("status"), c.get("stage"), len(c.get("messages") or ()), c.get("updated_at"))
                          for c in core_council.list_councils(state, topic)]
         queue_stamp = [(q.get("id"), q.get("updated_at")) for q in core_queued.list_items(state, topic)]
         return web_sync.rev([records, questions, files, involved, joined, [self.room.relayed_at(record) for record in records],
                              self.board.get(topic, "") if self.board is not None else None, topic in self.unseen,
                              self.later.get(topic), self.drafts.get(topic), self.pinned.get(topic), self.look_rev,
-                             ended_entry, sub_stamp, council_stamp, queue_stamp])
+                             ended_entry, sub_stamp, council_stamp, queue_stamp]
+                            + ([archived_entry] if archived_entry else []))
 
     def unchanged(self, topic, inputs, now, sent) -> bool:
         """Whether the pass leaves ``topic`` unbuilt: its ``inputs`` (not None) are those of its last build, that build is not due again
@@ -770,9 +801,27 @@ class Collector:
         # on a launch card that can still start it (``form``, its record).
         form = board_read.launch_form(state, topic, chat) if latest and latest.get("status") == board_read.START else {}
         starts = bool(form)
-        # 在做 only because its @-model subagents run (data contract v37 subagents_only): no turn of the main model is queued or
-        # runs, nothing waits for the owner. What he says meanwhile is queued behind their handover (app/web_ops.py say).
-        subagents_only = (not (butler or project) and self.live_subagents(topic) > 0
+        sub_cards, sub_turns_map = ([], {})
+        topic_has_live_job = any(record.get("status") in RUNNING for record in records)
+        if not (butler or project):
+            try:
+                if not topic_has_live_job and topic in self.active_subagents:
+                    if core_subagents.reconcile_orphan_subagents(
+                        state,
+                        topic_id=topic,
+                        now=now,
+                        grace_seconds=core_subagents.ORPHAN_GRACE_SECONDS,
+                    ):
+                        self.active_subagents = core_subagents.active_topic_ids(state)
+                parent_sids = core_subagents.topic_session_ids(state, topic, records)
+                sub_cards, sub_turns_map = core_subagents.sync_topic_subagents(state, topic, parent_sids)
+            except (OSError, ValueError):  # never block topic sync
+                sub_cards, sub_turns_map = [], {}
+        live_cards = sum(1 for card in sub_cards if card.get("status") in core_subagents.ACTIVE_STATUSES)
+        live_sub = max(live_cards, self.live_subagents(topic))
+        # 在做 only because its subagents run (data contract v37 subagents_only): no turn of the main model is queued or
+        # runs, nothing waits for the owner.
+        subagents_only = (not (butler or project) and live_sub > 0
                           and not any(record.get("status") in RUNNING for record in records)
                           and not (starts or any(board_read.asks(row) for row in questions)))
         word = self.word(records, latest, questions, starts, subagents=subagents_only)
@@ -820,12 +869,18 @@ class Collector:
         # 终结 on the page (core/web_ended.py): 已停止 until a newer task, whatever the board's switches.
         if not (butler or project) and body["tone"] in web_ended.ENDABLE:
             newest = max(records, key=lambda r: int(r.get("job_id") or 0), default=None)
-            if web_ended.holds(web_ended.entry(state, chat, topic), newest):
+            if web_ended.holds(self.ended.get(topic, {}), newest):
                 body["tone"], body["ended"] = "cancelled", True
         if self.board is not None and not (butler or project):
             body["board"] = self.board.get(topic, "")
         if topic in self.pinned and not (butler or project):
             body["pinned_at"] = self.pinned[topic]  # v59: 置顶 on the page's sidebar, when (core/topic_pins.py).
+        if not (butler or project) and topic in self.archived and not starts and live is None and not subagents_only \
+                and not any(row.get("status", "pending") in OPEN_QUESTIONS for row in questions):
+            newest_job = max((board_read.job_number(r) for r in records), default=0)
+            if core_web_archive.holds(self.archived[topic], newest_job):
+                body["archived"] = True
+                body["archived_at"] = float(self.archived[topic].get("at") or 0)
         # What it runs with, for 换配置 on the page (data contract v21, app/web_switch.py; a project's lead's too, v36); none while
         # it waits for 开始, its launch card's to choose (a switch now would bind it to what the card is about to replace).
         if not (butler or starts):
@@ -846,21 +901,12 @@ class Collector:
         joined = projects.joined_at(self.projects.get(found.id) or {}, topic) if found is not None and project is None else None
         if joined:
             body["joined_at"] = joined
-        sub_cards, sub_turns_map = ([], {})
-        if not (butler or project):
-            try:
-                parent_sids = core_subagents.topic_session_ids(state, topic, records)
-                sub_cards, sub_turns_map = core_subagents.sync_topic_subagents(state, topic, parent_sids)
-            except (OSError, ValueError):  # never block topic sync
-                sub_cards, sub_turns_map = [], {}
         if sub_cards:
             body["subagents"] = sub_cards
-        live_cards = sum(1 for card in sub_cards if card.get("status") in core_subagents.ACTIVE_STATUSES)
-        if live_cards:  # Data contract v37: the subagents that are 在做, whether the main model runs or not.
-            body["subagents_live"] = live_cards
+        if live_sub:  # Data contract v37: the subagents that are 在做, whether the main model runs or not.
+            body["subagents_live"] = live_sub
         if subagents_only:
             body["subagents_only"] = True
-            body["subagents_live"] = max(live_cards, self.live_subagents(topic))
         if not butler:
             try:
                 raw_councils = core_council.list_councils(state, topic)
@@ -936,11 +982,11 @@ class Collector:
 
     @staticmethod
     def gist(state, topic):
-        """The topic's 话题要点 (core/topic_gist.py) as the page shows it, COVEY_PROJECT_TIDY on: {essence, goal, involves, related,
+        """The topic's 话题要点 (core/topic_gist.py) as the page shows it: {essence, goal, involves, related,
         changed, updated_at}; None without one."""
         from covey.core import project_proposals, topic_gist
 
-        if not project_proposals.enabled():
+        if not (project_proposals.enabled() or core_web_archive.enabled()):
             return None
         return gist_view(topic_gist.read(state, topic))
 
@@ -948,7 +994,7 @@ class Collector:
         """``gist``, its gist.json read again only when its stamp moved (``kept_json``)."""
         from covey.core import project_proposals, topic_gist
 
-        if not project_proposals.enabled() or not topic or "/" in str(topic):
+        if not topic or "/" in str(topic) or not (project_proposals.enabled() or core_web_archive.enabled() or topic in self.archived):
             return None
         return gist_view(self.kept_json(topic_gist.path(state, topic))[0])
 
@@ -1522,9 +1568,12 @@ class Collector:
                 version = view["version"]
             except (OSError, ValueError):  # the rest of the project is still worth pushing
                 memory, library, version = [], [], ""
+            from covey.core import project_checklist
+            checklist_topics = sorted(project_checklist.active_topics(record))
             item = web_sync.item("project", pid, {
                 "title": str(record.get("name") or ""), "goal": project_lead.lead_goal(record), "status": word, "status_reason": why,
-                "lead_topic_key": lead, "topic_keys": members, "memory": memory, "memory_version": version, "library": library,
+                "lead_topic_key": lead, "topic_keys": members, "checklist_topic_keys": checklist_topics,
+                "memory": memory, "memory_version": version, "library": library,
                 "started_at": web_pairing.moment(record.get("created_at")), "updated_at": web_pairing.moment(record.get("updated_at"))})
             with self.shared.lock:
                 self.shared.project_rows[pid] = (basis, item)

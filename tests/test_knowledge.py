@@ -453,6 +453,38 @@ class TurnTest(StateCase):
         self.assertTrue(resumed.startswith("MSG\n\n"))
         self.assertNotIn("RULES", resumed)
 
+    def test_knowledge_cursor_catches_mid_turn_entries_ignores_failed_turns_and_resends_after_compaction(self):
+        from covey.core.trace_store import save_trace
+
+        self.env(**ON)
+        runs = self.app().runs
+        t0 = time.time() - 200
+        # Turn 4 started at t0 and ended at t0+100; Turn 5 failed later without touching the session.
+        write_job(self.ctx.state_dir, "om4", job_id=4, topic_id="t1", chat_id=GROUP, status="done", session_id="s1",
+                  timings={"backend_requested": t0, "execution_finished": t0 + 100})
+        write_job(self.ctx.state_dir, "om5", job_id=5, topic_id="t1", chat_id=GROUP, status="failed", session_id="s1",
+                  timings={"backend_requested": t0 + 120, "execution_finished": t0 + 130})
+        # Save an older entry and a mid-turn entry through knowledge.save, then adjust their timestamps.
+        old, _ = knowledge.save(self.ctx.state_dir, "owner", "fact", "更早的老知识")
+        mid, _ = knowledge.save(self.ctx.state_dir, "owner", "fact", "轮中由别的话题写入的事实")
+        kpath = Path(self.ctx.state_dir) / "knowledge" / "owner.jsonl"
+        rows = [json.loads(line) for line in kpath.read_text().splitlines() if line.strip()]
+        rows[0]["at"] = "2020-01-01T00:00:00+08:00"
+        rows[1]["at"] = time.strftime("%Y-%m-%dT%H:%M:%S+08:00", time.localtime(t0 + 50))
+        kpath.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n")
+        job6 = self.job(topic="t1", job_id=6, session_id="s1")
+        text6 = runs._with_rules(self.ctx, job6, "MSG", "RULES", fresh=False, rules_session=True)
+        self.assertIn("轮中由别的话题写入的事实", text6)
+        self.assertNotIn("更早的老知识", text6)
+        self.assertTrue(old["id"] and mid["id"])
+        # After compaction on Turn 6, Turn 7 receives full knowledge including older entries.
+        write_job(self.ctx.state_dir, "om6", job_id=6, topic_id="t1", chat_id=GROUP, status="done", session_id="s1",
+                  timings={"backend_requested": t0 + 150, "execution_finished": t0 + 160})
+        save_trace(self.ctx.state_dir, "om6", {"steps": {"c1": {"title": "压缩上下文", "status": "done", "started": t0 + 155}}})
+        job7 = self.job(topic="t1", job_id=7, session_id="s1")
+        text7 = runs._with_rules(self.ctx, job7, "MSG", "RULES", fresh=False, rules_session=True)
+        self.assertIn("更早的老知识", text7)
+
 
 class SpecsTest(StateCase):
     def test_the_tools_are_listed_only_where_the_variables_say_so(self):

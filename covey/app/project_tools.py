@@ -191,6 +191,122 @@ def project_topic_start(env, request):
     return answer if answer.get("ok") else {**answer, "text": "没有开出话题：" + answer["text"]}
 
 
+ADOPT_REFUSED = (
+    "不能在没有主人明确要求时自行把专项外的普通话题收进来；"
+    "若主人已明确要求收进，可在主人直接对话的这一轮调用，或在唤醒轮填 evidence（msg:<消息 id> 或 ask:<问题 token>）；"
+    "只读参考外部普通话题请用 topic_read。"
+)
+
+
+def _adopt_authorized(env, state: Path, record: dict, request) -> bool:
+    """Whether the lead's current call has owner authorization to adopt external ordinary topics into ``record``:
+    either this turn itself was triggered by the owner (direct Feishu/Web message or butler hand-on ``main-...``),
+    or an owner supplement was delivered into this running lead job, or explicit ``evidence`` (msg:<id> / ask:<token>) checks out."""
+    from covey.core.state import read_json
+
+    if _goal_change_authorized(env, state, record, request, 0.0):
+        return True
+    job_key = str(getattr(request, "job_key", "") or "")
+    if not job_key:
+        return False
+    deliv_dir = state / "interaction-deliveries"
+    if deliv_dir.is_dir():
+        prefixes = (*project_lead.OWNER_PREFIXES, "main-")
+        for dpath in deliv_dir.glob("*.json"):
+            drec = read_json(dpath, None)
+            if not isinstance(drec, dict) or str(drec.get("job_key") or "") != job_key:
+                continue
+            if drec.get("status") in ("sent", "read", "submitting", "held") and str(drec.get("message_id") or "").startswith(prefixes):
+                return True
+    return False
+
+
+def take_in(env, chat, pid, topic, why_text, *, verb="收进") -> str:
+    """Join an external ordinary topic into project ``pid`` under ``by='lead'`` via ``project_members.join_topic``.
+    Returns '' when joined, else the refusal reason (other project's, lead's, butler's, proxy's, or owner-removed ``never_auto``)."""
+    from covey.app.project_members import join_topic, wanted_topics
+
+    state = Path(env.state_dir)
+    label = topic_label(state, topic) or topic[:8]
+    joins, refused = wanted_topics(env, chat, [topic])
+    if refused or joins != [topic]:
+        why = refused[0]["why"] if refused else "不是主人私聊里的普通话题"
+        return f"{label} {why}，不能从这里{verb}。"
+    if proposals.never_auto(state, topic):
+        return f"{label} 被主人移出过专项，不能从这里收进来；要它进专项，请主人自己决定。"
+    try:
+        join_topic(
+            state,
+            pid,
+            topic,
+            why=" ".join(str(why_text or "").split())[:80] or "按主人要求收进专项",
+            by="lead",
+            log=getattr(getattr(env, "runtime", None), "log", None),
+        )
+    except (ValueError, KeyError) as exc:
+        return f"{label} 收不进这个专项：{exc}。"
+    tidy = getattr(env, "tidy", None)
+    if tidy is not None:
+        tidy.show_joined(topic, pid)
+    return ""
+
+
+def project_topic_add(env, request):
+    """Adopt one or more external ordinary topics into this project when explicitly requested by the owner, without steering them."""
+    pid, record = lead(env, request)
+    active(record, "收进话题")
+    state = Path(env.state_dir)
+    if not _adopt_authorized(env, state, record, request):
+        return reply(False, ADOPT_REFUSED)
+    chat = env.chat()
+    if not chat:
+        return reply(False, "找不到主人的私聊会话")
+    raw = request.args.get("threads")
+    if raw is None:
+        raw = request.args.get("topics")
+    if isinstance(raw, str):
+        refs = [p.strip() for p in re.split(r"[\s,，、;；]+", raw) if p.strip()]
+    elif isinstance(raw, (list, tuple)):
+        refs = [str(p or "").strip() for p in raw if str(p or "").strip()]
+    else:
+        refs = []
+    if not refs:
+        raise ValueError("threads 不能为空：列出要收进这个专项的话题 T 号（如 [\"T147\", \"T151\"]）")
+    if len(refs) > 10:
+        raise ValueError("一次最多收进 10 个话题")
+    why_note = " ".join(str(request.args.get("why") or "").split())[:80] or "按主人要求收进专项"
+    existing = set(record.get("threads") or ())
+    joined_labels, already_labels, refused_lines = [], [], []
+    for ref in refs:
+        found = butler_topics.topic_ref(env, chat, ref)
+        if isinstance(found, str):
+            refused_lines.append(f"{ref}：{found}")
+            continue
+        tid = found[0]
+        lbl = topic_label(state, tid) or tid[:8]
+        if tid in existing:
+            if lbl not in already_labels:
+                already_labels.append(lbl)
+            continue
+        err = take_in(env, chat, pid, tid, why_note, verb="收进专项")
+        if err:
+            refused_lines.append(err)
+        else:
+            existing.add(tid)
+            joined_labels.append(lbl)
+    if joined_labels:
+        acted(env, pid, request, "add")
+    parts = []
+    if joined_labels:
+        parts.append(f"已把 {'、'.join(joined_labels)} 收进专项（不打断在跑的任务）。")
+    if already_labels:
+        parts.append(f"{'、'.join(already_labels)} 本来就在这个专项里。")
+    if refused_lines:
+        parts.append("未收进：" + "；".join(refused_lines))
+    ok = bool(joined_labels or already_labels) and not (refused_lines and not joined_labels and not already_labels)
+    return reply(ok, " ".join(parts) or "没有可收进的话题。", joined=joined_labels, already=already_labels, refused=refused_lines)
+
+
 def project_topic_send(env, request):
     pid, record = lead(env, request)
     active(record, "给话题加话")
@@ -202,8 +318,23 @@ def project_topic_send(env, request):
     if wrong:
         return reply(False, wrong)
     topic = found[1].topic_id
+    state = Path(env.state_dir)
     if topic not in (record.get("threads") or ()):
-        refused = take_in(env, chat, pid, topic, request.args.get("text"))
+        label = topic_label(state, topic) or topic[:8]
+        if not _adopt_authorized(env, state, record, request):
+            return reply(
+                False,
+                f"{label} 不是这个专项的话题，不能在没有主人明确要求时自行收进或加话"
+                "（只读参考请用 topic_read；若主人已明确要求收进，请填 evidence 如 msg:<消息 id>）。",
+            )
+        refused = take_in(
+            env,
+            chat,
+            pid,
+            topic,
+            f"负责人按主人要求收进并加话：{' '.join(str(request.args.get('text') or '').split())[:60]}",
+            verb="加话",
+        )
         if refused:
             return reply(False, refused)
     args = {"topic": topic, "text": request.args.get("text"), "note": request.args.get("note"),
@@ -223,30 +354,6 @@ def files_left(env, request, answer):
         return answer
     return {**answer, "text": answer["text"] + f" 主人这一轮的附件（{butler_handoff.summary(files)}）没有转给它。"
             "要它看，用 project_topic_send 点名 attachments（如 [\"图片 1\"]）。"}
-
-
-def take_in(env, chat, pid, topic, text) -> str:
-    """An ordinary topic the lead gives work to joins the project first: app/project_members.py
-    join_topic, its running turn and the question it waits on left as they are. '' when it joined; else why it cannot (a lead's,
-    another project's, the butler's, one the owner took out of a project)."""
-    from covey.app.project_members import join_topic, wanted_topics
-
-    state = Path(env.state_dir)
-    label = topic_label(state, topic) or topic[:8]
-    joins, refused = wanted_topics(env, chat, [topic])
-    if refused or joins != [topic]:
-        why = refused[0]["why"] if refused else "不是主人私聊里的普通话题"
-        return f"{label} {why}，不能从这里给它加话。"
-    if proposals.never_auto(state, topic):
-        return f"{label} 被主人移出过专项，不能从这里收进来；要它做事，请主人自己决定。"
-    try:
-        join_topic(state, pid, topic, why=f"负责人给它加话：{' '.join(str(text or '').split())[:60]}", by="lead", log=env.runtime.log)
-    except (ValueError, KeyError) as exc:
-        return f"{label} 收不进这个专项：{exc}。"
-    tidy = getattr(env, "tidy", None)
-    if tidy is not None:
-        tidy.show_joined(topic, pid)
-    return ""
 
 
 STOP_NOTE = "负责人按主人的意思停了这个话题"
@@ -426,13 +533,74 @@ def project_ask_close(env, request):
                  "这不算主人的回答，也不算同意或授权：还要他定的，用 project_ask 再问。", closed=1, token=target["token"])
 
 
+def _ts_of(value) -> float:
+    from covey.core.state import epoch_seconds
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return float(epoch_seconds(value) or 0.0)
+
+
+def _goal_change_authorized(env, state: Path, record: dict, request, locked_at: float) -> bool:
+    """Whether updating an already-written ``lead_goal`` is backed by a newer owner message or owner answer."""
+    from covey.core import board_read
+    from covey.core.jobs import find_job_record
+
+    job = find_job_record(state, str(request.job_key or "")) or {}
+    msg_id = str(job.get("message_id") or "")
+    job_at = _ts_of((job.get("timings") or {}).get("received")) or _ts_of(job.get("created_at")) or float(board_read.ended_at(job) or 0.0)
+    if (project_lead.owner_message(job) or msg_id.startswith("main-")) and (job_at >= locked_at or locked_at <= 0):
+        return True
+    ev_raw = str(request.args.get("evidence") or "").strip()
+    if not ev_raw:
+        return False
+    project_topics = {str(record.get("lead_topic_id") or ""), *(t for t in record.get("threads") or () if isinstance(t, str))}
+    for token in (part.strip() for part in ev_raw.replace("，", ",").replace("；", ",").split(",") if part.strip()):
+        if token.startswith("msg:"):
+            mid = token[4:].strip()
+            found = find_job_record(state, mid) or {}
+            found_at = float(board_read.ended_at(found) or 0.0) or _ts_of(found.get("created_at"))
+            if (found.get("topic_id") in project_topics and project_lead.owner_message(found)
+                    and found_at > locked_at):
+                return True
+        elif token.startswith("ask:"):
+            qtok = token[4:].strip()
+            qpath = state / "questions" / f"{qtok}.json"
+            qrec = read_object(qpath) if qpath.is_file() else {}
+            ans_at = _ts_of(qrec.get("answered_at")) or _ts_of(qrec.get("updated_at")) or _ts_of(qrec.get("created_at"))
+            by_party = (qrec.get("answer_by") or {}).get("party") if isinstance(qrec.get("answer_by"), dict) else ""
+            if (qrec.get("topic_id") in project_topics and qrec.get("status") == "answered"
+                    and by_party in ("", "owner") and triage.state(qrec) != triage.ANSWERED and ans_at > locked_at):
+                return True
+    return False
+
+
 def project_goal(env, request):
-    """The project's goal as the lead keeps it: the record's ``lead_goal`` {text, at, job}. The record's ``goal`` stays what
-    the project was opened with (the owner's words, or the work it took over), which reads as no goal."""
-    pid, _ = lead(env, request)
+    """The project's goal as the lead keeps it: the record's ``lead_goal`` {text, at, job}. Once written, changing it requires
+    a newer owner turn or explicit ``evidence`` (msg:<id> or ask:<token>) so the lead cannot silently widen or shrink the goal."""
+    pid, record = lead(env, request)
+    active(record, "改专项目标")
     text = text_of(request.args)
+    state = Path(env.state_dir)
+    existing = record.get("lead_goal") if isinstance(record.get("lead_goal"), dict) else None
+    if existing and str(existing.get("text") or "").strip():
+        if str(existing.get("text") or "").strip() == text:
+            return reply(True, "专项的目标没变：" + text)
+        locked_at = float(existing.get("at") or 0.0)
+        if not _goal_change_authorized(env, state, record, request, locked_at):
+            return reply(
+                False,
+                "专项的目标已锁定，不能在没有主人新要求的情况下自行修改或扩大范围。"
+                "若主人已在消息或问题卡中改了要求，请填 evidence（msg:<消息 id> 或 ask:<问题 token>）；"
+                "若推进中长出了独立的另一件事，请用 project_branch 分出新专项，或先用 project_ask 问主人。",
+            )
 
     def change(data):
+        prev = data.get("lead_goal")
+        if isinstance(prev, dict) and prev.get("text"):
+            hist = list(data.get("goal_history") or ())
+            hist.append(dict(prev))
+            data["goal_history"] = hist[-20:]
         data["lead_goal"] = {"text": text, "at": time.time(), "job": str(request.job_key or "")}
     projects.update(env.state_dir, pid, change)
     return reply(True, "已记下专项的目标：" + text)
@@ -558,7 +726,7 @@ def _member_ref(env, record, ref, where, state, chat) -> tuple[str, str]:
         return "", f"{where}：{found}"
     if found[1].topic_id not in (record.get("threads") or ()):
         label = topic_label(state, found[1].topic_id) or found[1].topic_id[:8]
-        return "", f"{label} 不是这个专项的话题：先用 project_topic_send 把它收进来，或换成专项里交付这一条的话题。"
+        return "", f"{label} 不是这个专项的话题：请换成专项里交付这一条的话题。"
     return found[1].topic_id, ""
 
 
@@ -737,10 +905,25 @@ def project_downgrade(env, request):
     return reply(True, "专项已降为普通话题，专项卡缩成一行，之后不会再叫醒你。" + nxt, topics=labels, said=said)
 
 
-TOOLS = {"project_topic_start": project_topic_start, "project_topic_send": project_topic_send,
+def project_branch(env, request):
+    """Split/branch an independent new project out of the current project, carrying long-term memory seeds."""
+    pid, record = lead(env, request)
+    active(record, "分出新专项")
+    projects_feat = getattr(env, "projects", None)
+    if projects_feat is None:
+        from covey.app.projects import Projects
+        projects_feat = Projects(env)
+    answer = projects_feat.branch(request, pid, record, request.args or {})
+    if answer.get("ok"):
+        acted(env, pid, request, "branch")
+    return answer
+
+
+TOOLS = {"project_topic_start": project_topic_start, "project_topic_add": project_topic_add,
+         "project_topic_send": project_topic_send,
          "project_topic_stop": project_topic_stop,
          "project_note": project_note, "project_ask": project_ask, "project_ask_close": project_ask_close,
          "project_goal": project_goal, "project_remember": project_remember, "project_memory_revise": project_memory_revise,
          "project_style": project_style, "project_finish": project_finish, "project_answer": project_answer,
          "project_escalate": project_escalate, "project_checklist": project_checklist,
-         "project_downgrade": project_downgrade}
+         "project_downgrade": project_downgrade, "project_branch": project_branch}

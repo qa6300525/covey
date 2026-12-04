@@ -123,11 +123,20 @@ class Applier:
             if not project_loop.make_room(state, self.runtime.log).ok:
                 return False, f"已经有 {projects.MAX_ACTIVE} 个专项在做，都还有事在做，没拆"
             name = str(record.get("name") or "")
-            for topic in movable:
-                leave_topic(state, pid, topic, went=f"拆去了新专项「{name[:30]}」")
+            moved = [topic for topic in movable if leave_topic(state, pid, topic, went=f"拆去了新专项「{name[:30]}」")]
             made = self.create(ctx, chat, {**record, "topics": movable}, owner_named=False)
             if not made:
+                for topic in moved:
+                    try:
+                        join_topic(state, pid, topic, by="tidy", log=self.runtime.log)
+                    except (ValueError, KeyError, OSError):
+                        pass
                 return False, "没拆成"
+            from covey.core import project_memory
+            try:
+                project_memory.seed_from(state, pid, made)
+            except (OSError, ValueError, KeyError):
+                pass
             words = f"已拆出专项「{name}」" + (f"（{gone}，没带上）" if gone else "")
             if self.fold_if_empty(state, pid):
                 words += f"；「{current.get('name')}」的话题都拆走了，已收起"

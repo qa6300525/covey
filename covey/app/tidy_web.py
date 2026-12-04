@@ -119,14 +119,15 @@ class WebSide:
         ctx, ok = SimpleNamespace(state_dir=state, profile=getattr(self.env, "profile", None)), choice == "ok"
         own = str((record.get("card") or {}).get("message_id") or "")
         if record.get("kind") == proposals.CREATE and own:
-            outcome = self.clicks.decide(ctx, chat, {}, {"kind": cards.CREATE_KIND if ok else cards.DECLINE_KIND, "proposal": pid}, own)
+            outcome = self.clicks.decide(ctx, chat, {}, {"kind": cards.CREATE_KIND if ok else cards.DECLINE_KIND, "proposal": pid},
+                                         own, immediate=True)
         else:
             run = str(record.get("run") or "")
             saved = read_object(facts.run_path(state, run)) if run.replace("-", "").isalnum() else {}
             if not saved:
                 return False, "这条建议的整理卡找不到了"
             outcome = self.clicks.row_click(ctx, chat, {}, {"kind": cards.OK_KIND if ok else cards.DECLINE_KIND, "run": run, "proposal": pid},
-                                     str(saved.get("message_id") or ""))
+                                            str(saved.get("message_id") or ""), immediate=True)
         if outcome in WEB_REFUSED:
             return False, WEB_REFUSED[outcome]
         after = proposals.read_proposal(state, pid)

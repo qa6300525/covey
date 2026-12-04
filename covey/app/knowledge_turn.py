@@ -13,30 +13,35 @@ from __future__ import annotations
 from covey.app.prompts import knowledge_block
 from covey.core import knowledge, turn_source
 from covey.core import memory as core_memory
-from covey.core.board_read import ended_at
+from covey.core.board_read import ended_at, timings_of
 from covey.core.jobs import jobs_dir
 from covey.core.butler import is_butler_topic
 from covey.core.butler_opened import handed_on
+from covey.core.metrics import run_start
 from covey.core.redaction import topic_redaction
-from covey.core.statuses import RUNNING
 from covey.core.store import directory_store
 from covey.core.topics import proxy_topic
 
+SEEN_STATUSES = frozenset({"done", "continued", "waiting_user"})
+
 
 def previous_turn(state_dir, topic_id, job_id) -> tuple[float | None, set]:
-    """(when the latest earlier turn of ``topic_id`` ended, the keys of the topic's earlier turns); None without one."""
-    ended, keys = None, set()
+    """(when the latest earlier settled turn of ``topic_id`` began—falling back to its end time when ``run_start`` is
+    absent—so entries added while it ran are not missed and failed/untouched turns do not advance the cursor; and the
+    keys of the topic's earlier turns); None without one."""
+    cursor, keys = None, set()
     for _, record in directory_store(jobs_dir(state_dir)).query(topic_id=topic_id):
         try:
             number = int(record.get("job_id") or 0)
         except (TypeError, ValueError):
             continue
-        if number >= int(job_id or 0) or record.get("status") in RUNNING or not record.get("status"):
+        if number >= int(job_id or 0) or record.get("status") not in SEEN_STATUSES:
             continue
         keys.add(str(record.get("key") or ""))
-        at = ended_at(record)
-        ended = at if ended is None else max(ended, at)
-    return ended, keys
+        begun = run_start(timings_of(record))
+        at = begun if begun is not None else ended_at(record)
+        cursor = at if cursor is None else max(cursor, at)
+    return cursor, keys
 
 
 def block(ctx, job, *, owner_turn, resumed: bool) -> str:

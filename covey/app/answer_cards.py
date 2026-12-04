@@ -286,11 +286,14 @@ def asked(state_dir, record, *, topic_id="", at=(), profile=None, fetch=None, lo
                             if isinstance(timings.get(stage), (int, float))), 0)
         return time.strftime("%H:%M", time.localtime(at_time)) if at_time else ""
 
-    who = speaker(state_dir, str(topic_id or get("topic_id") or ""), str(get("chat_id") or ""), log)
-    picture = avatar(state_dir, str(topic_id or get("topic_id") or ""), str(get("chat_id") or ""), profile, log) if who else ""
+    tid = str(topic_id or get("topic_id") or "")
+    cid = str(get("chat_id") or "")
+    who = speaker(state_dir, tid, cid, log)
+    picture = avatar(state_dir, tid, cid, profile, log) if who else ""
+    origin = topic_origin_meta(state_dir, tid, cid, log)
     if projects.own_message(str(get("message_id") or "")) or collab.own_message(str(get("message_id") or "")):
         # A project's lead woken by the Bridge or handed the butler's words: the owner asked nothing here; who speaks.
-        return ask_block("", at=time_of_day(), who=who, doing="report", avatar=picture)
+        return ask_block("", at=time_of_day(), who=who, doing="report", avatar=picture, **origin)
     text = str(get("user_text") or "")
     answer = text.lstrip().startswith(ANSWER_HEADING)
     words = " ".join(str(get("asked_text") or "").split())
@@ -332,7 +335,24 @@ def asked(state_dir, record, *, topic_id="", at=(), profile=None, fetch=None, lo
 
         return answer_block(parts, words, at=when)
     return ask_block(words, verb="你答" if answer else "你问", at=when, url=url, who=who, doing=doing, avatar=picture,
-                     full=full, parts=parts)
+                     full=full, parts=parts, **origin)
+
+
+def topic_origin_meta(state_dir, topic_id, chat_id="", log=None) -> dict:
+    """Scope and web deep-link fields for ``ask_block`` of a listed topic; {} for butler/lead or on error."""
+    if not topic_id:
+        return {}
+    try:
+        from covey.core.board_read import listed, topic_origin
+
+        if chat_id and not listed(topic_id, chat_id):
+            return {}
+        found = topic_origin(state_dir, topic_id)
+        return {k: v for k, v in found.items() if k in ("scope", "project_id", "web_url", "web_label") and v}
+    except Exception as exc:  # noqa: BLE001 - the block goes without extra origin meta
+        if log is not None:
+            log(f"origin meta unavailable topic={str(topic_id)[:12]}: {type(exc).__name__}")
+        return {}
 
 
 def speaker(state_dir, topic_id, chat_id, log=None) -> str:

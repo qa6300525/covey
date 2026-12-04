@@ -41,9 +41,9 @@ LEAD = projects.lead_topic_id(CHAT, PID)
 ON = {projects.ENV: "1"}
 NOW = 1_800_000_000.0
 LEAD_NAMES = ["topics_list", "topics_search", "topic_read", "workspaces_list", "models_health",
-              "project_topic_start", "project_topic_send", "project_topic_stop", "project_note", "project_ask",
+              "project_topic_start", "project_topic_add", "project_topic_send", "project_topic_stop", "project_note", "project_ask",
               "project_ask_close", "project_goal", "project_remember", "project_memory_revise",
-              "project_style", "project_finish"]
+              "project_style", "project_finish", "project_branch"]
 
 
 class Case(unittest.TestCase):
@@ -286,6 +286,46 @@ class RebuildTest(Case):
         ctx = SimpleNamespace(state_dir=self.state, model="m")
         with mock.patch.dict(os.environ, {projects.ENV: ""}):
             self.assertEqual(project_lead.settle_session(ctx, job, sessions, SimpleNamespace(), 7, "sid"), (7, "sid"))
+
+    def test_rebuild_uses_tool_step_count_zero_fallback_window_share_and_detects_compaction(self):
+        from covey.core.trace_store import save_trace
+
+        # tool_step_count (the real job field) divides raw input_tokens; 400k over 3 steps -> 100k -> no rebuild.
+        self.last(input_tokens=400_000, tool_step_count=3)
+        self.assertEqual(self.reason(), "")
+
+        # context_tokens=0 falls through to REBUILD_TURNS_FALLBACK instead of short-circuiting.
+        for n in range(1, project_lead.REBUILD_TURNS_FALLBACK + 1):
+            self.lead_job(f"lead-{n}", job_id=n, status="done", model="claude-opus-5",
+                          session_id="sid-zero", context_tokens=0, timings={"execution_finished": NOW - 60})
+        self.assertIn("已连着", project_lead.rebuild_reason(
+            self.state, LEAD, "lead-99", "claude-opus-5", NOW, session_id="sid-zero"))
+
+        # 200k window triggers rebuild past 82% even under RESET_TOKENS=300k.
+        self.lead_job("lead-100", job_id=100, status="done", model="claude-opus-5",
+                      session_id="sid-win", context_tokens=170_000, context_window=200_000,
+                      timings={"execution_finished": NOW - 60})
+        self.assertIn("170000", project_lead.rebuild_reason(
+            self.state, LEAD, "lead-101", "claude-opus-5", NOW, session_id="sid-win"))
+
+        # lead_resume_rules reminds of the mcp__bridge__ prefix.
+        self.assertIn("mcp__bridge__", project_lead.lead_resume_rules())
+
+        # When the previous turn in the same session compacted, lead_turn sends full lead_rules and full pack.
+        from covey.core.harness import BridgeContext
+
+        save_trace(self.state, "lead-100", {"steps": {"c1": {"title": "压缩上下文", "status": "done", "started": NOW}}})
+        ctx = BridgeContext(
+            profile=None, workspace_name="ws", default_workdir=self.state, workdir=self.state,
+            state_dir=self.state, history_path=self.state / "topics" / LEAD / "history.jsonl",
+            session_path=self.state / "topics" / LEAD / "claude_session_id", sessions_dir=self.state,
+            model="claude-opus-5", effort="", timeout=0, backend_cmd="claude", skip_permissions=True,
+            options={}, topic_id=LEAD,
+        )
+        job = SimpleNamespace(topic_id=LEAD, chat_id=CHAT, message_id="lead-101", job_id=101, kind="chat")
+        _, msg = project_lead.lead_turn(ctx, job, "继续推进", "sid-win", self.logs.append, Path("."))
+        self.assertIn("[负责人规则]", msg)
+        self.assertNotIn("[负责人规则（续接）]", msg)
 
 
 class SessionPointerTest(unittest.TestCase):
@@ -656,18 +696,16 @@ class SendToolsTest(ToolsCase):
                     origin={"title": "别的"}, **fields)
         return topic
 
-    def test_an_ordinary_topic_the_lead_writes_to_joins_the_project_first(self):
-        """The owner, 2026-11-19: the lead opened new topics for two bugs T519 already covered, since it could not write to a
-        topic outside the project. Now project_topic_send takes it in (join_topic, by the lead), then sends."""
+    def test_an_ordinary_topic_outside_the_project_is_not_silently_taken_in(self):
+        """project_topic_send only writes to the project's own member topics; external ordinary topics stay outside."""
         self.opened()
         other = self.ordinary("om_other", 77)
         answer = self.tool("project_topic_send", request_id="s77", thread="T77", text="顺便看下这个")
-        found = projects.topic_project(self.state, other)
-        self.assertIsNotNone(found, answer)
-        self.assertEqual((found.id, found.role), (PID, projects.MEMBER))
+        self.assertFalse(answer["ok"])
+        self.assertIn("不是这个专项的话题", answer["text"])
+        self.assertIsNone(projects.topic_project(self.state, other))
         record = projects.read_record(self.state, PID)
-        self.assertIn(other, record["threads"])
-        self.assertEqual([(row["topic"], row["by"]) for row in record["joins"]][-1], (other, "lead"))
+        self.assertNotIn(other, record["threads"])
 
     def test_another_projects_topic_a_topic_taken_out_and_the_lead_are_refused(self):
         self.opened()
@@ -679,7 +717,7 @@ class SendToolsTest(ToolsCase):
         project_proposals.change_topic(self.state, kept, lambda flags: flags.update(never_auto=True))
         answer = self.tool("project_topic_send", thread="T78", text="x")
         self.assertFalse(answer["ok"])
-        self.assertIn("移出过", answer["text"])
+        self.assertIn("不是这个专项的话题", answer["text"])
         self.assertIsNone(projects.topic_project(self.state, kept))
         self.assertFalse(self.tool("project_topic_send", thread="T9999", text="x")["ok"])
         self.assertFalse(self.tool("project_topic_send", thread=LEAD, text="x")["ok"])  # The lead itself is no thread.

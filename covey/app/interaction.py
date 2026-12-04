@@ -106,17 +106,31 @@ def _record_turn_metric(cards, ctx, job, kind, data):
     elif kind == "subtask_usage":
         # The main task's fields keep their scope (parent_turn); this one adds the subtasks.
         upsert_job_record(ctx.state_dir, job.message_id, subtask_usage=trace.subtask_usage)
+        if isinstance(data.get("agents"), dict):
+            try:
+                core_subagents.record_usage(
+                    ctx.state_dir,
+                    topic_id=str(getattr(job, "topic_id", "") or getattr(ctx, "topic_id", "") or ""),
+                    agents_usage=data["agents"],
+                )
+            except (OSError, ValueError):  # observability never interrupts a turn
+                pass
         cards.queue_trace(ctx, job, False)
     elif kind == "redaction":
         cards.queue_trace(ctx, job, False)  # The process record keeps it for 任务详情.
     else:
+        extra = {key: getattr(trace, key) for key in CONTEXT_FIELDS if getattr(trace, key, None)}
+        if getattr(trace, "model", None):
+            extra["resolved_model"] = trace.model
+        cost = data.get("cost_usd")
+        if type(cost) in (int, float) and cost == cost and 0 <= cost < 1e9:
+            extra["cost_usd"] = round(float(cost), 6)
         upsert_job_record(ctx.state_dir, job.message_id, output_tokens=trace.output_tokens,
             input_tokens=getattr(trace, "input_tokens", None), input_tokens_scope="parent_turn",
             cache_read_tokens=getattr(trace, "cache_read_tokens", None),
             cache_write_tokens=getattr(trace, "cache_write_tokens", None),
             output_tokens_scope="parent_turn", measured_output_tokens=trace.measured_output_tokens,
-            generation_seconds=trace.generation_seconds,
-            **{key: getattr(trace, key) for key in CONTEXT_FIELDS if getattr(trace, key, None)})
+            generation_seconds=trace.generation_seconds, **extra)
         cards.queue_trace(ctx, job, False)
 
 
@@ -192,11 +206,32 @@ class Interaction:
                 try:
                     core_subagents.record_event(
                         ctx.state_dir,
-                        topic_id=str(job.topic_id or ctx.topic_id or ""),
+                        topic_id=str(getattr(job, "topic_id", "") or getattr(ctx, "topic_id", "") or ""),
                         parent_thread_id=str(getattr(job, "session_id", "") or ""),
                         agent_id=str(data.get("id") or ""),
                         data=data,
                         model=str(getattr(ctx, "model", "") or ""),
+                        harness=str(getattr(self.harness, "name", "") or ""),
+                    )
+                except (OSError, ValueError):  # observability never interrupts a turn
+                    pass
+            elif kind == "tool" and data.get("child_id"):
+                try:
+                    core_subagents.record_step(
+                        ctx.state_dir,
+                        topic_id=str(getattr(job, "topic_id", "") or getattr(ctx, "topic_id", "") or ""),
+                        agent_id=str(data.get("child_id") or ""),
+                        step_data=data,
+                    )
+                except (OSError, ValueError):  # observability never interrupts a turn
+                    pass
+            elif kind == "progress_note" and data.get("child_id") and data.get("text"):
+                try:
+                    core_subagents.record_note(
+                        ctx.state_dir,
+                        topic_id=str(getattr(job, "topic_id", "") or getattr(ctx, "topic_id", "") or ""),
+                        agent_id=str(data.get("child_id") or ""),
+                        text=str(data.get("text") or ""),
                     )
                 except (OSError, ValueError):  # observability never interrupts a turn
                     pass
@@ -222,6 +257,27 @@ class Interaction:
                 # Sent as the turn closes, before the worker has its outcome: a stop is already known.
                 trace.finish(stopped=job.cancel_event.is_set())
                 self.cards.queue_trace(ctx, job, True)
+            tid = str(getattr(job, "topic_id", "") or getattr(ctx, "topic_id", "") or "")
+            if getattr(job, "agents", None) and (job.cancel_event.is_set() or getattr(self.harness, "name", "") != "codex"):
+                try:
+                    core_subagents.finish_turn_subagents(
+                        ctx.state_dir,
+                        topic_id=tid,
+                        agent_ids=list(job.agents),
+                        stopped=job.cancel_event.is_set(),
+                    )
+                except (OSError, ValueError):  # observability never interrupts a turn
+                    pass
+            if tid and getattr(self.harness, "name", "") != "codex":
+                try:
+                    core_subagents.reconcile_orphan_subagents(
+                        ctx.state_dir,
+                        topic_id=tid,
+                        grace_seconds=core_subagents.ORPHAN_GRACE_SECONDS,
+                        reason="主轮次已结束，前序子 Agent 未收到结束事件，已自动标记中断",
+                    )
+                except (OSError, ValueError):  # observability never interrupts a turn
+                    pass
             return
         if kind in {"question", "turn_finished", "cancel_questions"}:
             if kind == "question" and quick_held(job):

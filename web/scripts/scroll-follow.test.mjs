@@ -233,3 +233,9 @@ test('后退回到离开时的位置：离底部远不跟随（刷新不把你�
   assert.equal(s.follow, true);
   assert.equal(F.showLatest(s, low), false);
 });
+
+test('手机抽屉点「话题」打开时回到顶部，不再强制跳到中段 #side-topics（T162）', () => {
+  const shell = readFileSync(join(CV, 'Shell.tsx'), 'utf8');
+  assert.doesNotMatch(shell, /getElementById\(`side-\$\{ui\.focus\}`\)\?\.scrollIntoView/u, '不再按 ui.focus=topics 把抽屉滚到中段 #side-topics');
+  assert.match(shell, /if \(!drawer \|\| !open\) return;[\s\S]*?if \(scroller\.current\) scroller\.current\.scrollTop = 0;[\s\S]*?\}, \[drawer, open, ui\.focus\]\);/u, '仅在手机抽屉打开切换时回到顶部，不依赖快照刷新');
+});

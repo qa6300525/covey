@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import atexit
-from collections import OrderedDict
 import os
 from pathlib import Path
 import sqlite3
@@ -15,7 +14,8 @@ DB_FILENAME = ".store.sqlite3"
 _MAX_CONNS = 24
 _CHUNK = 400
 _POOL_LOCK = threading.Lock()
-_POOL: OrderedDict[tuple[int, int, str], sqlite3.Connection] = OrderedDict()
+_POOL: dict[tuple[int, int, str], sqlite3.Connection] = {}
+_TLS = threading.local()
 
 
 def _safe_close(conn: sqlite3.Connection) -> None:
@@ -29,6 +29,9 @@ def close_all() -> None:
     with _POOL_LOCK:
         conns = list(_POOL.values())
         _POOL.clear()
+    tls_conns = getattr(_TLS, "conns", None)
+    if isinstance(tls_conns, dict):
+        tls_conns.clear()
     for conn in conns:
         _safe_close(conn)
 
@@ -58,19 +61,28 @@ def _connect(directory: Path) -> sqlite3.Connection | None:
     pid = os.getpid()
     tid = threading.get_ident()
     key = (pid, tid, path_str)
-    to_close: list[sqlite3.Connection] = []
-    with _POOL_LOCK:
-        conn = _POOL.get(key)
-        if conn is not None:
-            if db_path.exists():
-                _POOL.move_to_end(key)
-                return conn
-            _POOL.pop(key, None)
-            to_close.append(conn)
-    for c in to_close:
-        _safe_close(c)
-    to_close = []
+
+    # Fast path: thread-local connection (never evicted or closed by another live thread).
+    tls_conns: dict[str, tuple[int, sqlite3.Connection]] | None = getattr(_TLS, "conns", None)
+    if tls_conns is None:
+        tls_conns = {}
+        _TLS.conns = tls_conns
+    cached = tls_conns.get(path_str)
+    if cached is not None:
+        cached_pid, cached_conn = cached
+        if cached_pid == pid and db_path.exists():
+            # Verify not closed by close_all() from another thread.
+            with _POOL_LOCK:
+                if _POOL.get(key) is cached_conn:
+                    return cached_conn
+        tls_conns.pop(path_str, None)
+        with _POOL_LOCK:
+            if _POOL.get(key) is cached_conn:
+                _POOL.pop(key, None)
+        _safe_close(cached_conn)
+
     conn: sqlite3.Connection | None = None
+    to_close: list[sqlite3.Connection] = []
     try:
         created = not db_path.exists()
         conn = sqlite3.connect(str(db_path), timeout=3.0, isolation_level=None, check_same_thread=False)
@@ -82,6 +94,7 @@ def _connect(directory: Path) -> sqlite3.Connection | None:
         conn.executescript(_SCHEMA)
         alive_tids = {t.ident for t in threading.enumerate() if t.ident is not None}
         with _POOL_LOCK:
+            # Only reap connections belonging to exited threads or old PIDs; never evict a live thread's connection.
             for k in list(_POOL):
                 if k[0] != pid or k[1] not in alive_tids:
                     to_close.append(_POOL.pop(k))
@@ -89,10 +102,7 @@ def _connect(directory: Path) -> sqlite3.Connection | None:
             if prev is not None and prev is not conn:
                 to_close.append(prev)
             _POOL[key] = conn
-            while len(_POOL) > _MAX_CONNS:
-                _, old_conn = _POOL.popitem(last=False)
-                if old_conn is not conn:
-                    to_close.append(old_conn)
+        tls_conns[path_str] = (pid, conn)
         for c in to_close:
             _safe_close(c)
         return conn

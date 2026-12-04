@@ -37,7 +37,7 @@ def reduce_subtask_usage(data):
     agents = data.get("agents")
     if not isinstance(agents, dict):
         return None
-    levels, rows = {}, []
+    levels, rows, by_model = {}, [], {}
     for agent in agents.values():
         if not isinstance(agent, dict):
             return None
@@ -51,9 +51,18 @@ def reduce_subtask_usage(data):
         bucket["count"] += 1
         for key in USAGE_FIELDS:
             bucket[key] = None if bucket[key] is None or counts[key] is None else bucket[key] + counts[key]
+        raw_model = agent.get("model")
+        if isinstance(raw_model, str) and raw_model.strip() and counts["output_tokens"] is not None:
+            m_key = raw_model.strip()[:200]
+            if m_key in by_model or len(by_model) < 16:
+                m_bucket = by_model.setdefault(m_key, {key: 0 for key in USAGE_FIELDS})
+                for key in USAGE_FIELDS:
+                    m_bucket[key] += counts[key] or 0
         rows.append({"name": str(agent.get("name") or "子任务")[:80], "level": level, **counts})
     report = {"count": len(rows), "levels": [levels[level] for level in sorted(levels)],
               "unreported": non_negative_int(data.get("unreported")) or 0, "pending": non_negative_int(data.get("pending")) or 0}
+    if by_model:
+        report["models"] = by_model
     if len(rows) <= SUBTASK_ROWS:
         report["agents"] = sorted(rows, key=lambda row: row["level"])
     return report

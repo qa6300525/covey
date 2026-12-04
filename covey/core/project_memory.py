@@ -305,17 +305,24 @@ VICTIMS = (lambda row: bool(row["deleted"]),
            lambda row: not row["deleted"])
 
 
-def _victim(rows):
-    """The entry that goes when ``rows`` are past a limit: the oldest that the first of ``VICTIMS`` with one says; never a style
-    line. None when only style lines are left."""
-    for test in VICTIMS:
+def _victim(rows, meta=None):
+    """The entry that goes when ``rows`` are past a limit: the oldest tombstone, then settled history (done/superseded),
+    then answers, lead facts/contacts, other lead notes, owner's own words; never a style line. None when only style
+    lines are left."""
+    meta = meta or {}
+    tiers = (
+        VICTIMS[0],
+        lambda row: not row["deleted"] and (meta.get(row["id"]) or {}).get("valid") in SETTLED,
+        *VICTIMS[1:],
+    )
+    for test in tiers:
         found = next((row for row in rows if row["kind"] != "style" and test(row)), None)
         if found is not None:
             return found
     return None
 
 
-def _fitted(rows, now) -> tuple[list, list]:
+def _fitted(rows, now, meta=None) -> tuple[list, list]:
     """(``rows`` inside the limits, the live entries that had to go): tombstones past ``TOMB_DAYS`` gone, then the oldest ones past
     ``MAX_TOMBSTONES``, then, until the count and the size fit, ``_victim`` after ``_victim``."""
     cutoff = now - TOMB_DAYS * 86400
@@ -324,7 +331,7 @@ def _fitted(rows, now) -> tuple[list, list]:
         rows.remove(next(row for row in rows if row["deleted"]))
     gone = []
     while sum(1 for row in rows if not row["deleted"]) > MAX_ENTRIES or len(dumps(rows).encode()) > MAX_BYTES:
-        victim = _victim(rows)
+        victim = _victim(rows, meta)
         if victim is None:
             break
         rows.remove(victim)
@@ -333,8 +340,8 @@ def _fitted(rows, now) -> tuple[list, list]:
     return rows, gone
 
 
-def _fit(rows, now) -> list:
-    return _fitted(rows, now)[0]
+def _fit(rows, now, meta=None) -> list:
+    return _fitted(rows, now, meta)[0]
 
 
 def _keep_gone(state_dir, project_id, gone, now, meta) -> None:
@@ -370,7 +377,7 @@ def _edit(state_dir, project_id, edit, also=None, now=None):
         rows = _merge([dict(row) for row in before], _legacy_rows(record))
         meta = {key: dict(value) for key, value in meta_before.items()}
         box.append(edit(rows, meta))
-        rows, gone = _fitted(rows, stamp)
+        rows, gone = _fitted(rows, stamp, meta)
         ids = {row["id"] for row in (*rows, *before)}
         meta = {key: _meta(value) for key, value in meta.items() if key in ids and _meta(value)}
         if meta != meta_before:
@@ -383,6 +390,81 @@ def _edit(state_dir, project_id, edit, also=None, now=None):
             also(record)
     projects.update(state_dir, project_id, change)
     return box[0]
+
+
+def seed_from(state_dir, source_project_id, target_project_id, *, entry_ids=None, include_decisions=False, now=None) -> list:
+    """Copy active long-term ``rule`` entries (plus any explicitly requested ``entry_ids`` or ``include_decisions``) from
+    ``source_project_id`` into ``target_project_id`` as seed memory, preserving provenance and redaction flags.
+    Reads the source outside the target's lock so two project locks are never nested."""
+    import shutil
+
+    if not projects.valid_id(source_project_id) or not projects.valid_id(target_project_id) or source_project_id == target_project_id:
+        return []
+    source_record = projects.read_record(state_dir, source_project_id)
+    if not source_record:
+        return []
+    wanted_ids = {str(x).strip() for x in (entry_ids or ()) if str(x).strip()}
+    source_rows = live(state_dir, source_record, style=False)
+    source_meta = _meta_rows(meta_path(state_dir, source_project_id))
+    candidates = []
+    tokens_to_copy = set()
+    for row in source_rows:
+        valid = "void" if row.get("deleted") else (row.get("valid") or "active")
+        if valid != "active" or str(row.get("applies") or "") == ONCE:
+            continue
+        parties = (row.get("asserted_by"), row.get("recorded_by"))
+        if all(p in turn_source.PARTIES for p in parties):
+            asserted = parties[0]
+        else:
+            asserted = turn_source.PARTY_OWNER if str(row.get("source") or "") in OWNERS else turn_source.PARTY_LEAD
+        layer = row.get("layer") or (
+            "decision"
+            if str(row.get("source") or "") in ANSWERS or (asserted != turn_source.PARTY_OWNER and row.get("kind") == "decision")
+            else "rule"
+        )
+        is_owner_rule = asserted == turn_source.PARTY_OWNER and layer == "rule"
+        if is_owner_rule or row["id"] in wanted_ids or (include_decisions and layer == "decision"):
+            candidates.append((dict(row), dict(source_meta.get(row["id"]) or {})))
+            qtok = ((source_meta.get(row["id"]) or {}).get("origin") or {}).get("question")
+            if isinstance(qtok, str) and TOKEN.fullmatch(qtok):
+                tokens_to_copy.add(qtok)
+    if not candidates:
+        return []
+    for qtok in tokens_to_copy:
+        try:
+            src_ans = answer_path(state_dir, source_project_id, qtok)
+            dst_ans = answer_path(state_dir, target_project_id, qtok)
+            if src_ans.is_file() and not dst_ans.exists():
+                dst_ans.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                shutil.copy2(src_ans, dst_ans)
+        except (OSError, ValueError):
+            pass
+
+    def edit(rows, meta):
+        existing_texts = {(r["kind"], r["text"]) for r in rows if not r["deleted"]}
+        existing_ids = {r["id"] for r in rows}
+        copied = []
+        for src_row, src_m in candidates:
+            if (src_row["kind"], src_row["text"]) in existing_texts:
+                continue
+            new_row = {
+                "id": src_row["id"] if src_row["id"] not in existing_ids else secrets.token_hex(3),
+                "kind": src_row["kind"],
+                "text": src_row["text"],
+                "source": src_row["source"],
+                "at": src_row["at"],
+                "deleted": 0,
+                **({"redacted": True} if src_row.get("redacted") else {}),
+            }
+            rows.append(new_row)
+            existing_ids.add(new_row["id"])
+            existing_texts.add((new_row["kind"], new_row["text"]))
+            if src_m:
+                meta[new_row["id"]] = _meta(src_m)
+            copied.append(new_row)
+        return copied
+
+    return _edit(state_dir, target_project_id, edit, now=now)
 
 
 def add(state_dir, project_id, text, kind="fact", source="lead", *, now=None, also=None, redacted=False, origin=None) -> tuple:
@@ -400,7 +482,9 @@ def add(state_dir, project_id, text, kind="fact", source="lead", *, now=None, al
         raise ValueError("text 不能为空")
 
     def edit(rows, meta):
-        same = next((row for row in rows if not row["deleted"] and row["kind"] == wanted["kind"] and row["text"] == wanted["text"]), None)
+        same = next((row for row in rows if not row["deleted"]
+                     and (meta.get(row["id"]) or {}).get("valid") not in SETTLED
+                     and row["kind"] == wanted["kind"] and row["text"] == wanted["text"]), None)
         if same is not None:
             kept = dict(meta.get(same["id"]) or {})
             if source in OWNERS and same["source"] not in OWNERS and kept.get("asserted_by") != turn_source.PARTY_OWNER:

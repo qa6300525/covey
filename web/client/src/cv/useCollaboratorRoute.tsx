@@ -7,6 +7,7 @@ import { addPending, getDraft, patchPending, setDraft, type PendingFile } from '
 import { errorText } from '@client/src/lib/workbench-format';
 import { localImage } from './attachments';
 import { useSay, type ComposerHandle, type ComposerRoute, type KeyLike } from './Composer';
+import { CouncilLauncherModal, type SortedCouncilModel } from './CouncilPicker';
 import { sortModels } from './modelSort';
 import { quoteText, speaker, type RoomTurn } from './room';
 import { RouteChip, RouteTop, type ModelMentionCandidate } from './RoomBits';
@@ -59,6 +60,7 @@ export interface UseCollaboratorRouteParams {
   collabs: CollabView[];
   collabMap: Map<string, CollabView>;
   onUnfollow: () => void;
+  onFollowBottom?: () => void;
 }
 
 /** 大厅点名（@ 成员胶囊 + 汇总方路由）与话题页 @ 模型（拉起完整子 Agent）及引用逻辑 */
@@ -85,6 +87,7 @@ export function useCollaboratorRoute({
   collabs,
   collabMap,
   onUnfollow,
+  onFollowBottom,
 }: UseCollaboratorRouteParams) {
   const location = useLocation();
   const send = useSendOutbox();
@@ -100,28 +103,35 @@ export function useCollaboratorRoute({
   const [chosen, setChosen] = useState<string | null>(null);
   const [quote, setQuote] = useState<QuoteRef | null>(null);
   const [trigger, setTrigger] = useState<Trigger | null>(null);
-  // @ 候选里列着模型时设置每 10 秒取一次（模型可用的小绿点在里面）；平时不定时拉
-  const { data: settings } = useSettingsForTopic(topicKey, canModelAt && trigger !== null);
+  const [councilOpen, setCouncilOpen] = useState<boolean>(false);
+  // @ 候选或讨论室发起面板开着时，设置每 10 秒取一次（模型可用的小绿点在里面）；平时不定时拉
+  const { data: settings } = useSettingsForTopic(topicKey, canModelAt && (trigger !== null || councilOpen));
   const [active, setActive] = useState<number>(0);
   const [sel, setSel] = useState<TextSelectionQuote | null>(null);
 
   const currentModelKey: string | undefined = topic?.config?.model;
-  const allModels: ModelMentionCandidate[] = useMemo(() => {
+  const sortedCouncilModels: SortedCouncilModel[] = useMemo(() => {
     const raw: LaunchModel[] = settings?.data?.launch?.models ?? [];
     return sortModels(
       raw,
       (m: LaunchModel) => m.key,
       (m: LaunchModel) => m.label,
       (m: LaunchModel) => m.health,
-    ).map(({ item: m, family }) => ({
-      key: m.key,
-      label: m.label,
-      harness_title: m.harness_title,
-      family: family.label,
-      health: m.health,
-      isMain: !!currentModelKey && m.key === currentModelKey,
-    }));
-  }, [settings, currentModelKey]);
+    );
+  }, [settings]);
+
+  const allModels: ModelMentionCandidate[] = useMemo(
+    () =>
+      sortedCouncilModels.map(({ item: m, family }) => ({
+        key: m.key,
+        label: m.label,
+        harness_title: m.harness_title,
+        family: family.label,
+        health: m.health,
+        isMain: !!currentModelKey && m.key === currentModelKey,
+      })),
+    [sortedCouncilModels, currentModelKey],
+  );
 
   const modelByKey = useMemo(
     () => new Map<string, ModelMentionCandidate>(allModels.map((m) => [m.key, m])),
@@ -246,6 +256,14 @@ export function useCollaboratorRoute({
     [modelMentionsInDraft],
   );
 
+  const activeCouncil = useMemo(
+    () =>
+      (topic?.councils ?? []).find(
+        (c) => c.status === 'running' || c.status === 'awaiting_owner' || c.status === 'synthesizing',
+      ) ?? null,
+    [topic?.councils],
+  );
+
   const infoMap = useMemo(() => {
     const m = new Map<string, MentionInfo>();
     if (canRoomPick) {
@@ -295,7 +313,7 @@ export function useCollaboratorRoute({
       const shown: PendingFile[] = files.map((f: SayFile) => ({ name: f.name, mime: f.mime, ...(f.mime.startsWith('image/') ? localImage(f.id) ?? {} : {}) }));
       const modelPayload: Record<string, unknown> = { text: body, ...(files.length ? { files } : {}), models: modelsInMsg };
       addPending(topicKey, {
-        id, text: body, at: Date.now(), baseSeq: maxSeq, phase: 'sending', ...(shown.length ? { files: shown } : {}),
+        id, text: body, at: Date.now(), baseSeq: maxSeq, phase: 'sending', ...(shown.length ? { files } : {}),
         retry: { kind: 'say', topic_key: topicKey, payload: modelPayload }, draft: raw,
       });
       send.mutate(
@@ -392,6 +410,46 @@ export function useCollaboratorRoute({
     return false;
   };
 
+  const openCouncilEntry = (): void => {
+    if (activeCouncil) {
+      const cards = boxRef.current?.querySelectorAll<HTMLElement>('[data-testid="council-card"]');
+      const lastCard = cards && cards.length ? cards[cards.length - 1] : null;
+      if (lastCard) {
+        lastCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        onUnfollow();
+      }
+      toast.info('当前话题已有正在进行的讨论聊天室，可在卡片内继续插话或拍板');
+      return;
+    }
+    setCouncilOpen(true);
+  };
+
+  const councilBusyReason: string = running
+    ? '当前话题正在执行中，等这一轮结束后即可开启讨论室'
+    : activeCouncil
+      ? '当前话题已有正在进行的讨论聊天室'
+      : '';
+
+  const councilModal: React.ReactNode = canModelAt && sortedCouncilModels.length >= 2 ? (
+    <CouncilLauncherModal
+      open={councilOpen}
+      onClose={() => setCouncilOpen(false)}
+      topicKey={topicKey}
+      maxSeq={maxSeq}
+      models={sortedCouncilModels}
+      currentModelKey={currentModelKey}
+      initialPrompt={text}
+      busyReason={councilBusyReason}
+      onLaunched={(usedInitialPrompt: boolean) => {
+        if (usedInitialPrompt) {
+          setDraft(topicKey, '');
+          setText('');
+        }
+        onFollowBottom?.();
+      }}
+    />
+  ) : null;
+
   const activeListLen: number = modelFound?.length ?? found?.length ?? 1;
   const route: ComposerRoute | null = room || canModelAt ? {
     top: (
@@ -408,8 +466,12 @@ export function useCollaboratorRoute({
         onClearQuote={() => setQuote(null)}
       />
     ),
-    chip: fixedLead || !canRoomPick ? null : <RouteChip plan={sayPlan} info={infoOf} here={here} chosen={!!chosen} onIntegrator={(k: string | null) => setChosen(k)} />,
+    chip: fixedLead || !canRoomPick
+      ? null
+      : <RouteChip plan={sayPlan} info={infoOf} here={here} chosen={!!chosen} onIntegrator={(k: string | null) => setChosen(k)} />,
     onAtClick: canModelAt && allModels.length > 0 ? invite : undefined,
+    onCouncilClick: canModelAt && sortedCouncilModels.length >= 2 ? openCouncilEntry : undefined,
+    councilActive: !!activeCouncil,
     title: pickedModels.length > 0
       ? `派 ${pickedModels.length} 个模型作为完整子 Agent 工作，完成后交回当前主模型`
       : sayPlan.title,
@@ -464,6 +526,7 @@ export function useCollaboratorRoute({
 
   return {
     route,
+    councilModal,
     onText,
     sel,
     clearSel: () => setSel(null),

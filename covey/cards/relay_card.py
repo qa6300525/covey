@@ -7,7 +7,7 @@ to its topic, and on the merged card to the butler (MERGED_HINT). ``relay_pages`
 over several (cards/pages.py)."""
 from __future__ import annotations
 
-from covey.cards.answer_card import change_element, check_element, details, facts_element, words_fold
+from covey.cards.answer_card import ORIGIN_ID, change_element, check_element, details, facts_element, origin_note, words_fold
 from covey.cards.elements import card, grey, json_size, md, note
 from covey.cards.review import ANSWER_CARD_BYTES, FOLD_ID, answer_lead, drop_part_heading, reply_body, reply_shown
 from covey.cards.ui import BODY_PADDING, BODY_SPACING, banded, container, speaker_row, split_ask, topic_badge
@@ -54,9 +54,11 @@ def into(url, meta) -> str:
     return str(url or "") or str((meta or {}).get("url") or "")
 
 
-def summary(label, words, text):
-    """The card's summary (the chat list's preview): "T41 · 有结果：…"."""
-    return f"{label} · {words}：{redact(text)}" if text else f"{label} · {words}"
+def summary(label, words, text, *, scope=""):
+    """The card's summary (the chat list's preview): "专项名 › T41 · 有结果：…" or "T41 · 有结果：…"."""
+    scope_head = " ".join(str(scope or "").split())
+    head = f"{scope_head} › {label}" if scope_head and label else (scope_head or label)
+    return f"{head} · {words}：{redact(text)}" if text else f"{head} · {words}"
 
 
 def relay_card(label, outcome, *, text="", question="", reason="", inputs=None, outputs=(), files=None,
@@ -85,11 +87,12 @@ def relay_card(label, outcome, *, text="", question="", reason="", inputs=None, 
     link = into(url, meta)
     key = {DONE: "result", WAITING: "waiting"}.get(outcome, "stopped")
     row = speaker_row(meta, outcome=key, label=label, avatar=avatar, url=link)
-    said = [part for part in (words_fold(meta),) if part]  # What the owner said, one line that opens.
+    said = [part for part in (origin_note(meta), words_fold(meta)) if part]  # Origin/deep-link + owner's words.
+    scope = str((meta or {}).get("scope") or "").strip()
     style = dict(padding=BODY_PADDING, spacing=BODY_SPACING)
     if outcome == DONE:
         body = reply_body(text)
-        lead = summary(label, look.word("result"), answer_lead(text, SUMMARY_CHARS))
+        lead = summary(label, look.word("result"), answer_lead(text, SUMMARY_CHARS), scope=scope)
         if len(body.encode("utf-8")) > CARD_TEXT_BYTES:
             return None, body
         # No conclusion band (T638): the band said the reply's first line again, large, over two rows. The reply as it
@@ -116,14 +119,14 @@ def relay_card(label, outcome, *, text="", question="", reason="", inputs=None, 
         key, headline, line = "waiting", "要你定" + (f"：{words}" if short else ""), ""
         first = f"**{label} {look.word(key)}**"
         tail = f"在 {label} 的问题卡里答，或在这里回「{label} …」"
-        lead = summary(label, look.word(key), words[:SUMMARY_CHARS])
+        lead = summary(label, look.word(key), words[:SUMMARY_CHARS], scope=scope)
     else:
         why = " ".join(str(reason or "").split())[:REASON_CHARS]
         short = False
         key, body, tail = "stopped", "", f"详情在 {label}"
         headline, line = split_title(why) if why else ("没有说原因", "")
         first = f"**{label} {look.word(key)}**" + (f"：{why}" if why else "")
-        lead = summary(label, look.word(key), headline[:SUMMARY_CHARS])
+        lead = summary(label, look.word(key), headline[:SUMMARY_CHARS], scope=scope)
     # No conclusion band (the owner, 2026-11-23: 这种UI还没改呢, of a band that said its row's 停住了 again): the reason or
     # what is asked bold under the row, what can be done next grey, as a stopped task's card says it (cards/recovery.py).
     said_line = md("\n".join([f"**{literal(headline)}**", *([grey(literal(line))] if line else [])]))

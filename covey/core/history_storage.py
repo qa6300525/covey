@@ -238,6 +238,8 @@ def recent_rounds(path: Path, rounds: int) -> list[dict[str, Any]]:
                     continue
                 if not isinstance(item, dict):
                     continue
+                if item.get("type") in {"session_reset", "session_resume"}:
+                    break
                 if item.get("role") == "assistant":
                     if replies == rounds:
                         break
@@ -258,18 +260,31 @@ def drop_last_round(path: Path) -> list[str]:
     except OSError:
         return []
 
-    def role(line):
+    def kind(line):
         try:
             item = fast_json.loads(line)
         except ValueError:
-            return None
-        if not isinstance(item, dict) or item.get("type") in {"session_reset", "session_resume"}:
-            return None
-        return item.get("role")
-    cut = len(lines)
-    while cut and role(lines[cut - 1]) == "assistant":
+            return "skip"
+        if not isinstance(item, dict):
+            return "skip"
+        if item.get("type") in {"session_reset", "session_resume"}:
+            return "boundary"
+        r = item.get("role")
+        return r if r in ("user", "assistant") else "skip"
+    scan = len(lines)
+    while scan and kind(lines[scan - 1]) == "skip":
+        scan -= 1
+    if not scan or kind(lines[scan - 1]) == "boundary":
+        return []
+    cut = scan
+    while cut and kind(lines[cut - 1]) == "assistant":
         cut -= 1
-    while cut and role(lines[cut - 1]) == "user":
+    peek = cut
+    while peek and kind(lines[peek - 1]) == "skip":
+        peek -= 1
+    if peek and kind(lines[peek - 1]) == "user":
+        cut = peek
+    while cut and kind(lines[cut - 1]) == "user":
         cut -= 1
     dropped = lines[cut:]
     if dropped:

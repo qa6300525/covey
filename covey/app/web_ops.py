@@ -93,7 +93,7 @@ from covey.app.web_settings import WebSettings
 from covey.app import web_quota
 from covey.app.web_turns import STOP_AUTO_RETRY
 from covey.core import (board_read, collab, collab_records, failure, look, project_memory, projects, queued_inputs,
-                        revisits, topic_pins, triage, turn_source, turn_words, web_sync)
+                        revisits, topic_pins, triage, turn_source, turn_words, web_archive as core_web_archive, web_sync)
 from covey.core.metrics import timings_of
 from covey.core.attachments import message_words
 from covey.core.butler import is_butler_root, is_butler_topic
@@ -155,10 +155,10 @@ class Ops:
                        "memory_undo": self.memory_undo, "revisit_cancel": self.revisit_cancel,
                        "file_preview": self.file_preview, "file_open": self.file_open,
                        "edit_resend": self.edit_resend, "end": self.end,
-                       "council": self.council, "council_stop": self.council_stop,
+                       "council": self.council, "council_say": self.council_say, "council_decide": self.council_decide, "council_stop": self.council_stop,
                        "queue_edit": self.queue_edit, "queue_remove": self.queue_remove, "queue_steer": self.queue_steer,
-                       "quota_refresh": self.quota_refresh, "project_join": self.project_join,
-                       "topic_pin": self.topic_pin}.get(kind)
+                       "quota_refresh": self.quota_refresh, "quota_config": self.quota_config, "project_join": self.project_join,
+                       "topic_pin": self.topic_pin, "topic_archive": self.topic_archive}.get(kind)
             if handler is None:
                 raise ValueError(f"不认识的操作：{kind[:20]}")
             chat = self.runtime.access.owner_chat()
@@ -174,6 +174,11 @@ class Ops:
 
     def quota_refresh(self, state, chat, row, payload):
         return web_quota.refresh(self.fetch, payload.get("skip", []))
+
+    def quota_config(self, state, chat, row, payload):
+        if not self.runtime.access.is_owner(self.runtime.owner_open_id):
+            raise ValueError("只有机器人主人能改资源额度配置")
+        return web_quota.configure(self.fetch, payload)
 
     def topic(self, state, chat, key):
         """(app, ctx) of the owner's topic ``key``; ValueError when it is not one (unknown, another chat's, retired, the butler's).
@@ -678,6 +683,56 @@ class Ops:
         if pinned:
             return "已置顶" if changed else "已经置顶了"
         return "已取消置顶" if changed else "本来就没置顶"
+
+    # -- topic_archive -----------------------------------------------------------------------------------------------------
+
+    def topic_archive(self, state, chat, row, payload) -> str:
+        """归档、取消归档或一键扫描闲置话题 (v60, core/web_archive.py & app/web_archive.py). Only the owner's private chat."""
+        from covey.app import card_lanes, web_archive as app_web_archive
+        if self.runtime.access.is_owner(self.runtime.owner_open_id or "") is not True:
+            raise ValueError("只有主人能整理归档话题")
+        archiver = getattr(self.env, "web_archive", None) or app_web_archive.WebArchive(
+            self.runtime, self.env.topics, on_touch=self.on_touch)
+        if payload.get("scan") is True:
+            batch = archiver.run_scan(state, chat, by="owner", defer_backfill=True)
+            if not batch:
+                return "没有需要归档的闲置话题"
+            batch_topics = list(batch.get("topics") or ())
+            card_lanes.after_ack(lambda: archiver.ensure_batch_gists(state, chat, batch_topics))
+            labels = "、".join((batch.get("labels") or ())[:6])
+            more = f" 等 {len(batch_topics)} 个" if len(batch_topics) > 6 else f" 共 {len(batch_topics)} 个"
+            return f"已归档闲置话题：{labels}{more}（后台补齐要点，批次 {batch['id']}）" if labels else f"已归档 {len(batch_topics)} 个闲置话题（批次 {batch['id']}）"
+        undo_id = str(payload.get("undo_batch") or "").strip()
+        if undo_id:
+            batch = archiver.undo(state, undo_id)
+            if batch is None:
+                raise ValueError("找不到这批归档记录")
+            n = len(batch.get("restored") or batch.get("topics") or ())
+            return f"已撤销归档：恢复 {n} 个话题并记为保留"
+        topic = str(row.get("topic_key") or "")
+        archived = payload.get("archived")
+        if not TOPIC_ID.fullmatch(topic):
+            raise ValueError("没有话题编号")
+        if not isinstance(archived, bool):
+            raise ValueError("归档还是取消归档没说清")
+        data = read_object(topic_file(state, topic))
+        if not data or data.get("chat_id") != chat:
+            raise ValueError("这个话题不认识，或不在你的私聊里")
+        found = projects.topic_project(state, topic)
+        if is_butler_root(topic, chat) or (found is not None and found.role == projects.LEAD) or data.get("proxy") or data.get("retired"):
+            raise ValueError("这个话题不能归档")
+        if archived and self.runtime.jobs.topic_jobs(topic, chat):
+            raise ValueError("话题还在做，先停下或等这轮结束再归档")
+        why = str(payload.get("why") or "").strip()
+        changed = core_web_archive.set_archived(state, chat, topic, archived, by="owner", why=why)
+        if archived:
+            card_lanes.after_ack(lambda: archiver.ensure_single_gist(state, chat, topic))
+            if self.on_touch is not None:
+                self.on_touch(topic)
+            return "已归档" if changed else "已经归档了"
+        if self.on_touch is not None:
+            self.on_touch(topic)
+        return "已取消归档（后续不再自动归档）" if changed else "已记为保留（后续不再自动归档）"
 
     # -- forget ------------------------------------------------------------------------------------------------------------
 
@@ -1202,7 +1257,7 @@ class Ops:
             app = self.lead_app(state, lead)
             if lead.get("state") == projects.DONE:
                 projects.update(state, lead["id"], project_loop.owner_spoke)
-            topic_title = str(lead.get("title") or "专项负责人")
+            topic_title = str(lead.get("name") or lead.get("title") or "专项负责人")
             workdir = app.harness.context.default_workdir
         else:
             app, ctx = self.topic(state, chat, topic)
@@ -1234,7 +1289,7 @@ class Ops:
         lead = projects.lead_record(state, topic, chat)
         if lead:
             app = self.lead_app(state, lead)
-            topic_title = str(lead.get("title") or "专项负责人")
+            topic_title = str(lead.get("name") or lead.get("title") or "专项负责人")
             workdir = None
         else:
             app, ctx = self.topic(state, chat, topic)
@@ -1253,6 +1308,64 @@ class Ops:
             payload,
             topic_title=topic_title,
             workdir=workdir,
+            on_update=touch,
+        )
+
+    def council_say(self, state, chat, row, payload) -> str:
+        from covey.app import model_council
+        topic = str(row.get("topic_key") or "")
+        if not topic or is_butler_root(topic, chat):
+            raise ValueError("请在具体话题里参与多模型讨论")
+        lead = projects.lead_record(state, topic, chat)
+        if lead:
+            app = self.lead_app(state, lead)
+            topic_title = str(lead.get("name") or lead.get("title") or "专项负责人")
+            workdir = None
+        else:
+            app, ctx = self.topic(state, chat, topic)
+            meta = read_object(topic_file(state, topic))
+            topic_title = str(meta.get("title") or "")
+            raw_dir = str(meta.get("workdir") or getattr(ctx, "workdir", "") or "").strip()
+            workdir = Path(raw_dir) if raw_dir else None
+        cid = str(payload.get("council_id") or "")
+        text = str(payload.get("text") or "").strip()
+        raw_targets = payload.get("target_keys")
+        targets = [str(k).strip() for k in raw_targets if isinstance(k, str) and str(k).strip()] if isinstance(raw_targets, list) else None
+        touch = (lambda: self.on_touch(topic)) if self.on_touch is not None else None
+        return model_council.interject_council(
+            self.env,
+            app,
+            state,
+            chat,
+            topic,
+            cid,
+            text,
+            target_keys=targets,
+            message_id=f"web-{row.get('op_id') or ''}",
+            topic_title=topic_title,
+            workdir=workdir,
+            on_update=touch,
+        )
+
+    def council_decide(self, state, chat, row, payload) -> str:
+        from covey.app import model_council
+        topic = str(row.get("topic_key") or "")
+        if not topic or is_butler_root(topic, chat):
+            raise ValueError("请在具体话题里发起讨论决断")
+        lead = projects.lead_record(state, topic, chat)
+        app = self.lead_app(state, lead) if lead else self.topic(state, chat, topic)[0]
+        cid = str(payload.get("council_id") or "")
+        note = str(payload.get("text") or "").strip()
+        touch = (lambda: self.on_touch(topic)) if self.on_touch is not None else None
+        return model_council.decide_council(
+            self.env,
+            app,
+            state,
+            chat,
+            topic,
+            cid,
+            owner_note=note,
+            message_id=f"web-{row.get('op_id') or ''}",
             on_update=touch,
         )
 

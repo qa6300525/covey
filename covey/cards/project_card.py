@@ -88,6 +88,7 @@ class Member:
     took: str = ""
     url: str = ""
     harness: str = ""  # The Harness it runs on, as the owner reads it (Claude Code); '' when not known.
+    cold: bool = False  # Off the active checklist and idle past COLD_IDLE_SECONDS: folded away.
 
 
 @dataclass(frozen=True)
@@ -212,11 +213,11 @@ def ended_line(member):
 
 
 def member_elements(project, folds=MAX_FOLDS, rows=MAX_ROWS) -> list:
-    """The members at work or asking first (``ordered``), a row each, at most ``folds`` of them, the rest one line; those done
-    or stopped by the owner one fold, at most ``rows`` lines."""
+    """The members at work or asking first (``ordered``), a row each, at most ``folds`` of them, the rest one line; those done,
+    stopped by the owner, or cold-idle one fold, at most ``rows`` lines."""
     shown = ordered(project.members)
-    live = [member for member in shown if member.status in OPEN]
-    ended = [member for member in shown if member.status not in OPEN]
+    live = [member for member in shown if member.status in OPEN and not member.cold]
+    ended = [member for member in shown if member.status not in OPEN or member.cold]
     elements = [member_row(member) for member in live[:folds]]
     if len(live) > folds:
         more = note("还有 " + "、".join(member.label or "话题" for member in live[folds:folds + 6])
@@ -226,7 +227,8 @@ def member_elements(project, folds=MAX_FOLDS, rows=MAX_ROWS) -> list:
     if ended:
         counts = [(look.word(key), sum(member.status == key for member in ended)) for key in (DONE, CANCELLED)]
         others = len(ended) - sum(n for _, n in counts)
-        title = " · ".join([f"{word} {n} 个" for word, n in counts if n] + ([f"其他 {others} 个"] if others else []))
+        other_word = f"已收起 {others} 个" if others and any(member.cold for member in ended) else (f"其他 {others} 个" if others else "")
+        title = " · ".join([f"{word} {n} 个" for word, n in counts if n] + ([other_word] if other_word else []))
         lines = [ended_line(member) for member in ended[:rows]]
         if len(ended) > rows:
             lines.append(note(f"另有 {len(ended) - rows} 个"))

@@ -19,7 +19,7 @@ import { BRAND, STATES } from './look.gen';
 import { TidyPanel } from './Tidy';
 import { etaText, FALLBACK_FAILURE, listTone, progressNote, splitTitle } from './topicText';
 import { UsageBars } from './UsageBars';
-import { cachePct, shownDays, spanOf, weekWord } from './usageData';
+import { cachePct, costText, shownDays, spanOf, weekWord } from './usageData';
 import { askNumbers, asks, askSum, byProjectStart, haltWords, isHalted, type Asks } from './projectData';
 import { DismissButton, EndButton, RecoverActions, useBoardOn } from './RecoverBits';
 import { canDo } from './v34';
@@ -301,7 +301,7 @@ const WeekUsage: React.FC<{ st: StatsResponse | undefined }> = ({ st }) => {
       <section className="nb-panel nb-usage">
         <h3 className="nb-ph">本周用量<em>近 7 天</em><Link className="nb-more" to="/usage">明细 ›</Link></h3>
         <div className="nb-big">{fmtTok(span.tokens)} <small>token</small></div>
-        <div className="nb-meta">{span.tasks} 个任务{span.exact ? ` · ${span.topics} 个话题` : ''}{pct === null ? '' : ` · 缓存命中 ${pct}%`}</div>
+        <div className="nb-meta">{span.tasks} 个任务{span.exact ? ` · ${span.topics} 个话题` : ''}{pct === null ? '' : ` · 缓存命中 ${pct}%`}{span.cost_usd && span.cost_usd > 0 ? ` · ${costText(span.cost_usd, true, span.unpriced ?? 0)}` : ''}</div>
         <UsageBars
           days={shownDays(u, 7)}
           today={today}

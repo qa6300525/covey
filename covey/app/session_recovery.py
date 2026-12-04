@@ -315,12 +315,15 @@ def build_local_digest(
     """Zero-latency structured digest from ``topic_gist`` and recent completed checkpoints."""
     bullets: list[str] = []
     try:
-        gist_text = topic_gist.lines(topic_gist.read(ctx.state_dir, topic_id))
-        if gist_text:
-            gist_lines = [str(x).lstrip("- ").strip() for x in gist_text.splitlines()[:4] if str(x).strip()]
-            if gist_lines:
-                bullets.append("话题要点：" + "；".join(gist_lines))
-    except (OSError, ValueError):
+        gist = topic_gist.read(ctx.state_dir, topic_id)
+        gist_at = float(gist.get("updated_at") or 0) if isinstance(gist, dict) else 0.0
+        if cutoff_time is None or (gist_at > 0 and gist_at <= cutoff_time + 1.0):
+            gist_text = topic_gist.lines(gist)
+            if gist_text:
+                gist_lines = [str(x).lstrip("- ").strip() for x in gist_text.splitlines()[:4] if str(x).strip()]
+                if gist_lines:
+                    bullets.append("话题要点：" + "；".join(gist_lines))
+    except (OSError, ValueError, TypeError):
         pass
     try:
         records = [
@@ -452,6 +455,7 @@ def recover_turn(
     ready=None,
     note=None,
     log=None,
+    rollover_only: bool = False,
 ) -> tuple[list[dict[str, Any]], str]:
     """Augment a fresh native session (when no ``switch_handoff`` ran) with full transcript file + digest/summary
     whenever rollover occurred, trajectory was rewound, or earlier history exceeded ``recent_history``'s 6-round window."""
@@ -466,6 +470,9 @@ def recover_turn(
     if rollover and _marker_settled(ctx, float(rollover.get("at") or 0)):
         rollover_path.unlink(missing_ok=True)
         rollover = {}
+
+    if rollover_only and not rollover:
+        return history_snapshot, ""
 
     rewound = read_object(rewound_path)
     if rewound and _marker_settled(ctx, float(rewound.get("at") or 0)):
@@ -495,6 +502,10 @@ def recover_turn(
 
     cutoff = rewound.get("cutoff_time") if isinstance(rewound.get("cutoff_time"), (int, float)) else None
     digest = build_local_digest(ctx, topic_id, exclude_job_id=int(getattr(job, "job_id", 0) or 0), cutoff_time=cutoff)
+
+    if rollover and rewound and float(rewound.get("at") or 0) >= float(rollover.get("at") or 0):
+        # A trajectory rewind taken after a rollover supersedes that rollover so truncated future context never returns.
+        rollover = {}
 
     if rollover:
         summary, summary_path = _summarize_rollover(

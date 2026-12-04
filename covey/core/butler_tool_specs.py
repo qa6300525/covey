@@ -285,14 +285,26 @@ PROJECT_TOOLS = (
          "model": {"type": "string", "description": MODEL_ARG},
          "effort": {"type": "string", "description": EFFORT_ARG},
          "redaction": REDACTION_ARG}}},
+    {"name": "project_topic_add",
+     "description": "主人明确要求把私聊里还不在任何专项的普通话题收进这个专项时用（一次最多 10 个，收进时不打断它们正在跑的任务）。"
+                    "只在主人在场直接对话（或补充）触发的这一轮，或唤醒轮带上主人明确要求收进的依据 evidence（msg:<消息 id> 或 ask:<问题 token>）时可用；"
+                    "没有主人明确要求时不能自行顺手把外部普通话题收进来（只读参考请用 topic_read）。别的专项的话题、负责人话题、管家、代答话题以及被主人移出过专项的话题会拒绝。",
+     "input_schema": {"type": "object", "required": ["threads"], "properties": {
+         "threads": {"type": "array", "minItems": 1, "maxItems": 10, "items": {"type": "string"},
+                     "description": "要收进这个专项的已有普通话题：T 号（如 T147）或 topic_id，一个一项"},
+         "why": {"type": "string", "description": "可选，一句话：主人为什么要求把它们收进专项（最多 100 字）"},
+         "evidence": {"type": "string", "description": "唤醒轮调用时提供：主人明确要求收进的消息 msg:<消息 id> 或答复 ask:<问题 token>"}}}},
     {"name": "project_topic_send",
-     "description": "给一个已有话题加话：它正在跑就作为补充，已经停了就开它的下一轮。text 写要它补做或改的事。"
-                    "可以是这个专项的话题，也可以是主人私聊里还不在任何专项的普通话题：那样它先被收进这个专项（在跑的任务照跑，"
-                    "等主人回答的问题仍归主人），再加话。别的专项的话题、负责人话题、主人移出过专项的话题用不了。",
+     "description": "给这个专项里的话题加话：它正在跑就作为补充，已经停了就开它的下一轮。text 写要它补做或改的事。"
+                    "主人在专项里明确要求时（主人在场的这一轮，或填 evidence），thread 也可以是主人私聊里还不在任何专项的普通话题，它会先被收进这个专项再加话；"
+                    "没有主人明确要求时不能自行收进专项外的话题（只读参考请用 topic_read），主人移出过的话题、别的专项的话题、负责人话题照旧拒绝。",
      "input_schema": {"type": "object", "required": ["thread", "text"], "properties": {
-         "thread": {"type": "string", "description": "话题的 T 号（如 T412）或 topic_id：这个专项的，或还不在任何专项的普通话题"},
+         "thread": {"type": "string",
+                    "description": "目标话题：T 号（如 T412）或 topic_id；默认是这个专项的话题，主人明确要求时也可以是未入任何专项的普通话题"},
          "text": {"type": "string", "description": "交给话题的内容：要它做或补充的事"},
          "note": {"type": "string", "description": "可选，一句背景（最多 100 字）"},
+         "evidence": {"type": "string",
+                      "description": "唤醒轮把未入专项的普通话题收进并加话时提供：主人明确要求的消息 msg:<消息 id> 或答复 ask:<问题 token>"},
          "attachments": LEAD_ATTACHMENTS}}},
     {"name": "project_topic_stop",
      "description": "主人要停这个专项里的某个话题时用：停掉它排队和在跑的任务，也收掉它还在等主人回答的问题（话题不再等回答），"
@@ -314,9 +326,11 @@ PROJECT_TOOLS = (
     PROJECT_ASK_CLOSE,
     {"name": "project_goal",
      "description": "写下这个专项的目标和完成标准：给主人看的一两句（要做成什么、做到什么算完，最多 200 字），网页工作台的专项标题下就显示它。"
-                    "第一轮写一次；主人改了要求、目标变了再更新。只写目标，不写进度、状态和派活的安排。",
+                    "第一轮还没写过时写一次即锁定；之后只有主人在这个专项里发来新要求或回答问题同意改目标时才能更新（需填 evidence），不可自行把目标改大或缩水。"
+                    "遇到偏离当前目标的独立新目标，用 project_branch 分出新专项或用 project_ask 问主人。只写目标，不写进度、状态和派活的安排。",
      "input_schema": {"type": "object", "required": ["text"], "properties": {
-         "text": {"type": "string", "description": "目标和完成标准，一两句，最多 200 字"}}}},
+         "text": {"type": "string", "description": "目标和完成标准，一两句，最多 200 字"},
+         "evidence": {"type": "string", "description": "修改已写过的目标时提供：主人的新消息 msg:<消息 id> 或答复 ask:<问题 token>"}}}},
     {"name": "project_remember",
      "description": "记进专项记忆：这个专项里长期适用的决定、约束、联系人和事实，之后每次重建会话都会带上。"
                     "只记主人说过的或已经定下的，不写令牌、密码这类机密；同类同文的不重复记；主人在专项卡上删掉的不要再记回去。",
@@ -350,6 +364,18 @@ PROJECT_TOOLS = (
                     "summary 写做成了什么，会作为做完的汇报：第一行一句话写结论，细节另起行。",
      "input_schema": {"type": "object", "required": ["summary"], "properties": {
          "summary": {"type": "string", "description": "最多 600 字（" + ZI_RULE + "）：第一行写结论，细节可以另起行"}}}},
+    {"name": "project_branch",
+     "description": "当推进中长出了独立于当前目标的另一件事（有自己的终点，不该把当前专项的目标撑大）时，把它带记忆种子分出去建一个新专项："
+                    "自动继承当前专项有效的长期约定记忆（也可通过 memory_ids 额外带上指定的决定记忆），并可把当前专项里做这件新事且不在未完目标检查表上的话题（topics）一并迁过去。",
+     "input_schema": {"type": "object", "required": ["title", "goal", "why"], "properties": {
+         "title": {"type": "string", "description": "新专项的名字，简短清楚，最多 40 字"},
+         "goal": {"type": "string", "description": "新专项的目标和完成标准，最多 2000 字"},
+         "why": {"type": "string", "description": "一句话：为什么要分出这个新专项"},
+         "topics": {"type": "array", "items": {"type": "string"},
+                    "description": "可选，要一并迁去新专项的当前专项话题（T 号或 topic_id，不能是仍挂在未完检查表上的主线话题）"},
+         "memory_ids": {"type": "array", "items": {"type": "string"},
+                        "description": "可选，除默认继承长期约定外，额外拷去新专项的当前决定记忆 id 列表"},
+         "workspace": {"type": "string", "description": "可选，新专项默认工作区名（不填沿用当前专项）"}}}},
 )
 TRIAGE_ENV = "COVEY_PROJECT_TRIAGE"
 TRIAGE_TOOLS = (

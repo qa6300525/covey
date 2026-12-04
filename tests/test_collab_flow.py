@@ -736,3 +736,40 @@ class HandBackTest(Case):
         self.assertEqual(collab_flow.waiting_note(self.state, "chat", self.helper), "")
         self.flow.stop(self.ctx, view["id"], by="card")
         self.assertEqual(collab_flow.waiting_note(self.state, "chat", self.integrator), "")
+
+    def test_fork_plan_returns_empty_when_helper_session_is_blocked_or_refused(self):
+        import dataclasses
+        from covey.core.session_guard import claim_native_session
+        from covey.core.state import write_json
+
+        helper = self.topic("om_h_blk")
+        channel = collab.channel_id("c_blk", helper)
+        ch_dir = self.state / "topics" / channel
+        ch_dir.mkdir(parents=True, exist_ok=True)
+        helper_dir = topic_file(self.state, helper).parent
+        wdir = str(read_object(helper_dir / "topic.json").get("workdir") or "")
+        write_json(ch_dir / "topic.json", {"topic_id": channel, "workdir": wdir})
+        app = self.app.apps["claude"]
+        ch_ctx = dataclasses.replace(app.harness.context, topic_id=channel, workdir=Path(wdir),
+                                     history_path=ch_dir / "history.jsonl")
+
+        with mock.patch.object(collab_channel, "_transcript", return_value=True):
+            # Baseline: unblocked & unrefused helper session forks cleanly.
+            self.assertEqual(collab_channel.fork_plan(app.harness, ch_ctx, helper, "chat").get("fork_session"), SESSION)
+            # Blocked session (active native-session guard) must NOT fork.
+            claim_native_session(ch_ctx, "claude", SESSION, "run-active")
+            self.assertEqual(collab_channel.fork_plan(app.harness, ch_ctx, helper, "chat"), {})
+
+        # Unblocked helper session whose helper topic has a refused_session must also NOT fork.
+        helper2 = self.topic("om_h_ref")
+        ch2 = collab.channel_id("c_ref", helper2)
+        ch2_dir = self.state / "topics" / ch2
+        ch2_dir.mkdir(parents=True, exist_ok=True)
+        write_json(ch2_dir / "topic.json", {"topic_id": ch2, "workdir": wdir})
+        ch2_ctx = dataclasses.replace(app.harness.context, topic_id=ch2, workdir=Path(wdir),
+                                      history_path=ch2_dir / "history.jsonl")
+        with mock.patch.object(collab_channel, "_transcript", return_value=True), \
+                mock.patch.object(collab_channel, "session_is_blocked", return_value=False), \
+                mock.patch.object(collab_channel, "refused_session", return_value=True) as ref_mock:
+            self.assertEqual(collab_channel.fork_plan(app.harness, ch2_ctx, helper2, "chat"), {})
+        self.assertEqual(ref_mock.call_args.args[0].topic_id, helper2)

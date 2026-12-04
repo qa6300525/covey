@@ -149,6 +149,10 @@ def rewind_turn(topics, app, ctx, chat, form, files):
             with app.runtime.session_lock:
                 revision, current = capture_session_state(ctx.session_path, app.spec.session_pattern)
                 compare_and_set_session(ctx.session_path, app.spec.session_pattern, revision, current, None)
+            # If this first turn settled a binding switch, clear its settled marker so the retried first turn
+            # still receives the switch handoff.
+            binding_rev = int(read_topic(ctx).get("binding_revision") or 1)
+            (ctx.history_path.parent / "handoff" / f"settled-r{binding_rev}").unlink(missing_ok=True)
         upsert_job_record(ctx.state_dir, record["key"], rewound={"at": done["at"], "files": restored,
                                                                  "token": form["token"]})
     retire_open_questions(topics, app, ctx, chat, reason="rewound", message="这一轮已回退")

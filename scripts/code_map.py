@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""AGENTS.md's module table, generated from each covey module's docstring.
+"""docs/code-map.md's module table, generated from each covey module's docstring.
 
     python3 -B scripts/code_map.py            # print the table
-    python3 -B scripts/code_map.py --write    # rewrite it in AGENTS.md between BEGIN and END
-    python3 -B scripts/code_map.py --check    # exit 1 when AGENTS.md's table differs from the generated one
+    python3 -B scripts/code_map.py --write    # rewrite it in docs/code-map.md between BEGIN and END
+    python3 -B scripts/code_map.py --check    # exit 1 when docs/code-map.md's table differs from the generated one
 
 One table per package (app, cards, core, feishu, service, and each backends/<name>), one row per
 module: its path under covey/ and the first sentence of its docstring, shortened (``summary``).
@@ -22,7 +22,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 PACKAGE = REPO / "covey"
-AGENTS = REPO / "AGENTS.md"
+CODE_MAP = REPO / "docs" / "code-map.md"
 BEGIN = "<!-- code-map:begin (scripts/code_map.py --write) -->"
 END = "<!-- code-map:end -->"
 PACKAGES = ("app", "cards", "core", "feishu", "service")
@@ -93,24 +93,24 @@ def current(text: str) -> str:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--write", action="store_true", help="rewrite the table in AGENTS.md")
-    mode.add_argument("--check", action="store_true", help="exit 1 when AGENTS.md's table is stale")
+    mode.add_argument("--write", action="store_true", help="rewrite the table in docs/code-map.md")
+    mode.add_argument("--check", action="store_true", help="exit 1 when docs/code-map.md's table is stale")
     args = parser.parse_args(argv)
     generated = generate()
     if not (args.write or args.check):
         sys.stdout.write(generated)
         return 0
-    text = AGENTS.read_text()
+    text = CODE_MAP.read_text()
     if BEGIN not in text or END not in text:
-        print(f"AGENTS.md lacks the markers {BEGIN!r} … {END!r}", file=sys.stderr)
+        print(f"docs/code-map.md lacks the markers {BEGIN!r} … {END!r}", file=sys.stderr)
         return 1
     if args.check:
         if current(text) == generated:
             return 0
-        print("AGENTS.md's code map is stale: python3 -B scripts/code_map.py --write", file=sys.stderr)
+        print("docs/code-map.md is stale: python3 -B scripts/code_map.py --write", file=sys.stderr)
         return 1
     start, end = text.index(BEGIN) + len(BEGIN), text.index(END)
-    AGENTS.write_text(text[:start] + "\n" + generated + text[end:])
+    CODE_MAP.write_text(text[:start] + "\n" + generated + text[end:])
     return 0
 
 

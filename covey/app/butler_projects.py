@@ -21,7 +21,7 @@ from covey.core.butler_opened import done
 from covey.core.jobs import find_job_record
 from covey.core.state import read_object
 from covey.core.text import cut
-from covey.core.topics import move_topic_message, topic_label
+from covey.core.topics import move_topic_message, remember_topic_message, topic_label
 
 
 NO_CHAT = "还不知道主人和机器人的私聊（主人还没在私聊里发过消息），没有执行。"
@@ -191,8 +191,10 @@ def project_send(env, request):
     data = {"project_id": record["id"], "lead_topic_id": lead}
     job = butler_topics.live_turn(app, ctx, chat)
     if job is not None:
+        remember_topic_message(state, lead, chat, mid)
         try:
-            saved = app.steering.deliver_steer(ctx, job, sent, mid, shown=shown)
+            saved = app.steering.deliver_steer(ctx, job, sent, mid, shown=shown,
+                                               requeue={"text": shown, "prompt": sent})
         except SteerUncertain as exc:
             return done(path, note, reply(False, f"补充可能已送到专项「{name}」负责人的任务 #{job.job_id}，送达没有确认（{exc}）；"
                                         "不会重发，别再转一次。", **data, uncertain=True))

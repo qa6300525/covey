@@ -22,10 +22,12 @@ from pathlib import Path
 from covey.core import placement
 from covey.core.defaults import work_mode_tag
 from covey.core.harness import backend_capabilities
+from covey.core.jobs import topic_job_records
 from covey.core.locks import LOCK, resource_lock
-from covey.core.state import read_json, write_json
+from covey.core.session_guard import session_is_blocked
+from covey.core.state import read_json, read_object, write_json
 from covey.core.history_storage import recent_history
-from covey.core.topics import claim_area_root, context_for_topic, read_topic, topic_label
+from covey.core.topics import claim_area_root, context_for_topic, read_topic, topic_file, topic_label
 from covey.cards.elements import notice_card
 from covey.core.store import directory_store
 from covey.core.text import cut
@@ -96,6 +98,8 @@ class Forks:
             target = context_for_topic(ctx, {"chat_id": chat, "message_id": root, "root_id": root},
                                        self.harness.store.sessions_dir)
             origin = {"topic_id": ctx.topic_id, "job_id": record["job_id"], "mode": "fork", "at": time.time(),
+                      "harness_id": str(source.get("harness_id") or self.harness.spec.name),
+                      "workdir": str(source.get("workdir") or ctx.workdir),
                       "session_id": self.sessions.read_session_id(ctx.session_path) or "",
                       "history_path": str(ctx.history_path)}
             with LOCK:
@@ -170,19 +174,69 @@ class Forks:
                                                    self.voice.key("fork-root", token),
                                                    voice=self.voice)[1]
 
+    def _origin_refused(self, ctx, origin_topic_id: str, backend: str, session_id: str) -> bool:
+        """Whether the source session is blocked or ended with a safety refusal/retry and must not be forked."""
+        try:
+            jobs = [r for r in topic_job_records(ctx.state_dir, origin_topic_id) if r.get("session_id") == session_id]
+        except (OSError, ValueError, TypeError):
+            jobs = []
+        if jobs:
+            latest = max(jobs, key=lambda r: int(r.get("job_id") or 0))
+            if latest.get("policy_stop") or latest.get("policy_retry"):
+                return True
+        try:
+            return bool(session_is_blocked(ctx, backend, session_id))
+        except ValueError:
+            return True
+
+    def _fork_settled(self, ctx, topic: dict) -> bool:
+        """Whether this forked topic has already moved past its initial fork turn (switched, rewound, rolled over,
+        or already produced a reply of its own), so ``fork_start`` must never overwrite it with the source topic."""
+        if int(topic.get("binding_revision") or 1) > 1 or topic.get("switches"):
+            return True
+        handoff_dir = ctx.history_path.parent / "handoff"
+        if (handoff_dir / "rewound.json").is_file() or (handoff_dir / "rollover.json").is_file():
+            return True
+        try:
+            for r in topic_job_records(ctx.state_dir, ctx.topic_id):
+                if (r.get("status") in FINISHED or r.get("native_resume_allowed") is True
+                        or r.get("session_kept") is True):
+                    return True
+        except (OSError, ValueError, TypeError):
+            pass
+        return any(row.get("role") == "assistant" for row in recent_history(ctx.history_path))
+
     def fork_start(self, ctx, history_snapshot):
         """First run of a forked topic: fork the native session, or use the source's finished conversation."""
         try:
-            origin = read_topic(ctx).get("forked_from")
+            topic = read_topic(ctx)
+            origin = topic.get("forked_from")
         except (OSError, ValueError, KeyError):
             return ctx, history_snapshot
-        if not origin:
+        if not origin or self._fork_settled(ctx, topic):
             return ctx, history_snapshot
-        busy = self.runtime.jobs.in_topic(origin["topic_id"], started=True)
-        if not busy:
+        origin_topic = str(origin.get("topic_id") or "")
+        origin_sid = str(origin.get("session_id") or "")
+        origin_harness = str(origin.get("harness_id") or topic.get("harness_id") or "")
+        origin_workdir = str(origin.get("workdir") or "")
+        busy = self.runtime.jobs.in_topic(origin_topic, started=True)
+        if not busy and origin_topic:
             # Its record too: the source may run in another task runner.
             busy = any(r.get("status") in {"running", "cancel_requested"}
-                       for _, r in directory_store(ctx.state_dir / "jobs").query(topic_id=origin["topic_id"]))
-        if origin.get("session_id") and not busy and backend_capabilities(self.harness.backend, ctx).native_fork:
-            return dataclasses.replace(ctx, options={**ctx.options, "fork_session": origin["session_id"]}), history_snapshot
+                       for _, r in directory_store(ctx.state_dir / "jobs").query(topic_id=origin_topic))
+        source_rewound = False
+        if origin_topic and origin_sid:
+            marker = read_object(topic_file(ctx.state_dir, origin_topic).parent / "rewind-next.json")
+            source_rewound = bool(marker.get("token") and marker.get("session_id") == origin_sid)
+        can_native = (
+            bool(origin_sid)
+            and not busy
+            and not source_rewound
+            and (not origin_harness or origin_harness == self.harness.spec.name)
+            and (not origin_workdir or origin_workdir == str(ctx.workdir))
+            and backend_capabilities(self.harness.backend, ctx).native_fork
+            and not self._origin_refused(ctx, origin_topic, self.harness.spec.name, origin_sid)
+        )
+        if can_native:
+            return dataclasses.replace(ctx, options={**ctx.options, "fork_session": origin_sid}), history_snapshot
         return ctx, recent_history(Path(origin["history_path"]))

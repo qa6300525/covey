@@ -75,6 +75,10 @@ class ClaudeSubtaskUsage:
             if type(value) is int and value > entry.get(field, -1):
                 entry[field] = value
                 self.dirty = True
+        actual_model = _real_model(message.get("model"))
+        if actual_model and entry.get("model") != actual_model:
+            entry["model"] = actual_model
+            self.dirty = True
         for flag, value in (("final", message.get("stop_reason") is not None), ("recorded", recorded)):
             if value and not entry[flag]:
                 entry[flag] = self.dirty = True
@@ -103,6 +107,8 @@ class ClaudeSubtaskUsage:
             row["cache_read_tokens"] += entry.get("cache_read_input_tokens", 0)
             row["cache_write_tokens"] += entry.get("cache_creation_input_tokens", 0)
             row["output_tokens"] += entry.get("output_tokens", 0)
+            if entry.get("model") and not row.get("model"):
+                row["model"] = entry["model"]
         # With the transcripts read, an Agent call without one made no request (it never started).
         unreported = 0 if self.read else sum(1 for call in self.calls if call not in agents)
         return {"agents": agents, "unreported": unreported, "pending": pending}

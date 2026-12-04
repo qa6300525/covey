@@ -44,6 +44,8 @@ _LOCK = threading.Lock()
 _META_CACHE: dict[str, tuple[int, dict[str, Any] | None]] = {}
 # Cached persisted subagent JSON files: path_str -> ((mtime_ns, size), rec_dict | None)
 _PERSISTED_FILE_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any] | None]] = {}
+# Cached subagents directory snapshot: state_str -> (dir_mtime_ns, all_records, by_topic, active_topics)
+_PERSISTED_DIR_CACHE: dict[str, tuple[int, list[dict[str, Any]], dict[str, list[dict[str, Any]]], set[str]]] = {}
 # Cached full rollout parse: path_str -> ((mtime_ns, size), parsed_dict)
 _PARSE_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
 # Throttle full sessions directory listing and cache per-day directory snapshots by mtime.
@@ -162,10 +164,11 @@ extract_artifacts = _extract_artifacts
 
 
 def invalidate_topic_cache(state_dir: Path | str, topic_id: str | None = None) -> None:
-    """Clear cached topic subagent sync snapshots so live invited subagent updates push immediately."""
+    """Clear cached topic subagent sync snapshots and directory index so live updates push immediately."""
     s_str = str(state_dir)
     t_str = str(topic_id or "")
     with _LOCK:
+        _PERSISTED_DIR_CACHE.pop(s_str, None)
         for k in [k for k in _TOPIC_SYNC_CACHE if k[0] == s_str and (not t_str or k[1] == t_str)]:
             _TOPIC_SYNC_CACHE.pop(k, None)
 
@@ -238,7 +241,7 @@ def interrupt_orphan_invites(state_dir: Path, live: set[str], log) -> None:
 
 
 def load_invited_turns(state_dir: Path | str, thread_id: str) -> list[dict[str, Any]]:
-    """Read persisted conversation turns for an invited subagent, or [] when absent."""
+    """Read persisted conversation turns for a subagent (invited or event-tracked), or [] when absent."""
     tid = str(thread_id or "").strip()
     if not tid:
         return []
@@ -246,6 +249,137 @@ def load_invited_turns(state_dir: Path | str, thread_id: str) -> list[dict[str, 
     data = _read_json(turns_path)
     turns = data.get("turns") if isinstance(data, dict) else None
     return [t for t in turns if isinstance(t, dict)] if isinstance(turns, list) else []
+
+
+load_persisted_turns = load_invited_turns
+
+
+def _placeholder_name(name: str, tid: str) -> bool:
+    s = str(name or "").strip()
+    return (not s) or s in {"子任务", "子 Agent", tid, tid[:8]}
+
+
+def _event_turn_status(status: str) -> str:
+    if status in ACTIVE_STATUSES:
+        return "running"
+    if status == "failed":
+        return "failed"
+    if status == "interrupted":
+        return "stopped"
+    return "done"
+
+
+def _sync_event_turns_locked(
+    state_dir: Path | str,
+    rec: dict[str, Any],
+    *,
+    step_entry: dict[str, Any] | None = None,
+    note_text: str = "",
+) -> int:
+    """Maintain <safe_id>.turns.json for event-tracked subagents; caller holds _LOCK."""
+    if rec.get("source") in ("rollout", "invited"):
+        return int(rec.get("file_size") or 0)
+    tid = str(rec.get("thread_id") or "").strip()
+    if not tid:
+        return 0
+    turns_path = _subagents_dir(state_dir) / f"{_safe_id(tid)}.turns.json"
+    existing = _read_json(turns_path)
+    raw_turns = existing.get("turns") if isinstance(existing, dict) else None
+    turns: list[dict[str, Any]] = [dict(t) for t in raw_turns if isinstance(t, dict)] if isinstance(raw_turns, list) else []
+
+    started_at = int(rec.get("started_at") or 0)
+    last_at = int(rec.get("last_activity_at") or started_at or int(time.time()))
+    ended_at = int(rec.get("ended_at") or 0)
+    task = str(rec.get("task") or "").strip()
+    conclusion = str(rec.get("conclusion") or "").strip()
+    changed = False
+
+    if task:
+        owner_turn = next((t for t in turns if t.get("role") == "owner"), None)
+        if owner_turn is None:
+            turns.insert(0, {
+                "role": "owner",
+                "status": "done",
+                "body": task[:TURN_BODY_MAX],
+                "thinking": [],
+                "tool_calls": [],
+                "started_at": started_at or last_at,
+                "ended_at": started_at or last_at,
+            })
+            changed = True
+        elif len(task) > len(str(owner_turn.get("body") or "")):
+            owner_turn["body"] = task[:TURN_BODY_MAX]
+            changed = True
+
+    agent_turn = next((t for t in reversed(turns) if t.get("role") == "agent"), None)
+    need_agent = bool(conclusion or step_entry or note_text or agent_turn is not None)
+    if need_agent:
+        t_status = _event_turn_status(str(rec.get("status") or "running"))
+        if agent_turn is None:
+            agent_turn = {
+                "role": "agent",
+                "status": t_status,
+                "body": conclusion[:TURN_BODY_MAX],
+                "thinking": [],
+                "tool_calls": [],
+                "started_at": started_at or last_at,
+                "ended_at": ended_at or last_at,
+            }
+            turns.append(agent_turn)
+            changed = True
+        else:
+            if agent_turn.get("status") != t_status:
+                agent_turn["status"] = t_status
+                changed = True
+            if conclusion and conclusion[:TURN_BODY_MAX] != str(agent_turn.get("body") or ""):
+                agent_turn["body"] = conclusion[:TURN_BODY_MAX]
+                changed = True
+            new_end = ended_at or last_at
+            if new_end > int(agent_turn.get("ended_at") or 0):
+                agent_turn["ended_at"] = new_end
+                changed = True
+
+        if note_text:
+            clean_note = note_text.replace("\x00", "").strip()[:600]
+            ths = list(agent_turn.get("thinking") or [])
+            if clean_note and (not ths or ths[-1] != clean_note):
+                ths.append(clean_note)
+                agent_turn["thinking"] = ths[-15:]
+                changed = True
+
+        if step_entry is not None:
+            tcs = list(agent_turn.get("tool_calls") or [])
+            cid = str(step_entry.get("id") or "")
+            tc_obj = {
+                "id": cid or f"step-{len(tcs) + 1}",
+                "name": str(step_entry.get("name") or "tool"),
+                "detail": str(step_entry.get("detail") or "").replace("\x00", "")[:240],
+                "status": str(step_entry.get("status") or "running"),
+                "at": int(step_entry.get("at") or last_at),
+                "output": "",
+                "error": str(step_entry.get("status") or "") == "failed",
+            }
+            matched = next((i for i, item in enumerate(tcs) if cid and item.get("id") == cid), None)
+            if matched is not None:
+                prev = tcs[matched]
+                if not tc_obj["detail"] and prev.get("detail"):
+                    tc_obj["detail"] = str(prev["detail"])
+                if prev != tc_obj:
+                    tcs[matched] = tc_obj
+                    changed = True
+            else:
+                tcs.append(tc_obj)
+                if len(tcs) > 40:
+                    tcs = tcs[-40:]
+                changed = True
+            agent_turn["tool_calls"] = tcs
+
+    if changed and turns:
+        try:
+            _write_json_atomic(turns_path, {"turns": turns})
+        except OSError:
+            pass
+    return len(turns)
 
 
 def _is_boilerplate(text: str) -> bool:
@@ -660,6 +794,7 @@ def record_event(
     agent_id: str,
     data: dict[str, Any],
     model: str = "",
+    harness: str = "",
 ) -> dict[str, Any] | None:
     """Persist/update a subagent record immediately when an ``agent_state`` event arrives (R1/R2/R3)."""
     tid = str(agent_id or "").strip()
@@ -669,6 +804,8 @@ def record_event(
     now = int(time.time())
     with _LOCK:
         cur = _read_json(path) or {}
+        if cur.get("source") == "invited":
+            return cur
         raw_status = str(data.get("status") or "")
         mapped = _STATUS_MAP.get(raw_status, cur.get("status") or "preparing")
         # Never downgrade a rollout-verified active/completed status to unconfirmed.
@@ -676,44 +813,349 @@ def record_event(
             mapped = "completed"
         started = int(data.get("started_at") or cur.get("started_at") or now)
         ended = int(data.get("ended_at") or cur.get("ended_at") or (now if mapped not in ACTIVE_STATUSES else 0))
+        if mapped in ACTIVE_STATUSES:
+            ended = 0
         summary = str(data.get("summary") or "").strip()
         conclusion = cur.get("conclusion") or ""
         if summary and (not conclusion or len(summary) > len(conclusion)):
             conclusion = summary[:CONCLUSION_CARD_MAX]
-        name = str(data.get("agent_nickname") or cur.get("name") or data.get("name") or tid[:8]).strip()
+        incoming_name = str(data.get("agent_nickname") or data.get("name") or "").strip()
+        cur_name = str(cur.get("name") or "").strip()
+        if incoming_name and (_placeholder_name(cur_name, tid) or data.get("agent_nickname")):
+            name = incoming_name
+        else:
+            name = cur_name or incoming_name or tid[:8]
+        incoming_desc = str(data.get("description") or "").strip()
+        cur_task = str(cur.get("task") or "").strip()
+        task = incoming_desc if (incoming_desc and len(incoming_desc) > len(cur_task)) else cur_task
+        incoming_model = str(data.get("model") or "").strip()
+        eff_model = incoming_model or str(cur.get("model") or model or "")
+        eff_model_name = model_name(eff_model) if eff_model else str(cur.get("model_name") or "")
+        parent_agent_id = str(data.get("parent_id") or cur.get("parent_agent_id") or "")
+        depth = int(data.get("depth") or cur.get("depth") or 1)
+        if parent_agent_id and depth <= 1:
+            parent_rec = _read_json(_subagents_dir(state_dir) / f"{_safe_id(parent_agent_id)}.json")
+            if parent_rec:
+                depth = int(parent_rec.get("depth") or 1) + 1
         rec: dict[str, Any] = {
             "thread_id": tid,
             "topic_id": str(cur.get("topic_id") or topic_id),
             "parent_thread_id": str(cur.get("parent_thread_id") or parent_thread_id or ""),
-            "parent_agent_id": str(data.get("parent_id") or cur.get("parent_agent_id") or ""),
+            "parent_agent_id": parent_agent_id,
             "name": name,
             "agent_path": str(data.get("name") or cur.get("agent_path") or ""),
-            "role": str(cur.get("role") or ""),
-            "depth": int(cur.get("depth") or 1),
-            "model": str(cur.get("model") or model or ""),
-            "model_name": str(cur.get("model_name") or (model_name(model) if model else "")),
-            "task": str(cur.get("task") or data.get("description") or "").strip()[:300],
-            "rollout_path": str(cur.get("rollout_path") or ""),
+            "role": str(data.get("role") or cur.get("role") or ""),
+            "depth": depth,
+            "model": eff_model,
+            "model_name": eff_model_name,
+            "task": task[:300],
+            "rollout_path": str(data.get("rollout_path") or cur.get("rollout_path") or ""),
             "status": mapped,
             "started_at": started,
             "last_activity_at": max(int(cur.get("last_activity_at") or 0), now),
             "ended_at": ended,
             "ordinal": int(cur.get("ordinal") or 0),
-            "file_mtime_ns": int(cur.get("file_mtime_ns") or 0),
+            "file_mtime_ns": time.time_ns(),
             "file_size": int(cur.get("file_size") or 0),
             "tokens": cur.get("tokens") or {"input": 0, "output": 0, "cache_read": 0, "total": 0},
             "recent_steps": cur.get("recent_steps") or [],
             "step_count": int(cur.get("step_count") or 0),
             "conclusion": conclusion,
-            "artifacts": cur.get("artifacts") or _extract_artifacts(conclusion),
+            "artifacts": _extract_artifacts(conclusion) or cur.get("artifacts") or [],
             "reported_to_parent_at": int(cur.get("reported_to_parent_at") or 0),
             "source": cur.get("source") or "event",
         }
+        if harness or cur.get("harness"):
+            rec["harness"] = str(harness or cur.get("harness") or "")
+        if cur.get("_step_ids"):
+            rec["_step_ids"] = list(cur["_step_ids"])
+        if rec["source"] == "event":
+            rec["file_size"] = _sync_event_turns_locked(state_dir, rec)
         try:
             _write_json_atomic(path, rec)
         except OSError:
             pass
-        return rec
+    invalidate_topic_cache(state_dir, rec["topic_id"])
+    return rec
+
+
+def record_step(
+    state_dir: Path | str,
+    *,
+    topic_id: str,
+    agent_id: str,
+    step_data: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Update an event-tracked subagent's recent_steps, step_count and turns from a child tool event."""
+    tid = str(agent_id or "").strip()
+    if not tid or not topic_id or not isinstance(step_data, dict):
+        return None
+    path = _subagents_dir(state_dir) / f"{_safe_id(tid)}.json"
+    now = int(time.time())
+    with _LOCK:
+        cur = _read_json(path)
+        if not cur or cur.get("source") in ("rollout", "invited"):
+            return cur
+        step_id = str(step_data.get("id") or "").strip()
+        name = str(step_data.get("name") or "tool").strip()
+        detail = str(step_data.get("detail") or "").strip()[:180]
+        raw_st = str(step_data.get("status") or "running")
+        st = raw_st if raw_st in ("running", "done", "failed") else "running"
+        at = int(step_data.get("ended_at") or step_data.get("started_at") or now)
+
+        seen_ids = list(cur.get("_step_ids") or [])
+        step_count = int(cur.get("step_count") or 0)
+        if step_id:
+            if step_id not in seen_ids:
+                seen_ids.append(step_id)
+                if len(seen_ids) > 200:
+                    seen_ids = seen_ids[-200:]
+                step_count += 1
+        else:
+            step_count += 1
+
+        recent = [dict(s) for s in (cur.get("recent_steps") or []) if isinstance(s, dict)]
+        entry = {"name": name, "detail": detail, "at": at, "status": st}
+        if step_id:
+            entry["id"] = step_id
+        matched = next((i for i, s in enumerate(recent) if step_id and s.get("id") == step_id), None)
+        if matched is not None:
+            if not detail and recent[matched].get("detail"):
+                entry["detail"] = str(recent[matched]["detail"])
+            recent[matched] = entry
+        else:
+            recent.append(entry)
+            recent = recent[-RECENT_STEPS_MAX:]
+
+        rec = dict(cur)
+        rec["recent_steps"] = recent
+        rec["step_count"] = max(step_count, len(recent))
+        rec["last_activity_at"] = max(int(cur.get("last_activity_at") or 0), at, now)
+        rec["file_mtime_ns"] = time.time_ns()
+        if seen_ids:
+            rec["_step_ids"] = seen_ids
+        if rec.get("status") == "preparing":
+            rec["status"] = "running"
+        rec["file_size"] = _sync_event_turns_locked(state_dir, rec, step_entry=entry)
+        try:
+            _write_json_atomic(path, rec)
+        except OSError:
+            pass
+    invalidate_topic_cache(state_dir, str(rec.get("topic_id") or topic_id))
+    return rec
+
+
+def record_note(
+    state_dir: Path | str,
+    *,
+    topic_id: str,
+    agent_id: str,
+    text: str,
+) -> dict[str, Any] | None:
+    """Append a child progress_note to an event-tracked subagent's activity and turns."""
+    tid = str(agent_id or "").strip()
+    body = str(text or "").strip()
+    if not tid or not topic_id or not body:
+        return None
+    path = _subagents_dir(state_dir) / f"{_safe_id(tid)}.json"
+    now = int(time.time())
+    with _LOCK:
+        cur = _read_json(path)
+        if not cur or cur.get("source") in ("rollout", "invited"):
+            return cur
+        rec = dict(cur)
+        rec["last_activity_at"] = max(int(cur.get("last_activity_at") or 0), now)
+        rec["file_mtime_ns"] = time.time_ns()
+        rec["file_size"] = _sync_event_turns_locked(state_dir, rec, note_text=body)
+        try:
+            _write_json_atomic(path, rec)
+        except OSError:
+            pass
+    invalidate_topic_cache(state_dir, str(rec.get("topic_id") or topic_id))
+    return rec
+
+
+def record_usage(
+    state_dir: Path | str,
+    *,
+    topic_id: str,
+    agents_usage: dict[str, Any],
+) -> None:
+    """Update event-tracked subagents' token totals from a ``subtask_usage`` event."""
+    if not topic_id or not isinstance(agents_usage, dict):
+        return
+    touched = False
+    now = int(time.time())
+    for raw_tid, row in agents_usage.items():
+        tid = str(raw_tid or "").strip()
+        if not tid or not isinstance(row, dict):
+            continue
+        inp = int(row.get("input_tokens") or 0)
+        out = int(row.get("output_tokens") or 0)
+        cache_read = int(row.get("cache_read_tokens") or 0)
+        total = inp + out
+        if total <= 0 and cache_read <= 0:
+            continue
+        path = _subagents_dir(state_dir) / f"{_safe_id(tid)}.json"
+        with _LOCK:
+            cur = _read_json(path)
+            if not cur or cur.get("source") in ("rollout", "invited"):
+                continue
+            prev_tok = cur.get("tokens") if isinstance(cur.get("tokens"), dict) else {}
+            new_tok = {
+                "input": max(int(prev_tok.get("input") or 0), inp),
+                "output": max(int(prev_tok.get("output") or 0), out),
+                "cache_read": max(int(prev_tok.get("cache_read") or 0), cache_read),
+                "total": max(int(prev_tok.get("total") or 0), total),
+            }
+            if new_tok == prev_tok:
+                continue
+            rec = dict(cur)
+            rec["tokens"] = new_tok
+            rec["last_activity_at"] = max(int(cur.get("last_activity_at") or 0), now)
+            rec["file_mtime_ns"] = time.time_ns()
+            try:
+                _write_json_atomic(path, rec)
+                touched = True
+            except OSError:
+                pass
+    if touched:
+        invalidate_topic_cache(state_dir, topic_id)
+
+
+ORPHAN_GRACE_SECONDS = 30
+_DEFAULT_ORPHAN_REASON = "父话题已无在跑任务，子 Agent 未收到结束事件，已自动标记中断"
+
+
+def reconcile_orphan_subagents(
+    state_dir: Path | str,
+    *,
+    live_topics: set[str] | frozenset[str] | None = None,
+    topic_id: str | None = None,
+    grace_seconds: int = ORPHAN_GRACE_SECONDS,
+    now: int | None = None,
+    reason: str = "",
+    log=None,
+) -> list[str]:
+    """Mark stale event-tracked non-Codex subagents as interrupted when their parent topic has no live job.
+
+    Never touches invited subagents (owned by model_council/interrupt_orphan_invites), rollout/Codex subagents
+    (which may run independently of the parent turn), topics in live_topics, or records within
+    grace_seconds of their last activity. Performs local disk I/O only.
+    """
+    now_ts = int(time.time() if now is None else now)
+    _records, by_topic, active_topics = _load_persisted_index(state_dir)
+    if topic_id is not None:
+        if topic_id not in active_topics:
+            return []
+        candidates = list(by_topic.get(topic_id, ()))
+    else:
+        if not active_topics:
+            return []
+        candidates = [
+            rec for tid in active_topics
+            for rec in by_topic.get(tid, ())
+        ]
+    note = reason or _DEFAULT_ORPHAN_REASON
+    closed: list[str] = []
+    touched_topics: set[str] = set()
+    for rec_snap in candidates:
+        if rec_snap.get("source") != "event" or rec_snap.get("status") not in ACTIVE_STATUSES:
+            continue
+        if str(rec_snap.get("harness") or "").lower() == "codex":
+            continue
+        rec_topic = str(rec_snap.get("topic_id") or "")
+        if live_topics is not None and rec_topic in live_topics:
+            continue
+        if grace_seconds > 0:
+            last_ts = int(rec_snap.get("last_activity_at") or rec_snap.get("started_at") or 0)
+            if last_ts > 0 and (now_ts - last_ts) < grace_seconds:
+                continue
+        tid = str(rec_snap.get("thread_id") or "").strip()
+        if not tid:
+            continue
+        path = _subagents_dir(state_dir) / f"{_safe_id(tid)}.json"
+        with _LOCK:
+            cur = _read_json(path)
+            if (
+                not cur
+                or cur.get("source") != "event"
+                or cur.get("status") not in ACTIVE_STATUSES
+                or str(cur.get("harness") or "").lower() == "codex"
+            ):
+                continue
+            cur_topic = str(cur.get("topic_id") or "")
+            if topic_id is not None and cur_topic != topic_id:
+                continue
+            if live_topics is not None and cur_topic in live_topics:
+                continue
+            if grace_seconds > 0:
+                last_ts = int(cur.get("last_activity_at") or cur.get("started_at") or 0)
+                if last_ts > 0 and (now_ts - last_ts) < grace_seconds:
+                    continue
+            rec = dict(cur)
+            rec["status"] = "interrupted"
+            rec["ended_at"] = int(rec.get("ended_at") or now_ts)
+            rec["last_activity_at"] = max(int(cur.get("last_activity_at") or 0), now_ts)
+            rec["end_reason"] = "orphan"
+            rec["file_mtime_ns"] = time.time_ns()
+            if not rec.get("conclusion"):
+                rec["conclusion"] = note
+            for step in rec.get("recent_steps") or []:
+                if isinstance(step, dict) and step.get("status") == "running":
+                    step["status"] = "failed"
+            rec["file_size"] = _sync_event_turns_locked(state_dir, rec)
+            try:
+                _write_json_atomic(path, rec)
+                closed.append(tid)
+                touched_topics.add(cur_topic)
+            except OSError:
+                pass
+    for touched_tid in touched_topics:
+        invalidate_topic_cache(state_dir, touched_tid)
+    if closed and log is not None:
+        log(f"orphan event subagents marked interrupted count={len(closed)} topics={len(touched_topics)}")
+    return closed
+
+
+def finish_turn_subagents(
+    state_dir: Path | str,
+    *,
+    topic_id: str,
+    agent_ids: list[str] | tuple[str, ...] | set[str],
+    stopped: bool = False,
+) -> None:
+    """Close still-active event-tracked subagents of a turn when the turn is stopped."""
+    if not topic_id or not agent_ids:
+        return
+    now = int(time.time())
+    target_status = "interrupted" if stopped else "completed"
+    touched = False
+    for raw_tid in agent_ids:
+        tid = str(raw_tid or "").strip()
+        if not tid:
+            continue
+        path = _subagents_dir(state_dir) / f"{_safe_id(tid)}.json"
+        with _LOCK:
+            cur = _read_json(path)
+            if not cur or cur.get("source") != "event" or cur.get("status") not in ACTIVE_STATUSES:
+                continue
+            rec = dict(cur)
+            rec["status"] = target_status
+            rec["ended_at"] = int(rec.get("ended_at") or now)
+            rec["last_activity_at"] = max(int(cur.get("last_activity_at") or 0), now)
+            rec["file_mtime_ns"] = time.time_ns()
+            for step in rec.get("recent_steps") or []:
+                if isinstance(step, dict) and step.get("status") == "running":
+                    step["status"] = "failed" if stopped else "done"
+            rec["file_size"] = _sync_event_turns_locked(state_dir, rec)
+            try:
+                _write_json_atomic(path, rec)
+                touched = True
+            except OSError:
+                pass
+    if touched:
+        invalidate_topic_cache(state_dir, topic_id)
 
 
 def _merge_rollout_record(
@@ -791,15 +1233,25 @@ def _read_persisted_record(path: Path, st: os.stat_result | None = None) -> dict
     return dict(rec) if rec is not None else None
 
 
-def list_persisted(state_dir: Path | str, topic_id: str | None = None) -> list[dict[str, Any]]:
+def _load_persisted_index(state_dir: Path | str) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], set[str]]:
+    """Directory-mtime-cached index of ``<state_dir>/subagents/*.json``."""
+    s_str = str(state_dir)
     sdir = _subagents_dir(state_dir)
-    if not sdir.is_dir():
-        return []
+    try:
+        dir_mtime_ns = os.stat(sdir).st_mtime_ns
+    except OSError:
+        with _LOCK:
+            _PERSISTED_DIR_CACHE.pop(s_str, None)
+        return [], {}, set()
+    with _LOCK:
+        cached = _PERSISTED_DIR_CACHE.get(s_str)
+        if cached is not None and cached[0] == dir_mtime_ns:
+            return cached[1], cached[2], cached[3]
     out: list[dict[str, Any]] = []
     try:
         entries = list(os.scandir(sdir))
     except OSError:
-        return []
+        return [], {}, set()
     for entry in entries:
         name = entry.name
         if not name.endswith(".json") or name.endswith(".turns.json") or name.startswith("."):
@@ -811,11 +1263,27 @@ def list_persisted(state_dir: Path | str, topic_id: str | None = None) -> list[d
         rec = _read_persisted_record(Path(entry.path), st)
         if not rec:
             continue
-        if topic_id is not None and rec.get("topic_id") != topic_id:
-            continue
         out.append(rec)
     out.sort(key=lambda r: (int(r.get("started_at") or 0), str(r.get("thread_id") or "")))
-    return out
+    by_topic: dict[str, list[dict[str, Any]]] = {}
+    active: set[str] = set()
+    for rec in out:
+        tid = str(rec.get("topic_id") or "")
+        if tid:
+            by_topic.setdefault(tid, []).append(rec)
+            if rec.get("status") in ACTIVE_STATUSES:
+                active.add(tid)
+    with _LOCK:
+        if len(_PERSISTED_DIR_CACHE) > 64:
+            _PERSISTED_DIR_CACHE.clear()
+        _PERSISTED_DIR_CACHE[s_str] = (dir_mtime_ns, out, by_topic, active)
+    return out, by_topic, active
+
+
+def list_persisted(state_dir: Path | str, topic_id: str | None = None) -> list[dict[str, Any]]:
+    all_recs, by_topic, _ = _load_persisted_index(state_dir)
+    rows = all_recs if topic_id is None else by_topic.get(topic_id, ())
+    return [dict(r) for r in rows]
 
 
 def topic_session_ids(state_dir: Path | str, topic_id: str, records: list[dict[str, Any]] | None = None) -> set[str]:
@@ -962,7 +1430,8 @@ def sync_topic_subagents(
 
 def active_topic_ids(state_dir: Path | str) -> set[str]:
     """Topics that currently have an active (running/preparing/waiting) persisted subagent."""
-    return {str(r["topic_id"]) for r in list_persisted(state_dir) if r.get("topic_id") and r.get("status") in ACTIVE_STATUSES}
+    _, _, active = _load_persisted_index(state_dir)
+    return set(active)
 
 
 def _fmt_ts(ts: int) -> str:

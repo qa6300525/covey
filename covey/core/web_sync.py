@@ -17,7 +17,7 @@ import hashlib
 import json
 import threading
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from covey.core import env as cenv, fast_json
 from covey.core.state import read_object, write_json
@@ -25,7 +25,7 @@ from covey.core.state import read_object, write_json
 ENV = "COVEY_WEB"  # ``1``: on; anything else, unset too: off.
 # The data contract this Covey speaks (docs/web.md 数据约定 v59): pushed as ``contract`` in the ``settings`` item (app/web_settings.py);
 # a page's /sync answer may carry its own (``contract_of``), which app/web_sync.py logs when first heard and when it moves.
-CONTRACT_VERSION = 59
+CONTRACT_VERSION = 62
 CONFIG_ENV = "COVEY_WEB_CONFIG"  # The JSON file of the config.
 FOLDER = "web"
 LEDGER = "inbox.json"
@@ -36,8 +36,8 @@ CUT_NOTE = "\n\n（内容太长，已截断）"
 LEDGER_KEPT = 2000
 KINDS = ("say", "answer", "stop", "reopen", "seen", "forget", "tidy", "settings", "dismiss", "tidy_decide", "launch", "switch",
          "memory_fix", "recover", "login", "project_finish", "project_stop", "memory_undo", "revisit_cancel",
-         "file_preview", "file_open", "edit_resend", "end", "council", "council_stop",
-         "queue_edit", "queue_remove", "queue_steer", "quota_refresh", "project_join", "topic_pin")
+         "file_preview", "file_open", "edit_resend", "end", "council", "council_say", "council_decide", "council_stop",
+         "queue_edit", "queue_remove", "queue_steer", "quota_refresh", "quota_config", "project_join", "topic_pin", "topic_archive")
 TYPES = ("project", "topic", "turn", "question", "settings", "collab")
 SETTINGS_KEY = "settings"  # The one ``settings`` item's key (app/web_settings.py).
 USAGE_KEY = "usage"  # The ``settings`` item of 本周用量 as the bot menu's card counts it (app/web_settings.py usage).
@@ -83,6 +83,19 @@ def page_url(path=None) -> str:
     except (OSError, ValueError, TypeError):
         return ""
     return url if page_url_ok(url) else ""
+
+
+def topic_url(topic_id, *, project_id="", path=None) -> str:
+    """The web page's deep link for ``topic_id`` (in its project's graph when ``project_id`` is given, else its
+    topic page), with COVEY_WEB=1 and a configured ``page_url``; '' otherwise. Reads no key; never raises."""
+    base = page_url(path).rstrip("/")
+    topic = str(topic_id or "").strip()
+    if not base or not topic:
+        return ""
+    project = str(project_id or "").strip()
+    if project:
+        return f"{base}/projects/{quote(project, safe='')}/graph?sel={quote(topic, safe='')}"
+    return f"{base}/topics/{quote(topic, safe='')}"
 
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")  # urlsplit(...).hostname has no brackets.

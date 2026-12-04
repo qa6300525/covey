@@ -59,7 +59,7 @@ import { WAKE_FALLBACK_MS } from './workbench.wake.logic';
 import { collabOf, turnCollabOf } from '@shared/collab';
 import { arr, asRows, missingTable, nodeName, nodeStateName, num, obj, oneLine, str, unescapeHtml } from './workbench.util';
 import {
-  answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectOpShape, recoverShape, revisitCancelShape, revisitOf, sessionOf, topicPinShape,
+  answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectOpShape, recoverShape, revisitCancelShape, revisitOf, sessionOf, topicArchiveShape, topicPinShape,
 } from './workbench.v4';
 
 interface ProjectRow {
@@ -110,6 +110,8 @@ interface SnapTopicRow {
   owner_send: unknown;
   session: unknown;
   pinned_at: number | string | null;
+  c_archived: boolean | null;
+  archived_at: number | string | null;
   subagents: unknown;
   councils: unknown;
   queued_inputs: unknown;
@@ -151,6 +153,8 @@ const SNAP_TOPICS = sql`select t.key, t.number, t.title, t.project_key, t.state,
   t.data->'context' as context, t.data->'gist' as gist, t.data->'progress' as progress, t.data->>'tone' as tone, t.data->>'board' as board,
   case when jsonb_typeof(t.data->'joined_at') = 'number' then (t.data->>'joined_at')::float8 end as joined_at, t.data->'config' as config,
   case when jsonb_typeof(t.data->'pinned_at') = 'number' then (t.data->>'pinned_at')::float8 end as pinned_at,
+  (t.data->>'archived') = 'true' as c_archived,
+  case when jsonb_typeof(t.data->'archived_at') = 'number' then (t.data->>'archived_at')::float8 end as archived_at,
   t.data->'revisit' as revisit, t.data->'owner_send' as owner_send, t.data->'session' as session, t.data->'subagents' as subagents, t.data->'councils' as councils, t.data->'queued_inputs' as queued_inputs, r.data as rdata
   from topics t left join lateral (
     select ${SHOWN} as body, role, status, u.key as lkey, u.data->>'job_id' as ljob, u.data->'failure' as failure from turns u where u.topic_key = t.key and ${OWN_TURN}
@@ -268,8 +272,10 @@ function v4Topic(r: SnapTopicRow): Partial<SnapshotTopic> {
   if (r.tone) out.tone = r.tone;
   if (typeof r.board === 'string') out.board = r.board;
   if (r.joined_at !== null && r.joined_at !== undefined && Number(r.joined_at) > 0) out.joined_at = Number(r.joined_at);
-  // v59 置顶：只有普通话题有
+  // v59 置顶与 v60 归档：只有普通话题有
   if ((r.kind === 'topic' || !r.kind) && r.pinned_at !== null && r.pinned_at !== undefined && Number(r.pinned_at) > 0) out.pinned_at = Number(r.pinned_at);
+  if ((r.kind === 'topic' || !r.kind) && r.c_archived === true) out.archived = true;
+  if ((r.kind === 'topic' || !r.kind) && r.archived_at !== null && r.archived_at !== undefined && Number(r.archived_at) > 0) out.archived_at = Number(r.archived_at);
   // v20 话题现在的配置；v36 起负责人也带（它的换配置）。管家的不在这里换
   const config = r.kind === 'topic' || r.kind === 'lead' || !r.kind ? configOf(r.config) : undefined;
   if (config) out.config = config;
@@ -543,21 +549,64 @@ export class WorkbenchQueryService {
     };
   }
 
-  private async archivedKeys(): Promise<Set<string>> {
+  private async archiveState(): Promise<{ legacy: Set<string>; overrides: Record<string, { archived: boolean; at: number }> }> {
     const res = await this.db.execute(sql`select payload from outbox where op_id = 'web-archived-topics'`);
-    const row = asRows<{ payload: unknown }>(res)[0];
-    const keys = arr<unknown>(obj(row?.payload).keys).filter((k: unknown): k is string => typeof k === 'string' && !!k);
-    return new Set<string>(keys);
+    const p = obj(asRows<{ payload: unknown }>(res)[0]?.payload);
+    const keys = arr<unknown>(p.keys).filter((k: unknown): k is string => typeof k === 'string' && !!k);
+    const rawOverrides = obj(p.overrides);
+    const nowSec: number = Date.now() / 1000;
+    const overrides: Record<string, { archived: boolean; at: number }> = {};
+    for (const [k, v] of Object.entries(rawOverrides)) {
+      const d = obj(v);
+      const at = typeof d.at === 'number' && Number.isFinite(d.at) ? d.at : 0;
+      if (typeof d.archived === 'boolean' && at > 0 && nowSec - at < 25) {
+        overrides[k] = { archived: d.archived, at };
+      }
+    }
+    return { legacy: new Set<string>(keys), overrides };
   }
 
-  /** 归档或取消归档话题（存 outbox 的专用行 web-archived-topics，state='done' 不进 Covey 收件箱；满足妙搭 RLS 主人读写策略，跨设备同步） */
-  async setTopicArchived(key: string, archived: boolean): Promise<ArchiveTopicResponse> {
+  private resolveTopicArchived(
+    t: SnapshotTopic,
+    coveySupportsArchive: boolean,
+    state: { legacy: Set<string>; overrides: Record<string, { archived: boolean; at: number }> },
+  ): boolean {
+    if (t.kind !== 'topic') return false;
+    const ov = state.overrides[t.key];
+    if (ov && t.updated_at <= ov.at + 2) return ov.archived;
+    if (coveySupportsArchive) return t.archived === true;
+    return t.archived === true || state.legacy.has(t.key);
+  }
+
+  /** 归档或取消归档话题：v60 起发 topic_archive 由 Covey 持久化（支持新消息自动解封与取消归档记保留偏好），同时兼容旧版 Covey */
+  async setTopicArchived(key: string, archived: boolean, why = ''): Promise<ArchiveTopicResponse> {
     const k: string = str(key).trim();
     if (!isId(k)) throw new BadRequestException('话题 key 不合法');
-    const set: Set<string> = await this.archivedKeys();
-    if (archived) set.add(k);
-    else set.delete(k);
-    const val: string = JSON.stringify({ keys: [...set], at: new Date().toISOString() });
+    const cleanWhy: string = str(why).trim().slice(0, 120);
+    const topicRow = asRows<{ node: string }>(await this.db.execute(sql`select coalesce(data->>'node', '') as node from topics where key = ${k} limit 1`))[0];
+    const node: string = str(topicRow?.node);
+    const settingsSnap = await this.snapshotData(nodeStateName('settings', node));
+    const ops = arr<unknown>(settingsSnap?.ops).filter((x: unknown): x is string => typeof x === 'string');
+    const supportsCoveyArchive: boolean = ops.includes('topic_archive');
+    const cur = await this.archiveState();
+    const nowSec: number = Date.now() / 1000;
+    if (supportsCoveyArchive) {
+      cur.legacy.delete(k);
+      cur.overrides[k] = { archived, at: nowSec };
+      const opId = `arch-${Math.random().toString(36).slice(2, 10)}-${Date.now().toString(36)}`;
+      const opPayload: Record<string, unknown> = { archived, ...(cleanWhy ? { why: cleanWhy } : {}), ...(node ? { _node: node } : {}) };
+      await this.db.execute(
+        sql`insert into outbox(op_id, kind, topic_key, project_key, payload)
+          values (${opId}, 'topic_archive', ${k}, null, ${JSON.stringify(opPayload)}::jsonb)
+          on conflict (op_id) do nothing`,
+      );
+      this.wake?.notifyInbox();
+    } else {
+      if (archived) cur.legacy.add(k);
+      else cur.legacy.delete(k);
+      delete cur.overrides[k];
+    }
+    const val: string = JSON.stringify({ keys: [...cur.legacy], overrides: cur.overrides, at: new Date().toISOString() });
     await this.db.execute(
       sql`insert into outbox(op_id, kind, topic_key, project_key, payload, state, message)
         values ('web-archived-topics', 'archive_state', null, null, ${val}::jsonb, 'done', '')
@@ -597,21 +646,26 @@ export class WorkbenchQueryService {
   /** 侧栏、看板、专项页的列表都从这里来：几条 SQL 并行，一次返回 */
   /** node：读哪台机器的（页面带 x-covey-node 请求头），主节点 ''。专项只在主节点 */
   async snapshot(node = ''): Promise<SnapshotResponse> {
-    const [topicRes, projectRes, questionRes, syncedAt, asks, archivedSet, titleMap] = await Promise.all([
+    const [topicRes, projectRes, questionRes, syncedAt, asks, archState, titleMap, settingsSnap] = await Promise.all([
       this.db.execute(sql`${SNAP_TOPICS} where ${onNode('t', node)} order by t.updated_at desc`),
       node ? Promise.resolve([]) : this.db.execute(sql`select key, title, status, updated_at, data from projects order by updated_at desc`),
       this.db.execute(sql`select key, topic_key, turn_key, state, data from questions q where state = 'open' and ${onNode('q', node)}`),
       this.syncedAt(node),
       this.snapshotData(nodeStateName('asks', node)),
-      this.archivedKeys(),
+      this.archiveState(),
       this.customTitles(),
+      this.snapshotData(nodeStateName('settings', node)),
     ]);
+    const coveyArchiveOn: boolean = arr<unknown>(settingsSnap?.ops).includes('topic_archive');
     const all: SnapshotTopic[] = asRows<SnapTopicRow>(topicRes).map((r: SnapTopicRow) => {
       const t: SnapshotTopic = this.snapTopic(r);
       const customTitle: string | undefined = titleMap[t.key];
-      const archived: boolean = archivedSet.has(t.key);
-      if (!customTitle && !archived) return t;
-      return { ...t, ...(customTitle ? { title: customTitle } : {}), ...(archived ? { archived: true } : {}) };
+      const archived: boolean = this.resolveTopicArchived(t, coveyArchiveOn, archState);
+      if (!customTitle && archived === (t.archived === true)) return t;
+      const next: SnapshotTopic = { ...t, ...(customTitle ? { title: customTitle } : {}) };
+      if (archived) next.archived = true;
+      else delete next.archived;
+      return next;
     });
     // 网页里 kind=butler 的话题只留一个（updated_at 最新，已按它倒序）；别的机器不暴露管家和专项负责人
     const butler: SnapshotTopic | undefined = node ? undefined : all.find((t: SnapshotTopic) => t.kind === 'butler');
@@ -742,8 +796,16 @@ export class WorkbenchQueryService {
     const extra = asRows<{ workspace: string | null; project_title: string | null; memory: unknown }>(extraRes)[0];
     const q: QuestionRow | undefined = asRows<QuestionRow>(qRes)[0];
     const memory: MemoryItem[] = arr<MemoryItem>(extra?.memory);
+    const [archState, settingsSnap] = await Promise.all([
+      this.archiveState(),
+      this.snapshotData(nodeStateName('settings', str(head.node))),
+    ]);
+    const builtHead: SnapshotTopic = this.snapTopic(head);
+    const headArchived: boolean = this.resolveTopicArchived(builtHead, arr<unknown>(settingsSnap?.ops).includes('topic_archive'), archState);
+    if (headArchived) builtHead.archived = true;
+    else delete builtHead.archived;
     return {
-      topic: { ...this.snapTopic(head), workspace: extra?.workspace ?? '', project_title: extra?.project_title ?? null },
+      topic: { ...builtHead, workspace: extra?.workspace ?? '', project_title: extra?.project_title ?? null },
       turns: asRows<TurnRow>(turnRes).map((r: TurnRow) => this.turnView(r)),
       cursor: new Date(asRows<{ c: string | Date }>(cursorRes)[0]?.c ?? Date.now()).toISOString(),
       question: q ? this.questionView(q) : null,
@@ -1260,6 +1322,9 @@ export class WorkbenchQueryService {
     if (usage && u?.resource_quota_enabled === true) {
       const quota = await this.snapshotData('resource_quota');
       usage.resourceQuota = (quota?.resources ?? []) as NonNullable<UsageResponse['resourceQuota']>;
+      if (Array.isArray(quota?.catalog)) {
+        usage.resourceQuotaCatalog = quota.catalog as NonNullable<UsageResponse['resourceQuotaCatalog']>;
+      }
     }
     return usage;
   }
@@ -1435,8 +1500,8 @@ export class WorkbenchQueryService {
       if (!text) throw new BadRequestException('请先写清楚要讨论的问题');
       if (Array.from(text).length > 20000) throw new BadRequestException('话太长（最多 20000 字）');
       const models: unknown = payload.models;
-      if (!Array.isArray(models) || !models.length || models.length > 3) {
-        throw new BadRequestException('models 要是 1–3 个模型');
+      if (!Array.isArray(models) || !models.length || models.length > 4) {
+        throw new BadRequestException('models 要是 1–4 个模型');
       }
       if (!models.every((m: unknown) => typeof m === 'string' && m.trim().length > 0 && m.length <= 200)) {
         throw new BadRequestException('models 里有不合法的模型名');
@@ -1446,6 +1511,34 @@ export class WorkbenchQueryService {
       }
       if (payload.angle !== undefined && !['balanced', 'critique', 'architecture'].includes(str(payload.angle))) {
         throw new BadRequestException('angle 不合法');
+      }
+      if (payload.mode !== undefined && !['classic', 'chatroom'].includes(str(payload.mode))) {
+        throw new BadRequestException('mode 不合法');
+      }
+      if (payload.auto_decide !== undefined && typeof payload.auto_decide !== 'boolean') {
+        throw new BadRequestException('auto_decide 要是布尔值');
+      }
+      return;
+    }
+    if (kind === 'council_say') {
+      if (!str(req.topic_key) || str(req.project_key)) throw new BadRequestException('council_say 要 topic_key、不带 project_key');
+      if (!isId(payload.council_id)) throw new BadRequestException('council_say 要 council_id');
+      const text: string = str(payload.text).trim();
+      if (!text) throw new BadRequestException('请写清楚要插话或追问的内容');
+      if (Array.from(text).length > 10000) throw new BadRequestException('插话太长（最多 10000 字）');
+      if (payload.target_keys !== undefined) {
+        if (!Array.isArray(payload.target_keys) || payload.target_keys.length > 4
+          || !payload.target_keys.every((k: unknown) => typeof k === 'string' && k.trim().length > 0 && k.length <= 200)) {
+          throw new BadRequestException('target_keys 不合法');
+        }
+      }
+      return;
+    }
+    if (kind === 'council_decide') {
+      if (!str(req.topic_key) || str(req.project_key)) throw new BadRequestException('council_decide 要 topic_key、不带 project_key');
+      if (!isId(payload.council_id)) throw new BadRequestException('council_decide 要 council_id');
+      if (payload.text !== undefined && (typeof payload.text !== 'string' || Array.from(payload.text).length > 4000)) {
+        throw new BadRequestException('决断附言太长（最多 4000 字）');
       }
       return;
     }
@@ -1472,6 +1565,11 @@ export class WorkbenchQueryService {
       if ('error' in shape) throw new BadRequestException(shape.error);
       return;
     }
+    if (kind === 'topic_archive') {
+      const shape = topicArchiveShape(payload, str(req.topic_key), str(req.project_key));
+      if ('error' in shape) throw new BadRequestException(shape.error);
+      return;
+    }
     if (kind === 'dismiss' || kind === 'end') {
       if (!str(req.topic_key)) throw new BadRequestException(`${kind} 要 topic_key`);
       if (Object.keys(payload).length) throw new BadRequestException(`${kind} 的 payload 要是空的`);
@@ -1484,6 +1582,31 @@ export class WorkbenchQueryService {
       }
       if (skip !== undefined && (!Array.isArray(skip) || skip.length > 20 || !skip.every(isId))) {
         throw new BadRequestException('skip 要是资源 id 的列表');
+      }
+      return;
+    }
+    if (kind === 'quota_config') {
+      const { action, id, name, fields, ...rest } = payload;
+      if (str(req.topic_key) || str(req.project_key) || Object.keys(rest).length) {
+        throw new BadRequestException('额度配置不带话题、专项或多余字段');
+      }
+      if (action !== 'remove' && action !== 'restore' && action !== 'update') {
+        throw new BadRequestException('quota_config 的 action 只能是 remove、restore 或 update');
+      }
+      if (!isId(id)) {
+        throw new BadRequestException('quota_config 要有合法的资源 id');
+      }
+      if (name !== undefined && (typeof name !== 'string' || name.length > 40)) {
+        throw new BadRequestException('显示名称要是 40 字以内的文字');
+      }
+      if (fields !== undefined) {
+        if (!fields || typeof fields !== 'object' || Array.isArray(fields)) {
+          throw new BadRequestException('fields 要是键值对象');
+        }
+        const entries = Object.entries(fields as Record<string, unknown>);
+        if (entries.length > 10 || entries.some(([k, v]) => !isId(k) || typeof v !== 'string' || v.length > 300)) {
+          throw new BadRequestException('连接参数键值不合法或过长');
+        }
       }
       return;
     }

@@ -76,7 +76,7 @@ from covey.app.menu_panel import MenuPanel
 from covey.app.card_lanes import after_ack
 from covey.cards.board import (KINDS as BOARD_KINDS, OPEN_KIND, PROJECT_GO_KIND, RECOVER_KIND, REVISIT_KIND, SEEN_KIND,
                                SEEN_MAX, board_card)
-from covey.cards.digest import ORIGIN, REMEMBER_KIND, digest_card, digest_text, folded_board
+from covey.cards.digest import ARCHIVE_UNDO_KIND, ORIGIN, REMEMBER_KIND, digest_card, digest_text, folded_board
 from covey.core import app_manifest, board_read, failure, knowledge, look, memory, patrol, projects, turn_words, web_sync
 from covey.core import project_proposals
 from covey.core import progress as turn_progress
@@ -108,6 +108,10 @@ BOARD_FAILED = "看板没能发出去，请稍后再点机器人菜单「看板�
 BOARD_SCANNED = 20  # The newest board records ``dismissed`` looks a card up in.
 RECOVER_ACTIONS = (failure.CONTINUE, failure.RETRY)  # What a stopped row's own button does (cards/board.py RECOVER_KIND).
 TOPIC_ID = re.compile(r"[0-9a-f]{16,128}")
+
+
+def has_times() -> bool:
+    return bool(parse_times(cenv.get(ENV, "").strip()))
 
 
 def parse_times(raw, log=lambda _: None):
@@ -496,6 +500,7 @@ class Digest:
         self.link = lambda ctx, chat, text, cards=None: linkify(text, ctx.state_dir, chat, profile=ctx.profile, cards=cards)
         self.menu = MenuPanel(self, BOARD_KIND, BOARD_FOLDER, BOARD_KIND)
         self.candidates = None  # 你反复说的 (app/memory_candidates.py Candidates): the private chat's digest only (app/unified.py).
+        self.archiver = None  # 网页闲置归档 (app/web_archive.py WebArchive): the private chat's evening digest (app/unified.py).
         # The Bridge's Topics (app/unified.py, app/group_boards.py): their apps take a stopped row's 检查并继续 (``recover``);
         # None: the 看板's stopped rows keep 去任务卡.
         self.topics = None
@@ -686,7 +691,7 @@ class Digest:
 
     @staticmethod
     def matches(raw):
-        return isinstance(raw, dict) and (raw.get("kind") in BOARD_KINDS or raw.get("kind") == REMEMBER_KIND)
+        return isinstance(raw, dict) and (raw.get("kind") in BOARD_KINDS or raw.get("kind") in (REMEMBER_KIND, ARCHIVE_UNDO_KIND))
 
     def claim(self, ctx, event, raw, owner):
         """刷新, 记为看过 or a project's 继续 on a 看板 card, or 去看板 under an answered question (cards/board.py KINDS;
@@ -702,6 +707,8 @@ class Digest:
             return "owner_only"
         if kind == REMEMBER_KIND:
             return self.remember(ctx, event, raw)
+        if kind == ARCHIVE_UNDO_KIND:
+            return self.archive_undo(ctx, event, raw)
         message = str(event.get("message_id") or "")
         if kind == OPEN_KIND:
             # 去看板 under an answered question: the bot menu's 看板, a new card for this click (its event id keys it).
@@ -839,6 +846,37 @@ class Digest:
                 write_json(path, {**record, "sent": {**sent, message_id: {**sent[message_id], "view": view}}},
                            ensure_ascii=False)
 
+    def archive_undo(self, ctx, event, raw):
+        """「撤销」 on 网页闲置归档 (the owner's): unarchive the batch, mark keep, and redraw the digest card."""
+        batch_id, message = raw.get("id"), str(event.get("message_id") or "")
+        if not (isinstance(batch_id, str) and re.fullmatch(r"a[0-9a-f]{8}", batch_id)) or not message:
+            return "digest_archive_undo_ignored"
+        after_ack(lambda: self.archive_undone(ctx, message, batch_id))
+        return "digest_archive_undo"
+
+    def archive_undone(self, ctx, message_id, batch_id):
+        from covey.core import web_archive as core_web_archive
+        batch = self.archiver.undo(ctx.state_dir, batch_id) if self.archiver is not None else core_web_archive.undo_batch(ctx.state_dir, batch_id)
+        self.runtime.log(f"digest archive undo id={batch_id} state={(batch or {}).get('state', 'gone')}")
+        path = self.path(ctx)
+        with resource_lock("digest", str(path)):
+            sent = read_object(path).get("sent")
+        entry = sent.get(message_id) if isinstance(sent, dict) else None
+        view = entry.get("view") if isinstance(entry, dict) else None
+        saved_arch = view.get("archived") if isinstance(view, dict) else None
+        if not isinstance(saved_arch, dict) or saved_arch.get("id") != batch_id:
+            return
+        view = {**view, "archived": {**saved_arch, "state": "undone"}}
+        if not self.messenger.patch_card(ctx.profile, message_id, digest_card(view)):
+            self.runtime.log(f"digest card archive redraw failed message={message_id[-8:]}")
+            return
+        with resource_lock("digest", str(path)):
+            record = read_object(path)
+            sent = record.get("sent") if isinstance(record.get("sent"), dict) else {}
+            if isinstance(sent.get(message_id), dict):
+                write_json(path, {**record, "sent": {**sent, message_id: {**sent[message_id], "view": view}}},
+                           ensure_ascii=False)
+
     def daily(self, ctx, chat, slot, now) -> dict:
         """The evening digest's own parts (the private chat's, the day's last time): 本周找你, 今天代答 and 你反复说的; each
         one that cannot be read is left out (a log line)."""
@@ -864,6 +902,20 @@ class Digest:
                 rows = []
             if rows:
                 found["remember"] = rows
+        if self.archiver is not None:
+            try:
+                batch = self.archiver.offer_digest(ctx, chat, slot, now=now)
+                if batch and batch.get("topics"):
+                    labels = list(batch.get("labels") or ())[:8]
+                    found["archived"] = {
+                        "id": batch["id"],
+                        "count": len(batch["topics"]),
+                        "labels": labels,
+                        "sources": self.link(ctx, chat, "、".join(labels)) if labels else "",
+                        "state": batch.get("state") or "done",
+                    }
+            except Exception as exc:  # noqa: BLE001 - the digest goes out without it
+                self.runtime.log(f"digest web archive failed: {type(exc).__name__}")
         return found
 
     def board_refresh(self, ctx, message_id, notice=""):
@@ -949,7 +1001,7 @@ class Digest:
         view.update(self.asks_view(ctx, chat))
         if not self.fixed and last_of_day(times, slot):
             view.update(self.daily(ctx, chat, slot, now))
-        waits = any(row.get("state") == memory_candidates.OPEN for row in view.get("remember") or ())
+        waits = any(row.get("state") == memory_candidates.OPEN for row in view.get("remember") or ()) or bool(view.get("archived"))
         if not (view["waiting"] or view["stale"] or view["running"] or view["done"] or view.get("pending")
                 or view.get("projects") or waits):
             self.save(ctx, last_slot=slot, pending=None)

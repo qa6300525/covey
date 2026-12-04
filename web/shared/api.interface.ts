@@ -1,7 +1,7 @@
 /* 前后端共享的类型。字段名照 CONTRACT.md（snake_case 保持不变）。 */
 
 /** 这份网页（服务端和页面同一个构建）实现到的数据约定版本 */
-export const CONTRACT_VERSION = 59;
+export const CONTRACT_VERSION = 61;
 
 /** 大厅分页单次上限（K3，T1082） */
 export const ROOM_LIMIT_MAX = 200;
@@ -13,7 +13,7 @@ export const TOPIC_STATES = ['等你', '在做', '做完', '已停止', '失败'
 export type TopicState = (typeof TOPIC_STATES)[number];
 
 /** memory_fix（v31）：三层记忆的纠正（改条件、只限当次、确认长期），见 MemoryFixPayload；topic_pin（v59）：置顶或取消置顶普通话题 */
-export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'edit_resend', 'end', 'council', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh', 'project_join', 'topic_pin'] as const;
+export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'edit_resend', 'end', 'council', 'council_say', 'council_decide', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh', 'quota_config', 'project_join', 'topic_pin', 'topic_archive'] as const;
 export type OutboxKind = (typeof OUTBOX_KINDS)[number];
 export const isOutboxKind = (v: string): v is OutboxKind =>
   (OUTBOX_KINDS as readonly string[]).includes(v);
@@ -472,6 +472,8 @@ export interface SnapshotProject {
   lead_topic_key: string | null;
   started_at: number | null;
   topic_keys: string[];
+  /** 当前未完成目标检查表条目关联的主线话题 key 列表 */
+  checklist_topic_keys?: string[];
   memory: MemoryItem[];
   /** v31：专项记忆的版本（8 位十六进制，增删一条就变；负责人的状态包末尾那行“专项记忆版本”是同一个值） */
   memory_version?: string;
@@ -541,8 +543,10 @@ export interface SnapshotTopic {
   councils?: CouncilView[];
   /** 话题内可编辑的待发消息队列（Codex 风格：当前轮执行期间暂存，执行前可改/可删/可改为插入本轮） */
   queued_inputs?: QueuedInputView[];
-  /** 是否已被主人归档（跨设备持久化在服务端 sync_state） */
+  /** 是否已被归档（v60 起由 Covey 在 <state>/web/archived.json 持久化并支持新轮次自动恢复，兼容网页本地记录） */
   archived?: boolean;
+  /** v60：归档时刻（秒） */
+  archived_at?: number;
   /** v59：主人置顶的时刻（秒，Covey core/topic_pins.py）；只有普通话题（kind=topic）有，侧栏置顶区按它从早到晚排 */
   pinned_at?: number;
   /** v47 会话体检：管家（kind=butler）和负责人（kind=lead）的会话离压缩或新开还有多远；跑过一轮才有（covey app/web_session.py） */
@@ -616,14 +620,48 @@ export interface CouncilEntry {
   error: string;
 }
 
+export interface CouncilAgenda {
+  title: string;
+  summary: string;
+  focus_points: string[];
+}
+
+export interface CouncilModerator {
+  key?: string;
+  label: string;
+  harness: string;
+  custom?: boolean;
+}
+
+export interface CouncilMessage {
+  id: string;
+  seq: number;
+  role: 'moderator' | 'guest' | 'owner' | string;
+  speaker_key: string;
+  speaker_label: string;
+  harness: string;
+  stage: string;
+  round: number;
+  reply_to: string;
+  target_keys: string[];
+  status: 'pending' | 'running' | 'done' | 'failed' | 'skipped' | string;
+  body: string;
+  error: string;
+  created_at: number | null;
+  ended_at: number | null;
+  seconds: number | null;
+}
+
 export interface CouncilView {
   id: string;
   message_id: string;
   prompt: string;
+  mode?: 'classic' | 'chatroom';
+  auto_decide?: boolean;
   rounds: number;
   angle: CouncilAngle | string;
-  status: 'running' | 'synthesizing' | 'done' | 'stopped' | 'failed';
-  stage: 'briefing' | 'round_1' | 'round_2' | 'synthesizing' | 'done' | 'stopped' | 'failed';
+  status: 'running' | 'awaiting_owner' | 'synthesizing' | 'done' | 'stopped' | 'failed';
+  stage: 'framing' | 'opening' | 'debate' | 'interject_reply' | 'awaiting_owner' | 'briefing' | 'round_1' | 'round_2' | 'synthesizing' | 'done' | 'stopped' | 'failed' | string;
   current_round: number;
   created_at: number | null;
   updated_at: number | null;
@@ -631,6 +669,9 @@ export interface CouncilView {
   synth_job_id: string;
   brief?: string;
   error: string;
+  moderator?: CouncilModerator;
+  agenda?: CouncilAgenda | null;
+  messages?: CouncilMessage[];
   participants: CouncilParticipant[];
   entries: CouncilEntry[];
 }
@@ -638,8 +679,22 @@ export interface CouncilView {
 export interface CouncilPayload {
   text: string;
   models: string[];
+  moderator_model?: string;
   rounds?: 1 | 2;
   angle?: CouncilAngle;
+  mode?: 'classic' | 'chatroom';
+  auto_decide?: boolean;
+}
+
+export interface CouncilSayPayload {
+  council_id: string;
+  text: string;
+  target_keys?: string[];
+}
+
+export interface CouncilDecidePayload {
+  council_id: string;
+  text?: string;
 }
 
 export interface CouncilStopPayload {
@@ -648,6 +703,7 @@ export interface CouncilStopPayload {
 
 export interface ArchiveTopicRequest {
   archived: boolean;
+  why?: string;
 }
 
 export interface ArchiveTopicResponse {
@@ -870,9 +926,63 @@ export interface UsageFigures {
   /** 没有 token 记录的任务（如还没收到回复就停了），算进 tasks，不在 token 里 */
   untracked: number;
 }
+export interface UsageSliceCell {
+  tasks: number;
+  tokens: number;
+  cost_usd: number;
+}
+export interface UsageRate {
+  input: number;
+  output: number;
+  cache_read: number;
+  cache_write: number;
+}
+export type UsagePriceSource = 'builtin' | 'custom' | 'unpriced';
+export interface UsageBreakdownRow {
+  key: string;
+  title: string;
+  vendor?: string;
+  tasks: number;
+  tokens: number;
+  input: number;
+  cache: number;
+  cache_write: number;
+  output: number;
+  untracked: number;
+  cost_usd: number;
+  unpriced: number;
+  stopped: number;
+  retried_ok: number;
+  timed_tasks: number;
+  tps: number | null;
+  ttft_s: number | null;
+  price_source?: UsagePriceSource;
+  rate?: UsageRate | null;
+  models?: UsageBreakdownRow[];
+}
+export interface UsagePricingItem {
+  key: string;
+  title: string;
+  vendor: string;
+  tasks: number;
+  tokens: number;
+  cost_usd: number;
+  source: UsagePriceSource;
+  rate: UsageRate | null;
+  builtin_rate: UsageRate | null;
+}
 export interface UsageDay extends UsageFigures {
   /** 2026-11-21 */
   date: string;
+  cache_write?: number;
+  cost_usd?: number;
+  unpriced?: number;
+  stopped?: number;
+  retried_ok?: number;
+  by_model?: Record<string, UsageSliceCell>;
+  by_provider?: Record<string, UsageSliceCell>;
+  by_provider_model?: Record<string, Record<string, UsageSliceCell>>;
+  by_harness?: Record<string, UsageSliceCell>;
 }
 export interface UsageHarness {
   title: string;
@@ -887,6 +997,30 @@ export interface UsageSpan extends UsageFigures {
   days: number;
   since: string;
   harnesses: UsageHarness[];
+  cache_write?: number;
+  cost_usd?: number;
+  unpriced?: number;
+  stopped?: number;
+  retried_ok?: number;
+  timed_tasks?: number;
+  tps?: number | null;
+  ttft_s?: number | null;
+  models?: UsageBreakdownRow[];
+  providers?: UsageBreakdownRow[];
+  harness_details?: UsageBreakdownRow[];
+}
+export interface ResourceQuotaField {
+  key: string;
+  label: string;
+  value: string;
+  placeholder?: string;
+}
+export interface ResourceQuotaCatalogItem {
+  id: string;
+  defaultName: string;
+  name: string;
+  removed: boolean;
+  fields: ResourceQuotaField[];
 }
 export interface ResourceQuota {
   id: string;
@@ -899,11 +1033,14 @@ export interface ResourceQuota {
 }
 export interface UsageResponse {
   resourceQuota?: ResourceQuota[];
+  resourceQuotaCatalog?: ResourceQuotaCatalogItem[];
+  /** 模型单价配置表（内置参考价 + 本机覆盖价） */
+  pricingCatalog?: UsagePricingItem[];
   /** Covey 算这份数的时刻（秒） */
   at: number | null;
   /** 最近 90 天，旧的在前，最后一天是今天（还没过完）；没任务的天也在 */
   days: UsageDay[];
-  /** 7、30、90 天各自的合计 */
+  /** 1（今天）、7、30、90 天各自的合计 */
   spans: UsageSpan[];
   /** 最早一条任务记录的日期，落在这些天里才有；那之前还没有记录，不画成 0 */
   first: string | null;

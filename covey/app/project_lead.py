@@ -45,6 +45,7 @@ from covey.core.state import epoch_seconds, read_object, write_json
 from covey.core.statuses import ENDED, RUNNING
 from covey.core.text import cut, kept_lines, last_line, stamp  # noqa: F401  (last_line: app/project_loop.py)
 from covey.core.topics import topic_file, topic_label, topic_title
+from covey.core.trace_store import has_compaction_step
 from covey.core.turn_words import RESULTS, UNSET_PHASES
 from covey.core.web_sync import PREFIX as WEB_PREFIX
 
@@ -131,12 +132,11 @@ ANSWER_NOTE = ("[Bridge] 主人刚答了你的问题卡，这一轮的回复会�
                f"只是派活、给话题加话，就{RECEIPT_LINE}。")
 TOOL_RULES = (
     "- 下面说的工具都是 Bridge 工具（MCP 服务 bridge 的工具，名字是 mcp__bridge__<工具名> 或 mcp_bridge_<工具名>）。开话题用 project_topic_start（写干净的任务说明：做什么、范围、约束、"
-    "交付什么；不抄本机路径；什么时候问主人话题自己知道，不用写“严禁发问题卡”“别问主人”），给已有话题加话用 project_topic_send；同时在做的话题不设上限，一件独立的事一个话题。",
+    "交付什么；不抄本机路径；什么时候问主人话题自己知道，不用写“严禁发问题卡”“别问主人”），给已有话题加话用 project_topic_send，按主人要求收进私聊里未入专项的普通话题用 project_topic_add；同时在做的话题不设上限，一件独立的事一个话题。",
     "- 主人点名要比较几种做法时：用 project_topic_start 开两个话题，给一模一样的任务说明（写明只出方案、不改代码），最好一家一个"
     "模型（harness、model）；两边都结束后再汇总，写清采纳了哪边的哪部分、为什么，以及两边都没回答的问题。",
-    "- 派活前先看已有的话题，能追加就追加：先看“专项状态”的话题清单，再用 topics_list、topics_search 看主人私聊里还没进专项的话题。"
-    "同一件事、同一块代码、同一个问题已经有话题在做或做过，就用 project_topic_send 追加给它（不在专项里的普通话题会顺带收进来）；"
-    "确实独立的事才用 project_topic_start 新开。",
+    "- 派活前先看这个专项已有的话题，能追加就追加：同一件事、同一个问题已经有专项里的话题在做或做过，就用 project_topic_send 追加给它；"
+    "主人明确要求把私聊里未入任何专项的普通话题收进本专项时，用 project_topic_add 收进（不打断在跑的任务）或用 project_topic_send 收进并加话；没有主人明确要求时，专项外的普通话题只用 topics_list、topics_search、topic_read 只读参考，不要自行收编进来。推进中若长出了独立于当前目标的另一件事，用 project_branch 分出新专项（或先用 project_ask 问主人），确实属于当前目标的新步骤才用 project_topic_start 新开。",
     "- 每次有意义的判断或进展，用 project_note 记一句（专项卡上显示）；要告诉主人的才标 report，别每步都报；"
     "标 report 的照回复的排版写：第一行一句话写结论，细节另起行，几件事写成每项一行的短列表，不挤成一大段。"
     "定下的决定标 decision，之后每一轮都会看到最近 10 条。"
@@ -144,7 +144,7 @@ TOOL_RULES = (
     "- 要主人定的事（范围、取舍、部署这一批、要不要停）用 project_ask 问：选项写清，一次最多 4 题，"
     "你之前问了还没答的会并进同一张卡；这一轮结束时 Bridge 发问题卡，任何汇报风格都发，主人答了会接着叫你。不要只在回复里问。"
     + CLOSE_ASK,
-    "- 专项的目标和完成标准用 project_goal 写成给主人看的一两句（网页上专项标题下显示）：第一轮写，主人改了要求再更新；只写目标，不写进度。",
+    "- 专项的目标和完成标准用 project_goal 写成给主人看的一两句（网页上专项标题下显示）：第一轮写一次即锁定；之后只有主人提出新要求或答复同意改目标时才能带 evidence 更新，不可自行改大或缩水目标；只写目标，不写进度。",
     "- 主人说出这个专项里长期适用的做法、偏好或坑，用 project_remember 记下；主人说“少打扰我”“多报一点”这类，"
     "用 project_style 改汇报风格。",
     "- 专项记忆的口径变了（记错了、主人改了主意、两条说同一件事），用 project_memory_revise 改那一条：update 改正文，supersede 用新条"
@@ -186,7 +186,7 @@ TOPIC_FIRST_LINES = {
         "你这一轮是只读的：只能读文件、搜索和用 Bridge 工具，改文件、执行命令、联网都会被拒绝；改东西、跑命令、联网都是专项的话题里做的事。",),
     TOOL_RULES[0]: (
         "- 下面说的工具都是 Bridge 工具（MCP 服务 bridge 的工具，名字是 mcp__bridge__<工具名> 或 mcp_bridge_<工具名>）。"
-        "一条线一个话题：开话题用 project_topic_start，给已有话题加话用 project_topic_send；同时在做的话题不设上限。"
+        "一条线一个话题：开话题用 project_topic_start，给已有话题加话用 project_topic_send，按主人要求把外部普通话题收进专项用 project_topic_add；同时在做的话题不设上限。"
         "任务说明只写薄薄一层边界：这条线做什么、范围、约束、交付什么、和哪条线咬合，几百字以内；"
         "主人这一轮的原话 Bridge 会附给话题，不用转述，也不要换个说法重写他的意思；不抄本机路径；"
         "什么时候问主人话题自己知道，不用写“严禁发问题卡”“别问主人”。"
@@ -286,7 +286,7 @@ def lead_resume_rules(style=None, *, state_dir=None) -> str:
     wake = WOKEN if projects.autowake_enabled() else NOT_WOKEN
     base = "\n".join((
         "[负责人规则（续接）]",
-        "- 继续遵守本会话首轮的负责人规则：只读不改文件、不跑命令，用 Bridge 工具（project_topic_start / project_topic_send / project_note / project_ask / project_checklist / project_finish 等）推进专项。",
+        "- 继续遵守本会话首轮的负责人规则：只读不改文件、不跑命令，用 Bridge 工具（MCP 服务 bridge 的工具，名字是 mcp__bridge__<工具名> 或 mcp_bridge_<工具名>，如 project_topic_start / project_topic_add / project_topic_send / project_note / project_ask / project_checklist / project_finish 等）推进专项。",
         "- 以本轮最新“专项状态”磁盘数据为准；" + wake,
         style_rule(style_of({"style": style})) if style else style_rule(STYLE_DEFAULT),
     ))
@@ -419,7 +419,8 @@ def member_row(state_dir, topic_id) -> dict:
             "title": topic_title(state_dir, topic_id) or "（没有标题）", "status": status_words,
             "said": cut(said, LINE), "artifacts": [cut(item, LINE) for item in artifacts[:3]],
             "live": status in RUNNING or status == "waiting_user", "waiting": status == "waiting_user",
-            "ended": status in ENDED or status == "continued"}
+            "ended": status in ENDED or status == "continued",
+            "last_at": float(board_read.ended_at(latest) or epoch_seconds(latest.get("updated_at")) or 0.0)}
 
 
 def member_rows(state_dir, record) -> list:
@@ -663,8 +664,19 @@ def state_pack(state_dir, record, key, *, full, receipts=None, since=None, redac
         if value:
             out.append(DEVICE_PLACE.format(name=name or value, value=value))
     rows = member_rows(state_dir, record)
+    receipt_topics = {str(item.get("thread") or "") for item in (receipts or ()) if isinstance(item, dict) and item.get("thread")}
+    hot_rows = [
+        row for row in rows
+        if row["live"] or not row["ended"] or row["topic_id"] in receipt_topics
+        or not project_checklist.is_cold_member(record, row["topic_id"], last_at=row.get("last_at", 0.0))
+    ]
+    cold_rows = [row for row in rows if row not in hot_rows]
+    topic_lines = list(map(thread_line, hot_rows))
+    if cold_rows:
+        shown_cold = "、".join(r["label"] for r in cold_rows[:30]) + (" 等" if len(cold_rows) > 30 else "")
+        topic_lines.append(f"- （已自动收起 {len(cold_rows)} 个闲置超 48 小时且不在未完检查表上的话题：{shown_cold}；要查细节用 topic_read）")
     out.append("话题（" + (f"{len(rows)} 个，{sum(1 for row in rows if row['live'])} 个没结束" if rows else "还没有") + "）："
-               + ("\n" + "\n".join(map(thread_line, rows)) if rows else ""))
+               + ("\n" + "\n".join(topic_lines) if topic_lines else ""))
     if collab_on:
         out.append(checklist_block(state_dir, record, rows))
     view = core_memory.project_view(project_memory.entries(state_dir, record), record["id"], redacted=redacted,
@@ -744,12 +756,15 @@ def rebuild(state_dir, topic_id, key, model, now=None, session_id="", records=No
     if last is None:
         return "", ""
     tokens = last.get("context_tokens")
-    if type(tokens) is not int:
+    if type(tokens) is not int or tokens <= 0:
         raw = last.get("input_tokens")
-        steps = last.get("tool_calls")
+        steps = last.get("tool_step_count") if type(last.get("tool_step_count")) is int else last.get("tool_calls")
         tokens = raw // max(1, steps + 1) if type(raw) is int and type(steps) is int and steps > 0 else raw
-    if type(tokens) is int:
-        if tokens > RESET_TOKENS:
+    window = last.get("context_window")
+    window_limit = int(0.82 * window) if type(window) is int and window >= 100_000 else RESET_TOKENS
+    limit = min(RESET_TOKENS, window_limit)
+    if type(tokens) is int and tokens > 0:
+        if tokens > limit:
             return "tokens", f"上一轮结束时对话有 {tokens} token"
     elif session_id:
         turns = session_turns(state_dir, topic_id, key, session_id, records)
@@ -798,6 +813,31 @@ def held(ctx):
     return dataclasses.replace(ctx, options={**ctx.options, TOOL_LIMIT: LEAD})
 
 
+def _session_compacted(state_dir, topic_id, key, session_id) -> bool:
+    """Whether ``session_id`` of this lead topic suffered native compaction in its previous turn (a trace compaction
+    step or a >30% drop in ``context_tokens`` compared to an earlier turn in the same session)."""
+    if not session_id:
+        return False
+    try:
+        rows = [r for r in topic_job_records(state_dir, topic_id)
+                if r.get("key") != key and r.get("status") in GOOD_ENDS and str(r.get("session_id") or "") == session_id]
+    except (OSError, ValueError):
+        return False
+    if not rows:
+        return False
+    rows.sort(key=lambda r: int(r.get("job_id") or 0))
+    last = rows[-1]
+    if has_compaction_step(state_dir, last, default_on_error=False):
+        return True
+    tokens = last.get("context_tokens")
+    if type(tokens) is int and tokens > 0:
+        earlier = next((r.get("context_tokens") for r in reversed(rows[:-1])
+                        if type(r.get("context_tokens")) is int and r["context_tokens"] > 0), None)
+        if earlier is not None and tokens < int(earlier * 0.7):
+            return True
+    return False
+
+
 def lead_turn(ctx, job, prompt, session_id, log, release, now=None):
     """(context, message) of a lead's turn: the Bridge's tools of the lead, the turn held to reading (``held``), and the
     message headed by the rules and the state pack. A turn whose project record is gone (``read_record``) goes on as the
@@ -812,14 +852,15 @@ def lead_turn(ctx, job, prompt, session_id, log, release, now=None):
     ctx = held(dataclasses.replace(ctx, options={**ctx.options, "mcp_config": config}))
     if job.kind != "chat":
         return ctx, prompt
+    full = not session_id or _session_compacted(ctx.state_dir, job.topic_id, key, session_id)
     try:
-        pack = state_pack(ctx.state_dir, record, key, full=not session_id, redacted=project_context.marked(ctx.state_dir, job.topic_id),
+        pack = state_pack(ctx.state_dir, record, key, full=full, redacted=project_context.marked(ctx.state_dir, job.topic_id),
                           since=board_read.previous_start(ctx.state_dir, job.topic_id, job.job_id) if session_id else None)
     except Exception as exc:  # noqa: BLE001 - the turn goes on with the rules alone
         log(f"lead state pack unavailable job=#{job.job_id}: {type(exc).__name__}")
         pack = "[专项状态暂时读不到：先用 topic_read 看话题]"
-    rules = (lead_resume_rules(record.get("style"), state_dir=ctx.state_dir) if session_id
-             else lead_rules(record.get("style"), state_dir=ctx.state_dir))
+    rules = (lead_rules(record.get("style"), state_dir=ctx.state_dir) if full
+             else lead_resume_rules(record.get("style"), state_dir=ctx.state_dir))
     note = ANSWER_NOTE if str(job.message_id or "").startswith("answer-") else ""
     return ctx, "\n\n".join(part for part in (rules, pack, note, prompt) if part)
 

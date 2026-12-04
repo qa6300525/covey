@@ -154,6 +154,30 @@ class EditResendHistoryTest(WebCase):
         self.assertIn("归档", ack["message"])
         self.assertEqual(self.hist.read_text(encoding="utf-8"), before)
 
+    def test_edit_resend_clears_rollover_compact_pi_pointer_and_future_gist_and_topic_memory(self):
+        from covey.core import topic_gist, topic_memory
+        from covey.core.state import epoch_seconds, write_json
+
+        tdir = self.hist.parent
+        # Determine cutoff_time from the kept row just before seq=7 (第三答).
+        rows = [json.loads(line) for line in self.hist.read_text(encoding="utf-8").splitlines() if line.strip()]
+        kept_ts = epoch_seconds(rows[2]["time"])  # 第三答
+        self.assertIsNotNone(kept_ts)
+        write_json(tdir / "handoff" / "rollover.json", {"version": 1, "at": kept_ts + 50, "context_tokens": 250000})
+        write_json(tdir / "compact-next.json", {"version": 1, "at": kept_ts + 50})
+        (tdir / "pi_session_id").write_text("pi-old-session\n", encoding="utf-8")
+        topic_gist.save(self.state, TOPIC, {"essence": "未来轮次产生的要点"}, now=kept_ts + 100)
+        topic_memory.add(self.state, TOPIC, "早期保留的约定", now=kept_ts - 10)
+        topic_memory.add(self.state, TOPIC, "未来轮次产生的记忆", now=kept_ts + 100)
+
+        self.assertEqual(self.edit(7)["state"], "done")
+        self.assertFalse((tdir / "handoff" / "rollover.json").exists())
+        self.assertFalse((tdir / "compact-next.json").exists())
+        self.assertFalse((tdir / "pi_session_id").exists())
+        self.assertEqual(topic_gist.read(self.state, TOPIC), {})
+        live_texts = [m["text"] for m in topic_memory.live(self.state, TOPIC)]
+        self.assertEqual(live_texts, ["早期保留的约定"])
+
 
 class QueuedInputFailureTest(WebCase):
     """A queued input that makes no task is never lost, never sent twice, and is not retried forever."""

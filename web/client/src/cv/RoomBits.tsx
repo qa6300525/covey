@@ -135,7 +135,7 @@ export const RouteTop: React.FC<{
       {modelFound ? (
         <div className="rm-picks rm-mpicks" ref={listRef} role="listbox" aria-label="@ 邀请子 Agent 模型" data-testid="model-mention-list">
           <div className="rm-mhead">
-            <span>@ 邀请模型（以完整子 Agent 方式运行）</span>
+            <span>@ 邀请模型当子 Agent（可同时 @ 多位并行执行）</span>
             <span className="t3">↑↓ 选择 · Enter 插入 · Esc 关闭</span>
           </div>
           {modelFound.length ? modelFound.map((m: ModelMentionCandidate, i: number) => {

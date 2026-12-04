@@ -130,7 +130,7 @@ export class WorkbenchController {
     @Body() body: ArchiveTopicRequest,
   ): Promise<ArchiveTopicResponse> {
     mustBeOwner(req);
-    return this.svc.setTopicArchived(key, body?.archived !== false);
+    return this.svc.setTopicArchived(key, body?.archived !== false, typeof body?.why === 'string' ? body.why : '');
   }
 
   @Post('topics/:key/title')

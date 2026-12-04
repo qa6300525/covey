@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-import json
+from dataclasses import dataclass
+import os
 import re
 import threading
 from datetime import datetime
 from pathlib import Path
 
 from covey.backends.claude.sessions import ClaudeSessionStore
-from covey.core import subagents as core_subagents, web_sync
+from covey.core import fast_json, subagents as core_subagents, web_sync
 from covey.core.jobs import job_key
 
 LIVE_PROCESS_MAX_ITEMS = 24
@@ -18,8 +19,20 @@ LIVE_CONTENT_STEPS_MAX = 32
 LIVE_CONTENT_DETAIL_CHARS = 2000
 CLAUDE_LIVE_TAIL_BYTES = 2 * 1024 * 1024
 LIVE_TAIL_BYTES = CLAUDE_LIVE_TAIL_BYTES
+
+
+@dataclass
+class _LiveState:
+    ino: int
+    offset: int
+    mtime_ns: int
+    size: int
+    events: list[dict]
+    seen_plain: set[str]
+
+
 _LIVE_CACHE_LOCK = threading.Lock()
-_LIVE_READ_CACHE: dict[str, tuple[tuple[int, int], list[dict]]] = {}
+_LIVE_READ_CACHE: dict[str, _LiveState] = {}
 
 
 def _read_tail_lines(path: Path, size: int, max_bytes: int = LIVE_TAIL_BYTES) -> list[str]:
@@ -33,6 +46,42 @@ def _read_tail_lines(path: Path, size: int, max_bytes: int = LIVE_TAIL_BYTES) ->
     if size > max_bytes and lines:
         lines = lines[1:]
     return lines
+
+
+def _read_incremental(
+    path: Path, st: os.stat_result, prev: _LiveState | None, max_bytes: int = LIVE_TAIL_BYTES
+) -> tuple[list[str], int, bool]:
+    """Read only bytes appended since ``prev.offset`` when the file grew in-place, else fall back to reading the tail."""
+    size = st.st_size
+    if prev is not None and prev.ino == st.st_ino and size >= prev.offset:
+        if size == prev.offset:
+            return [], prev.offset, False
+        with path.open("rb") as handle:
+            handle.seek(prev.offset)
+            raw = handle.read()
+        end = raw.rfind(b"\n") + 1
+        if end <= 0:
+            # Trailing partial line not yet flushed with newline; keep offset until complete.
+            return [], prev.offset, False
+        lines = raw[:end].decode("utf-8", errors="replace").splitlines()
+        return lines, prev.offset + end, False
+
+    start = max(0, size - max_bytes)
+    with path.open("rb") as handle:
+        if start:
+            handle.seek(start)
+        raw = handle.read()
+    end = raw.rfind(b"\n") + 1
+    if end > 0:
+        consumed = raw[:end]
+        new_offset = start + end
+    else:
+        consumed = raw
+        new_offset = start
+    lines = consumed.decode("utf-8", errors="replace").splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]
+    return lines, new_offset, True
 
 
 def _iso_epoch(ts: object, fallback: float = 0.0) -> float:
@@ -54,6 +103,27 @@ def _as_blockquote(text: str) -> str:
     return "\n".join([f"> 💭 {lines[0]}", *(f"> {line}" if line.strip() else ">" for line in lines[1:])])
 
 
+def _parse_json_rows(raw_lines: list[str]) -> list[dict]:
+    rows: list[dict] = []
+    for line in raw_lines:
+        if not line.strip():
+            continue
+        try:
+            obj = fast_json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            rows.append(obj)
+    return rows
+
+
+def _store_state(cache_key: str, state: _LiveState) -> None:
+    with _LIVE_CACHE_LOCK:
+        if len(_LIVE_READ_CACHE) > 64:
+            _LIVE_READ_CACHE.clear()
+        _LIVE_READ_CACHE[cache_key] = state
+
+
 def read_agy_live_events(job: dict) -> list[dict]:
     sid = str(job.get("session_id") or "").strip()
     if not sid:
@@ -65,31 +135,23 @@ def read_agy_live_events(job: dict) -> list[dict]:
         st = path.stat()
     except OSError:
         return []
-    stamp = (st.st_mtime_ns, st.st_size)
     cache_key = f"agy:{path}"
     with _LIVE_CACHE_LOCK:
-        cached = _LIVE_READ_CACHE.get(cache_key)
-        if cached is not None and cached[0] == stamp:
-            return list(cached[1])
+        prev = _LIVE_READ_CACHE.get(cache_key)
+        if prev is not None and prev.ino == st.st_ino and prev.mtime_ns == st.st_mtime_ns and prev.size == st.st_size:
+            return list(prev.events)
     try:
-        raw_lines = _read_tail_lines(path, st.st_size)
+        raw_lines, new_offset, full_reset = _read_incremental(path, st, prev)
     except OSError:
         return []
-    rows = []
-    for line in raw_lines:
-        if not line.strip():
-            continue
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(obj, dict):
-            rows.append(obj)
+    rows = _parse_json_rows(raw_lines)
     start_idx = 0
+    saw_boundary = False
     for idx, row in enumerate(rows):
         if row.get("type") == "USER_INPUT":
             start_idx = idx + 1
-    events: list[dict] = []
+            saw_boundary = True
+    events = [] if (full_reset or saw_boundary or prev is None) else list(prev.events)
     fallback_ts = st.st_mtime
     for row in rows[start_idx:]:
         if row.get("type") != "PLANNER_RESPONSE":
@@ -101,10 +163,7 @@ def read_agy_live_events(job: dict) -> list[dict]:
         content = str(row.get("content") or "").strip()
         if content and (not events or events[-1]["text"] != content):
             events.append({"ts": ts, "kind": "content", "text": content})
-    with _LIVE_CACHE_LOCK:
-        if len(_LIVE_READ_CACHE) > 64:
-            _LIVE_READ_CACHE.clear()
-        _LIVE_READ_CACHE[cache_key] = (stamp, list(events))
+    _store_state(cache_key, _LiveState(st.st_ino, new_offset, st.st_mtime_ns, st.st_size, list(events), set()))
     return events
 
 
@@ -119,27 +178,18 @@ def read_codex_live_events(job: dict) -> list[dict]:
         st = path.stat()
     except OSError:
         return []
-    stamp = (st.st_mtime_ns, st.st_size)
     cache_key = f"codex:{path}"
     with _LIVE_CACHE_LOCK:
-        cached = _LIVE_READ_CACHE.get(cache_key)
-        if cached is not None and cached[0] == stamp:
-            return list(cached[1])
+        prev = _LIVE_READ_CACHE.get(cache_key)
+        if prev is not None and prev.ino == st.st_ino and prev.mtime_ns == st.st_mtime_ns and prev.size == st.st_size:
+            return list(prev.events)
     try:
-        raw_lines = _read_tail_lines(path, st.st_size)
+        raw_lines, new_offset, full_reset = _read_incremental(path, st, prev)
     except OSError:
         return []
-    rows = []
-    for line in raw_lines:
-        if not line.strip():
-            continue
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(obj, dict):
-            rows.append(obj)
+    rows = _parse_json_rows(raw_lines)
     start_idx = 0
+    saw_boundary = False
     for idx, row in enumerate(rows):
         rtype = row.get("type")
         payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
@@ -147,8 +197,10 @@ def read_codex_live_events(job: dict) -> list[dict]:
             rtype == "response_item" and payload.get("type") == "message" and payload.get("role") == "user"
         ):
             start_idx = idx + 1
-    events: list[dict] = []
-    seen_plain: set[str] = set()
+            saw_boundary = True
+    reset = full_reset or saw_boundary or prev is None
+    events = [] if reset else list(prev.events)
+    seen_plain = set() if reset else set(prev.seen_plain)
     fallback_ts = st.st_mtime
     for row in rows[start_idx:]:
         rtype = row.get("type")
@@ -178,10 +230,7 @@ def read_codex_live_events(job: dict) -> list[dict]:
             if text and text not in seen_plain:
                 seen_plain.add(text)
                 events.append({"ts": ts, "kind": "content", "text": text})
-    with _LIVE_CACHE_LOCK:
-        if len(_LIVE_READ_CACHE) > 64:
-            _LIVE_READ_CACHE.clear()
-        _LIVE_READ_CACHE[cache_key] = (stamp, list(events))
+    _store_state(cache_key, _LiveState(st.st_ino, new_offset, st.st_mtime_ns, st.st_size, list(events), seen_plain))
     return events
 
 
@@ -209,39 +258,25 @@ def read_claude_live_events(job: dict) -> list[dict]:
         st = path.stat()
     except OSError:
         return []
-    stamp = (st.st_mtime_ns, st.st_size)
     cache_key = f"claude:{path}"
     with _LIVE_CACHE_LOCK:
-        cached = _LIVE_READ_CACHE.get(cache_key)
-        if cached is not None and cached[0] == stamp:
-            return list(cached[1])
+        prev = _LIVE_READ_CACHE.get(cache_key)
+        if prev is not None and prev.ino == st.st_ino and prev.mtime_ns == st.st_mtime_ns and prev.size == st.st_size:
+            return list(prev.events)
     try:
-        with path.open("rb") as handle:
-            start = max(0, st.st_size - CLAUDE_LIVE_TAIL_BYTES)
-            if start:
-                handle.seek(start)
-            raw_bytes = handle.read()
+        raw_lines, new_offset, full_reset = _read_incremental(path, st, prev, max_bytes=CLAUDE_LIVE_TAIL_BYTES)
     except OSError:
         return []
-    raw_lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
-    if st.st_size > CLAUDE_LIVE_TAIL_BYTES and raw_lines:
-        raw_lines = raw_lines[1:]
-    rows = []
-    for line in raw_lines:
-        if not line.strip():
-            continue
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(obj, dict):
-            rows.append(obj)
+    rows = _parse_json_rows(raw_lines)
     start_idx = 0
+    saw_boundary = False
     for idx, row in enumerate(rows):
         if _is_claude_user_prompt(row):
             start_idx = idx + 1
-    events: list[dict] = []
-    seen_plain: set[str] = set()
+            saw_boundary = True
+    reset = full_reset or saw_boundary or prev is None
+    events = [] if reset else list(prev.events)
+    seen_plain = set() if reset else set(prev.seen_plain)
     fallback_ts = st.st_mtime
     for row in rows[start_idx:]:
         if (
@@ -267,10 +302,7 @@ def read_claude_live_events(job: dict) -> list[dict]:
                 if text and text not in seen_plain:
                     seen_plain.add(text)
                     events.append({"ts": ts, "kind": "content", "text": text})
-    with _LIVE_CACHE_LOCK:
-        if len(_LIVE_READ_CACHE) > 64:
-            _LIVE_READ_CACHE.clear()
-        _LIVE_READ_CACHE[cache_key] = (stamp, list(events))
+    _store_state(cache_key, _LiveState(st.st_ino, new_offset, st.st_mtime_ns, st.st_size, list(events), seen_plain))
     return events
 
 

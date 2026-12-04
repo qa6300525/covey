@@ -58,6 +58,17 @@ class Compaction:
         value = read_object(self.path(ctx))
         return value if value.get("at") else None
 
+    def will_compact(self, ctx, session_id) -> bool:
+        """Read-only peek: whether ``turn_context`` will take a waiting compaction request and set ``compact_first``
+        for this turn (so ``_prompt`` sends full rules/memory on the compacting turn itself)."""
+        if not session_id or not ctx.topic_id or not self.supported(ctx) or ctx.options.get("resume_at"):
+            return False
+        marker = read_object(ctx.history_path.parent / "rewind-next.json")
+        if marker.get("token") and marker.get("session_id") == session_id and marker.get("keep"):
+            return False
+        request = self.request(ctx)
+        return request is not None and not left_for_idle(request)
+
     def set_requested(self, ctx, job_id=0, **sizes):
         """Record the request; a repeated request keeps the first one's time. ``sizes``: the butler's
         ``tokens``, ``threshold`` and ``idle`` (app/butler.py compact_butler), which a repeated request
