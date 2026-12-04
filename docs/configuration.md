@@ -225,7 +225,7 @@
 
 默认关闭（`COVEY_AUTO_FALLBACK=0`），不开启时原有重试与失败行为完全不变。
 
-开启后，当任务因额度耗尽或明确的模型资源不可用（`quota_exhausted`、`model_unavailable`、`rate_limited`、`server_fault`）失败且无回复时，先在原配置上自动重试 `COVEY_AUTO_FALLBACK_RETRIES` 次（默认 `3` 次）；仍失败时自动调用换配置切到指定的备用 Harness / 模型 / 思考预算，并接续上下文继续执行。普通代码错误、官方安全拒绝、结果未知不触发；备用模型同样失败时明确停止，不循环切换；不关闭话题的敏感词脱敏，也不放宽只读/负责人/设备权限约束。
+开启后，当任务因额度耗尽或明确的模型资源不可用（`quota_exhausted`、`model_unavailable`、`rate_limited`）失败且无回复时，先在原配置上自动重试 `COVEY_AUTO_FALLBACK_RETRIES` 次（默认 `3` 次）；仍失败时自动调用换配置切到指定的备用 Harness / 模型 / 思考预算，并接续上下文继续执行。普通 5xx/断连（`server_fault`）、普通代码错误、官方安全拒绝、结果未知不触发；备用模型同样失败时明确停止，不循环切换；不关闭话题的敏感词脱敏，也不放宽只读/负责人/设备权限约束。
 
 例如配置为 Antigravity 的 Gemini 4 Neon (Medium)（`agy models` 实测真实模型 ID 为 `gemini-4-neon`、思考预算 `medium`，运行时组合为 `gemini-4-neon-medium`）：
 

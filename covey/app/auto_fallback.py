@@ -29,9 +29,9 @@ MODEL_ENV = "COVEY_AUTO_FALLBACK_MODEL"
 EFFORT_ENV = "COVEY_AUTO_FALLBACK_EFFORT"
 
 DEFAULT_RETRIES = 3
-# Failures caused by exhausted quota or unavailable model capacity (never ordinary code errors,
-# policy refusals, authentication/region/workdir errors, or unknown outcomes).
-RESOURCE_CODES = frozenset({"rate_limited", "quota_exhausted", "model_unavailable", "server_fault"})
+# Failures with explicit evidence of exhausted quota or unavailable model capacity (never ordinary 5xx /
+# server_fault, code errors, policy refusals, authentication/region/workdir errors, or unknown outcomes).
+RESOURCE_CODES = frozenset({"rate_limited", "quota_exhausted", "model_unavailable"})
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 

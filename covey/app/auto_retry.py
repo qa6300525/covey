@@ -48,7 +48,7 @@ from covey.core.topics import (context_for_topic, message_topic, move_topic_mess
 CANCEL_KIND = "bridge_job_retry_cancel"
 RATE_LIMITED, INCOMPLETE, RESTARTED, SERVER_FAULT = "rate_limited", "incomplete", "restarted", "server_fault"
 RESOURCE_UNAVAILABLE, AUTO_FALLBACK = "resource_unavailable", "auto_fallback"
-RESOURCE_COUNTS = ("auto_retry", "auto_fault", "auto_resource")
+RESOURCE_COUNTS = ("auto_retry", "auto_resource")
 SWITCH = "COVEY_AUTO_RETRY_LONG"
 JITTER = 30  # Seconds at most added to every scheduled retry.
 RESET_AFTER = 60  # A retry at a limit's reset goes this long after it (and the jitter).
@@ -148,7 +148,7 @@ def count_words(kind, attempt):
     spec = KINDS[kind]
     if kind == AUTO_FALLBACK:
         return ""
-    if kind in (RATE_LIMITED, SERVER_FAULT, RESOURCE_UNAVAILABLE) and auto_fallback.enabled():
+    if kind in (RATE_LIMITED, RESOURCE_UNAVAILABLE) and auto_fallback.enabled():
         total = auto_fallback.config().retries
         return f"（第 {attempt}/{total} 次）" if total > 0 else ""
     return f"（第 {attempt}/{len(delays_of(kind))} 次）" if spec.counted or not long_ladder() else ""
@@ -235,8 +235,6 @@ def plan(harness, ctx, job, turn, now=None):
         if done < cfg.retries:
             if outcome.error_code == "rate_limited" and applies(harness, ctx, RATE_LIMITED):
                 kind = RATE_LIMITED
-            elif outcome.error_code == "server_fault" and applies(harness, ctx, SERVER_FAULT):
-                kind = SERVER_FAULT
             else:
                 kind = RESOURCE_UNAVAILABLE
             ladder = delays_of(kind)

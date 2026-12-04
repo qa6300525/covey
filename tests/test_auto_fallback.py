@@ -118,7 +118,8 @@ class AutoFallbackTest(UnifiedCase):
                 self.assertEqual(next_job.auto_resource, expected_attempt)
                 rec = self._run_job(app, next_job)
 
-            # After 3rd retry still fails -> schedule automatic fallback.
+            # After 3rd retry still fails (initial + 3 retries = 4 Claude turns) -> schedule automatic fallback.
+            self.assertEqual(len(self.claude.harness.backend.calls), 4)
             self.assertEqual(rec.get("auto_retry_state"), "pending")
             self.assertEqual(rec.get("auto_retry_kind"), auto_retry.AUTO_FALLBACK)
             before_rev = read_topic(self.topic_ctx).get("binding_revision", 1)
@@ -143,12 +144,15 @@ class AutoFallbackTest(UnifiedCase):
             _, prompt, sid = self.agy.harness.backend.calls[0]
             self.assertIsNone(sid)
             self.assertIn("请帮我排查问题", prompt)
+            handoff_files = list((self.topic_ctx.history_path.parent / "handoff").glob("transcript-*.md"))
+            self.assertTrue(handoff_files)
+            self.assertIn(str(handoff_files[0]), prompt)
 
     def test_mixed_resource_failures_count_together_and_trigger_fallback(self):
         self.claude.harness.backend = ScriptedBackend([
             ("failed", "rate_limited"),
             ("failed", "model_unavailable"),
-            ("failed", "server_fault"),
+            ("failed", "quota_exhausted"),
             ("failed", "quota_exhausted"),
         ])
         with self._env(COVEY_AUTO_FALLBACK_RETRIES="3"):
@@ -158,7 +162,22 @@ class AutoFallbackTest(UnifiedCase):
                 self.assertEqual(rec.get("auto_retry_attempt"), attempt)
                 self._tick(rec)
                 rec = self._run_job(app, self.app.runtime.jobs.queue.get_nowait())
+            self.assertEqual(len(self.claude.harness.backend.calls), 4)
             self.assertEqual(rec.get("auto_retry_kind"), auto_retry.AUTO_FALLBACK)
+
+    def test_server_fault_does_not_trigger_auto_fallback(self):
+        """Ordinary 5xx / server_fault stays on SERVER_FAULT retries and never triggers model fallback."""
+        self.claude.harness.backend = ScriptedBackend(("failed", "server_fault"))
+        with self._env(COVEY_AUTO_FALLBACK_RETRIES="0"):
+            app, _, job = self._start_claude_topic("t-5xx")
+            rec = self._run_job(app, job)
+            self.assertEqual(rec.get("auto_retry_kind"), auto_retry.SERVER_FAULT)
+            for _ in range(3):
+                self._tick(rec)
+                rec = self._run_job(app, self.app.runtime.jobs.queue.get_nowait())
+            # Exhausting SERVER_FAULT retries stops without scheduling auto_fallback.
+            self.assertIsNone(rec.get("auto_retry_state"))
+            self.assertEqual(read_topic(self.topic_ctx)["harness_id"], "claude")
 
     def test_zero_retries_switches_immediately_on_first_failure(self):
         self.claude.harness.backend = ScriptedBackend(("failed", "model_unavailable"))
@@ -257,6 +276,36 @@ class AutoFallbackTest(UnifiedCase):
             upsert_job_record(self.ctx.state_dir, rec["key"], auto_retry_state="submitting")
             settled = self._tick(rec)
         self.assertEqual(settled.get("auto_retry_state"), "uncertain")
+        self.assertTrue(self.app.runtime.jobs.queue.empty())
+
+    def test_switch_succeeded_but_requeue_raises_marks_uncertain_without_replaying(self):
+        self.claude.harness.backend = ScriptedBackend(("failed", "quota_exhausted"))
+        self.agy.harness.backend = ScriptedBackend("ok")
+        with self._env(COVEY_AUTO_FALLBACK_RETRIES="0"), \
+                mock.patch.object(self.agy.controls, "retry_after_fallback", side_effect=RuntimeError("queue down")):
+            app, _, job = self._start_claude_topic("t-requeue-err")
+            rec = self._run_job(app, job)
+            settled = self._tick(rec)
+            # Re-ticking must never replay an uncertain fallback.
+            again = self._tick(settled)
+        self.assertEqual(settled.get("auto_retry_state"), "uncertain")
+        self.assertEqual(again.get("auto_retry_state"), "uncertain")
+        self.assertEqual(read_topic(self.topic_ctx)["harness_id"], "agy")
+        self.assertTrue(self.app.runtime.jobs.queue.empty())
+
+    def test_switch_succeeded_but_requeue_refused_marks_cancelled_without_replaying(self):
+        self.claude.harness.backend = ScriptedBackend(("failed", "quota_exhausted"))
+        self.agy.harness.backend = ScriptedBackend("ok")
+        with self._env(COVEY_AUTO_FALLBACK_RETRIES="0"), \
+                mock.patch.object(self.agy.controls, "retry_after_fallback", return_value="未自动接续"):
+            app, _, job = self._start_claude_topic("t-requeue-refused")
+            rec = self._run_job(app, job)
+            settled = self._tick(rec)
+            again = self._tick(settled)
+        self.assertEqual(settled.get("auto_retry_state"), "cancelled")
+        self.assertEqual(settled.get("auto_retry_note"), "refused")
+        self.assertEqual(again.get("auto_retry_state"), "cancelled")
+        self.assertEqual(read_topic(self.topic_ctx)["harness_id"], "agy")
         self.assertTrue(self.app.runtime.jobs.queue.empty())
 
     def test_already_on_fallback_target_does_not_loop_switch(self):
