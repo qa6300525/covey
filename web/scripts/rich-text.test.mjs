@@ -18,3 +18,14 @@ test('代码块里的空行原样留着', () => {
 test('空的就是空串', () => {
   assert.equal(tidyMarkdown('\n\n'), '');
 });
+
+test('外部清空或切换草稿时用 useLayoutEffect 同步到编辑器，早于 Composer 测高（T162 上游吸收）', () => {
+  const composer = readFileSync(new URL('../client/src/cv/Composer.tsx', import.meta.url), 'utf8');
+  assert.match(
+    src,
+    /useLayoutEffect\(\(\)\s*=>\s*\{\s*if\s*\(!editor\s*\|\|\s*value\s*===\s*last\.current\)\s*return;\s*last\.current\s*=\s*value;\s*editor\.commands\.setContent\(value,\s*\{\s*contentType:\s*'markdown',\s*emitUpdate:\s*false\s*\}\);\s*\},\s*\[editor,\s*value\]\);/u,
+    'RichText 需用 useLayoutEffect 同步外部 value，先清内容再让父组件量高',
+  );
+  assert.match(composer, /useLayoutEffect\(\(\)\s*=>\s*\{\s*syncHeight\(\);/u, 'Composer 在 useLayoutEffect 里测高');
+  assert.match(composer, /<RichText\b/u, 'RichText 同步挂载在 Composer 内，不套用异步 RichLazy');
+});

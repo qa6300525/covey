@@ -371,6 +371,7 @@ export const Conversation: React.FC<{
   const {
     box,
     latest,
+    askSeen,
     hl,
     onScroll,
     onWheel,
@@ -751,6 +752,7 @@ export const Conversation: React.FC<{
                       names={names}
                       butlerKey={butlerKey}
                       topic={rt ? nameByKey.get(rt.topic_key) : undefined}
+                      liveTopic={rt?.status === 'running' ? topicByKey.get(rt.topic_key) : undefined}
                       actionable={!!rt && rt.status === 'failed' && roomLast.get(rt.topic_key) === rt.key && !busyTopic(rt.topic_key)}
                       onQuote={quoteRow}
                       switchTo={rt && rt.status === 'failed' ? leadSwitch(rt.topic_key) : undefined}
@@ -812,7 +814,7 @@ export const Conversation: React.FC<{
           <JumpRail marks={marks} feed={box} onJump={jumpToSeq} />
         ) : null}
         {sel ? <SelectionQuote at={{ x: sel.x, y: sel.y }} onClick={() => quoteOf(sel.turn, sel.text)} /> : null}
-        {latest ? (
+        {latest && !askSeen ? (
           <button type="button" className="btn sm to-latest" onClick={toLatest} data-testid="to-latest">
             <ArrowDown /> 回到最新
           </button>
