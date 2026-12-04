@@ -115,15 +115,15 @@ BRIDGE_ARGS = ["--harness", "unified", "--state-dir", str(S), "--workdir", args.
 result.update(run_dir=str(run), state_dir=str(S), bootstrap=BOOTSTRAP)
 
 
-def sh(cmd, cwd=None, timeout=120, log=None):
-    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+def sh(cmd, cwd=None, timeout=120, log=None, env=None):
+    p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
     if log:
         (run / log).write_text(f"$ {' '.join(cmd)}\nexit={p.returncode}\n--- stdout\n{p.stdout}\n--- stderr\n{p.stderr}")
     return p
 
 
-def json_of(cmd, cwd, what):
-    p = sh(cmd, cwd=cwd, timeout=60)
+def json_of(cmd, cwd, what, env=None):
+    p = sh(cmd, cwd=cwd, timeout=60, env=env)
     try:
         return json.loads(p.stdout)
     except ValueError:
@@ -245,6 +245,13 @@ release = DATA / "releases" / release_id
 result.update(commit=commit, release=str(release))
 if exts:
     result.update(ext_commits=[sha for _, sha, _ in exts], release_id=release_id)
+packed_env = None
+if exts:
+    ext_paths = [str(p) for p, _, _ in exts]
+    prev = os.environ.get("COVEY_EXTENSION_PATH") or os.environ.get("LARK_BRIDGE_EXTENSION_PATH") or ""
+    if prev:
+        ext_paths.extend(p for p in prev.split(os.pathsep) if p and p not in ext_paths)
+    packed_env = {**os.environ, "COVEY_EXTENSION_PATH": os.pathsep.join(ext_paths)}
 
 service_root = Path(sh(["python3", "-B", "bin/covey_paths.py", "service-root"], cwd=repo).stdout.strip())
 
@@ -329,7 +336,7 @@ loose_code = ("import json, sys; from covey.core.ignored_env import loosened; "
               " + [f'service {name}: {line}' for name, env in sorted(json.loads(sys.argv[3]).items())"
               " for line in loosened(env)]))")
 pre["permission_env"] = json_of(["python3", "-B", "-c", loose_code, json.dumps(theirs), json.dumps(mine),
-                                 json.dumps(others)], repo, "loosened()")
+                                 json.dumps(others)], repo, "loosened()", env=packed_env)
 live = manifest.get("command") or []
 planned = [shutil.which("python3") or "python3", "-B"]
 same = live[:2] == planned and live[3:] == BRIDGE_ARGS
