@@ -231,7 +231,19 @@ def failure_view(record, now=None):
         title, actions = "这一轮被打断了；可以接着做，或先看原因", (CONTINUE, DIAGNOSE)
     elif code in OWN:
         title, actions = OWN[code]
-        if code in ("rate_limited", "server_fault"):
+        if code in ("rate_limited", "quota_exhausted", "model_unavailable"):
+            if record.get("auto_fallback"):
+                title = f"备用模型同样资源不可用（{title.split('；', 1)[0]}），已停止自动重试与切换；可以稍后重试或手动换个模型"
+            elif record.get("auto_retry_state") == "pending" and record.get("auto_retry_kind") == "auto_fallback":
+                title = title.split("；", 1)[0] + "；重试后仍失败，即将自动切换备用模型接着做"
+            elif code == "rate_limited":
+                later = _later(record, now, "自动重试", total)
+                title += f"；{later}" if later else "；可以稍后重试，着急可以换个模型"
+            else:
+                later = _later(record, now, "自动重试", 0)
+                if later:
+                    title = title.split("；", 1)[0] + f"；{later}"
+        elif code == "server_fault":
             later = _later(record, now, "自动重试", total)
             title += f"；{later}" if later else "；可以稍后重试，着急可以换个模型"
     elif code in LIMITS:

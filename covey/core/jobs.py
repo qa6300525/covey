@@ -89,6 +89,10 @@ class BridgeReplyJob:
     # that made no progress (auto_retry.MAX_IDLE). Declared state: an older release's job files and runners leave them alone.
     auto_fault: int = _state(0)
     auto_idle: int = _state(0)
+    auto_resource: int = _state(0)
+    # A continuation queued after automatic fallback on resource unavailability (app/auto_fallback.py):
+    # {"of": failed job key, "from": {...}, "to": {...}, "label": ...}; never triggers another fallback.
+    auto_fallback: dict = _state(factory=dict)
     backend_process: Any = field(default=None, repr=False)
     execution_lock: Any = field(default_factory=threading.Lock, repr=False)
     execution_started: bool = False
@@ -510,6 +514,8 @@ def record_bridge_job_state(
         payload["device"], payload["remote_workdir"] = job.device, str(getattr(job, "remote_workdir", "") or "")
     if getattr(job, "policy_retry", None):
         payload["policy_retry"] = dict(job.policy_retry)  # Never retried again (app/policy_retry.py eligible).
+    if getattr(job, "auto_fallback", None):
+        payload["auto_fallback"] = dict(job.auto_fallback)  # Never triggers another automatic fallback.
     if getattr(job, "read_only", False) is True:
         payload["read_only"] = True  # A launch card's wait keeps it (app/submission.py job_from_record).
     if getattr(job, "turn_source", None):

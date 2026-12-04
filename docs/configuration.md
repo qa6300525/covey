@@ -213,12 +213,30 @@
 | [自动补齐飞书应用](feishu-app.md#自动补齐飞书应用) | 默认开；`COVEY_APP_CHECK=0` 关 | `app-setup` 后台线程 |
 | [欢迎卡](usage.md#第一次使用) | 默认开；`COVEY_WELCOME=0` 关 | 启动时欢迎卡还没发出才有 `welcome` 后台线程，发出后它不再做事 |
 | [限流和临时故障后自动继续](reference.md#自动重试) | 默认开；`COVEY_AUTO_RETRY_LONG=0` 关 | 不多线程；任务记录多 `auto_retry_reset_at`、`auto_retry_progress`、`auto_retry_idle`、`auto_fault`、`auto_idle` |
+| [资源不可用重试后自动换模型](#资源不可用重试后自动换模型默认关) | `COVEY_AUTO_FALLBACK=1` | 不多线程；复用 `auto_retry` 与 `binding.switch_topic`；任务记录多 `auto_resource`、`auto_fallback` |
 | [几个话题同因停下的合并提示](reference.md#自动重试) | 默认开；`COVEY_LIMIT_NOTICE=0` 关 | 不多线程；Bridge 的 outbox 循环里每 20 秒看一眼；`limit-notices/` 记录 |
 | [别人私聊时回一句](usage.md#基本概念) | 默认开；`COVEY_STRANGER_REPLY=0` 关 | 不多线程；别人私聊机器人时每人每天回一句纯文本，记在 `stranger-replies/` |
 | [内存看门狗](operations.md#内存看门狗) | `bin/covey_memguard.py enable` | 独立进程；`memguard` 后台线程转发告警 |
 | [本机运行锁](runtime-locks.md) | `COVEY_LOCK_ROOT` | 同机多个服务共用的锁 |
 | [到点回来看](usage.md#到点回来看) | `COVEY_REVISIT=1` | `revisits` 后台线程；普通话题每轮多一行规则；`revisits/` 记录；看板多“到点回来看”一组 |
 | [多参与者协作](architecture.md#多参与者协作开发中默认关)（开发中） | `COVEY_COLLAB=1` | `collab` 后台线程（派发、到期、重启对账）；主人在普通话题里的那一轮多一行规则（`collab_ask`）；`collab/` 记录，咨询通道话题目录 `topics/collab-*`；咨询轮只在声明了 `collab` 的 Harness（Claude Code、Codex）上跑 |
+
+### 资源不可用重试后自动换模型（默认关）
+
+默认关闭（`COVEY_AUTO_FALLBACK=0`），不开启时原有重试与失败行为完全不变。
+
+开启后，当任务因额度耗尽或明确的模型资源不可用（`quota_exhausted`、`model_unavailable`、`rate_limited`）失败且无回复时，先在原配置上自动重试 `COVEY_AUTO_FALLBACK_RETRIES` 次（默认 `3` 次）；仍失败时自动调用换配置切到指定的备用 Harness / 模型 / 思考预算，并接续上下文继续执行。普通 5xx/断连（`server_fault`）、普通代码错误、官方安全拒绝、结果未知不触发；备用模型同样失败时明确停止，不循环切换；不关闭话题的敏感词脱敏，也不放宽只读/负责人/设备权限约束。
+
+例如配置为 Antigravity 的 Gemini 4 Neon (Medium)（`agy models` 实测真实模型 ID 为 `gemini-4-neon`、思考预算 `medium`，运行时组合为 `gemini-4-neon-medium`）：
+
+```bash
+python3 -B bin/covey_service.py set --state-dir "$STATE_DIR" \
+  COVEY_AUTO_FALLBACK=1 \
+  COVEY_AUTO_FALLBACK_RETRIES=3 \
+  COVEY_AUTO_FALLBACK_HARNESS=agy \
+  COVEY_AUTO_FALLBACK_MODEL=gemini-4-neon \
+  COVEY_AUTO_FALLBACK_EFFORT=medium
+```
 
 ### 代答
 
@@ -555,6 +573,11 @@
 | `COVEY_AVATARS` | `feishu/avatars.py`（`image_key`） | 开：私聊卡片的头像行放管家和负责人的头像（第一次用时上传到飞书，`image_key` 记在状态目录的 `avatars.json`）；`0` 关：不上传、卡上只有名字（测试套件默认关）。话题的头像是它的 T 号（卡片里画的，不是图片），不受这个开关影响 | 否 |
 | `COVEY_WELCOME` | `app/welcome.py`（`enabled`：`settle` 据此写 `welcome.json`，`threads()` 据此起 `welcome` 后台线程） | 开：新部署第一次启动后在主人私聊发一张欢迎卡，每个部署只发一次（之前已有任务、话题或私聊记录的部署不发）；`0` 关：不写记录、不起线程、不发，和原来一样 | 否 |
 | `COVEY_AUTO_RETRY_LONG` | `app/auto_retry.py`（`long_ladder`：`plan` 排自动重试时据此选等待时间表、是否有临时故障一类、是否读恢复时间、是否加随机、做了实事是否清零；`applies`、`status_line` 也看它） | 开（默认，只有 `0` 关）：限流 60 秒到 1 小时共六次、临时故障 30 秒到 5 分钟共三次、读得到恢复时间就等到那时、每次另加 0–30 秒随机；`0`：和原来一样，限流 60、180 秒两次，临时故障不重试，没有随机 | 否 |
+| `COVEY_AUTO_FALLBACK` | `app/auto_fallback.py`（`config`、`enabled`；`app/auto_retry.py` 据此规划资源不可用重试与自动换模型） | 关（默认 `0`）：关闭时原有重试与失败行为不变；`1` 开：资源不可用或额度耗尽在原配置重试满次数后自动切换备用模型并接续上下文 | 否 |
+| `COVEY_AUTO_FALLBACK_RETRIES` | `app/auto_fallback.py`（`config`） | `3`（非负整数）：资源不可用时在自动切备用模型前先在原配置上自动重试的次数；`0` 为首次失败后直接切换 | 否 |
+| `COVEY_AUTO_FALLBACK_HARNESS` | `app/auto_fallback.py`（`config`） | 空：备用 Harness 标识（如 `agy`、`codex`、`claude`），需已在 `harnesses.json` 启用 | 否 |
+| `COVEY_AUTO_FALLBACK_MODEL` | `app/auto_fallback.py`（`config`） | 空：备用模型 ID（如 `gemini-4-neon`），留空使用备用 Harness 默认模型；切换前核对可用目录与后端校验 | 否 |
+| `COVEY_AUTO_FALLBACK_EFFORT` | `app/auto_fallback.py`（`config`） | 空：备用模型的思考预算（如 `medium`），留空使用该模型默认；不支持时拒绝切换并说明原因 | 否 |
 | `COVEY_LIMIT_NOTICE` | `app/limit_notice.py`（`enabled`：`tick` 在 Bridge 的 outbox 循环里据此决定看不看记录、发不发提示） | 开（默认，只有 `0` 关）：私聊里几个话题同一原因停下、各自排好自动重试时发一条合并提示；`0`：不读记录、不发，和原来一样 | 否 |
 | `COVEY_STRANGER_REPLY` | `app/strangers.py`（`enabled`） | 开：别人私聊机器人时回一句纯文本“这是某某的个人助手，只处理某某的消息”，每人每天最多一次；`0` 关：和原来一样不回，只记一行 `ignored message … reason=not_owner` | 否 |
 | `COVEY_INVITE_URL` | `app/strangers.py`（`invite_url`） | 扩展的 `invite_url`，都没有时空：那句话不带链接。设了 http(s) 地址时末尾加“想要一个自己的：<地址>”，一般指向安装说明 | 否 |

@@ -31,6 +31,7 @@ import random
 import time
 from typing import NamedTuple
 
+from covey.app import auto_fallback
 from covey.app.outbox import REDELIVER_LABEL, REDELIVER_NOTE, RETRY_NOTE, retry_label
 from covey.cards.recovery import (FOLLOW_UP_NOTES, FOLLOW_UPS, OTHER_HARNESS, REPORT_NOTE, SWITCH_MODEL,
                                   failure_details, interrupted_summary, result_actions, result_note, retry_status, switch_route)
@@ -46,6 +47,8 @@ from covey.core.topics import (context_for_topic, message_topic, move_topic_mess
 
 CANCEL_KIND = "bridge_job_retry_cancel"
 RATE_LIMITED, INCOMPLETE, RESTARTED, SERVER_FAULT = "rate_limited", "incomplete", "restarted", "server_fault"
+RESOURCE_UNAVAILABLE, AUTO_FALLBACK = "resource_unavailable", "auto_fallback"
+RESOURCE_COUNTS = ("auto_retry", "auto_resource")
 SWITCH = "COVEY_AUTO_RETRY_LONG"
 JITTER = 30  # Seconds at most added to every scheduled retry.
 RESET_AFTER = 60  # A retry at a limit's reset goes this long after it (and the jitter).
@@ -85,12 +88,19 @@ KINDS = {
     # runner ended the turn: once, after the Bridge is up again.
     RESTARTED: Kind(("interrupted", "restart"), "", "auto_resume", (60,), "本轮被重启打断", "自动检查并继续",
                     "interrupted by a restart or SIGTERM before this job reached a terminal state", "重启后自动检查并继续"),
+    # Quota exhaustion or explicit model unavailability when COVEY_AUTO_FALLBACK is enabled.
+    RESOURCE_UNAVAILABLE: Kind(("failed", "quota_exhausted"), "", "auto_resource", (60, 180, 300), "模型资源不可用",
+                               "自动重试", STATUS_MESSAGES["quota_exhausted"], "资源不可用后自动重试"),
+    # Automatic switch to the configured fallback model after resource retries are exhausted.
+    AUTO_FALLBACK: Kind(("failed", "auto_fallback"), "", "auto_resource", (0,), "模型资源不可用",
+                        "自动切换备用模型", STATUS_MESSAGES["quota_exhausted"], "资源不足后自动换模型", False),
 }
 CANCELLED = {
     "stopped": "自动重试已停止。需要时点“检查并继续”。",
     "new_message": "本话题有了新任务，自动重试已取消。",
     "model_switch": "本话题已换配置，自动重试已取消。",
     "unavailable": "自动重试没有执行：本话题或它的 Harness 已不可用。",
+    "incompatible": "自动切换备用模型未执行：目标备用配置与本话题不兼容。",
     "refused": "自动重试没有执行。需要时点“检查并继续”。",
     "uncertain": "自动重试没有确认是否已提交，不会再自动重试；请先查看本话题，需要时再点“检查并继续”。",
 }
@@ -136,6 +146,11 @@ def jitter() -> float:
 def count_words(kind, attempt):
     """"（第 1/3 次）" for a kind that counts, else ""."""
     spec = KINDS[kind]
+    if kind == AUTO_FALLBACK:
+        return ""
+    if kind in (RATE_LIMITED, RESOURCE_UNAVAILABLE) and auto_fallback.enabled():
+        total = auto_fallback.config().retries
+        return f"（第 {attempt}/{total} 次）" if total > 0 else ""
     return f"（第 {attempt}/{len(delays_of(kind))} 次）" if spec.counted or not long_ladder() else ""
 
 
@@ -160,6 +175,8 @@ def kind_of(record):
 
 def applies(app, ctx, kind):
     """Whether ``kind`` retries the tasks of ``app``'s Harness (in ``ctx``)."""
+    if kind in (RESOURCE_UNAVAILABLE, AUTO_FALLBACK):
+        return auto_fallback.enabled()
     if kind == SERVER_FAULT and not long_ladder():
         return False
     flag = KINDS[kind].capability
@@ -174,6 +191,10 @@ def status_line(due_at, attempt, kind=RATE_LIMITED, reset_at=0.0, *_):
     """The record's status line while a retry is pending; the topic notice says it too. ``reset_at``: the limit's
     reset, when it is known. (More arguments are Planned's other fields.)"""
     spec = KINDS[kind]
+    if kind == AUTO_FALLBACK:
+        target = auto_fallback.config().target_label
+        where = f"（{target}）" if target else ""
+        return f"{spec.reason}，重试后仍失败，即将{spec.action}{where}"
     when = f"，预计 {clock(reset_at)} 恢复" if reset_at else ""
     return f"{spec.reason}{when}，将于 {clock(due_at)} {spec.action}{count_words(kind, attempt)}"
 
@@ -193,12 +214,48 @@ def plan(harness, ctx, job, turn, now=None):
         return None  # Even a cleanup/transport failure cannot erase a latched policy stop.
     if not turn_source.behavior(job).own_delivery:
         return None  # A 协作 ask's turn: its collaboration record queues it again (app/collab_flow.py).
-    kind = next((name for name, spec in KINDS.items()
-                 if outcome is not None and (outcome.status, outcome.error_code) == spec.outcome), None)
-    if (kind is None or turn.verified_delivery is not None or not job.topic_id
-            or job.cancel_event.is_set() or (kind == INCOMPLETE and (job.timeout or 0) > 0)):
+    if turn.verified_delivery is not None or not job.topic_id or job.cancel_event.is_set():
         return None
     now = time.time() if now is None else now
+    is_resource = (outcome is not None and outcome.status == "failed"
+                   and outcome.error_code in auto_fallback.RESOURCE_CODES)
+    # A turn already started by automatic fallback stops explicitly on resource failure: never loop.
+    if getattr(job, "auto_fallback", None) and is_resource:
+        return None
+    cfg = auto_fallback.config()
+    if cfg.enabled and is_resource:
+        record = find_job_record(ctx.state_dir, job_key(job.message_id, job.job_id)) or {}
+        if (has_saved_reply(ctx, record) or record.get("result_retry_policy") == "native_answer_once"
+                or record.get("paused_question_delivery") is not None):
+            return None
+        retried = any(int(getattr(job, c, 0) or 0) for c in COUNTS if c != IDLE)
+        progress = long_ladder() and retried and made_progress(job, now)
+        done = 0 if progress else sum(int(getattr(job, c, 0) or 0) for c in RESOURCE_COUNTS)
+        idle = 0 if progress or not retried else int(getattr(job, IDLE, 0) or 0) + 1
+        if done < cfg.retries:
+            if outcome.error_code == "rate_limited" and applies(harness, ctx, RATE_LIMITED):
+                kind = RATE_LIMITED
+            else:
+                kind = RESOURCE_UNAVAILABLE
+            ladder = delays_of(kind)
+            reset = limit_reset(turn, now) if kind == RATE_LIMITED and long_ladder() else 0.0
+            if reset and idle >= MAX_IDLE:
+                reset = 0.0
+            due = (max(reset, now) + RESET_AFTER if reset else now + ladder[min(done, len(ladder) - 1)]) + jitter()
+            return Planned(due, done + 1, kind, reset, progress, idle)
+        cur_harness = str((getattr(ctx, "options", None) or {}).get("harness_id")
+                          or getattr(getattr(harness, "spec", None), "name", "")
+                          or getattr(harness, "name", "") or "")
+        cur_model = str(getattr(job, "model", "") or getattr(ctx, "model", "") or "")
+        cur_effort = str(getattr(job, "effort", "") or getattr(ctx, "effort", "") or "")
+        if auto_fallback.same_binding(cur_harness, cur_model, cur_effort, cfg):
+            return None
+        return Planned(now, done + 1, AUTO_FALLBACK, 0.0, False, idle)
+    kind = next((name for name, spec in KINDS.items()
+                 if name not in (RESOURCE_UNAVAILABLE, AUTO_FALLBACK)
+                 and outcome is not None and (outcome.status, outcome.error_code) == spec.outcome), None)
+    if kind is None or (kind == INCOMPLETE and (job.timeout or 0) > 0):
+        return None
     if not applies(harness, ctx, kind):
         return None
     spec = KINDS[kind]
@@ -282,7 +339,7 @@ def schedule_fields(planned):
             **({"auto_retry_idle": planned.idle} if planned.idle else {})}
 
 
-COUNTS = tuple(spec.count for spec in KINDS.values()) + (IDLE,)
+COUNTS = tuple(dict.fromkeys(spec.count for spec in KINDS.values())) + (IDLE,)
 # The counts a ReplyJob takes as arguments; the others are declared state (core/jobs.py), which an older release's job
 # files and runners leave alone.
 INIT_COUNTS = ("auto_retry", "auto_continue", "auto_resume")
@@ -290,13 +347,15 @@ INIT_COUNTS = ("auto_retry", "auto_continue", "auto_resume")
 
 def chain_counts(record, attempt):
     """The retry counts of the job that retries ``record``: none after a click (``attempt`` 0); after
-    the automatic retry, ``attempt`` for its kind, and the other kind's count as ``record``'s job had it."""
+    the automatic retry, the active kind's count increments by 1 (from 0 if progress reset the chain),
+    while other kinds keep their carried counts."""
     if not attempt:
         return {name: 0 for name in COUNTS}
     # A turn that made progress started the chain over (Planned.progress): the other kinds' counts too.
-    counts = {spec.count: 0 if record.get("auto_retry_progress") else int(record.get(spec.count) or 0)
-              for spec in KINDS.values()}
-    counts[KINDS[kind_of(record)].count] = attempt
+    counts = {name: 0 if record.get("auto_retry_progress") else int(record.get(name) or 0)
+              for name in COUNTS if name != IDLE}
+    active = KINDS[kind_of(record)].count
+    counts[active] = counts[active] + 1
     counts[IDLE] = int(record.get("auto_retry_idle") or 0)
     return counts
 
@@ -454,7 +513,10 @@ def settle(gateway, ctx, record, records, now):
     if reason:
         cancel(owner, ctx, record, reason)
     elif target is not None:
-        fire(owner, ctx, target, record)
+        if kind_of(record) == AUTO_FALLBACK:
+            fire_fallback(gateway, owner, ctx, target, record)
+        else:
+            fire(owner, ctx, target, record)
 
 
 def checked_target(gateway, owner, record, records, *, due=True):
@@ -539,6 +601,63 @@ def fire(app, ctx, target, record):
     app.runtime.log(f"auto retry of job #{record['job_id']} {'queued' if queued else 'refused'} (attempt {attempt})")
     if not queued and current is not None:
         show(app, ctx, current, CANCELLED["refused"])
+
+
+def fire_fallback(gateway, owner, ctx, target, record):
+    """Switch the topic to the configured fallback model and queue a continuation turn; never loops or replays."""
+    key = record["key"]
+    chat_id = str(record["chat_id"])
+    cfg = auto_fallback.config()
+    topic = record_topic(owner, record)
+    try:
+        new_app, model, effort, label = auto_fallback.check_compatibility(gateway, ctx, topic, record, cfg)
+    except ValueError as exc:
+        reason = str(exc)
+        current = advance(ctx.state_dir, key, "pending", "cancelled", auto_retry_note="incompatible",
+                          status_message=f"自动切换备用模型未执行：{reason}")
+        if current is not None:
+            owner.runtime.log(f"auto fallback of job #{record.get('job_id')} refused: {reason}")
+            show(owner, ctx, current, f"自动切换备用模型未执行：{reason}")
+        return
+    if advance(ctx.state_dir, key, "pending", "submitting") is None:
+        return
+    try:
+        fallback_info = auto_fallback.switch_to_fallback(gateway, target, chat_id, topic, record, cfg,
+                                                         model, effort, label)
+    except ValueError as exc:
+        reason = str(exc)
+        current = advance(ctx.state_dir, key, "submitting", "cancelled", auto_retry_note="incompatible",
+                          status_message=f"自动切换备用模型未执行：{reason}")
+        if current is not None:
+            owner.runtime.log(f"auto fallback switch of job #{record.get('job_id')} refused: {reason}")
+            show(owner, ctx, current, f"自动切换备用模型未执行：{reason}")
+        return
+    except Exception as exc:  # noqa: BLE001 - switch state may be uncertain, never auto-replay
+        owner.runtime.log(f"auto fallback switch of job #{record.get('job_id')} uncertain: {type(exc).__name__}")
+        current = advance(ctx.state_dir, key, "submitting", "uncertain", auto_retry_note=type(exc).__name__)
+        if current is not None:
+            show(owner, ctx, current, CANCELLED["uncertain"])
+        return
+    try:
+        updated_topic = read_topic(target)
+        new_target = retry_context(new_app, record, updated_topic)
+        new_app.controls.retry_after_fallback(new_target, chat_id, f"auto-fallback-{record['job_id']}",
+                                              record, fallback_info)
+    except Exception as exc:  # noqa: BLE001 - switched, continuation uncertain; never auto-replay
+        owner.runtime.log(f"auto fallback requeue of job #{record.get('job_id')} uncertain: {type(exc).__name__}")
+        current = advance(ctx.state_dir, key, "submitting", "uncertain", auto_retry_note=type(exc).__name__)
+        if current is not None:
+            show(owner, ctx, current,
+                 f"已切换至 {label}，但自动接续任务是否入队未确认；请查看本话题，需要时手动发消息继续。")
+        return
+    current = find_job_record(ctx.state_dir, key) or {}
+    queued = bool(current.get("retried_by"))
+    status = f"原模型资源不可用，已自动切换至 {label} 接着做" if queued else f"已切换至 {label}，但未自动入队"
+    current = advance(ctx.state_dir, key, "submitting", "queued" if queued else "cancelled",
+                      auto_retry_note="" if queued else "refused", status_message=status)
+    owner.runtime.log(f"auto fallback of job #{record.get('job_id')} {'queued' if queued else 'refused'} -> {label}")
+    if not queued and current is not None:
+        show(owner, ctx, current, f"已切换至 {label}，但自动接续未入队；请查看本话题后继续。")
 
 
 def failed_controls(topic_id, job_id, record, other=False) -> list:
