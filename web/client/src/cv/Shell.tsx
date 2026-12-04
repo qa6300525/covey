@@ -10,11 +10,12 @@ import { newOpId, prefetchRoom, prefetchTurns, useArchiveTopic, useMe, usePeerSe
 import { sendOp } from './sendOp';
 import { mergeLaunchWorkspaces } from '@client/src/api/peer';
 import { errorText } from '@client/src/lib/workbench-format';
-import { byRecent, hhmm, isRunning, isWaiting, pref, setPref, staleWords, toneOf, toneWord, topicNumberOf, type ToneKey } from './lib';
+import { byRecent, hhmm, isRunning, isWaiting, pref, setPref, staleWords, toneOf, toneWord, type ToneKey } from './lib';
 import { Avatar, Dot, useTick } from './ui';
 import { RoleAvatar, TopicBadge } from './RoleAvatar';
 import { MarqueeTitle } from './MarqueeTitle';
 import { FilePreviewDrawer } from './FilePreviewDrawer';
+import SearchDialog from './SearchDialog';
 import { QuotaOrb } from './QuotaOrb';
 // 页面头 Head 在 ./Head（T86 体检 #21a：各页引它不再拖上整个外壳）
 import { SyncDot } from './Head';
@@ -498,108 +499,12 @@ const LoadMore: React.FC<{ root: React.RefObject<HTMLDivElement>; at: number; le
   );
 };
 
-const SideSearch: React.FC<{ mini: boolean }> = ({ mini }) => {
-  const nav = useNavigate();
-  const loc = useLocation();
-  const ref = React.useRef<HTMLInputElement>(null);
-  const composingRef = React.useRef<boolean>(false);
-  const timerRef = React.useRef<number | null>(null);
-  const [value, setValue] = useState<string>('');
-  const { data } = useSnapshot();
-  // 输入的是 T 号、快照里唯一命中这个话题时回车直达；多机同号时交给搜索页挑
-  const direct = (): SnapshotTopic | undefined => {
-    const n: number | null = topicNumberOf(value);
-    if (n === null) return undefined;
-    const hits: SnapshotTopic[] = (data?.topics ?? []).filter((t: SnapshotTopic) => t.kind === 'topic' && t.number === n);
-    return hits.length === 1 ? hits[0] : undefined;
-  };
-  useEffect(() => {
-    const on = (e: KeyboardEvent): void => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        if (mini) {
-          setCollapsed(false);
-          window.setTimeout(() => ref.current?.focus(), 40);
-        } else {
-          ref.current?.focus();
-          ref.current?.select();
-        }
-      }
-    };
-    window.addEventListener('keydown', on);
-    return () => window.removeEventListener('keydown', on);
-  }, [mini]);
-  useEffect(() => {
-    if (composingRef.current) return undefined;
-    const q: string = value.trim();
-    const id: number = window.setTimeout(() => {
-      timerRef.current = null;
-      if (q && !composingRef.current) nav(`/search?q=${encodeURIComponent(q)}`, { replace: loc.pathname === '/search', state: { fromTyping: true } });
-    }, 300);
-    timerRef.current = id;
-    return () => {
-      window.clearTimeout(id);
-      if (timerRef.current === id) timerRef.current = null;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [value]);
-  if (mini) {
-    return (
-      <div className="search" style={{ justifyContent: 'center', padding: 0 }}>
-        <Search />
-      </div>
-    );
-  }
-  return (
-    <label className="search">
-      <Search />
-      <input
-        ref={ref}
-        value={value}
-        onCompositionStart={() => {
-          composingRef.current = true;
-          if (timerRef.current !== null) {
-            window.clearTimeout(timerRef.current);
-            timerRef.current = null;
-          }
-        }}
-        onCompositionEnd={(e: React.CompositionEvent<HTMLInputElement>) => {
-          composingRef.current = false;
-          const q: string = e.currentTarget.value.trim();
-          if (q) nav(`/search?q=${encodeURIComponent(q)}`, { replace: loc.pathname === '/search', state: { fromTyping: true } });
-        }}
-        onChange={(e: React.ChangeEvent<HTMLInputElement>) => setValue(e.target.value)}
-        onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => {
-          if (e.key === 'Escape') {
-            setValue('');
-            e.currentTarget.blur();
-            return;
-          }
-          if (e.key !== 'Enter' || e.nativeEvent.isComposing || composingRef.current || e.keyCode === 229) return;
-          if (timerRef.current !== null) {
-            window.clearTimeout(timerRef.current);
-            timerRef.current = null;
-          }
-          const t: SnapshotTopic | undefined = direct();
-          if (t) {
-            e.preventDefault();
-            setValue('');
-            nav(`/topics/${encodeURIComponent(t.key)}`);
-          } else if (value.trim()) {
-            nav(`/search?q=${encodeURIComponent(value.trim())}`, {
-              replace: loc.pathname === '/search',
-              state: { fromTyping: false, semanticSubmit: Date.now() },
-            });
-          }
-        }}
-        placeholder="搜索话题、对话或 T 号"
-        aria-label="搜索"
-        style={{ flex: 1, minWidth: 0, background: 'transparent', border: 0, outline: 0, color: 'var(--t1)', font: 'inherit' }}
-      />
-      <span className="kbd">⌘K</span>
-    </label>
-  );
-};
+const SideSearch: React.FC<{ mini: boolean; onOpen: () => void }> = ({ mini, onOpen }) => (
+  <button type="button" className="search" aria-label="搜索" aria-haspopup="dialog" onClick={onOpen} style={mini ? { justifyContent: 'center', padding: 0 } : { textAlign: 'left' }}>
+    <Search />
+    {!mini ? <><span>搜索话题、对话或 T 号</span><span className="kbd">⌘K</span></> : null}
+  </button>
+);
 
 const SIDE_MIN = 196;
 const SIDE_MAX = 480;
@@ -613,7 +518,7 @@ const savedSideW = (): number => {
 };
 
 /** 侧栏本体。快照从外面给：手机抽屉关着时外面一直给同一份，这里整块不重画 */
-const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open = true }: { data: SnapshotResponse; mini: boolean; drawer?: boolean; open?: boolean }) {
+const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open = true, onSearch }: { data: SnapshotResponse; mini: boolean; drawer?: boolean; open?: boolean; onSearch: () => void }) {
   const ui = useUi();
   const loc = useLocation();
   const now: number = useTick(60000);
@@ -918,7 +823,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
           </button>
         )}
       </div>
-      <SideSearch mini={mini} />
+      <SideSearch mini={mini} onOpen={onSearch} />
       <div ref={setScrollRef} className="side-scroll" style={{ overflowY: 'auto', flex: 1, minHeight: 0 }} onClick={(e: React.MouseEvent) => e.stopPropagation()}>
         <div onClick={go}>
           {launchOn ? (
@@ -1122,7 +1027,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
 });
 
 /** 侧栏：电脑上常驻，跟着快照走；手机上是抽屉，关着时留着关上那一刻的快照（不跟着每秒的刷新重排分组），打开时换成最新的 */
-const Sidebar: React.FC<{ mini: boolean; drawer?: boolean; open?: boolean }> = ({ mini, drawer, open = true }) => {
+const Sidebar: React.FC<{ mini: boolean; drawer?: boolean; open?: boolean; onSearch: () => void }> = ({ mini, drawer, open = true, onSearch }) => {
   const { data } = useSnapshot();
   const intents = usePinIntents();
   const [held, setHeld] = useState<SnapshotResponse | undefined>(data);
@@ -1131,7 +1036,7 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean; open?: boolean }> = (
   const raw: SnapshotResponse | undefined = !drawer || open ? data : held ?? data;
   const shown: SnapshotResponse | undefined = useMemo(() => withPins(raw, intents), [raw, intents]);
   if (!shown) return null;
-  return <SidebarBody data={shown} mini={mini} drawer={drawer} open={open} />;
+  return <SidebarBody data={shown} mini={mini} drawer={drawer} open={open} onSearch={onSearch} />;
 };
 
 /** 妙搭平台在右下角悬浮的“妙搭生成”（@lark-apaas/client-toolkit 的 Watermark，挂在 #root 下、不在 .cv 里）。
@@ -1436,6 +1341,18 @@ const Shell: React.FC = () => {
     ? `连不上服务器，显示的是${shownAt ? ` ${shownAt} 的` : '旧'}数据`
     : behind && loc.pathname !== '/' ? `Covey ${behind}，显示的是${shownAt ? ` ${shownAt} 的` : '旧'}数据` : '';
   const [drawerReady, setDrawerReady] = useState<boolean>(false);
+  const [searchOpen, setSearchOpen] = useState<boolean>(false);
+  const openSearch = useCallback(() => setSearchOpen(true), []);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
   useWarmup();
   useEffect(() => setMenu(false), [loc.pathname]);
   useEffect(() => notePath(loc.pathname), [loc.pathname]);
@@ -1502,7 +1419,7 @@ const Shell: React.FC = () => {
   return (
     <div className={cls}>
       <div className="app">
-        {desktop ? <Sidebar mini={ui.collapsed} /> : null}
+        {desktop ? <Sidebar mini={ui.collapsed} onSearch={openSearch} /> : null}
         <main className="main">
           {staleWordsLine ? <StaleBar words={staleWordsLine} onRetry={() => void refetch()} /> : null}
           <Outlet />
@@ -1510,13 +1427,14 @@ const Shell: React.FC = () => {
         {!desktop && (drawerReady || ui.menu) ? (
           <>
             <div className={`scrim${ui.menu ? ' open' : ''}`} onClick={() => setMenu(false)} />
-            <Sidebar mini={false} drawer open={ui.menu} />
+            <Sidebar mini={false} drawer open={ui.menu} onSearch={openSearch} />
           </>
         ) : null}
         {desktop ? null : <TabBar />}
       </div>
       <QuotaOrb />
       <FilePreviewDrawer />
+      {searchOpen ? <SearchDialog onClose={() => setSearchOpen(false)} /> : null}
     </div>
   );
 };

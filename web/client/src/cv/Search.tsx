@@ -1,7 +1,7 @@
-import React, { useEffect } from 'react';
-import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import React, { useEffect, useRef, useState } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { ArrowRight, FileText, Sparkles } from 'lucide-react';
+import { ArrowRight, FileText, Search, Sparkles, X } from 'lucide-react';
 import type { SearchHit, SemanticSearchHit, SnapshotTopic } from '@shared/api.interface';
 import { prefetchTurns, useSearch, useSemanticSearch, useSnapshot } from '@client/src/hooks/use-workbench';
 import { errorText, shortTime } from '@client/src/lib/workbench-format';
@@ -9,6 +9,8 @@ import { Head } from './Head';
 import { Dot } from './ui';
 import { toneOf, toneWord, topicNumberOf } from './lib';
 import { TopicBadge } from './RoleAvatar';
+import { setMenu } from './store';
+import './search.css';
 
 const Marked: React.FC<{ text: string; q: string }> = ({ text, q }) => {
   const i: number = q ? text.toLowerCase().indexOf(q.toLowerCase()) : -1;
@@ -27,14 +29,22 @@ const semanticPath = (h: SemanticSearchHit): string => {
   return h.seq === null ? base : `${base}?seq=${h.seq}`;
 };
 
-/** 搜索：T 号直达；产物、话题、对话字面秒出，同时并发跑小模型语义匹配 */
-const SearchPage: React.FC = () => {
-  const [params] = useSearchParams();
-  const loc = useLocation();
-  const term: string = (params.get('q') ?? '').trim();
-  const fromTyping: boolean = Boolean((loc.state as { fromTyping?: boolean } | null)?.fromTyping);
+/** 字面结果随输入更新；只有提交才调用语义搜索。浮层与直达搜索页共用。 */
+export const SearchPanel: React.FC<{ initialTerm?: string; onClose?: () => void }> = ({ initialTerm = '', onClose }) => {
+  const [value, setValue] = useState<string>(initialTerm);
+  const [term, setTerm] = useState<string>(initialTerm.trim());
+  const [submitted, setSubmitted] = useState<string>('');
+  const [composing, setComposing] = useState<boolean>(false);
+  const composingRef = useRef<boolean>(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => { inputRef.current?.focus(); }, []);
+  useEffect(() => {
+    if (composing) return undefined;
+    const timer = window.setTimeout(() => setTerm(value.trim()), 200);
+    return () => window.clearTimeout(timer);
+  }, [value, composing]);
   const { data, isFetching, isPlaceholderData, isError, error, refetch } = useSearch(term);
-  const sem = useSemanticSearch(term, { enabled: !fromTyping });
+  const sem = useSemanticSearch(value, { enabled: false });
   // 换了词、新结果还没回来：下面还是上一个词的结果，标出来并变淡，不当成这个词的
   const old: boolean = isPlaceholderData && isFetching;
   const failed: boolean = isError && !isFetching;
@@ -46,28 +56,34 @@ const SearchPage: React.FC = () => {
   const direct: SnapshotTopic | undefined = directs.length === 1 ? directs[0] : undefined;
   const directKeys = new Set<string>(directs.map((t: SnapshotTopic) => t.key));
   const byKey = new Map<string, SnapshotTopic>((snap?.topics ?? []).map((t: SnapshotTopic) => [t.key, t]));
-  const hits: SearchHit[] = (data ?? []).filter((h: SearchHit) => !(h.seq === null && directKeys.has(h.topic_key)));
+  const hits: SearchHit[] = (term ? data ?? [] : []).filter((h: SearchHit) => !(h.seq === null && directKeys.has(h.topic_key)));
   const artifactHits: SearchHit[] = hits.filter((h: SearchHit) => h.source === 'artifact');
   const topicHits: SearchHit[] = hits.filter((h: SearchHit) => h.source === 'topic' || h.source === 'gist' || (h.source === undefined && h.seq === null));
   const msgHits: SearchHit[] = hits.filter((h: SearchHit) => h.source === 'message' || (h.source === undefined && h.seq !== null));
   const semanticEnabled: boolean = term.length >= 2 && num === null;
-  const semanticActive: boolean = semanticEnabled && !fromTyping;
+  const semanticActive: boolean = semanticEnabled && submitted === term && submitted === value.trim();
   const semanticHits: SemanticSearchHit[] = semanticActive ? (sem.data?.hits ?? []) : [];
   const semanticLoading: boolean = semanticActive && sem.isFetching;
   const semanticDegraded: string = semanticActive ? (sem.isError ? errorText(sem.error) : (sem.data?.degraded ?? '')) : '';
   const literalTotal: number = hits.length + directs.length;
   const total: number = literalTotal + semanticHits.length;
 
-  // 页面上（不在输入框里）按回车：打开直达的那个话题
-  useEffect(() => {
-    if (!direct) return undefined;
-    const on = (e: KeyboardEvent): void => {
-      const tag: string = (e.target as HTMLElement | null)?.tagName ?? '';
-      if (e.key === 'Enter' && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'A' && tag !== 'BUTTON') nav(`/topics/${encodeURIComponent(direct.key)}`);
-    };
-    window.addEventListener('keydown', on);
-    return () => window.removeEventListener('keydown', on);
-  }, [direct, nav]);
+  const submit = (e: React.FormEvent): void => {
+    e.preventDefault();
+    if (composingRef.current) return;
+    const q = value.trim();
+    setTerm(q);
+    const n = topicNumberOf(q);
+    const matches = n === null ? [] : (snap?.topics ?? []).filter((t) => t.kind === 'topic' && t.number === n);
+    if (matches.length === 1) {
+      onClose?.();
+      setMenu(false);
+      nav(`/topics/${encodeURIComponent(matches[0].key)}`);
+    } else if (q.length >= 2 && n === null && !sem.isFetching) {
+      setSubmitted(q);
+      void sem.refetch();
+    }
+  };
 
   const state = (key: string): React.ReactNode => {
     const t: SnapshotTopic | undefined = byKey.get(key);
@@ -81,9 +97,31 @@ const SearchPage: React.FC = () => {
     : undefined;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
-      <Head title="搜索" sub={subText} back={undefined} />
-      <div className="scroll">
+    <div className="search-panel">
+      <form className="search-input-row" onSubmit={submit}>
+        <Search />
+        <input
+          ref={inputRef}
+          type="search"
+          aria-label="搜索内容"
+          placeholder="搜索话题、文件，或描述你想找的事"
+          value={value}
+          enterKeyHint="search"
+          onChange={(e) => { setValue(e.target.value); setSubmitted(''); }}
+          onCompositionStart={() => { composingRef.current = true; setComposing(true); }}
+          onCompositionEnd={(e) => { composingRef.current = false; setComposing(false); setValue(e.currentTarget.value); }}
+          onKeyDown={(e) => {
+            if ((e.key === 'Enter' || e.key === 'Escape') && (e.nativeEvent.isComposing || composingRef.current || e.keyCode === 229)) e.preventDefault();
+          }}
+        />
+        <button type="submit" className="btn sm" aria-label="提交搜索" disabled={!value.trim() || sem.isFetching}><ArrowRight /></button>
+        {onClose ? <button type="button" className="btn sm" aria-label="关闭搜索" onClick={onClose}><X /></button> : null}
+      </form>
+      <div className="search-hint">输入即匹配文字 · 回车查找相关内容 · T 号回车直达</div>
+      <div className="search-summary t3" role="status">{subText ?? '搜索话题与历史产物'}</div>
+      <div className="scroll" onClick={(e) => {
+        if ((e.target as HTMLElement).closest('a[href]')) { onClose?.(); setMenu(false); }
+      }}>
         <div className="col" style={{ paddingTop: 12, opacity: old ? 0.45 : undefined, transition: 'opacity .15s' }} aria-busy={old || undefined}>
           {failed ? (
             <div style={{ padding: 24, textAlign: 'center' }}>
@@ -91,7 +129,7 @@ const SearchPage: React.FC = () => {
               <button type="button" className="btn sm" onClick={() => void refetch()}>重试</button>
             </div>
           ) : null}
-          {!term ? <p className="t3" style={{ padding: 24, textAlign: 'center' }}>输入文件名、路径、链接或直接描述你想找的事（自动并发语义搜索）；输入 T 号（如 T165）回车直达。</p> : null}
+          {!term ? <p className="t3" style={{ padding: 24, textAlign: 'center' }}>记得文件名就直接输入；记不清关键词，可以描述做过的事，再按回车。</p> : null}
           {directs.map((d: SnapshotTopic) => (
             <Link
               key={d.key}
@@ -132,7 +170,7 @@ const SearchPage: React.FC = () => {
                 <Sparkles className="a-ssem-ico" />语义匹配
                 {semanticHits.length ? <em>{semanticHits.length}</em> : null}
                 {!semanticActive ? <span className="a-ssem-note">按回车启动语义匹配</span> : null}
-                {semanticLoading ? <span className="a-ssem-note">正在语义召回…</span> : null}
+                {semanticLoading ? <span className="a-ssem-note">正在查找相关内容…</span> : null}
                 {semanticActive && !semanticLoading && semanticDegraded ? (
                   <span className="a-ssem-note">
                     {semanticDegraded}
@@ -161,7 +199,7 @@ const SearchPage: React.FC = () => {
             </>
           ) : null}
 
-          {data && !total && !isFetching && !semanticLoading && !failed ? <p className="t3" style={{ padding: 24, textAlign: 'center' }}>没有找到。</p> : null}
+          {term && data && !total && !isFetching && !semanticLoading && !failed ? <p className="t3" style={{ padding: 24, textAlign: 'center' }}>没有找到。</p> : null}
 
           {topicHits.length ? <h3 className="a-ssec">话题<em>{topicHits.length}</em></h3> : null}
           {topicHits.map((h: SearchHit, i: number) => (
@@ -190,5 +228,10 @@ const SearchPage: React.FC = () => {
       </div>
     </div>
   );
+};
+const SearchPage: React.FC = () => {
+  const [params] = useSearchParams();
+  const q = params.get('q') ?? '';
+  return <div className="search-page"><Head title="搜索" /><SearchPanel key={q} initialTerm={q} /></div>;
 };
 export default SearchPage;
