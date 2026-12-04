@@ -1079,10 +1079,10 @@ class Collector:
 
     @staticmethod
     def live_subagents(topic) -> int:
-        """How many @-model subagents of ``topic`` run in this Bridge (app/model_council.py live_subagents)."""
-        from covey.app import model_council
+        """How many @-model subagents of ``topic`` run in this Bridge (app/invited_subagents.py live_subagents)."""
+        from covey.app import invited_subagents
 
-        return model_council.live_subagents(topic)
+        return invited_subagents.live_subagents(topic)
 
     @staticmethod
     def word(records, latest, questions, starts=False, *, subagents=False) -> str:

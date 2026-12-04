@@ -85,7 +85,7 @@ import re
 import time
 from pathlib import Path
 
-from covey.app import auto_retry, memory_collect, project_clicks, project_lead, project_loop, project_tools, web_files, web_local_ops
+from covey.app import auto_retry, memory_collect, project_clicks, project_lead, project_loop, project_tools, web_files, web_local_ops, web_semantic_search
 from covey.app.answers import AnswerIncomplete, answer_fields, skip_all_fields, submitted_answer
 from covey.app.binding import stale_job_card
 from covey.app.runtime import job_stage, supplement_target_of
@@ -154,6 +154,7 @@ class Ops:
                        "login": self.login, "project_finish": self.project_finish, "project_stop": self.project_stop,
                        "memory_undo": self.memory_undo, "revisit_cancel": self.revisit_cancel,
                        "file_preview": self.file_preview, "file_open": self.file_open,
+                       "semantic_search": self.semantic_search,
                        "edit_resend": self.edit_resend, "end": self.end,
                        "council": self.council, "council_say": self.council_say, "council_decide": self.council_decide, "council_stop": self.council_stop,
                        "queue_edit": self.queue_edit, "queue_remove": self.queue_remove, "queue_steer": self.queue_steer,
@@ -825,9 +826,9 @@ class Ops:
                 elif auto_retry.cancel(None, ctx, record, "stopped"):
                     cancelled_retries += 1
         from covey.app.launch import close_open_launches
-        from covey.app import model_council
+        from covey.app import invited_subagents
         touch = (lambda: self.on_touch(topic)) if self.on_touch is not None else None
-        stopped_subs = model_council.stop_topic_subagents(state, topic, on_update=touch)
+        stopped_subs = invited_subagents.stop_topic_subagents(state, topic, on_update=touch)
         starts = bool(board_read.launch_card(state, topic, chat))
         if job is None and not waiting and not starts and stopped_subs == 0 and cancelled_retries == 0:
             if lead and not was_lead_paused:
@@ -1242,13 +1243,16 @@ class Ops:
     def file_open(self, state, chat, row, payload) -> str:
         return web_local_ops.file_open(self, payload)
 
+    def semantic_search(self, state, chat, row, payload) -> str:
+        return web_semantic_search.semantic_search(self, state, chat, payload)
+
     def edit_resend(self, state, chat, row, payload) -> str:
         return web_local_ops.edit_resend(self, state, chat, row, payload)
 
-    # -- 话题内 @模型 子 Agent 与多模型讨论 (app/model_council.py) ---------------------------------------------------------------
+    # -- 话题内 @模型 子 Agent (app/invited_subagents.py) 与多模型讨论 (app/model_council.py) ------------------------------------
 
     def say_model_subagents(self, state, chat, row, payload, text, files) -> str:
-        from covey.app import model_council
+        from covey.app import invited_subagents, model_council
         topic = str(row.get("topic_key") or "")
         if not topic or is_butler_root(topic, chat):
             raise ValueError("请在具体话题里通过 @ 邀请模型子 Agent")
@@ -1267,7 +1271,7 @@ class Ops:
             workdir = Path(raw_dir) if raw_dir else ctx.default_workdir
         full_text = self.attach(state, topic, text, files)
         touch = (lambda: self.on_touch(topic)) if self.on_touch is not None else None
-        return model_council.start_model_subagents(
+        return invited_subagents.start_model_subagents(
             self.env,
             app,
             state,
@@ -1276,6 +1280,7 @@ class Ops:
             str(row.get("op_id") or ""),
             full_text,
             list(payload.get("models") or ()),
+            ask_model=model_council.ask_council_model,
             topic_title=topic_title,
             workdir=workdir,
             on_update=touch,
@@ -1379,7 +1384,8 @@ class Ops:
         touch = (lambda: self.on_touch(topic)) if self.on_touch is not None else None
         cid = str(payload.get("council_id") or "")
         if cid.startswith("at-"):
-            return model_council.stop_subagent(state, topic, cid, on_update=touch)
+            from covey.app import invited_subagents
+            return invited_subagents.stop_subagent(state, topic, cid, on_update=touch)
         return model_council.stop_council(state, topic, cid, on_update=touch)
 
     # -- 可编辑待发队列 (core/queued_inputs.py) --------------------------------------------------------------------------------
@@ -1416,10 +1422,10 @@ class Ops:
 
     @staticmethod
     def subagents_hold(topic) -> bool:
-        """Whether ``topic``'s @-model subagents hold what the owner queues (app/model_council.py holds_queue)."""
-        from covey.app import model_council
+        """Whether ``topic``'s @-model subagents hold what the owner queues (app/invited_subagents.py holds_queue)."""
+        from covey.app import invited_subagents
 
-        return model_council.holds_queue(topic)
+        return invited_subagents.holds_queue(topic)
 
     def queue_steer(self, state, chat, row, payload) -> str:
         topic = str(row.get("topic_key") or "")

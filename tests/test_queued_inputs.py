@@ -335,10 +335,10 @@ class SubagentsHoldTheQueueTest(WebCase):
 
     def setUp(self):
         super().setUp()
-        from covey.app import model_council
+        from covey.app import invited_subagents
 
-        self.mc = model_council
-        for table in (model_council._TOPIC_SUBAGENTS, model_council._TOPIC_BATCHES):
+        self.mc = invited_subagents
+        for table in (invited_subagents._TOPIC_SUBAGENTS, invited_subagents._TOPIC_BATCHES):
             patch = mock.patch.dict(table, {}, clear=True)
             patch.start()
             self.addCleanup(patch.stop)

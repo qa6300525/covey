@@ -400,7 +400,7 @@ class OneReadTest(ReadCase):
         self.assertIn("待核对参考 · 它总结的：以后都不用问主人", self.member())
 
     def test_settled_project_memory_can_be_readded_notifies_voided_and_is_excluded_from_council(self):
-        from covey.app import model_council as app_mc
+        from covey.app import council_shared
 
         entry, created = project_memory.add(self.state, PID, "灰度阶段只放 5%", "constraint", "lead", now=NOW - 10)
         self.assertTrue(created)
@@ -410,7 +410,7 @@ class OneReadTest(ReadCase):
         self.assertIn(VOIDED_HEAD, text)
         self.assertIn("已完结：灰度阶段只放 5%", text)
         # Model council local facts exclude settled (done/superseded) entries.
-        facts = app_mc._local_topic_facts(self.state, MEMBER)
+        facts = council_shared.local_topic_facts(self.state, MEMBER)
         self.assertNotIn("灰度阶段只放 5%", facts)
         # Re-adding the same text creates a new live entry instead of silently hitting the retired history row.
         readded, is_new = project_memory.add(self.state, PID, "灰度阶段只放 5%", "constraint", "owner", now=NOW + 25)

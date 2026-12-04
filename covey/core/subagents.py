@@ -1039,7 +1039,7 @@ def reconcile_orphan_subagents(
 ) -> list[str]:
     """Mark stale event-tracked non-Codex subagents as interrupted when their parent topic has no live job.
 
-    Never touches invited subagents (owned by model_council/interrupt_orphan_invites), rollout/Codex subagents
+    Never touches invited subagents (owned by invited_subagents/recover_orphan_invites), rollout/Codex subagents
     (which may run independently of the parent turn), topics in live_topics, or records within
     grace_seconds of their last activity. Performs local disk I/O only.
     """
@@ -1391,7 +1391,7 @@ def sync_topic_subagents(
     )[:MAX_CARDS_PER_TOPIC]
     cards: list[dict[str, Any]] = []
     for r in ordered:
-        # Data contract v37, an @-model subagent's (app/model_council.py): why a failed one stopped, its time limit.
+        # Data contract v37, an @-model subagent's (app/invited_subagents.py): why a failed one stopped, its time limit.
         extra: dict[str, Any] = {}
         if r.get("status") == "failed" and r.get("end_reason"):
             extra["end_reason"] = str(r["end_reason"])

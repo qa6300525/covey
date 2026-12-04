@@ -1,9 +1,9 @@
 import React, { useEffect } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { ArrowRight } from 'lucide-react';
-import type { SearchHit, SnapshotTopic } from '@shared/api.interface';
-import { prefetchTurns, useSearch, useSnapshot } from '@client/src/hooks/use-workbench';
+import { ArrowRight, FileText, Sparkles } from 'lucide-react';
+import type { SearchHit, SemanticSearchHit, SnapshotTopic } from '@shared/api.interface';
+import { prefetchTurns, useSearch, useSemanticSearch, useSnapshot } from '@client/src/hooks/use-workbench';
 import { errorText, shortTime } from '@client/src/lib/workbench-format';
 import { Head } from './Head';
 import { Dot } from './ui';
@@ -22,11 +22,17 @@ const hitPath = (h: SearchHit): string => {
   return h.seq === null ? base : `${base}?seq=${h.seq}`;
 };
 
-/** 搜索：T 号直达那个话题；标题命中的话题排在前面，消息在后面。每条都是真实链接，能新标签打开 */
+const semanticPath = (h: SemanticSearchHit): string => {
+  const base = `/topics/${encodeURIComponent(h.topic_key)}`;
+  return h.seq === null ? base : `${base}?seq=${h.seq}`;
+};
+
+/** 搜索：T 号直达；产物、话题、对话字面秒出，同时并发跑小模型语义匹配 */
 const SearchPage: React.FC = () => {
   const [params] = useSearchParams();
   const term: string = (params.get('q') ?? '').trim();
   const { data, isFetching, isPlaceholderData, isError, error, refetch } = useSearch(term);
+  const sem = useSemanticSearch(term);
   // 换了词、新结果还没回来：下面还是上一个词的结果，标出来并变淡，不当成这个词的
   const old: boolean = isPlaceholderData && isFetching;
   const failed: boolean = isError && !isFetching;
@@ -39,9 +45,16 @@ const SearchPage: React.FC = () => {
   const directKeys = new Set<string>(directs.map((t: SnapshotTopic) => t.key));
   const byKey = new Map<string, SnapshotTopic>((snap?.topics ?? []).map((t: SnapshotTopic) => [t.key, t]));
   const hits: SearchHit[] = (data ?? []).filter((h: SearchHit) => !(h.seq === null && directKeys.has(h.topic_key)));
-  const topicHits: SearchHit[] = hits.filter((h: SearchHit) => h.seq === null);
-  const msgHits: SearchHit[] = hits.filter((h: SearchHit) => h.seq !== null);
-  const total: number = hits.length + directs.length;
+  const artifactHits: SearchHit[] = hits.filter((h: SearchHit) => h.source === 'artifact');
+  const topicHits: SearchHit[] = hits.filter((h: SearchHit) => h.source === 'topic' || h.source === 'gist' || (h.source === undefined && h.seq === null));
+  const msgHits: SearchHit[] = hits.filter((h: SearchHit) => h.source === 'message' || (h.source === undefined && h.seq !== null));
+  const semanticEnabled: boolean = term.length >= 2 && num === null;
+  const semanticHits: SemanticSearchHit[] = semanticEnabled ? (sem.data?.hits ?? []) : [];
+  const semanticLoading: boolean = semanticEnabled && sem.isFetching;
+  const semanticDegraded: string = semanticEnabled ? (sem.isError ? errorText(sem.error) : (sem.data?.degraded ?? '')) : '';
+  const literalTotal: number = hits.length + directs.length;
+  const total: number = literalTotal + semanticHits.length;
+
   // 页面上（不在输入框里）按回车：打开直达的那个话题
   useEffect(() => {
     if (!direct) return undefined;
@@ -52,15 +65,21 @@ const SearchPage: React.FC = () => {
     window.addEventListener('keydown', on);
     return () => window.removeEventListener('keydown', on);
   }, [direct, nav]);
+
   const state = (key: string): React.ReactNode => {
     const t: SnapshotTopic | undefined = byKey.get(key);
     if (!t) return null;
     const tn = toneOf(t);
     return <span className="a-sst"><Dot tone={tn} />{toneWord(tn)}</span>;
   };
+
+  const subText: string | undefined = term
+    ? `“${term}” · ${failed ? '没搜成' : old || (isFetching && !data) ? '搜索中…' : `${total} 条${semanticLoading ? ' · 语义检索中…' : ''}`}`
+    : undefined;
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
-      <Head title="搜索" sub={term ? `“${term}” · ${failed ? '没搜成' : old || (isFetching && !data) ? '搜索中…' : `${total} 条`}` : undefined} back={undefined} />
+      <Head title="搜索" sub={subText} back={undefined} />
       <div className="scroll">
         <div className="col" style={{ paddingTop: 12, opacity: old ? 0.45 : undefined, transition: 'opacity .15s' }} aria-busy={old || undefined}>
           {failed ? (
@@ -69,7 +88,7 @@ const SearchPage: React.FC = () => {
               <button type="button" className="btn sm" onClick={() => void refetch()}>重试</button>
             </div>
           ) : null}
-          {!term ? <p className="t3" style={{ padding: 24, textAlign: 'center' }}>输入关键词搜索话题标题和对话内容；输入 T 号（如 T514）回车直接打开那个话题。</p> : null}
+          {!term ? <p className="t3" style={{ padding: 24, textAlign: 'center' }}>输入文件名、路径、链接或直接描述你想找的事（自动并发语义搜索）；输入 T 号（如 T165）回车直达。</p> : null}
           {directs.map((d: SnapshotTopic) => (
             <Link
               key={d.key}
@@ -87,7 +106,59 @@ const SearchPage: React.FC = () => {
               {direct ? <span className="a-sdk">回车</span> : null}
             </Link>
           ))}
-          {data && !total && !isFetching && !failed ? <p className="t3" style={{ padding: 24, textAlign: 'center' }}>没有找到。</p> : null}
+
+          {artifactHits.length ? <h3 className="a-ssec">产物命中<em>{artifactHits.length}</em></h3> : null}
+          {artifactHits.map((h: SearchHit, i: number) => (
+            <Link key={`a:${h.topic_key}:${h.seq}:${i}`} to={hitPath(h)} className="old a-shit" onMouseEnter={() => prefetchTurns(qc, h.topic_key)} onTouchStart={() => prefetchTurns(qc, h.topic_key)}>
+              <div className="tl1">
+                {h.number ? <TopicBadge number={h.number} /> : null}
+                <b>{h.title}</b>
+                {state(h.topic_key)}
+                <span>{shortTime(h.at)}</span>
+              </div>
+              <p className="a-sart-row">
+                <span className="a-sart"><FileText />{h.artifact_name || h.snippet}</span>
+                {h.artifact_path || h.artifact_link ? <span className="a-sart-path"><Marked text={h.artifact_path || h.artifact_link || ''} q={term} /></span> : null}
+              </p>
+            </Link>
+          ))}
+
+          {semanticEnabled ? (
+            <>
+              <h3 className="a-ssec">
+                <Sparkles className="a-ssem-ico" />语义匹配
+                {semanticHits.length ? <em>{semanticHits.length}</em> : null}
+                {semanticLoading ? <span className="a-ssem-note">正在语义召回…</span> : null}
+                {!semanticLoading && semanticDegraded ? (
+                  <span className="a-ssem-note">
+                    {semanticDegraded}
+                    <button type="button" className="btn sm" style={{ marginLeft: 8 }} onClick={() => void sem.refetch()}>重试</button>
+                  </span>
+                ) : null}
+              </h3>
+              {semanticHits.map((h: SemanticSearchHit, i: number) => (
+                <Link key={`s:${h.topic_key}:${i}`} to={semanticPath(h)} className="old a-shit" onMouseEnter={() => prefetchTurns(qc, h.topic_key)} onTouchStart={() => prefetchTurns(qc, h.topic_key)}>
+                  <div className="tl1">
+                    {h.number ? <TopicBadge number={h.number} /> : null}
+                    <b>{h.title}</b>
+                    {state(h.topic_key)}
+                    <span>{shortTime(h.at)}</span>
+                  </div>
+                  <p className="a-sreason">{h.reason}</p>
+                  {h.artifacts?.length ? (
+                    <div className="a-sart-list">
+                      {h.artifacts.map((name: string) => (
+                        <span key={name} className="a-sart"><FileText />{name}</span>
+                      ))}
+                    </div>
+                  ) : null}
+                </Link>
+              ))}
+            </>
+          ) : null}
+
+          {data && !total && !isFetching && !semanticLoading && !failed ? <p className="t3" style={{ padding: 24, textAlign: 'center' }}>没有找到。</p> : null}
+
           {topicHits.length ? <h3 className="a-ssec">话题<em>{topicHits.length}</em></h3> : null}
           {topicHits.map((h: SearchHit, i: number) => (
             <Link key={`t:${h.topic_key}:${i}`} to={hitPath(h)} className="old a-shit" onMouseEnter={() => prefetchTurns(qc, h.topic_key)} onTouchStart={() => prefetchTurns(qc, h.topic_key)}>
@@ -97,9 +168,10 @@ const SearchPage: React.FC = () => {
                 {state(h.topic_key)}
                 <span>{shortTime(h.at)}</span>
               </div>
+              {h.source === 'gist' && h.snippet ? <p>要点：<Marked text={h.snippet} q={term} /></p> : null}
             </Link>
           ))}
-          {msgHits.length && (topicHits.length || directs.length) ? <h3 className="a-ssec">对话里提到<em>{msgHits.length}</em></h3> : null}
+          {msgHits.length && (topicHits.length || artifactHits.length || semanticHits.length || directs.length) ? <h3 className="a-ssec">对话里提到<em>{msgHits.length}</em></h3> : null}
           {msgHits.map((h: SearchHit, i: number) => (
             <Link key={`m:${h.topic_key}:${h.seq}:${i}`} to={hitPath(h)} className="old a-shit" onMouseEnter={() => prefetchTurns(qc, h.topic_key)} onTouchStart={() => prefetchTurns(qc, h.topic_key)}>
               <div className="tl1">

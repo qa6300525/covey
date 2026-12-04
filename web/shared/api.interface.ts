@@ -13,7 +13,7 @@ export const TOPIC_STATES = ['等你', '在做', '做完', '已停止', '失败'
 export type TopicState = (typeof TOPIC_STATES)[number];
 
 /** memory_fix（v31）：三层记忆的纠正（改条件、只限当次、确认长期），见 MemoryFixPayload；topic_pin（v59）：置顶或取消置顶普通话题 */
-export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'edit_resend', 'end', 'council', 'council_say', 'council_decide', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh', 'quota_config', 'project_join', 'topic_pin', 'topic_archive'] as const;
+export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'semantic_search', 'edit_resend', 'end', 'council', 'council_say', 'council_decide', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh', 'quota_config', 'project_join', 'topic_pin', 'topic_archive'] as const;
 export type OutboxKind = (typeof OUTBOX_KINDS)[number];
 export const isOutboxKind = (v: string): v is OutboxKind =>
   (OUTBOX_KINDS as readonly string[]).includes(v);
@@ -865,19 +865,49 @@ export interface RoomResponse {
   has_more?: boolean;
 }
 
+export type SearchHitSource = 'topic' | 'artifact' | 'gist' | 'message';
+
 export interface SearchHit {
   topic_key: string;
   number: number | null;
   title: string;
   kind: TopicKind;
   project_key: string | null;
-  /** 标题命中时为 null */
+  /** 标题或要点命中时为 null */
   seq: number | null;
   role: string | null;
   /** v7：主人那一轮是谁说的 */
   by?: string | null;
   snippet: string;
   at: number;
+  /** T165：命中来源（topic 标题/编号、artifact 产物、gist 话题要点、message 对话正文） */
+  source?: SearchHitSource;
+  /** T165：产物命中时的文件名、路径与链接 */
+  artifact_name?: string;
+  artifact_path?: string;
+  artifact_link?: string;
+}
+
+export interface SemanticSearchHit {
+  topic_key: string;
+  number: number | null;
+  title: string;
+  workspace?: string;
+  project_key?: string | null;
+  /** 能定位到具体轮次时给 seq，否则 null */
+  seq: number | null;
+  /** 小模型给出的一句中文命中理由 */
+  reason: string;
+  /** 该话题近期或命中的产物名（最多 3 个） */
+  artifacts?: string[];
+  at: number;
+}
+
+export interface SemanticSearchResponse {
+  query: string;
+  hits: SemanticSearchHit[];
+  scanned: number;
+  degraded?: string;
 }
 
 /* ---- v3：统计与报告 ---- */
