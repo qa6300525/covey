@@ -6,12 +6,14 @@ import { __express as hbsExpressEngine } from 'hbs';
 
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module';
+import { createManifestMiddleware } from './modules/view/manifest';
 import { loadServedBuild } from './modules/workbench/workbench.webbuild';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     abortOnError: process.env.NODE_ENV !== 'development',
   });
+  app.use(createManifestMiddleware(join(process.cwd(), 'dist/client'), process.env.CLIENT_BASE_PATH));
   await configureApp(app, { 
     disableSwagger: true,
   });
