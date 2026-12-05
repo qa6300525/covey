@@ -77,9 +77,43 @@ def save_council(state_dir: Path | str, topic_id: str, record: dict[str, Any]) -
                 if int(disk_card.get("sequence") or 0) > int(merged_card.get("sequence") or 0):
                     merged_card["sequence"] = int(disk_card["sequence"])
                 record = {**record, "card": merged_card}
+            disk_seq = int(current.get("message_seq") or 0)
+            mem_seq = int(record.get("message_seq") or 0)
+            if disk_seq > mem_seq:
+                record = {**record, "message_seq": disk_seq}
             write_json(path, record, ensure_ascii=False)
     _invalidate_cache(state_dir, topic_id)
     return path
+
+
+def mutate_council(
+    state_dir: Path | str,
+    topic_id: str,
+    council_id: str,
+    mutator,
+) -> tuple[bool, dict[str, Any] | None, Any]:
+    """Atomically load, mutate under the council record lock, and persist when ``mutator`` requests a write."""
+    path = council_path(state_dir, topic_id, str(council_id or ""))
+    ensure_private_dir(path.parent)
+    changed = False
+    result: Any = None
+    saved: dict[str, Any] | None = None
+    with resource_lock("record", path.absolute()):
+        current = read_json(path, {})
+        if not isinstance(current, dict) or not current.get("id"):
+            return False, None, None
+        res = mutator(current)
+        if isinstance(res, tuple) and len(res) == 2:
+            should_write, result = bool(res[0]), res[1]
+        else:
+            should_write, result = bool(res), res
+        if should_write:
+            write_json(path, current, ensure_ascii=False)
+            changed = True
+        saved = dict(current)
+    if changed:
+        _invalidate_cache(state_dir, topic_id)
+    return changed, saved, result
 
 
 def load_council(state_dir: Path | str, topic_id: str, council_id: str) -> dict[str, Any] | None:
@@ -328,6 +362,24 @@ def make_council(
     }
 
 
+def _next_message_seq(record: dict[str, Any]) -> int:
+    msgs = record.get("messages") or ()
+    max_msg_seq = 0
+    for item in msgs:
+        if isinstance(item, dict):
+            try:
+                s = int(item.get("seq") or 0)
+            except (TypeError, ValueError):
+                s = 0
+            if s > max_msg_seq:
+                max_msg_seq = s
+    try:
+        stored = int(record.get("message_seq") or 0)
+    except (TypeError, ValueError):
+        stored = 0
+    return max(stored, max_msg_seq, len(msgs)) + 1
+
+
 def append_message(
     record: dict[str, Any],
     *,
@@ -348,7 +400,8 @@ def append_message(
     """Append a structured chatroom bubble to ``record['messages']`` and return the new bubble dict."""
     ts = time.time() if now is None else float(now)
     msgs = record.setdefault("messages", [])
-    seq = len(msgs) + 1
+    seq = _next_message_seq(record)
+    record["message_seq"] = seq
     mid = str(msg_id or f"m{seq}")
     item: dict[str, Any] = {
         "id": mid,

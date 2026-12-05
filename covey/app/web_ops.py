@@ -1408,14 +1408,17 @@ class Ops:
         topic = str(row.get("topic_key") or "")
         if not topic:
             raise ValueError("缺少 topic_key")
-        if not projects.lead_record(state, topic, chat):
-            self.topic(state, chat, topic)
+        lead = projects.lead_record(state, topic, chat)
+        if lead:
+            ctx = getattr(getattr(self.lead_app(state, lead), "harness", None), "context", None)
+        else:
+            _, ctx = self.topic(state, chat, topic)
         touch = (lambda: self.on_touch(topic)) if self.on_touch is not None else None
         cid = str(payload.get("council_id") or "")
         if cid.startswith("at-"):
             from covey.app import invited_subagents
             return invited_subagents.stop_subagent(state, topic, cid, on_update=touch)
-        return model_council.stop_council(state, topic, cid, on_update=touch)
+        return model_council.stop_council(state, topic, cid, env=self.env, ctx=ctx, on_update=touch)
 
     # -- 可编辑待发队列 (core/queued_inputs.py) --------------------------------------------------------------------------------
 
