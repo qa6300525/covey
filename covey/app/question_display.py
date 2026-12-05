@@ -178,26 +178,17 @@ class QuestionDisplay:
         self._paint_task_element(ctx, record, element)
 
     def _paint_task_element(self, ctx, record, element):
-        if not isinstance(record, dict):
-            return
-        try:
-            job_id = int(record.get("job_id"))
-        except (TypeError, ValueError):
-            return
-        chat_id = record.get("chat_id")
-        if not chat_id:
-            return
         with self.runtime.jobs.lock:
-            job = self.runtime.jobs.by_id.get(job_id)
-            if job and (job.topic_id != ctx.topic_id or job.chat_id != chat_id):
+            job = self.runtime.jobs.by_id.get(int(record["job_id"]))
+            if job and (job.topic_id != ctx.topic_id or job.chat_id != record["chat_id"]):
                 job = None
         if job:
             self.cards.set_task_element(ctx, job, element)
             return
         # The question may have its own published card even when quiet mode omitted the original task card.
-        original = self.harness.topic_record(ctx, chat_id, job_id)
+        original = self.harness.topic_record(ctx, record["chat_id"], record["job_id"])
         if original and original.get("card_id") and original.get("card_message_id"):
-            self.cards.update_record_panel(ctx, chat_id, "answer-state-" + str(time.time_ns()),
+            self.cards.update_record_panel(ctx, record["chat_id"], "answer-state-" + str(time.time_ns()),
                 {"message_id": original["card_message_id"]}, original, element)
 
     @staticmethod
