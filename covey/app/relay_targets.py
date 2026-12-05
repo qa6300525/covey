@@ -170,8 +170,7 @@ def awaited_target(state_dir, job):
         project_ref = projects.topic_project(state_dir, lead_topic)
         project = projects.read_record(state_dir, project_ref.id) if project_ref is not None else {}
         reply_to = projects.card_message(project)
-    if not reply_to:
-        return None
+    # The reference is optional: relay_send sends the result at the chat's top level.
     return {"chat_id": str(record.get("chat_id") or chat), "reply_to": reply_to,
             "label": topic_label(Path(state_dir), topic_id) or "话题", "token": token, "kind": kind,
             "topic_id": topic_id, "main_key": lead_key}

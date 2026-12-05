@@ -397,13 +397,13 @@ class DeliverTest(Case):
         super().setUp()
         self.opened("t1", plan={"start": True}, topic_id=TOPIC)
 
-    def deliver(self, job, *, status="done", retry=None, sent=True):
+    def deliver(self, job, *, status="done", retry=None, sent=True, authorized=True):
         cards = mock.Mock()
         cards.render_stream_final = lambda job, text, **kwargs: text
         cards.exceeds_stream_card_limit = lambda text: False
         cards.body_cut.return_value = False
         cards.update_job_streaming_reply.return_value = True
-        verified = SimpleNamespace(text=REPLY, fingerprint="f1") if status == "done" else None
+        verified = SimpleNamespace(text=REPLY, fingerprint="f1") if status == "done" and authorized else None
         turn = SimpleNamespace(status=status, status_message="用户停止了任务" if status == "cancelled" else "任务完成",
                                final_text=REPLY, verified_delivery=verified,
                                verified_outcome=SimpleNamespace(status="completed", notice=lambda: "", error_code=""),
@@ -667,12 +667,35 @@ class AwaitedDeliverTest(AwaitedCase):
 
     deliver = DeliverTest.deliver
 
-    def web_lead_turn(self, answer=""):
+    def web_lead_turn(self, answer="", *, card="om_project"):
         self.lead_turn("web-lead1")
         upsert_job_record(self.state, job_key("web-lead1", 7), card_message_id="", answer_message_id=answer)
         from covey.core import projects
         write_json(projects.record_path(self.state, self.PID),
-                   {"id": self.PID, "chat_id": CHAT, "card": {"message_id": "om_project"}})
+                   {"id": self.PID, "chat_id": CHAT, "card": {"message_id": card}})
+
+    def test_a_web_dispatched_result_without_a_feishu_reference_is_sent_once(self):
+        self.web_lead_turn(card="")
+        job = self.job(progress=SimpleNamespace())
+        send = self.deliver(job)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[1], CHAT)
+        self.assertEqual(send.call_args.kwargs["reply_to_message_id"], "")
+        saved = read_object(butler_relay.relay_path(self.state, job_key("main-t1", 9)))
+        self.assertEqual((saved["state"], saved["reply_to"], saved["message_id"]), ("sent", "", "om_relay"))
+        self.deliver(job).assert_not_called()
+
+    def test_a_web_dispatched_result_without_a_reference_still_needs_authorization(self):
+        self.web_lead_turn(card="")
+        self.deliver(self.job(progress=SimpleNamespace()), authorized=False).assert_not_called()
+        self.assertFalse(butler_relay.relay_path(self.state, job_key("main-t1", 9)).exists())
+
+    def test_a_web_dispatched_result_without_a_reference_does_not_retry_an_uncertain_send(self):
+        self.web_lead_turn(card="")
+        send = self.send(result=False)
+        self.assertEqual("uncertain", relay(self.state, self.job(), DONE, send=send, text=REPLY))
+        self.assertEqual("uncertain", relay(self.state, self.job(), DONE, send=send, text=REPLY))
+        send.assert_called_once()
 
     def test_a_web_dispatched_result_quotes_the_leads_answer_once(self):
         self.web_lead_turn("om_lead_answer")
