@@ -29,6 +29,54 @@ ANGLE_LABELS = {
     "critique": "挑刺与风险",
     "architecture": "架构与落地",
 }
+DECIDE_POLICIES = ("always", "on_consensus", "never")
+PRESETS: dict[str, dict[str, Any]] = {
+    "quick": {
+        "label": "快速把关",
+        "rounds": 1,
+        "skip_framing": True,
+        "default_guests": 2,
+        "decide_policy": "always",
+        "role_split": False,
+    },
+    "debate": {
+        "label": "方案辩论",
+        "rounds": 2,
+        "skip_framing": False,
+        "default_guests": 3,
+        "decide_policy": "on_consensus",
+        "role_split": False,
+    },
+    "deep": {
+        "label": "深度共创",
+        "rounds": 2,
+        "skip_framing": False,
+        "default_guests": 3,
+        "decide_policy": "on_consensus",
+        "role_split": True,
+    },
+}
+
+
+def resolve_decide_policy(
+    *,
+    decide_policy: str = "",
+    auto_decide: bool | None = None,
+    preset: str = "",
+    mode: str = "classic",
+) -> str:
+    """Resolve three-state ``decide_policy`` (always|on_consensus|never) with backward-compatible bool ``auto_decide``."""
+    raw = str(decide_policy or "").strip().lower()
+    if raw in DECIDE_POLICIES:
+        return raw
+    if auto_decide is True:
+        return "always"
+    if auto_decide is False:
+        return "never"
+    p = PRESETS.get(str(preset or "").strip().lower())
+    if p is not None:
+        return str(p["decide_policy"])
+    return "always" if mode != "chatroom" else "never"
 
 _CACHE_LOCK = threading.Lock()
 _LIST_CACHE: dict[str, tuple[tuple[int, int], tuple[tuple[str, int, int, int], ...], list[dict[str, Any]]]] = {}
@@ -274,7 +322,10 @@ def make_council(
     rounds: int,
     angle: str = "balanced",
     mode: str = "classic",
+    preset: str = "",
+    decide_policy: str = "",
     auto_decide: bool | None = None,
+    focus_points: list[str] | None = None,
     moderator_label: str = "",
     moderator_harness: str = "",
     moderator_key: str = "",
@@ -286,9 +337,14 @@ def make_council(
 ) -> dict[str, Any]:
     ts = time.time() if now is None else float(now)
     mode = mode if mode in MODES else "classic"
+    clean_preset = str(preset or "").strip().lower()
+    if clean_preset not in PRESETS:
+        clean_preset = ""
     rounds = 2 if int(rounds) >= 2 and len(participants) >= 2 else 1
     angle = angle if angle in ANGLES else "balanced"
-    decide_auto = (mode != "chatroom") if auto_decide is None else bool(auto_decide)
+    policy = resolve_decide_policy(decide_policy=decide_policy, auto_decide=auto_decide, preset=clean_preset, mode=mode)
+    decide_auto = policy == "always"
+    clean_focus = [str(x).strip()[:200] for x in (focus_points or ()) if str(x).strip()][:5]
     entries: list[dict[str, Any]] = []
     for rnd in range(1, rounds + 1):
         for p in participants:
@@ -310,7 +366,10 @@ def make_council(
         "message_id": str(message_id),
         "prompt": str(prompt),
         "mode": mode,
+        **({"preset": clean_preset} if clean_preset else {}),
+        "decide_policy": policy,
         "auto_decide": decide_auto,
+        **({"focus_points": clean_focus} if clean_focus else {}),
         "rounds": rounds,
         "angle": angle,
         "status": "running",
@@ -549,11 +608,20 @@ def web_view(record: dict[str, Any], *, synth_job: dict[str, Any] | None = None)
         })
 
     mode_val = str(record.get("mode") or "classic")
+    preset_val = str(record.get("preset") or "").strip().lower()
+    policy_val = resolve_decide_policy(
+        decide_policy=str(record.get("decide_policy") or ""),
+        auto_decide=record.get("auto_decide") if isinstance(record.get("auto_decide"), bool) else None,
+        preset=preset_val,
+        mode=mode_val,
+    )
     return {
         "id": str(record.get("id") or ""),
         "message_id": str(record.get("message_id") or ""),
         "prompt": str(record.get("prompt") or "")[:400],
         "mode": mode_val if mode_val in MODES else "classic",
+        **({"preset": preset_val} if preset_val in PRESETS else {}),
+        "decide_policy": policy_val,
         "auto_decide": bool(record.get("auto_decide", mode_val != "chatroom")),
         "rounds": int(record.get("rounds") or 1),
         "angle": str(record.get("angle") or "balanced"),

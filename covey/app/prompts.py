@@ -511,6 +511,9 @@ SHARED_RULES = (
     "（所有工作区都适用的记通用，只对某个工作区成立的记那个工作区），回复里说一句“已记下：……”；"
     "只对这件事、这一轮的要求不记。主人说“忘掉/删掉那条”时，用 principles_list 找到它，再用 principle_delete 删掉。"
     "记下的原则每一轮都附在 Bridge 的规则里，你和各个话题都会看到。",
+    '- 主人在私聊要求开多模型讨论室（如“开个讨论室聊聊 X”）时，用 topic_start 开新话题并带上 council：'
+    '{"preset":"quick|debate|deep"}（models 可省略，由 Bridge 自动挑选健康异构模型并直接在新话题拉起讨论室）；'
+    '不要在管家主线自己扮演多模型。',
 )
 # 管家 (COVEY_BUTLER_RULES=1, docs/butler.md 管家规则): the butler only answers quickly and hands the rest on, so
 # it is free for the owner's next question. It takes the place of SHARED_RULES' first two rules (everything under a

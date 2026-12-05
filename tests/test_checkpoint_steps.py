@@ -43,11 +43,11 @@ class RulesTest(unittest.TestCase):
             self.assertIn(words, added)
 
     def test_every_turn_carries_a_few_lines_and_the_rest_only_where_it_is_used(self):
-        # 5.9 row 7: one paragraph of 1623 characters with a dozen fields mixed, on every turn. Now a head and seven lines
-        # (when to write, the fields, how to ask), and steps, delivery and show_images apart.
+        # Keep the shared rules to a head and eight lines, including council startup;
+        # steps, delivery and show_images remain separate.
         lines = CHECKPOINT_RULES.split("\n")
         self.assertEqual(lines[0], "这是执行约定（检查点）：")
-        self.assertLessEqual(len(lines), 8)
+        self.assertLessEqual(len(lines), 9)
         self.assertTrue(all(line.startswith("- ") for line in lines[1:]))
         for words in ("- 何时写：", "- 字段：", "- 要用户决策时：", "- 用户怎么答："):
             self.assertEqual(sum(line.startswith(words) for line in lines), 1, words)

@@ -1357,45 +1357,96 @@ def _sync_disk_owner_queue(state: Path, topic_id: str, council_id: str, record: 
     return list(taken or ())
 
 
-_VERDICT_RE = re.compile(
-    r'(?i)(?:"verdict"|verdict|总体结论|最终结论|判定结论|结论)\s*[:：=]\s*[`"\'*]*\s*(pass|issue|uncertain|通过|有问题|存疑)\b'
+_GENERIC_VERDICT_RE = re.compile(
+    r'(?i)(?:"verdict"|verdict|总体结论|最终结论|判定结论|结论)\s*[:：=]\s*[`"\'*]*\s*([a-zA-Z0-9_-]+|通过|有问题|存疑|支持|反对)\b'
 )
 _DISAGREE_RE = re.compile(
-    r"(不同意|不认同|持相反|反对该|存在分歧|核心分歧|分歧在于|误判|并非过严|不是过严|并非误杀|不是误杀|相反地|\bdisagree\b|\bnot over-strict\b)",
+    r"(不同意|不认同|持相反|反对该|存在分歧|核心分歧|分歧在于|相反地|\bdisagree\b|\bconflict\b)",
     re.IGNORECASE,
 )
 _CONSENSUS_RE = re.compile(r"(完全同意|达成一致|没有分歧|无分歧|结论一致|高度一致)")
 
+_DEEP_ROLE_INSTRUCTIONS = (
+    "你在本场深度共创中承担【主方案设计】角色：提出清晰、结构完整的推荐方案与核心取舍。",
+    "你在本场深度共创中承担【挑刺与风险审阅】角色：重点找隐含假设、边界漏洞、兼容与回滚风险，给出防呆手段。",
+    "你在本场深度共创中承担【架构与落地审阅】角色：评估模块边界、复杂度、演进成本与最小分期落地路径。",
+)
 
-def _extract_stance(text: str) -> str:
-    raw = str(text or "")
-    low = raw.lower()
-    verdict = ""
-    m = _VERDICT_RE.search(raw)
-    if m:
-        tok = m.group(1).lower()
-        verdict = {"通过": "pass", "有问题": "issue", "存疑": "uncertain"}.get(tok, tok)
-    if not verdict:
-        if "uncertain" in low or "无法定论" in raw or "证据不足" in raw:
-            verdict = "uncertain"
-        elif "verifier_strict" in low or "过严误杀" in raw or "评测误杀" in raw:
-            verdict = "issue"
-        elif "断言耦合" in raw or "assertion_coupling" in low:
-            verdict = "issue"
-    if verdict == "issue":
-        if "断言耦合" in raw or "assertion_coupling" in low:
-            return "issue:coupling"
-        if "verifier_strict" in low or "过严" in raw or "误杀" in raw:
-            return "issue:strict"
-        return "issue"
-    return verdict
+_CONVERGENCE_SYSTEM = (
+    "你是多模型讨论室的收敛裁判。请阅读讨论议题与各方发言摘要，只判断是否存在「会改变最终选择或实施路径」的实质分歧。\n"
+    "严格只输出一个 JSON 对象，不要附加解释：\n"
+    '{"consensus":"high|medium|low","unresolved_focus":"一句话概括核心分歧，共识高时留空","needs_owner":false,"reason":"不超过30字的判断依据"}\n'
+    "规则：\n"
+    "1. 各方核心推荐方案与关键前提一致（仅有措辞或细枝末节差异）→ consensus=\"high\"。\n"
+    "2. 表面推荐相同但前置条件互斥，或核心方案对立 → consensus=\"medium\" 或 \"low\"，并在 unresolved_focus 写清争点。\n"
+    "3. 只有当分歧取决于主人主观偏好、业务目标取舍或风险授权时，needs_owner 才为 true；纯工程/事实权衡为 false。"
+)
 
 
-def _has_council_disagreement(record: dict[str, Any], r1_ok: dict[str, str]) -> tuple[bool, str]:
-    """Return ``(has_disagreement, reason)`` from completed participant replies."""
+def _judge_council_convergence(
+    env,
+    record: dict[str, Any],
+    replies: dict[str, str],
+    workdir: Path | None,
+    *,
+    after_debate: bool = False,
+) -> dict[str, Any] | None:
+    """Single-track out-of-lock convergence check via ``app/track_judge.py``; returns None if judge unavailable."""
+    if len(replies) < 2:
+        return None
+    try:
+        from covey.app import track_judge
+
+        apps = getattr(getattr(env, "topics", None), "apps", None) or {}
+        if not track_judge.available(apps):
+            return None
+        backend, ctx = track_judge.tools(apps)
+        if backend is None or ctx is None:
+            return None
+        participants = {str(p.get("key") or ""): str(p.get("label") or p.get("key") or "") for p in (record.get("participants") or ()) if isinstance(p, dict)}
+        stage_name = "交锋后" if after_debate else "首轮立论后"
+        lines = [
+            f"议题：{str(record.get('prompt') or '')[:800]}",
+            f"当前阶段：{stage_name}",
+            "各方发言摘要：",
+        ]
+        for k, body in replies.items():
+            lbl = participants.get(k, k)
+            lines.append(f"### {lbl}\n{str(body or '').strip()[:1500]}")
+        cwd = workdir if (workdir is not None and workdir.is_dir()) else Path.cwd()
+        raw = track_judge.ask(_CONVERGENCE_SYSTEM, "\n\n".join(lines), backend=backend, ctx=ctx, limit=18.0, cwd=cwd)
+        obj = json.loads(track_judge.answer_text(raw, "claude"))
+        if not isinstance(obj, dict):
+            return None
+        consensus = str(obj.get("consensus") or "").strip().lower()
+        if consensus not in ("high", "medium", "low"):
+            return None
+        return {
+            "consensus": consensus,
+            "unresolved_focus": str(obj.get("unresolved_focus") or "").strip()[:300],
+            "needs_owner": bool(obj.get("needs_owner", False)),
+            "reason": str(obj.get("reason") or "").strip()[:120],
+        }
+    except Exception:  # noqa: BLE001 - graceful fallback when judge is unavailable
+        return None
+
+
+def _has_council_disagreement(
+    record: dict[str, Any],
+    r1_ok: dict[str, str],
+    *,
+    convergence: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Return ``(has_disagreement, reason)`` using single-track convergence verdict or generic fallback."""
     if len(r1_ok) < 2:
         return True, f"首轮仅 {len(r1_ok)} 位受邀模型成功返回，触发仲裁补位"
-    # Prefer Round 2 / debate replies if present, else Round 1 replies
+    if isinstance(convergence, dict):
+        cons = convergence.get("consensus")
+        if cons == "high":
+            return False, ""
+        if cons in ("low", "medium"):
+            focus = str(convergence.get("unresolved_focus") or convergence.get("reason") or "存在未收敛的核心分歧").strip()
+            return True, f"模型分歧未收敛：{focus}"
     latest: dict[str, str] = dict(r1_ok)
     debate_texts: list[str] = []
     for m in record.get("messages") or ():
@@ -1409,15 +1460,19 @@ def _has_council_disagreement(record: dict[str, Any], r1_ok: dict[str, str]) -> 
         if isinstance(e, dict) and int(e.get("round") or 1) == 2 and e.get("status") == "done":
             k = str(e.get("key") or "")
             body = str(e.get("body") or "").strip()
-            if k and body and k not in debate_texts:
+            if k and body and body not in debate_texts:
                 latest[k] = body
                 debate_texts.append(body)
 
-    stances = {k: _extract_stance(v) for k, v in latest.items()}
-    known = {s for s in stances.values() if s}
-    if len(known) >= 2:
-        detail = " vs ".join(f"{k}={s}" for k, s in stances.items() if s)
-        return True, f"受邀模型立场分歧（{detail}）"
+    verdicts: dict[str, str] = {}
+    for k, txt in latest.items():
+        m = _GENERIC_VERDICT_RE.search(txt)
+        if m:
+            tok = m.group(1).lower()
+            verdicts[k] = {"通过": "pass", "有问题": "issue", "存疑": "uncertain", "支持": "approve", "反对": "reject"}.get(tok, tok)
+    if len(set(verdicts.values())) >= 2:
+        detail = " vs ".join(f"{k}={v}" for k, v in verdicts.items())
+        return True, f"受邀模型结论分歧（{detail}）"
 
     if debate_texts:
         has_disagree = any(_DISAGREE_RE.search(t) for t in debate_texts)
@@ -1579,6 +1634,498 @@ def _run_tiebreaker_pass(
     return False
 
 
+def _chatroom_step_framing(
+    env,
+    app,
+    state: Path,
+    topic_id: str,
+    topic_title: str,
+    user_prompt: str,
+    local_facts: str,
+    history_excerpt: str,
+    ext_context: str,
+    workdir: Path | None,
+    record: dict[str, Any],
+    rec_lock: threading.Lock,
+    stop_event: threading.Event,
+    on_update,
+) -> tuple[dict[str, Any], str] | None:
+    """Step 1: frame agenda & facts (skipped when ``context_file``, ``focus_points``, or preset ``skip_framing`` applies)."""
+    council_id = str(record["id"])
+    has_context_file = bool(ext_context)
+    preset_key = str(record.get("preset") or "").strip().lower()
+    preset_cfg = store_mc.PRESETS.get(preset_key) or {}
+    preset_focus = [str(x).strip() for x in (record.get("focus_points") or ()) if str(x).strip()]
+
+    def _set_framing(cur: dict[str, Any]) -> bool:
+        if cur.get("status") != "running":
+            return False
+        cur["stage"] = "framing"
+        if ext_context:
+            cur["brief"] = ext_context[:BRIEF_CHARS]
+        elif local_facts:
+            cur["brief"] = local_facts
+        return True
+
+    if not _mutate_record(state, topic_id, council_id, record, rec_lock, _set_framing)[0]:
+        return None
+    council_shared.notify_sync(on_update)
+
+    short_title = " ".join(user_prompt.splitlines()[0].split())[:28] or "多模型方案讨论"
+    if has_context_file:
+        agenda = {
+            "title": short_title,
+            "summary": f"已加载预置证据包（{len(ext_context)} 字符），跳过重复探查，直接进入盲态独立评审。",
+            "focus_points": preset_focus,
+        }
+        return agenda, ext_context
+    if preset_cfg.get("skip_framing") or preset_focus:
+        why_skip = "快速把关模式，跳过梳理直接进入盲态独立把关。" if preset_cfg.get("skip_framing") else "已提供核心讨论焦点，跳过重复梳理直接进入盲态独立立论。"
+        agenda = {"title": short_title, "summary": why_skip, "focus_points": preset_focus}
+        return agenda, local_facts
+
+    agenda, context_brief = _run_moderator_framing(
+        env,
+        app,
+        state,
+        topic_id,
+        topic_title,
+        local_facts,
+        history_excerpt,
+        user_prompt,
+        workdir,
+        stop_event,
+        council_id=council_id,
+        moderator=record.get("moderator") if isinstance(record.get("moderator"), dict) else None,
+    )
+    if stop_event.is_set():
+        _mark_council_stopped(state, topic_id, record, rec_lock, on_update, stop_event=stop_event)
+        return None
+    return agenda, context_brief
+
+
+def _chatroom_step_opening(
+    env,
+    state: Path,
+    topic_id: str,
+    topic_title: str,
+    user_prompt: str,
+    agenda: dict[str, Any],
+    context_brief: str,
+    has_context_file: bool,
+    history_excerpt: str,
+    workdir: Path | None,
+    record: dict[str, Any],
+    rec_lock: threading.Lock,
+    stop_event: threading.Event,
+    on_update,
+) -> dict[str, str] | None:
+    """Step 2: blind parallel opening statements (with optional role split for ``deep`` preset)."""
+    council_id = str(record["id"])
+    participants = list(record.get("participants") or ())
+    angle = str(record.get("angle") or "balanced")
+    preset_key = str(record.get("preset") or "").strip().lower()
+    preset_cfg = store_mc.PRESETS.get(preset_key) or {}
+    role_split = bool(preset_cfg.get("role_split"))
+    mod_label = str((record.get("moderator") or {}).get("label") or "主模型")
+    mod_harness = str((record.get("moderator") or {}).get("harness") or "")
+    brief_limit = CONTEXT_FILE_CHARS if has_context_file else BRIEF_CHARS
+
+    focus_pts = agenda.get("focus_points") or []
+    framing_lines = [f"**议题：{agenda.get('title') or '多模型讨论'}**"]
+    if agenda.get("summary"):
+        framing_lines.append(str(agenda["summary"]))
+    if focus_pts:
+        framing_lines.append("**本场核心讨论点：**\n" + "\n".join(f"{i}. {pt}" for i, pt in enumerate(focus_pts, 1)))
+
+    now_open = time.time()
+
+    def _enter_opening(cur: dict[str, Any]):
+        if cur.get("status") != "running":
+            return False, {}
+        cur["agenda"] = agenda
+        cur["brief"] = context_brief[:BRIEF_CHARS] if has_context_file else context_brief
+        store_mc.append_message(
+            cur,
+            role="moderator",
+            speaker_key="moderator",
+            speaker_label=mod_label,
+            harness=mod_harness,
+            stage="framing",
+            rnd=0,
+            status="done",
+            body="\n\n".join(framing_lines),
+            now=now_open,
+        )
+        cur["stage"] = "opening"
+        cur["current_round"] = 1
+        mids: dict[str, str] = {}
+        for p in participants:
+            k = str(p["key"])
+            _update_entry(cur, 1, k, status="running", started_at=now_open)
+            m = store_mc.append_message(
+                cur,
+                role="guest",
+                speaker_key=k,
+                speaker_label=str(p.get("label") or k),
+                harness=str(p.get("harness") or ""),
+                stage="opening",
+                rnd=1,
+                status="running",
+                now=now_open,
+            )
+            mids[k] = m["id"]
+        return True, mids
+
+    entered_open, open_msg_ids = _mutate_record(state, topic_id, council_id, record, rec_lock, _enter_opening)
+    if not entered_open:
+        return None
+    council_shared.notify_sync(on_update)
+
+    focus_block = ("\n### 主持人拆解的核心讨论焦点\n" + "\n".join(f"{i}. {pt}" for i, pt in enumerate(focus_pts, 1))) if focus_pts else ""
+    angle_guide = _ANGLE_INSTRUCTIONS.get(angle, _ANGLE_INSTRUCTIONS["balanced"])
+    usr_open_parts = [f"# 当前话题：{topic_title or '未命名话题'}"]
+    if context_brief:
+        usr_open_parts.append(f"## 主持人提供的背景事实包\n{context_brief[:brief_limit]}")
+    if history_excerpt:
+        usr_open_parts.append(f"## 话题已有对话上下文\n{history_excerpt[:8000]}")
+    usr_open_parts.append(f"## 主人提出的问题\n{user_prompt}{focus_block}")
+    usr_open = "\n\n".join(usr_open_parts)
+
+    r1_ok: dict[str, str] = {}
+    slot_map = {str(p["key"]): idx for idx, p in enumerate(participants, 1)}
+
+    def _one_open(part: dict[str, str]) -> tuple[str, bool, str, str, str, float]:
+        k = str(part["key"])
+        slot = slot_map.get(k, 1)
+        role_note = _DEEP_ROLE_INSTRUCTIONS[(slot - 1) % len(_DEEP_ROLE_INSTRUCTIONS)] if role_split else angle_guide
+        sys_open = (
+            "你正受邀参加一场主持人控场的「多模型讨论聊天室」（第 1 步：盲态独立立论）。"
+            "在此环节你看得到主持人的议题拆解，但看不到其他受邀模型的观点，请独立给出你最真实、犀利、有依据的判断。\n"
+            f"{role_note}\n"
+            "发言风格要求：像在技术讨论室里发言一样清晰紧凑（建议 220–550 字），按焦点逐点亮明推荐结论与具体方案，"
+            "并在末尾用一句话说明「什么关键事实或条件变化会让你改变这个建议」，拒绝空泛套话。"
+        )
+        t0 = time.monotonic()
+        ok, txt, code, new_sid = run_council_guest_turn(
+            env,
+            state,
+            council_id,
+            slot,
+            part,
+            sys_open,
+            usr_open,
+            workdir=workdir,
+            stop_event=stop_event,
+            stateless_direct=has_context_file,
+        )
+        return k, ok, txt, code, new_sid, round(time.monotonic() - t0, 1)
+
+    with ThreadPoolExecutor(max_workers=min(4, len(participants))) as pool:
+        futs = {pool.submit(_one_open, p): str(p["key"]) for p in participants}
+        for fut in as_completed(futs):
+            try:
+                k, ok, txt, code, new_sid, secs = fut.result()
+            except Exception as exc:  # noqa: BLE001
+                k, ok, txt, code, new_sid, secs = futs[fut], False, "", "error", "", 0.0
+                env.runtime.log(f"chatroom opening participant failed: {type(exc).__name__}")
+            now_done = time.time()
+            if _is_handed_to_decide(stop_event):
+                continue
+            mid = open_msg_ids.get(k, "")
+            sess_payload = None
+            if new_sid:
+                part_meta = next((p for p in participants if str(p["key"]) == k), {})
+                sess_payload = {
+                    "harness": str(part_meta.get("harness") or ""),
+                    "model": str(part_meta.get("model") or ""),
+                    "session_id": new_sid,
+                }
+            if stop_event.is_set() and not ok:
+                efields = {"status": "skipped", "ended_at": now_done, "seconds": secs, "error": "已停止"}
+                mfields = dict(efields)
+            elif ok:
+                r1_ok[k] = txt
+                efields = {"status": "done", "ended_at": now_done, "seconds": secs, "body": txt, "error": ""}
+                mfields = dict(efields)
+            else:
+                err_h = council_shared.human_error(code)
+                efields = {"status": "failed", "ended_at": now_done, "seconds": secs, "error": err_h}
+                mfields = dict(efields)
+            if _commit_guest_result(
+                state, topic_id, council_id, record, rec_lock,
+                guest_key=k, guest_session=sess_payload, entry_round=1, entry_fields=efields,
+                msg_id=mid, msg_fields=mfields,
+            ):
+                council_shared.notify_sync(on_update)
+
+    if stop_event.is_set():
+        _mark_council_stopped(state, topic_id, record, rec_lock, on_update, stop_event=stop_event)
+        return None
+    return r1_ok
+
+
+def _chatroom_step_debate(
+    env,
+    state: Path,
+    topic_id: str,
+    r1_ok: dict[str, str],
+    early_owner_note: str,
+    unresolved_focus: str,
+    has_context_file: bool,
+    workdir: Path | None,
+    record: dict[str, Any],
+    rec_lock: threading.Lock,
+    stop_event: threading.Event,
+    on_update,
+) -> dict[str, str]:
+    """Step 3: short-bubble cross-debate (optionally focused on ``unresolved_focus``); returns round-2 replies."""
+    council_id = str(record["id"])
+    participants = list(record.get("participants") or ())
+    peer_labels = [str(p.get("label") or p["key"]) for p in participants]
+    mod_label = str((record.get("moderator") or {}).get("label") or "主模型")
+    mod_harness = str((record.get("moderator") or {}).get("harness") or "")
+    preset_key = str(record.get("preset") or "").strip().lower()
+    slot_map = {str(p["key"]): idx for idx, p in enumerate(participants, 1)}
+    now_deb = time.time()
+
+    mod_intro = (
+        f"各方首轮立论已完成，核心分歧聚焦在：**{unresolved_focus}**。下面进入定向短气泡交锋：请直击该争点与彼此盲点（首行可用 `[回应: 模型名]` 点名回应）。"
+        if unresolved_focus
+        else "各方首轮独立立论已完成。下面进入短气泡交锋：请直击彼此方案的分歧、盲点或可吸收之处（首行可用 `[回应: 模型名]` 点名回应）。"
+    )
+
+    def _enter_debate(cur: dict[str, Any]):
+        if cur.get("status") != "running":
+            return False, None
+        cur["stage"] = "debate"
+        cur["current_round"] = 2
+        store_mc.append_message(
+            cur,
+            role="moderator",
+            speaker_key="moderator",
+            speaker_label=mod_label,
+            harness=mod_harness,
+            stage="debate",
+            rnd=2,
+            status="done",
+            body=mod_intro,
+            now=now_deb,
+        )
+        s_snap = dict(cur.get("guest_sessions") or {})
+        t_snap = _chatroom_transcript(cur)
+        mids: dict[str, str] = {}
+        for p in participants:
+            k = str(p["key"])
+            if k in r1_ok:
+                _update_entry(cur, 2, k, status="running", started_at=now_deb)
+                m = store_mc.append_message(
+                    cur,
+                    role="guest",
+                    speaker_key=k,
+                    speaker_label=str(p.get("label") or k),
+                    harness=str(p.get("harness") or ""),
+                    stage="debate",
+                    rnd=2,
+                    status="running",
+                    now=now_deb,
+                )
+                mids[k] = m["id"]
+            else:
+                _update_entry(cur, 2, k, status="skipped", ended_at=now_deb, error="首轮未返回，跳过交锋")
+        return True, (s_snap, t_snap, mids)
+
+    entered_deb, deb_meta = _mutate_record(state, topic_id, council_id, record, rec_lock, _enter_debate)
+    if not entered_deb or not deb_meta:
+        return {}
+    sessions_snap, transcript_snap, deb_msg_ids = deb_meta
+    council_shared.notify_sync(on_update)
+
+    focus_line = f"\n重点围绕分歧焦点交锋：{unresolved_focus}\n" if unresolved_focus else "\n"
+    deep_line = "4. 在吸收彼此合理意见的基础上，给出一版修订后可直接落地的合成方案。" if preset_key == "deep" else ""
+    sys_deb = (
+        "你正处于「多模型讨论聊天室」的第 2 步：短气泡交叉交锋。"
+        "你刚才已经给出了自己的首轮立论，现在看到了其他同行模型的首轮立论。"
+        f"请用群聊短气泡风格（控制在 150–400 字，严禁重复已知背景）：{focus_line}"
+        "1. 在首行用 `[回应: 模型名]` 标出你最主要回应或反驳的对象；\n"
+        "2. 直接指出对方哪个假设/设计有坑，或者对方哪一点值得吸收修正你自己的方案；\n"
+        "3. 给出收敛后的关键取舍建议。"
+        + (f"\n{deep_line}" if deep_line else "")
+    )
+
+    r2_ok: dict[str, str] = {}
+
+    def _one_debate(part: dict[str, str]) -> tuple[str, bool, str, str, str, float]:
+        k = str(part["key"])
+        t0 = time.monotonic()
+        others = [
+            f"### {o['label']} 的首轮立论\n{r1_ok[str(o['key'])][:ENTRY_PROMPT_CHARS]}"
+            for o in participants
+            if str(o["key"]) != k and str(o["key"]) in r1_ok
+        ]
+        focus_section = f"\n\n## 本轮聚焦的核心分歧\n{unresolved_focus}" if unresolved_focus else ""
+        usr_deb = "## 其他受邀模型的首轮立论\n" + "\n\n".join(others) + focus_section + early_owner_note
+        prev = str((sessions_snap.get(k) or {}).get("session_id") or "")
+        ok, txt, code, new_sid = run_council_guest_turn(
+            env,
+            state,
+            council_id,
+            slot_map.get(k, 1),
+            part,
+            sys_deb,
+            usr_deb,
+            prev_sid=prev,
+            transcript_fallback=transcript_snap,
+            workdir=workdir,
+            stop_event=stop_event,
+            stateless_direct=has_context_file,
+        )
+        return k, ok, txt, code, new_sid, round(time.monotonic() - t0, 1)
+
+    deb_parts = [p for p in participants if str(p["key"]) in r1_ok]
+    with ThreadPoolExecutor(max_workers=min(4, len(deb_parts))) as pool:
+        futs = {pool.submit(_one_debate, p): str(p["key"]) for p in deb_parts}
+        for fut in as_completed(futs):
+            try:
+                k, ok, txt, code, new_sid, secs = fut.result()
+            except Exception as exc:  # noqa: BLE001
+                k, ok, txt, code, new_sid, secs = futs[fut], False, "", "error", "", 0.0
+                env.runtime.log(f"chatroom debate participant failed: {type(exc).__name__}")
+            now_done = time.time()
+            if _is_handed_to_decide(stop_event):
+                continue
+            mid = deb_msg_ids.get(k, "")
+            sess_payload = None
+            if new_sid:
+                part_meta = next((p for p in participants if str(p["key"]) == k), {})
+                sess_payload = {
+                    "harness": str(part_meta.get("harness") or ""),
+                    "model": str(part_meta.get("model") or ""),
+                    "session_id": new_sid,
+                }
+            if stop_event.is_set() and not ok:
+                efields = {"status": "skipped", "ended_at": now_done, "seconds": secs, "error": "已停止"}
+                mfields = dict(efields)
+            elif ok:
+                my_lbl = next((str(p["label"]) for p in participants if str(p["key"]) == k), "")
+                other_lbls = [lbl for lbl in peer_labels if lbl != my_lbl]
+                rep_to, cleaned = _parse_reply_to(txt, other_lbls)
+                r2_ok[k] = cleaned
+                efields = {"status": "done", "ended_at": now_done, "seconds": secs, "body": cleaned, "error": ""}
+                mfields = {"status": "done", "ended_at": now_done, "seconds": secs, "body": cleaned, "reply_to": rep_to, "error": ""}
+            else:
+                err_h = council_shared.human_error(code)
+                efields = {"status": "failed", "ended_at": now_done, "seconds": secs, "error": err_h}
+                mfields = dict(efields)
+            if _commit_guest_result(
+                state, topic_id, council_id, record, rec_lock,
+                guest_key=k, guest_session=sess_payload, entry_round=2, entry_fields=efields,
+                msg_id=mid, msg_fields=mfields,
+            ):
+                council_shared.notify_sync(on_update)
+    return r2_ok
+
+
+def _chatroom_step_conclude(
+    env,
+    app,
+    state: Path,
+    chat: str,
+    topic_id: str,
+    owner: str,
+    record: dict[str, Any],
+    rec_lock: threading.Lock,
+    stop_event: threading.Event,
+    convergence: dict[str, Any] | None,
+    on_update,
+) -> None:
+    """Step 4/5: resolve three-state ``decide_policy`` (always|on_consensus|never) and either synthesize or pause."""
+    council_id = str(record["id"])
+    mod_label = str((record.get("moderator") or {}).get("label") or "主模型")
+    mod_harness = str((record.get("moderator") or {}).get("harness") or "")
+    policy = store_mc.resolve_decide_policy(
+        decide_policy=str(record.get("decide_policy") or ""),
+        auto_decide=record.get("auto_decide") if isinstance(record.get("auto_decide"), bool) else None,
+        preset=str(record.get("preset") or ""),
+        mode=str(record.get("mode") or "chatroom"),
+    )
+    cons = str((convergence or {}).get("consensus") or "")
+    needs_owner = bool((convergence or {}).get("needs_owner", False))
+    focus = str((convergence or {}).get("unresolved_focus") or "").strip()
+    reason = str((convergence or {}).get("reason") or "").strip()
+
+    should_auto = False
+    conclude_note = ""
+    if policy == "always":
+        should_auto = True
+        conclude_note = "已按快速把关/自动收口策略完成讨论，正在由主模型直接汇总最终结论。"
+    elif policy == "on_consensus":
+        if needs_owner:
+            should_auto = False
+        elif cons == "high":
+            should_auto = True
+            conclude_note = f"各方已达成高度共识{f'（{reason}）' if reason else ''}，自动进入主模型收敛定稿。"
+        elif convergence is not None:
+            should_auto = True
+            conclude_note = (
+                f"讨论轮次已满，核心争议属于工程权衡（{focus or reason or '见上方交锋'}），"
+                "正由主模型强行收敛输出推荐方案与风险保留项。"
+            )
+        else:
+            # When judge is unavailable under on_consensus, stay safe and let the owner decide.
+            should_auto = False
+
+    if should_auto:
+        if conclude_note:
+            def _post_note(cur: dict[str, Any]) -> bool:
+                if cur.get("status") != "running":
+                    return False
+                store_mc.append_message(
+                    cur,
+                    role="moderator",
+                    speaker_key="moderator",
+                    speaker_label=mod_label,
+                    harness=mod_harness,
+                    stage="synthesizing",
+                    rnd=cur.get("current_round") or 1,
+                    status="done",
+                    body=conclude_note,
+                )
+                return True
+
+            if _mutate_record(state, topic_id, council_id, record, rec_lock, _post_note)[0]:
+                council_shared.notify_sync(on_update)
+        _enqueue_council_synthesis(env, app, state, chat, topic_id, owner, record, rec_lock, stop_event, on_update)
+        return
+
+    wait_body = (
+        f"讨论存在需你拍板的核心分歧：**{focus}**。请直接插话表态，或点击「请主模型决断」由我输出最终方案。"
+        if (needs_owner and focus)
+        else "首轮立论与交叉交锋已完成。你可以在下方直接插话追问（可指定某位模型回应），或点击「请主模型决断」由我输出最终定稿方案。"
+    )
+
+    def _enter_awaiting(cur: dict[str, Any]) -> bool:
+        if cur.get("status") != "running":
+            return False
+        cur["status"] = "awaiting_owner"
+        cur["stage"] = "awaiting_owner"
+        store_mc.append_message(
+            cur,
+            role="moderator",
+            speaker_key="moderator",
+            speaker_label=mod_label,
+            harness=mod_harness,
+            stage="awaiting_owner",
+            rnd=cur.get("current_round") or 2,
+            status="done",
+            body=wait_body,
+        )
+        return True
+
+    if _mutate_record(state, topic_id, council_id, record, rec_lock, _enter_awaiting)[0]:
+        council_shared.notify_sync(on_update)
+
+
 def _run_chatroom_council_bg(
     env,
     app,
@@ -1592,7 +2139,7 @@ def _run_chatroom_council_bg(
     stop_event: threading.Event,
     on_update,
 ) -> None:
-    """Moderated 5-step chatroom orchestration: framing -> blind opening -> short-bubble debate -> awaiting_owner -> decide."""
+    """Moderated preset-driven chatroom orchestration: framing -> blind opening -> dynamic debate -> conclude/await."""
     council_id = str(record["id"])
     rec_lock = threading.Lock()
     try:
@@ -1611,185 +2158,28 @@ def _run_chatroom_council_bg(
                     and last_said.get("message_id") == record.get("message_id"))
         history_excerpt = council_shared.topic_history_excerpt(state, topic_id, exclude_last_user=own_last)
         user_prompt = str(record.get("prompt") or "")
-        angle = str(record.get("angle") or "balanced")
-        participants = list(record.get("participants") or ())
-        peer_labels = [str(p.get("label") or p["key"]) for p in participants]
         mod_label = str((record.get("moderator") or {}).get("label") or "主模型")
         mod_harness = str((record.get("moderator") or {}).get("harness") or "")
 
-        # Step 1: Moderator frames the agenda & codebase facts (skipped when a prebuilt context_file is provided)
         local_facts = council_shared.local_topic_facts(state, topic_id)
         ext_context = _read_context_file(str(record.get("context_file") or ""), workdir=workdir)
         has_context_file = bool(ext_context)
-        brief_limit = CONTEXT_FILE_CHARS if has_context_file else BRIEF_CHARS
-        def _set_framing(cur: dict[str, Any]) -> bool:
-            if cur.get("status") != "running":
-                return False
-            cur["stage"] = "framing"
-            if ext_context:
-                cur["brief"] = ext_context[:BRIEF_CHARS]
-            elif local_facts:
-                cur["brief"] = local_facts
-            return True
 
-        if not _mutate_record(state, topic_id, council_id, record, rec_lock, _set_framing)[0]:
-            return
-        council_shared.notify_sync(on_update)
-
-        if has_context_file:
-            agenda = {
-                "title": " ".join(user_prompt.splitlines()[0].split())[:28] or "多模型方案讨论",
-                "summary": f"已加载预置证据包（{len(ext_context)} 字符），跳过重复探查，直接进入盲态独立评审。",
-                "focus_points": [],
-            }
-            context_brief = ext_context
-        else:
-            agenda, context_brief = _run_moderator_framing(
-                env,
-                app,
-                state,
-                topic_id,
-                topic_title,
-                local_facts,
-                history_excerpt,
-                user_prompt,
-                workdir,
-                stop_event,
-                council_id=council_id,
-                moderator=record.get("moderator") if isinstance(record.get("moderator"), dict) else None,
-            )
-        if stop_event.is_set():
-            _mark_council_stopped(state, topic_id, record, rec_lock, on_update, stop_event=stop_event)
-            return
-
-        focus_pts = agenda.get("focus_points") or []
-        framing_lines = [f"**议题：{agenda.get('title') or '多模型讨论'}**"]
-        if agenda.get("summary"):
-            framing_lines.append(str(agenda["summary"]))
-        if focus_pts:
-            framing_lines.append("**本场核心讨论点：**\n" + "\n".join(f"{i}. {pt}" for i, pt in enumerate(focus_pts, 1)))
-
-        now_open = time.time()
-
-        def _enter_opening(cur: dict[str, Any]):
-            if cur.get("status") != "running":
-                return False, {}
-            cur["agenda"] = agenda
-            cur["brief"] = context_brief[:BRIEF_CHARS] if has_context_file else context_brief
-            store_mc.append_message(
-                cur,
-                role="moderator",
-                speaker_key="moderator",
-                speaker_label=mod_label,
-                harness=mod_harness,
-                stage="framing",
-                rnd=0,
-                status="done",
-                body="\n\n".join(framing_lines),
-                now=now_open,
-            )
-            cur["stage"] = "opening"
-            cur["current_round"] = 1
-            mids: dict[str, str] = {}
-            for p in participants:
-                k = str(p["key"])
-                _update_entry(cur, 1, k, status="running", started_at=now_open)
-                m = store_mc.append_message(
-                    cur,
-                    role="guest",
-                    speaker_key=k,
-                    speaker_label=str(p.get("label") or k),
-                    harness=str(p.get("harness") or ""),
-                    stage="opening",
-                    rnd=1,
-                    status="running",
-                    now=now_open,
-                )
-                mids[k] = m["id"]
-            return True, mids
-
-        entered_open, open_msg_ids = _mutate_record(state, topic_id, council_id, record, rec_lock, _enter_opening)
-        if not entered_open:
-            return
-        council_shared.notify_sync(on_update)
-
-        # Step 2: Blind parallel opening statements (each guest starts its own read-only native session)
-        focus_block = ("\n### 主持人拆解的核心讨论焦点\n" + "\n".join(f"{i}. {pt}" for i, pt in enumerate(focus_pts, 1))) if focus_pts else ""
-        angle_guide = _ANGLE_INSTRUCTIONS.get(angle, _ANGLE_INSTRUCTIONS["balanced"])
-        sys_open = (
-            "你正受邀参加一场主持人控场的「多模型讨论聊天室」（第 1 步：盲态独立立论）。"
-            "在此环节你看得到主持人的议题拆解，但看不到其他受邀模型的观点，请独立给出你最真实、犀利、有依据的判断。\n"
-            f"{angle_guide}\n"
-            "发言风格要求：像在技术讨论室里发言一样清晰紧凑（建议 220–550 字），按主持人列出的焦点逐点亮明立场与具体方案，拒绝空泛套话。"
+        # Step 1: Framing
+        framed = _chatroom_step_framing(
+            env, app, state, topic_id, topic_title, user_prompt, local_facts, history_excerpt,
+            ext_context, workdir, record, rec_lock, stop_event, on_update,
         )
-        usr_open_parts = [f"# 当前话题：{topic_title or '未命名话题'}"]
-        if context_brief:
-            usr_open_parts.append(f"## 主持人提供的背景事实包\n{context_brief[:brief_limit]}")
-        if history_excerpt:
-            usr_open_parts.append(f"## 话题已有对话上下文\n{history_excerpt[:8000]}")
-        usr_open_parts.append(f"## 主人提出的问题\n{user_prompt}{focus_block}")
-        usr_open = "\n\n".join(usr_open_parts)
+        if framed is None:
+            return
+        agenda, context_brief = framed
 
-        r1_ok: dict[str, str] = {}
-        slot_map = {str(p["key"]): idx for idx, p in enumerate(participants, 1)}
-
-        def _one_open(part: dict[str, str]) -> tuple[str, bool, str, str, str, float]:
-            k = str(part["key"])
-            t0 = time.monotonic()
-            ok, txt, code, new_sid = run_council_guest_turn(
-                env,
-                state,
-                council_id,
-                slot_map.get(k, 1),
-                part,
-                sys_open,
-                usr_open,
-                workdir=workdir,
-                stop_event=stop_event,
-                stateless_direct=has_context_file,
-            )
-            return k, ok, txt, code, new_sid, round(time.monotonic() - t0, 1)
-
-        with ThreadPoolExecutor(max_workers=min(4, len(participants))) as pool:
-            futs = {pool.submit(_one_open, p): str(p["key"]) for p in participants}
-            for fut in as_completed(futs):
-                try:
-                    k, ok, txt, code, new_sid, secs = fut.result()
-                except Exception as exc:  # noqa: BLE001
-                    k, ok, txt, code, new_sid, secs = futs[fut], False, "", "error", "", 0.0
-                    env.runtime.log(f"chatroom opening participant failed: {type(exc).__name__}")
-                now_done = time.time()
-                if _is_handed_to_decide(stop_event):
-                    continue
-                mid = open_msg_ids.get(k, "")
-                sess_payload = None
-                if new_sid:
-                    part_meta = next((p for p in participants if str(p["key"]) == k), {})
-                    sess_payload = {
-                        "harness": str(part_meta.get("harness") or ""),
-                        "model": str(part_meta.get("model") or ""),
-                        "session_id": new_sid,
-                    }
-                if stop_event.is_set() and not ok:
-                    efields = {"status": "skipped", "ended_at": now_done, "seconds": secs, "error": "已停止"}
-                    mfields = dict(efields)
-                elif ok:
-                    r1_ok[k] = txt
-                    efields = {"status": "done", "ended_at": now_done, "seconds": secs, "body": txt, "error": ""}
-                    mfields = dict(efields)
-                else:
-                    err_h = council_shared.human_error(code)
-                    efields = {"status": "failed", "ended_at": now_done, "seconds": secs, "error": err_h}
-                    mfields = dict(efields)
-                if _commit_guest_result(
-                    state, topic_id, council_id, record, rec_lock,
-                    guest_key=k, guest_session=sess_payload, entry_round=1, entry_fields=efields,
-                    msg_id=mid, msg_fields=mfields,
-                ):
-                    council_shared.notify_sync(on_update)
-
-        if stop_event.is_set():
-            _mark_council_stopped(state, topic_id, record, rec_lock, on_update, stop_event=stop_event)
+        # Step 2: Blind parallel opening
+        r1_ok = _chatroom_step_opening(
+            env, state, topic_id, topic_title, user_prompt, agenda, context_brief, has_context_file,
+            history_excerpt, workdir, record, rec_lock, stop_event, on_update,
+        )
+        if r1_ok is None:
             return
 
         if not r1_ok:
@@ -1815,149 +2205,63 @@ def _run_chatroom_council_bg(
                     council_shared.notify_sync(on_update)
                 return
 
-        # Step 3: Short-bubble cross-debate (resuming each guest's native session)
+        # Step 3: Dynamic convergence check & optional focused short-bubble cross-debate
         queued_early = _sync_disk_owner_queue(state, topic_id, council_id, record, rec_lock)
         if record.get("status") != "running" or stop_event.is_set():
             if stop_event.is_set() or record.get("status") == "stopped":
                 _mark_council_stopped(state, topic_id, record, rec_lock, on_update, stop_event=stop_event)
             return
 
+        convergence: dict[str, Any] | None = None
         if int(record.get("rounds") or 1) >= 2 and len(r1_ok) >= 2:
-            now_deb = time.time()
-            # Keep targeted interjections for _run_guest_interjection_pass so only the targeted guest replies once.
-            broadcast_early = [it for it in queued_early if not (it.get("target_keys") or ())]
-            queued_early = [it for it in queued_early if (it.get("target_keys") or ())]
-            early_owner_note = ""
-            if broadcast_early:
-                early_owner_note = "\n\n## 主人刚刚补充的插话（请一并回应）\n" + "\n".join(
-                    str(it.get("text") or "") for it in broadcast_early if str(it.get("text") or "").strip()
+            convergence = _judge_council_convergence(env, record, r1_ok, workdir, after_debate=False)
+            if convergence and convergence.get("consensus") == "high" and not queued_early:
+                why_cons = str(convergence.get("reason") or "各方核心结论一致")
+
+                def _skip_debate_entries(cur: dict[str, Any]) -> bool:
+                    if cur.get("status") != "running":
+                        return False
+                    now_sk = time.time()
+                    for e in cur.get("entries") or ():
+                        if isinstance(e, dict) and int(e.get("round") or 1) == 2 and e.get("status") == "pending":
+                            e["status"] = "skipped"
+                            e["ended_at"] = now_sk
+                            e["error"] = "首轮已高共识，跳过交锋"
+                    store_mc.append_message(
+                        cur,
+                        role="moderator",
+                        speaker_key="moderator",
+                        speaker_label=mod_label,
+                        harness=mod_harness,
+                        stage="opening",
+                        rnd=1,
+                        status="done",
+                        body=f"首轮立论各方已达成高度共识（{why_cons}），跳过冗余交锋轮。",
+                        now=now_sk,
+                    )
+                    return True
+
+                if _mutate_record(state, topic_id, council_id, record, rec_lock, _skip_debate_entries)[0]:
+                    council_shared.notify_sync(on_update)
+            else:
+                broadcast_early = [it for it in queued_early if not (it.get("target_keys") or ())]
+                queued_early = [it for it in queued_early if (it.get("target_keys") or ())]
+                early_owner_note = ""
+                if broadcast_early:
+                    early_owner_note = "\n\n## 主人刚刚补充的插话（请一并回应）\n" + "\n".join(
+                        str(it.get("text") or "") for it in broadcast_early if str(it.get("text") or "").strip()
+                    )
+                unresolved_focus = str((convergence or {}).get("unresolved_focus") or "").strip()
+                r2_ok = _chatroom_step_debate(
+                    env, state, topic_id, r1_ok, early_owner_note, unresolved_focus,
+                    has_context_file, workdir, record, rec_lock, stop_event, on_update,
                 )
-
-            def _enter_debate(cur: dict[str, Any]):
-                if cur.get("status") != "running":
-                    return False, None
-                cur["stage"] = "debate"
-                cur["current_round"] = 2
-                store_mc.append_message(
-                    cur,
-                    role="moderator",
-                    speaker_key="moderator",
-                    speaker_label=mod_label,
-                    harness=mod_harness,
-                    stage="debate",
-                    rnd=2,
-                    status="done",
-                    body="各方首轮独立立论已完成。下面进入短气泡交锋：请直击彼此方案的分歧、盲点或可吸收之处（首行可用 `[回应: 模型名]` 点名回应）。",
-                    now=now_deb,
-                )
-                s_snap = dict(cur.get("guest_sessions") or {})
-                t_snap = _chatroom_transcript(cur)
-                mids: dict[str, str] = {}
-                for p in participants:
-                    k = str(p["key"])
-                    if k in r1_ok:
-                        _update_entry(cur, 2, k, status="running", started_at=now_deb)
-                        m = store_mc.append_message(
-                            cur,
-                            role="guest",
-                            speaker_key=k,
-                            speaker_label=str(p.get("label") or k),
-                            harness=str(p.get("harness") or ""),
-                            stage="debate",
-                            rnd=2,
-                            status="running",
-                            now=now_deb,
-                        )
-                        mids[k] = m["id"]
-                    else:
-                        _update_entry(cur, 2, k, status="skipped", ended_at=now_deb, error="首轮未返回，跳过交锋")
-                return True, (s_snap, t_snap, mids)
-
-            entered_deb, deb_meta = _mutate_record(state, topic_id, council_id, record, rec_lock, _enter_debate)
-            if not entered_deb or not deb_meta:
-                return
-            sessions_snap, transcript_snap, deb_msg_ids = deb_meta
-            council_shared.notify_sync(on_update)
-
-            sys_deb = (
-                "你正处于「多模型讨论聊天室」的第 2 步：短气泡交叉交锋。"
-                "你刚才已经给出了自己的首轮立论，现在看到了其他同行模型的首轮立论。"
-                "请用群聊短气泡风格（控制在 150–400 字，严禁重复已知背景）：\n"
-                "1. 在首行用 `[回应: 模型名]` 标出你最主要回应或反驳的对象；\n"
-                "2. 直接指出对方哪个假设/设计有坑，或者对方哪一点值得吸收修正你自己的方案；\n"
-                "3. 给出收敛后的关键取舍建议。"
-            )
-
-            def _one_debate(part: dict[str, str]) -> tuple[str, bool, str, str, str, float]:
-                k = str(part["key"])
-                t0 = time.monotonic()
-                others = [
-                    f"### {o['label']} 的首轮立论\n{r1_ok[str(o['key'])][:ENTRY_PROMPT_CHARS]}"
-                    for o in participants
-                    if str(o["key"]) != k and str(o["key"]) in r1_ok
-                ]
-                usr_deb = "## 其他受邀模型的首轮立论\n" + "\n\n".join(others) + early_owner_note
-                prev = str((sessions_snap.get(k) or {}).get("session_id") or "")
-                ok, txt, code, new_sid = run_council_guest_turn(
-                    env,
-                    state,
-                    council_id,
-                    slot_map.get(k, 1),
-                    part,
-                    sys_deb,
-                    usr_deb,
-                    prev_sid=prev,
-                    transcript_fallback=transcript_snap,
-                    workdir=workdir,
-                    stop_event=stop_event,
-                    stateless_direct=has_context_file,
-                )
-                return k, ok, txt, code, new_sid, round(time.monotonic() - t0, 1)
-
-            deb_parts = [p for p in participants if str(p["key"]) in r1_ok]
-            with ThreadPoolExecutor(max_workers=min(4, len(deb_parts))) as pool:
-                futs = {pool.submit(_one_debate, p): str(p["key"]) for p in deb_parts}
-                for fut in as_completed(futs):
-                    try:
-                        k, ok, txt, code, new_sid, secs = fut.result()
-                    except Exception as exc:  # noqa: BLE001
-                        k, ok, txt, code, new_sid, secs = futs[fut], False, "", "error", "", 0.0
-                        env.runtime.log(f"chatroom debate participant failed: {type(exc).__name__}")
-                    now_done = time.time()
-                    if _is_handed_to_decide(stop_event):
-                        continue
-                    mid = deb_msg_ids.get(k, "")
-                    sess_payload = None
-                    if new_sid:
-                        part_meta = next((p for p in participants if str(p["key"]) == k), {})
-                        sess_payload = {
-                            "harness": str(part_meta.get("harness") or ""),
-                            "model": str(part_meta.get("model") or ""),
-                            "session_id": new_sid,
-                        }
-                    if stop_event.is_set() and not ok:
-                        efields = {"status": "skipped", "ended_at": now_done, "seconds": secs, "error": "已停止"}
-                        mfields = dict(efields)
-                    elif ok:
-                        my_lbl = next((str(p["label"]) for p in participants if str(p["key"]) == k), "")
-                        other_lbls = [lbl for lbl in peer_labels if lbl != my_lbl]
-                        rep_to, cleaned = _parse_reply_to(txt, other_lbls)
-                        efields = {"status": "done", "ended_at": now_done, "seconds": secs, "body": cleaned, "error": ""}
-                        mfields = {"status": "done", "ended_at": now_done, "seconds": secs, "body": cleaned, "reply_to": rep_to, "error": ""}
-                    else:
-                        err_h = council_shared.human_error(code)
-                        efields = {"status": "failed", "ended_at": now_done, "seconds": secs, "error": err_h}
-                        mfields = dict(efields)
-                    if _commit_guest_result(
-                        state, topic_id, council_id, record, rec_lock,
-                        guest_key=k, guest_session=sess_payload, entry_round=2, entry_fields=efields,
-                        msg_id=mid, msg_fields=mfields,
-                    ):
-                        council_shared.notify_sync(on_update)
+                if len(r2_ok) >= 2 and not stop_event.is_set() and record.get("status") == "running":
+                    convergence = _judge_council_convergence(env, record, r2_ok, workdir, after_debate=True) or convergence
 
         # Step 3.5: Optional tiebreaker arbitration on disagreement or single-model Round 1 survival
         if r1_ok and record.get("tiebreakers") and not stop_event.is_set() and record.get("status") == "running":
-            disagreed, dis_reason = _has_council_disagreement(record, r1_ok)
+            disagreed, dis_reason = _has_council_disagreement(record, r1_ok, convergence=convergence)
             if disagreed:
                 _run_tiebreaker_pass(
                     env, state, topic_id, topic_title, record, rec_lock, stop_event,
@@ -1979,31 +2283,10 @@ def _run_chatroom_council_bg(
         if record.get("status") != "running":
             return
 
-        # Step 4 / Step 5: Either auto-decide or pause in awaiting_owner so the owner can interject or click Decide
-        if record.get("auto_decide"):
-            _enqueue_council_synthesis(env, app, state, chat, topic_id, owner, record, rec_lock, stop_event, on_update)
-            return
-
-        def _enter_awaiting(cur: dict[str, Any]) -> bool:
-            if cur.get("status") != "running":
-                return False
-            cur["status"] = "awaiting_owner"
-            cur["stage"] = "awaiting_owner"
-            store_mc.append_message(
-                cur,
-                role="moderator",
-                speaker_key="moderator",
-                speaker_label=mod_label,
-                harness=mod_harness,
-                stage="awaiting_owner",
-                rnd=cur.get("current_round") or 2,
-                status="done",
-                body="首轮立论与交叉交锋已完成。你可以在下方直接插话追问（可指定某位模型回应），或点击「请主模型决断」由我输出最终定稿方案。",
-            )
-            return True
-
-        if _mutate_record(state, topic_id, council_id, record, rec_lock, _enter_awaiting)[0]:
-            council_shared.notify_sync(on_update)
+        # Step 4 / Step 5: Resolve three-state decide_policy (always / on_consensus / never)
+        _chatroom_step_conclude(
+            env, app, state, chat, topic_id, owner, record, rec_lock, stop_event, convergence, on_update,
+        )
     except Exception as exc:  # noqa: BLE001
         err_name = type(exc).__name__
         env.runtime.log(f"chatroom council {council_id} failed: {err_name}")
@@ -2256,6 +2539,65 @@ def _resolve_catalog_entry(catalog: dict[str, dict[str, Any]], key: str) -> tupl
     return key, None
 
 
+def _model_family(key: str, entry: dict[str, Any]) -> str:
+    """Group models by provider family so auto-selection prefers diverse perspectives."""
+    text = f"{key} {entry.get('model') or ''} {entry.get('display_name') or ''} {entry.get('label') or ''}".lower()
+    if "claude" in text:
+        return "claude"
+    if "gemini" in text:
+        return "gemini"
+    if "deepseek" in text:
+        return "deepseek"
+    if "seed" in text or "doubao" in text:
+        return "seed"
+    if "gpt" in text or "codex" in text or "o1" in text or "o3" in text or "o4" in text:
+        return "openai"
+    return str(harness_of(key, entry) or key.partition(":")[0] or "other").lower()
+
+
+def pick_healthy_models(
+    state: Path,
+    catalog: dict[str, dict[str, Any]],
+    *,
+    exclude_key: str = "",
+    max_count: int = 3,
+) -> list[str]:
+    """Pick up to ``max_count`` healthy, diverse models from ``catalog`` for council participation."""
+    if not catalog or max_count <= 0:
+        return []
+    limit = min(int(max_count), store_mc.MAX_PARTICIPANTS)
+    picked: list[str] = []
+    seen_families: set[str] = set()
+
+    def _healthy(k: str, ent: dict[str, Any]) -> bool:
+        h = harness_of(k, ent)
+        mid = str(ent.get("model") or k.partition(":")[2])
+        return not model_health.is_cooling_down(state, h, mid)[0]
+
+    # Pass 1: healthy models from distinct families, avoiding duplicating the topic host when possible
+    for key, entry in catalog.items():
+        if len(picked) >= limit:
+            break
+        if key == exclude_key or not _healthy(key, entry):
+            continue
+        fam = _model_family(key, entry)
+        if fam in seen_families:
+            continue
+        picked.append(key)
+        seen_families.add(fam)
+
+    # Pass 2: fill up to limit with any other healthy models (including host or same family if needed)
+    if len(picked) < min(2, limit):
+        for key, entry in catalog.items():
+            if len(picked) >= limit:
+                break
+            if key in picked or not _healthy(key, entry):
+                continue
+            picked.append(key)
+
+    return picked
+
+
 def start_council(
     env,
     app,
@@ -2270,6 +2612,7 @@ def start_council(
     message_id_override: str = "",
     council_id_override: str = "",
     tolerate_unavailable: bool = False,
+    skip_history_user: bool | None = None,
     on_update=None,
 ) -> str:
     """Validate and start a multi-model council inside ``topic_id``; returns user-facing receipt message."""
@@ -2285,16 +2628,31 @@ def start_council(
     council_shared.check_redaction(state, topic_id, "多模型讨论")
 
     raw_models = payload.get("models")
-    if not isinstance(raw_models, list) or not raw_models:
-        raise ValueError("请至少选 1 个受邀模型")
-    model_keys = list(dict.fromkeys(str(m or "").strip() for m in raw_models if isinstance(m, str) and str(m).strip()))
-    if not model_keys or len(model_keys) > store_mc.MAX_PARTICIPANTS:
+    explicit_keys: list[str] = []
+    if isinstance(raw_models, list):
+        explicit_keys = list(dict.fromkeys(
+            str(m or "").strip() for m in raw_models
+            if isinstance(m, str) and str(m).strip() and str(m).strip().lower() != "auto"
+        ))
+    elif raw_models is not None and str(raw_models).strip().lower() not in ("", "auto"):
+        raise ValueError("models 参数格式不正确")
+    if len(explicit_keys) > store_mc.MAX_PARTICIPANTS:
         raise ValueError(f"受邀模型需在 1–{store_mc.MAX_PARTICIPANTS} 个之间")
 
-    tolerant = bool(tolerate_unavailable or payload.get("tolerate_unavailable"))
+    tolerant = bool(tolerate_unavailable or payload.get("tolerate_unavailable") or not explicit_keys)
     raw_mode = str(payload.get("mode") or "chatroom").strip()
     mode = raw_mode if raw_mode in store_mc.MODES else "chatroom"
-    auto_decide = payload.get("auto_decide") if isinstance(payload.get("auto_decide"), bool) else (mode != "chatroom")
+    raw_preset = str(payload.get("preset") or "").strip().lower()
+    preset = raw_preset if raw_preset in store_mc.PRESETS else ""
+    preset_cfg = store_mc.PRESETS.get(preset) or {}
+    raw_policy = str(payload.get("decide_policy") or "").strip().lower()
+    raw_auto = payload.get("auto_decide") if isinstance(payload.get("auto_decide"), bool) else None
+    decide_policy = store_mc.resolve_decide_policy(
+        decide_policy=raw_policy, auto_decide=raw_auto, preset=preset, mode=mode
+    )
+    auto_decide = decide_policy == "always"
+    raw_focus = payload.get("focus_points")
+    focus_points = [str(x).strip()[:200] for x in raw_focus if str(x).strip()][:5] if isinstance(raw_focus, list) else []
     context_file = str(payload.get("context_file") or "").strip()
 
     with council_shared.claim_topic_start(topic_id):
@@ -2309,18 +2667,35 @@ def start_council(
 
         _, base_ctx = base_app(env)
         catalog = available_models(env.topics, base_ctx)
+
+        tdata = read_object(state / "topics" / str(topic_id) / "topic.json")
+        topic_harness = str(tdata.get("harness_id") or getattr(getattr(app, "spec", None), "name", "") or "")
+        topic_model = str(tdata.get("model") or getattr(getattr(getattr(app, "harness", None), "context", None), "model", "") or "")
+        topic_mod_key = f"{topic_harness}:{topic_model}" if (topic_harness and topic_model) else ""
+
+        auto_picked = not explicit_keys
+        default_guests = int(preset_cfg.get("default_guests") or 3)
+        model_keys = explicit_keys if explicit_keys else pick_healthy_models(
+            state, catalog, exclude_key=topic_mod_key, max_count=default_guests
+        )
+        if not model_keys:
+            raise ValueError("当前没有可用的受邀模型，请检查模型健康状态")
+
         participants: list[dict[str, str]] = []
         seen_part_keys: set[str] = set()
+        skipped_models: list[str] = []
         for raw_key in model_keys:
             key, entry = _resolve_catalog_entry(catalog, raw_key)
             if entry is None:
                 if tolerant:
+                    skipped_models.append(raw_key)
                     continue
                 raise ValueError(f"模型 {raw_key} 已不在可选目录中")
             harness = harness_of(key, entry)
             names, _, _ = tiers(catalog, harness)
             model_id = str(entry.get("model") or key.partition(":")[2])
-            if tolerant and model_health.is_cooling_down(state, harness, model_id)[0]:
+            if tolerant and not auto_picked and model_health.is_cooling_down(state, harness, model_id)[0]:
+                skipped_models.append(str(entry.get("display_name") or entry.get("label") or raw_key))
                 continue
             if key in seen_part_keys:
                 continue
@@ -2335,6 +2710,26 @@ def start_council(
                 "label": label,
                 **({"default_effort": default_effort} if default_effort else {}),
             })
+        if not participants and tolerant and not auto_picked:
+            # Explicit choices were all cooling/missing; auto-fill healthy diverse models when tolerant.
+            for key in pick_healthy_models(state, catalog, exclude_key=topic_mod_key, max_count=3):
+                entry = catalog.get(key)
+                if entry is None or key in seen_part_keys:
+                    continue
+                harness = harness_of(key, entry)
+                names, _, _ = tiers(catalog, harness)
+                model_id = str(entry.get("model") or key.partition(":")[2])
+                seen_part_keys.add(key)
+                label = str(entry.get("display_name") or entry.get("label") or model_id)
+                default_effort = str(entry.get("default") or entry.get("recommended") or "").strip()
+                participants.append({
+                    "key": key,
+                    "harness": harness,
+                    "harness_title": names.get(harness, harness),
+                    "model": model_id,
+                    "label": label,
+                    **({"default_effort": default_effort} if default_effort else {}),
+                })
         if not participants:
             raise ValueError("所选模型均不在目录中或正处于冷却状态，至少需要 1 个可用模型")
 
@@ -2364,15 +2759,16 @@ def start_council(
                 })
 
         raw_rounds = payload.get("rounds")
-        rounds = 2 if (raw_rounds == 2 or raw_rounds is None) and len(participants) >= 2 else 1
+        if raw_rounds is not None:
+            rounds = 2 if int(raw_rounds) >= 2 and len(participants) >= 2 else 1
+        elif preset_cfg:
+            rounds = 2 if int(preset_cfg.get("rounds", 2)) >= 2 and len(participants) >= 2 else 1
+        else:
+            rounds = 2 if len(participants) >= 2 else 1
         angle = str(payload.get("angle") or "balanced").strip()
         if angle not in store_mc.ANGLES:
             angle = "balanced"
 
-        tdata = read_object(state / "topics" / str(topic_id) / "topic.json")
-        topic_harness = str(tdata.get("harness_id") or getattr(getattr(app, "spec", None), "name", "") or "")
-        topic_model = str(tdata.get("model") or getattr(getattr(getattr(app, "harness", None), "context", None), "model", "") or "")
-        topic_mod_key = f"{topic_harness}:{topic_model}" if (topic_harness and topic_model) else ""
         raw_mod_key = str(payload.get("moderator_model") or "").strip()
         if raw_mod_key and raw_mod_key != "topic":
             mod_entry = catalog.get(raw_mod_key)
@@ -2399,13 +2795,16 @@ def start_council(
         if where.topic_id != topic_id:
             raise ValueError("这个话题现在不能发起讨论")
 
-        # Write the user's question into topic history immediately so the bubble appears right away
-        append_history(
-            where.history_path,
-            "user",
-            text,
-            {"message_id": message_id, "chat_id": chat, **({"sender_id": owner} if owner else {})},
-        )
+        # Write the user's question into topic history unless this council was handed off from a checkpoint turn
+        # (where the owner's original message is already in history.jsonl).
+        omit_history = bool(skip_history_user) if skip_history_user is not None else str(message_id_override or "").startswith("cp-")
+        if not omit_history:
+            append_history(
+                where.history_path,
+                "user",
+                text,
+                {"message_id": message_id, "chat_id": chat, **({"sender_id": owner} if owner else {})},
+            )
 
         record = store_mc.make_council(
             council_id=council_id,
@@ -2416,7 +2815,10 @@ def start_council(
             rounds=rounds,
             angle=angle,
             mode=mode,
+            preset=preset,
+            decide_policy=decide_policy,
             auto_decide=auto_decide,
+            focus_points=focus_points,
             moderator_label=mod_label,
             moderator_harness=mod_harness,
             moderator_key=mod_key,
@@ -2451,9 +2853,10 @@ def start_council(
     worker.start()
 
     names_str = "、".join(p["label"] for p in participants)
+    skip_note = f"（原定 {'、'.join(skipped_models)} 不可用已跳过）" if skipped_models else ""
     if mode == "chatroom":
-        return f"已开启讨论聊天室（受邀：{names_str}）"
-    return f"已邀请 {names_str} 开始 {rounds} 轮讨论"
+        return f"已开启讨论聊天室（受邀：{names_str}）{skip_note}"
+    return f"已邀请 {names_str} 开始 {rounds} 轮讨论{skip_note}"
 
 
 def _resolve_target_keys(text: str, explicit_targets: list[str] | None, participants: list[dict[str, Any]]) -> list[str]:
@@ -2777,10 +3180,44 @@ def _checkpoint_council_id(spec: dict[str, Any], jkey: str) -> str:
     return f"mc-cp-{digest}"
 
 
+def _notify_council_skipped(topic_app, state: Path, chat_id: str, topic_id: str, council_id: str, reason: str) -> None:
+    """Surface a short notice in the topic when a checkpoint ``council`` block could not be started."""
+    try:
+        messenger = getattr(topic_app, "messenger", None)
+        voice = getattr(topic_app, "voice", None)
+        base_ctx = getattr(getattr(topic_app, "harness", None), "context", None)
+        if messenger is None or voice is None or base_ctx is None:
+            return
+        tdata = read_object(state / "topics" / topic_id / "topic.json")
+        root_id = str(tdata.get("root_id") or "")
+        if not root_id.startswith("om_"):
+            return
+        reply_ctx = (
+            dataclasses.replace(base_ctx, topic_id=topic_id, root_id=root_id)
+            if dataclasses.is_dataclass(base_ctx)
+            else base_ctx
+        )
+        messenger.reply(
+            reply_ctx,
+            chat_id,
+            f"讨论室未拉起：{reason}",
+            voice.key("council-skip", council_id),
+            voice=voice,
+        )
+    except Exception:  # noqa: BLE001 - best-effort user notice only
+        return
+
+
 def after_runner(gateway, job, ctx) -> None:
     """Bridge hook after a task runner exits (app/detached.py council_after): when an ordinary or project-member
     topic finishes ``done`` with a ``council`` handoff block in its checkpoint, start a native council idempotently.
     Never raises."""
+    topic_app = None
+    state: Path | None = None
+    topic_id = ""
+    chat_id = ""
+    council_id = ""
+    has_spec = False
     try:
         if getattr(gateway.runtime, "in_runner", False) or not getattr(ctx, "state_dir", None):
             return
@@ -2804,10 +3241,7 @@ def after_runner(gateway, job, ctx) -> None:
         spec = cp.get("council")
         if not isinstance(spec, dict):
             return
-        prompt = str(spec.get("prompt") or spec.get("text") or "").strip()
-        raw_models = spec.get("models")
-        if not prompt or not isinstance(raw_models, list) or not raw_models:
-            return
+        has_spec = True
         council_id = _checkpoint_council_id(spec, jkey)
         if store_mc.load_council(state, topic_id, council_id) is not None:
             return  # Idempotent: already started for this job / council_id.
@@ -2820,6 +3254,12 @@ def after_runner(gateway, job, ctx) -> None:
         topic_app = apps.get(harness_id) or apps.get(getattr(gateway.topics, "default", ""))
         if topic_app is None:
             return
+        prompt = str(spec.get("prompt") or spec.get("text") or "").strip()
+        if not prompt:
+            _notify_council_skipped(topic_app, state, chat_id, topic_id, council_id, "检查点里的 council 缺少讨论议题（prompt）")
+            return
+        raw_models = spec.get("models")
+        models_list = raw_models if isinstance(raw_models, list) else []
         topic_title = str(tdata.get("title") or "")
         raw_dir = str(tdata.get("workdir") or getattr(ctx, "workdir", "") or "").strip()
         workdir = Path(raw_dir) if raw_dir else None
@@ -2827,13 +3267,19 @@ def after_runner(gateway, job, ctx) -> None:
         on_update = (lambda: touch(topic_id)) if callable(touch) else None
         payload: dict[str, Any] = {
             "text": prompt,
-            "models": raw_models,
+            "models": models_list,
             "tiebreakers": spec.get("tiebreakers") if isinstance(spec.get("tiebreakers"), list) else [],
             "mode": str(spec.get("mode") or "chatroom").strip() or "chatroom",
-            "rounds": spec.get("rounds", 2),
-            "angle": str(spec.get("angle") or "critique").strip() or "critique",
+            "angle": str(spec.get("angle") or "balanced").strip() or "balanced",
             "context_file": str(spec.get("context_file") or "").strip(),
+            "preset": str(spec.get("preset") or "debate").strip(),
         }
+        if "rounds" in spec:
+            payload["rounds"] = spec["rounds"]
+        if isinstance(spec.get("focus_points"), list):
+            payload["focus_points"] = spec["focus_points"]
+        if isinstance(spec.get("decide_policy"), str) and spec["decide_policy"].strip():
+            payload["decide_policy"] = spec["decide_policy"].strip()
         if isinstance(spec.get("auto_decide"), bool):
             payload["auto_decide"] = spec["auto_decide"]
         start_council(
@@ -2849,8 +3295,11 @@ def after_runner(gateway, job, ctx) -> None:
             message_id_override=f"cp-{council_id}",
             council_id_override=council_id,
             tolerate_unavailable=True,
+            skip_history_user=True,
             on_update=on_update,
         )
         gateway.runtime.log(f"checkpoint council started topic={topic_id[-8:]} id={council_id}")
     except Exception as exc:  # noqa: BLE001 - never break runner teardown
         gateway.runtime.log(f"checkpoint council after job #{job_field(job, 'job_id')} skipped: {type(exc).__name__}: {exc}")
+        if has_spec and topic_app is not None and state is not None and topic_id and chat_id and council_id:
+            _notify_council_skipped(topic_app, state, chat_id, topic_id, council_id, str(exc) or type(exc).__name__)

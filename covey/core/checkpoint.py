@@ -104,6 +104,10 @@ CHECKPOINT_RULES = "\n".join((
     "- 用户要求交付文件时，完成文件并在 artifacts 中登记绝对路径；桥接任务卡提供发送文件入口，后端不需要单独的飞书附件工具，"
     "不要因此设置 requires_user=true 或请求开启消息工具。登记成功只说明文件已准备好，不代表已经发送，实际发送由任务卡处理。"
     "不要自己用 lark-cli 或别的工具往飞书发消息、图片或文件：你拿不到本话题的正确位置，会发到别处，用户看不到。",
+    '- 多模型讨论室：主人要求在当前话题开多模型讨论室（如“开个讨论室聊聊 X”“拉几个模型讨论一下”）时，'
+    '直接在本轮检查点写 council：{"prompt":"要讨论的问题（可附背景）","preset":"quick|debate|deep"} '
+    '（preset 可选，默认 debate；models 可省略，由桥接器自动挑选健康异构模型；可附 focus_points 数组或 context_file 绝对路径）。'
+    '写完检查点后本轮正常结束，桥接器会自动在本话题原地拉起原生讨论室；不要转交管家（不要写 ask_butler），不要自己扮演多模型。',
 ))
 # What only some turns use (``checkpoint_rules``): ``steps`` and ``delivery`` a turn that may run long or change code (a
 # topic's), ``show_images`` one that may have an image to show at once (a topic's; the butler's when its message is about

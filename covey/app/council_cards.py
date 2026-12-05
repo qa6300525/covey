@@ -49,6 +49,12 @@ class CouncilCards:
         self.messenger = messenger
         self.voice = voice
 
+    def start_council(self, env, app, state: Path, chat: str, topic_id: str, op_id: str, payload: dict[str, Any], **kwargs) -> str:
+        """Delegate council startup without introducing an app-layer import cycle in callers such as ``butler_topics``."""
+        from covey.app import model_council
+
+        return model_council.start_council(env, app, state, chat, topic_id, op_id, payload, **kwargs)
+
     def refresh(self, ctx, topic_id: str, council_id: str, *, create: bool = True) -> bool:
         """Send or whole-card update the in-thread live card for ``council_id``. Never sends to private-chat top level."""
         if getattr(self.runtime, "in_runner", False) or ctx is None or getattr(ctx, "profile", None) is None:
@@ -264,28 +270,7 @@ def maybe_handle_topic_message(
         question = m_start.group(1).strip()
         if not question:
             return False
-        from covey.app.launch_models import available_models
-        from covey.app.web_launch import base_app
-
-        _, base_ctx = base_app(env)
-        catalog = available_models(env.topics, base_ctx)
         meta = read_object(topic_file(state, topic_id))
-        cur_harness = str(meta.get("harness_id") or bridge_app.spec.name)
-        picked: list[str] = []
-        seen_harnesses: set[str] = set()
-        for mkey, entry in catalog.items():
-            h = str(entry.get("harness") or mkey.partition(":")[0])
-            if h in seen_harnesses:
-                continue
-            if h != cur_harness or len(picked) < 2:
-                picked.append(mkey)
-                seen_harnesses.add(h)
-            if len(picked) >= 3:
-                break
-        if not picked:
-            picked = list(catalog.keys())[:2]
-        if not picked:
-            return False
         topic_title = str(meta.get("title") or "")
         raw_dir = str(meta.get("workdir") or getattr(ctx, "workdir", "") or "").strip()
         workdir = Path(raw_dir) if raw_dir else None
@@ -299,11 +284,12 @@ def maybe_handle_topic_message(
                 chat_id,
                 topic_id,
                 f"fs-{message_id[-16:]}",
-                {"text": question, "models": picked, "mode": "chatroom"},
+                {"text": question, "models": [], "mode": "chatroom"},
                 topic_title=topic_title,
                 workdir=workdir,
                 message_id_override=message_id,
                 council_id_override=cid,
+                tolerate_unavailable=True,
             )
             return True
         except ValueError as exc:

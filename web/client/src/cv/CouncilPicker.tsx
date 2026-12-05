@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, MessagesSquare, Sparkles, X } from 'lucide-react';
 import { toast } from 'sonner';
-import type { CouncilAngle, LaunchModel } from '@shared/api.interface';
+import type { CouncilAngle, CouncilPreset, LaunchModel } from '@shared/api.interface';
 import { newOpId, useSendOutbox } from '@client/src/hooks/use-workbench';
 import { addPending, patchPending } from '@client/src/lib/conv-store';
 import { errorText } from '@client/src/lib/workbench-format';
@@ -15,6 +15,12 @@ export interface SortedCouncilModel {
   item: LaunchModel;
   family: ModelFamily;
 }
+
+const PRESET_OPTIONS: Array<{ value: CouncilPreset; label: string; hint: string }> = [
+  { value: 'quick', label: '快速把关', hint: '跳过梳理与交锋，2 位异构盲审后直接出结论' },
+  { value: 'debate', label: '方案辩论', hint: '高共识跳过交锋直出结论，有分歧定向交锋' },
+  { value: 'deep', label: '深度共创', hint: '主方案/挑刺/架构分工立论，交锋修订合成方案' },
+];
 
 const ANGLE_OPTIONS: Array<{ value: CouncilAngle; label: string }> = [
   { value: 'balanced', label: '均等评审' },
@@ -84,6 +90,8 @@ export const CouncilLauncherModal: React.FC<{
   const send = useSendOutbox();
   const [moderatorKey, setModeratorKey] = useState<string>('');
   const [guests, setGuests] = useState<string[]>([]);
+  const [autoGuests, setAutoGuests] = useState<boolean>(true);
+  const [preset, setPreset] = useState<CouncilPreset>('debate');
   const [angle, setAngle] = useState<CouncilAngle>('balanced');
   const [prompt, setPrompt] = useState<string>('');
   const [seededFromInput, setSeededFromInput] = useState<boolean>(false);
@@ -99,9 +107,11 @@ export const CouncilLauncherModal: React.FC<{
 
   useEffect(() => {
     if (!open) return;
-    if (initializedTopicRef.current !== topicKey || guests.length === 0) {
+    if (initializedTopicRef.current !== topicKey) {
       initializedTopicRef.current = topicKey;
-      setGuests(pickDiverseGuests(models, currentModelKey || '', 3));
+      setAutoGuests(true);
+      setGuests([]);
+      setPreset('debate');
     }
     const cleanSeed = initialPrompt.trim();
     if (cleanSeed && !cleanSeed.includes('covey-mention:')) {
@@ -130,6 +140,7 @@ export const CouncilLauncherModal: React.FC<{
   if (!open) return null;
 
   const toggleGuest = (key: string): void => {
+    setAutoGuests(false);
     setGuests((prev: string[]) => {
       if (prev.includes(key)) return prev.filter((k: string) => k !== key);
       if (prev.length >= 4) return prev;
@@ -137,15 +148,15 @@ export const CouncilLauncherModal: React.FC<{
     });
   };
 
-  const canSend: boolean = !busyReason && guests.length >= 2 && guests.length <= 4 && prompt.trim().length > 0;
+  const canSend: boolean = !busyReason && (autoGuests || (guests.length >= 1 && guests.length <= 4)) && prompt.trim().length > 0;
 
   const submit = (): void => {
     if (busyReason) {
       toast.error(busyReason);
       return;
     }
-    if (guests.length < 2 || guests.length > 4) {
-      toast.error('请选择 2–4 位嘉宾模型参与讨论聊天室');
+    if (!autoGuests && (guests.length < 1 || guests.length > 4)) {
+      toast.error('请选择 1–4 位嘉宾模型，或切换为自动选择健康异构模型');
       return;
     }
     const cleanText = prompt.trim();
@@ -157,11 +168,11 @@ export const CouncilLauncherModal: React.FC<{
     const id = newOpId();
     const payload: Record<string, unknown> = {
       text: cleanText,
-      models: guests,
+      models: autoGuests ? [] : guests,
       ...(moderatorKey ? { moderator_model: moderatorKey } : {}),
+      preset,
       angle,
       mode: 'chatroom',
-      rounds: 2,
     };
     addPending(topicKey, {
       id,
@@ -237,21 +248,34 @@ export const CouncilLauncherModal: React.FC<{
 
             <div className="mc-field">
               <div className="mc-field-lbl">
-                <span>受邀嘉宾（已选 {guests.length} / 4 位，需 2–4 位）</span>
+                <span>
+                  {autoGuests
+                    ? '受邀嘉宾（自动按实时健康状态挑选异构模型）'
+                    : `受邀嘉宾（已手动选 ${guests.length} / 4 位）`}
+                </span>
                 <span className="mc-field-actions">
                   <button
                     type="button"
-                    className="mc-preset-btn"
-                    onClick={() => setGuests(pickDiverseGuests(models, effectiveHostKey, 3))}
-                    title="按不同模型家族自动挑选 3 位健康嘉宾"
+                    className={`mc-preset-btn${autoGuests ? '' : ' ghost'}`}
+                    onClick={() => {
+                      setAutoGuests(true);
+                      setGuests([]);
+                    }}
+                    title="由后端在提交瞬间按健康与冷却状态自动挑选异构模型"
                   >
-                    <Sparkles /> 推荐异构阵容
+                    <Sparkles /> 自动选择
                   </button>
-                  {guests.length > 0 ? (
-                    <button type="button" className="mc-preset-btn ghost" onClick={() => setGuests([])}>
-                      清空
-                    </button>
-                  ) : null}
+                  <button
+                    type="button"
+                    className="mc-preset-btn ghost"
+                    onClick={() => {
+                      setAutoGuests(false);
+                      setGuests(pickDiverseGuests(models, effectiveHostKey, preset === 'quick' ? 2 : 3));
+                    }}
+                    title="手动预填推荐的异构阵容并可微调"
+                  >
+                    手选阵容
+                  </button>
                 </span>
               </div>
               <div className="mc-list" role="listbox" aria-multiselectable="true" data-testid="council-guest-list">
@@ -284,6 +308,23 @@ export const CouncilLauncherModal: React.FC<{
                     );
                   });
                 })()}
+              </div>
+            </div>
+
+            <div className="mc-opts-row">
+              <span className="mc-opts-label">讨论模式</span>
+              <div className="mc-seg" role="group" aria-label="讨论模式">
+                {PRESET_OPTIONS.map((opt) => (
+                  <button
+                    type="button"
+                    key={opt.value}
+                    className={preset === opt.value ? 'on' : undefined}
+                    title={opt.hint}
+                    onClick={() => setPreset(opt.value)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
               </div>
             </div>
 
@@ -329,7 +370,7 @@ export const CouncilLauncherModal: React.FC<{
 
           <div className="mc-modal-ft">
             <span className={`mc-pop-sub${busyReason ? ' warn' : ''}`}>
-              {busyReason || (guests.length < 2 ? '请至少勾选 2 位受邀嘉宾模型' : '飞书同话题串内单卡实况更新，不刷屏私聊顶层')}
+              {busyReason || (!autoGuests && guests.length < 1 ? '请勾选至少 1 位嘉宾，或点「自动选择」' : (PRESET_OPTIONS.find((p) => p.value === preset)?.hint ?? '飞书同话题串内单卡实况更新，不刷屏私聊顶层'))}
             </span>
             <div className="mc-modal-btns">
               <button type="button" className="btn sm" onClick={onClose}>

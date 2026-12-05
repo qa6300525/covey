@@ -110,7 +110,17 @@ TOOLS = (
          "harness": {"type": "string", "description": HARNESS_ARG},
          "model": {"type": "string", "description": MODEL_ARG},
          "effort": {"type": "string", "description": EFFORT_ARG},
-         "redaction": REDACTION_ARG}}},
+         "redaction": REDACTION_ARG,
+         "council": {"type": "object",
+                     "description": "可选：主人在私聊要求开多模型讨论室时填（如 {\"preset\":\"debate\"} 或 {\"preset\":\"quick\"}）。"
+                                    "Bridge 建完新话题后会直接在该话题原地拉起原生讨论室，不再让新话题主模型先空跑一轮；models 可省略由 Bridge 自动挑选健康异构模型",
+                     "properties": {
+                         "preset": {"type": "string", "enum": ["quick", "debate", "deep"]},
+                         "prompt": {"type": "string"},
+                         "models": {"type": "array", "items": {"type": "string"}},
+                         "focus_points": {"type": "array", "items": {"type": "string"}},
+                         "decide_policy": {"type": "string", "enum": ["always", "on_consensus", "never"]},
+                     }}}}},
     {"name": "topic_send",
      "description": "把主人的话追加给一个已有话题（同一件事，几天前的也算）：它正在跑就作为补充，已经停了就开它的下一轮。"
                     "text 写这次交给它的内容：主人要它补做或改的事，用主人的说法，去掉“接着放到 T 号里”“转给那个话题”这类路由的话"
@@ -284,7 +294,17 @@ PROJECT_TOOLS = (
          "harness": {"type": "string", "description": HARNESS_ARG},
          "model": {"type": "string", "description": MODEL_ARG},
          "effort": {"type": "string", "description": EFFORT_ARG},
-         "redaction": REDACTION_ARG}}},
+         "redaction": REDACTION_ARG,
+         "council": {"type": "object",
+                     "description": "可选：主人在私聊要求开多模型讨论室时填（如 {\"preset\":\"debate\"} 或 {\"preset\":\"quick\"}）。"
+                                    "Bridge 建完新话题后会直接在该话题原地拉起原生讨论室，不再让新话题主模型先空跑一轮；models 可省略由 Bridge 自动挑选健康异构模型",
+                     "properties": {
+                         "preset": {"type": "string", "enum": ["quick", "debate", "deep"]},
+                         "prompt": {"type": "string"},
+                         "models": {"type": "array", "items": {"type": "string"}},
+                         "focus_points": {"type": "array", "items": {"type": "string"}},
+                         "decide_policy": {"type": "string", "enum": ["always", "on_consensus", "never"]},
+                     }}}}},
     {"name": "project_topic_add",
      "description": "主人明确要求把私聊里还不在任何专项的普通话题收进这个专项时用（一次最多 10 个，收进时不打断它们正在跑的任务）。"
                     "只在主人在场直接对话（或补充）触发的这一轮，或唤醒轮带上主人明确要求收进的依据 evidence（msg:<消息 id> 或 ask:<问题 token>）时可用；"
