@@ -182,6 +182,7 @@ def view(record) -> dict:
                                 for key in ("text", "at", "goal_rev", "owner_since", "evidence", "job_id")},
                       "late": bool(ask.get("late"))}
                      for ask in record.get("asks") or ()],
-            "replies": [{key: reply.get(key) for key in ("number", "state", "message_id")}
+            "replies": [{**{key: reply.get(key) for key in ("number", "state", "message_id")},
+                         **({"reason": reply.get("reason")} if reply.get("reason") else {})}
                         for reply in record.get("replies") or ()],
             "created_at": record.get("created_at"), "updated_at": record.get("updated_at")}

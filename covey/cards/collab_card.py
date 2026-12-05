@@ -109,12 +109,16 @@ def collab_card(view, names=None) -> dict:
     elements = [md(f"**汇总方** {literal(boss)}　**协助方** {literal('、'.join(helpers)) if helpers else '（没有）'}")]
     for ask in view.get("asks") or ():
         elements.extend(ask_elements(ask, view, names))
+    failed_replies = [r for r in view.get("replies") or () if r.get("state") == "failed"]
     if view.get("state") == collab.CANCELLED and view.get("hand_back"):
         elements.append(note(HAND_BACK_ENDED))
     elif view.get("state") == collab.CANCELLED:
         elements.append(note("主人停了这次协作：还在排队或在跑的咨询已取消，协助方自己的话题没有动。"))
     elif view.get("state") == collab.DONE:
         elements.append(note("答复已交给汇总方，它做完了。"))
+    elif failed_replies:
+        reason = str(failed_replies[-1].get("reason") or "汇总方的续接没能排上")
+        elements.append(note(f"⚠️ 汇总方的续接没有排上：{literal(cut(reason, REASON_CHARS))}；以上咨询答复已保留。"))
     if stoppable(view):
         elements.append(button_row([{"tag": "button", "type": "danger", "size": "medium", "text": plain(STOP_LABEL),
                                      "behaviors": callback({"kind": KIND, "collab": str(view.get("id") or "")})}]))

@@ -44,18 +44,19 @@ Bridge alone (rule 1: decided under the record's lock, sent outside it).
 """
 from __future__ import annotations
 
+from contextlib import closing
 import time
 from pathlib import Path
 
 from covey.app import collab_channel
 from covey.app.collab_cards import CollabCards
 from covey.app import collab_checks as checks
-from covey.core import collab, projects, turn_source
+from covey.core import collab, fast_json, projects, turn_source
 from covey.core import collab_records as records
 from covey.core.butler import traits
 from covey.core.checkpoint import read_checkpoint
 from covey.core.harness import backend_capabilities
-from covey.core.history_storage import append_history
+from covey.core.history_storage import append_history, history_lines
 from covey.core.jobs import context_for_record, find_job_record, harness_of, job_field, job_key, topic_job_records
 from covey.core.look import owner_stopped
 from covey.core.loops import every
@@ -102,6 +103,8 @@ EXPIRED_REASON = "到期没有答复"
 QUEUE_EXPIRED = "排队超过 {minutes} 分钟，对方一直在忙"
 FAILED_REASON = "对方这一轮没有完成（{status}）"
 NOT_QUEUED = "没能排上对方的通道"
+REPLY_NOT_QUEUED = "汇总方的续接没能排上"
+REPLY_FAILED_LINE = "⚠️ 协作 {short}：汇总方的续接没能排上（{reason}），已有咨询答复已保留；修复配置后可在这个话题里继续。"
 # 交回 (``hand_back``): what the integrator's continuation opens with, the lines in the threads, its turns' note meanwhile.
 HAND_BACK_HEAD = ("[Bridge 交回] 你在任务 #{job} 里转给管家、请别的话题去做的事，{why}（协作 {short}）。主人不在场："
                   "先核对，再接着做主人要的事，把你这边和它们的结论合起来交给主人，写明哪些来自谁、依据是什么。")
@@ -117,6 +120,24 @@ WAITING_ROWS = 3  # Collaborations the note names at most.
 
 def enabled() -> bool:
     return turn_source.enabled()
+
+
+def _history_has_message(path: Path, message_id: str) -> bool:
+    """Whether ``path`` already holds a row of ``message_id`` so a continuation writes history at most once."""
+    if not message_id:
+        return False
+    try:
+        with closing(history_lines(path, newest_first=True)) as lines:
+            for line in lines:
+                try:
+                    item = fast_json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(item, dict) and item.get("message_id") == message_id:
+                    return True
+    except OSError:
+        return False
+    return False
 
 
 def wanted(cp) -> list:
@@ -279,7 +300,7 @@ class Collaboration:
                 continue
             job = find_job_record(Path(state), str(reply.get("message_id") or ""))
             if job is None and now - float(reply.get("at") or 0) > LOST:
-                self.queue_reply(ctx, cid, int(reply["number"]))
+                self.queue_reply(ctx, cid, int(reply["number"]), now=now)
             elif job is not None and job.get("status") in ENDED:
                 self.from_checkpoint(ctx, job, clarify=True)  # Its clarifications and gap, as after_runner would.
                 self.settle_reply(ctx, job, now)
@@ -942,25 +963,74 @@ class Collaboration:
                                             hours=max(1, collab.TOPIC_WINDOW_SECONDS // 3600)), f"none-back-{cid}")
             self.cards.refresh(ctx, cid, create=False)
             return
-        self.queue_reply(ctx, cid, number[0])
+        self.queue_reply(ctx, cid, number[0], now=now)
         self.cards.refresh(ctx, cid, create=False)
 
-    def queue_reply(self, ctx, cid, number) -> None:
-        """Continuation ``number`` queued in the integrator's topic (once: a job record of it is not queued again)."""
+    def queue_reply(self, ctx, cid, number, now=None) -> None:
+        """Continuation ``number`` queued in the integrator's topic (once: a job record of it is not queued again).
+        An explicit non-enqueue marks the continuation failed and keeps all settled ask replies; a crash between
+        recording the intent and enqueuing leaves ``queued`` for ``look`` to reconcile by ``message_id``."""
+        now = time.time() if now is None else now
         state = ctx.state_dir
         record = records.read(state, cid)
         reply = next((row for row in record.get("replies") or () if int(row.get("number") or 0) == number), {})
         message = str(reply.get("message_id") or "")
         if record.get("state") != collab.OPEN or reply.get("state") != "queued" or not message:
             return
-        if find_job_record(Path(state), message) is not None:
+        existing = find_job_record(Path(state), message)
+        if existing is not None:
+            self._keep_reply_job(state, cid, number, message, str(existing.get("key") or ""))
             return
-        job = None
+        job, err = None, ""
         try:
             job = self._queue_reply(ctx, record, reply)
-        except Exception as exc:  # noqa: BLE001 - the thread tries again (LOST)
+        except Exception as exc:  # noqa: BLE001 - checked against the job store below
+            err = f"{REPLY_NOT_QUEUED}（{type(exc).__name__}）"
             self.runtime.log(f"collab continuation not queued collab={cid[:8]}: {type(exc).__name__}: {str(exc)[:160]}")
-        self.runtime.log(f"collab continuation {'queued' if job is not None else 'not queued'} collab={cid[:8]} n={number}")
+        if job is not None:
+            self._keep_reply_job(state, cid, number, message, job_key(message, job.job_id))
+            self.runtime.log(f"collab continuation queued collab={cid[:8]} n={number}")
+            return
+        existing = find_job_record(Path(state), message)
+        if existing is not None:
+            self._keep_reply_job(state, cid, number, message, str(existing.get("key") or ""))
+            self.runtime.log(f"collab continuation queued collab={cid[:8]} n={number}")
+            return
+        self.fail_reply(ctx, cid, number, err or REPLY_NOT_QUEUED, now=now)
+        self.runtime.log(f"collab continuation not queued collab={cid[:8]} n={number}")
+
+    def _keep_reply_job(self, state, cid, number, message, key) -> None:
+        if not key:
+            return
+
+        def keep(current):
+            mine = next((row for row in current.get("replies") or () if int(row.get("number") or 0) == number), None)
+            if mine is None or mine.get("message_id") != message or mine.get("job_key") == key:
+                return None
+            mine["job_key"] = key
+            return current
+        records.change(state, cid, keep)
+
+    def fail_reply(self, ctx, cid, number, reason, now=None) -> None:
+        """Mark continuation ``number`` visibly failed while keeping every ask reply already recorded."""
+        now = time.time() if now is None else now
+        state = ctx.state_dir
+
+        def mark(current):
+            if current.get("state") != collab.OPEN:
+                return None
+            mine = next((row for row in current.get("replies") or () if int(row.get("number") or 0) == number), None)
+            if mine is None or mine.get("state") != "queued":
+                return None
+            mine.update(state="failed", reason=reason, ended_at=now)
+            return current
+        record = records.change(state, cid, mark)
+        if record is None:
+            return
+        integrator = (record.get("integrator") or {}).get("key", "")
+        self.tell(ctx, record["chat_id"], integrator,
+                  REPLY_FAILED_LINE.format(short=cid[:8], reason=reason), f"reply-failed-{cid}-{number}")
+        self.cards.refresh(ctx, cid, create=False)
 
     def _queue_reply(self, ctx, record, reply):
         state, chat = ctx.state_dir, record["chat_id"]
@@ -977,7 +1047,8 @@ class Collaboration:
             return None
         source = turn_source.make(turn_source.REPLY, asserted_by=turn_source.PARTY_BRIDGE,
                                   origin={"topic": integrator, "chat": chat}, collab=record["id"])
-        append_history(target.history_path, "user", text, {"message_id": message, "chat_id": chat})
+        if not _history_has_message(target.history_path, message):
+            append_history(target.history_path, "user", text, {"message_id": message, "chat_id": chat})
         return app.submission.enqueue_chat_job(target, text, chat, message, prompt_content=text,
                                                sender_id=self.runtime.owner_open_id or "", source=source)
 
