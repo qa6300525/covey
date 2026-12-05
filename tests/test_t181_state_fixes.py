@@ -276,6 +276,51 @@ class S3QueuedInputsDurabilityTest(WebCase):
         self.assertEqual(self.sync.ops.drain_queued_inputs(self.state, CHAT), [])
         self.assertEqual(self.app.queued, [])
 
+    def test_steer_reconcile_uses_real_interaction_deliveries_contract(self):
+        """S3 contract: reconcile_dispatching reads interaction-deliveries/ via delivery_path & mid for sent/read/refused/uncertain."""
+        from covey.core.deliveries import delivery_path, delivery_token, save_delivery
+
+        def seed_delivery(item_id: str, mid: str, text: str, status: str) -> None:
+            queued_inputs.enqueue_item(self.state, TOPIC, item_id, text, now=100.0)
+            claimed = queued_inputs.claim_item(self.state, TOPIC, item_id, message_id=mid, mode="steer", pid=-1)
+            self.assertIsNotNone(claimed)
+            path = delivery_path(self.state, TOPIC, mid)
+            save_delivery(path, {
+                "status": status,
+                "text": text,
+                "topic_id": TOPIC,
+                "chat_id": CHAT,
+                "job_id": 7,
+                "job_key": "k-running",
+                "token": delivery_token(TOPIC, mid),
+                "mid": mid,
+                "saved_at": 100.0,
+            })
+
+        self.topic(status="done")
+        seed_delivery("q-d-sent", "web-op-sent", "已送达", "sent")
+        seed_delivery("q-d-read", "web-op-read", "已读", "read")
+        seed_delivery("q-d-refused", "web-op-refused", "明确拒绝", "refused")
+        seed_delivery("q-d-uncertain", "web-op-uncertain", "不确定", "uncertain")
+
+        changed = queued_inputs.reconcile_dispatching(self.state, current_pid=os.getpid())
+        self.assertEqual(changed, [TOPIC])
+
+        items = {row["id"]: row for row in queued_inputs.list_items(self.state, TOPIC)}
+        # sent and read are removed (already delivered).
+        self.assertNotIn("q-d-sent", items)
+        self.assertNotIn("q-d-read", items)
+        # refused is restored as a normal queued item (not stuck, no dispatching, no needs_review).
+        self.assertIn("q-d-refused", items)
+        self.assertNotIn("dispatching", items["q-d-refused"])
+        self.assertFalse(items["q-d-refused"].get("needs_review"))
+        self.assertFalse(queued_inputs.stuck(items["q-d-refused"]))
+        # uncertain is kept as needs_review (stuck, never auto-resent).
+        self.assertIn("q-d-uncertain", items)
+        self.assertNotIn("dispatching", items["q-d-uncertain"])
+        self.assertTrue(items["q-d-uncertain"].get("needs_review"))
+        self.assertTrue(queued_inputs.stuck(items["q-d-uncertain"]))
+
     def test_concurrent_drain_and_queue_steer_never_double_send(self):
         self.topic(status="done")
         queued_inputs.enqueue_item(self.state, TOPIC, "q-race-1", "并发抢占", now=100.0)

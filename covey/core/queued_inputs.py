@@ -364,23 +364,21 @@ def release_claim(
         return None
 
 
-def _steer_delivery_outcome(state: Path, message_id: str) -> str:
-    """Return 'sent', 'unsent', or 'uncertain' for a steer delivery record matching ``message_id``."""
-    from covey.core.store import directory_store
+def _steer_delivery_outcome(state: Path, topic_id: str, message_id: str) -> str:
+    """Return 'sent', 'unsent', or 'uncertain' for a steer delivery record in ``interaction-deliveries/``."""
+    from covey.core.deliveries import delivery_path, read_delivery, reconcile
 
-    deliveries_dir = state / "deliveries"
-    if not deliveries_dir.is_dir():
+    path = delivery_path(state, topic_id, message_id)
+    record = read_delivery(path)
+    if not isinstance(record, dict):
         return "uncertain"
-    try:
-        rows = directory_store(deliveries_dir).query(where=lambda r: str(r.get("message_id") or "") == message_id)
-    except OSError:
+    if str(record.get("mid") or "") != message_id:
         return "uncertain"
-    if not rows:
-        return "uncertain"
-    statuses = {str(r.get("status") or "") for _, r in rows}
-    if "sent" in statuses:
+    record = reconcile(path, record)
+    status = str((record or {}).get("status") or "")
+    if status in {"sent", "read"}:
         return "sent"
-    if statuses <= {"refused", "withdrawn"}:
+    if status in {"refused", "withdrawn"}:
         return "unsent"
     return "uncertain"
 
@@ -452,7 +450,7 @@ def reconcile_dispatching(
             elif mode == "drain":
                 actions[item_id] = ("restore", "")
             elif mode == "steer":
-                outcome = _steer_delivery_outcome(state, msg_id)
+                outcome = _steer_delivery_outcome(state, topic_id, msg_id)
                 if outcome == "sent":
                     actions[item_id] = ("remove", "")
                 elif outcome == "unsent":
