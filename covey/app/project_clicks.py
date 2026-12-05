@@ -79,13 +79,13 @@ def downgrade(host, ctx, record, *, spare="") -> str:
 def release(state, topic, pid) -> bool:
     """``topic`` is an ordinary topic again (its ``project`` field of project ``pid`` is gone); whether it is one now. A topic of
     another project, or whose topic.json is gone, is left as it is."""
-    found = projects.topic_project(state, topic)
-    if found is None:
-        return True
-    if found.id != pid:
-        return False
     try:
         with topic_lock(topic_ctx(state, topic)):
+            found = projects.topic_project(state, topic)
+            if found is None:
+                return True
+            if found.id != pid:
+                return False
             clear_topic_project(state, topic)
     except OSError:
         return False

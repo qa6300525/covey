@@ -291,7 +291,20 @@ class Ops:
             except SteerRefused as exc:
                 self.runtime.log(f"web say queued instead job=#{live.job_id}: {exc}")
         append_history(where.history_path, "user", text, {"message_id": message, "chat_id": chat, **({"sender_id": owner} if owner else {})})
-        queued = app.submission.enqueue_chat_job(where, text, chat, message, prompt_content=text, sender_id=owner)
+        from covey.app.submission import HarnessChanged
+        from covey.app.topics import RetiredHarness
+        try:
+            queued = app.submission.enqueue_chat_job(where, text, chat, message, prompt_content=text, sender_id=owner)
+        except HarnessChanged:
+            try:
+                lead = projects.lead_record(state, topic, chat)
+                app = self.lead_app(state, lead) if lead else self.topic(state, chat, topic)[0]
+                where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": message})
+                if where.topic_id != topic:
+                    raise ValueError("这个话题现在不能收话") from None
+                queued = app.submission.enqueue_chat_job(where, text, chat, message, prompt_content=text, sender_id=owner)
+            except (HarnessChanged, RetiredHarness):
+                raise ValueError("话题配置已变化，本轮未入队，请重试") from None
         if queued is None:
             raise ValueError("话题现在排不上这一轮，话已记进历史但没有开始")
         return "已开下一轮"
