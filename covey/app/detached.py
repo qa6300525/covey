@@ -34,7 +34,7 @@ from pathlib import Path
 from covey.core import timing
 from covey.core.state import read_json, write_json
 from covey.core.store import invalidate_directory
-from covey.app import butler_asks, idle_compaction, knowledge_collect, memory_collect, butler_relay, owner_send
+from covey.app import butler_asks, butler_relay, idle_compaction, knowledge_collect, memory_collect, owner_send
 from covey.core import turn_words
 from covey.core.turn_words import interrupted_notice, retry_hint
 from covey.app.task_card import bind_record
@@ -336,7 +336,7 @@ def finish_detached(gateway, app, job, ctx, directory: Path) -> None:
         tell_page(gateway, job, ctx)
         queue_lost(app, job, ctx)
         collab_after(gateway, job, ctx)  # A 协作 turn the guard stopped: its record settles it.
-        butler_relay.after_runner(gateway, job, ctx)
+        _settle_after_runner(gateway, job, ctx)
         end_done(ctx.state_dir, job.message_id)
         return  # The guard owns the stopped runner's final card and notice.
     try:
@@ -399,7 +399,7 @@ def after_job(gateway, app, job, ctx) -> None:
     butler_asks.collect(gateway, job, ctx)  # The turn's ask_butler: handed to the butler (off without COVEY_PROJECTS=1).
     butler_asks.answered(gateway, job, ctx)  # The butler's answer to a topic's ask: a line in that topic's thread.
     collab_after(gateway, job, ctx)  # 协作: an ask settled, a continuation's end, a turn's collab_ask (COVEY_COLLAB=1).
-    butler_relay.after_runner(gateway, job, ctx)  # A butler card's quote, a project's receipt, 到点回来看.
+    _settle_after_runner(gateway, job, ctx)  # Project settlement, revisits, and butler quote relay in original order.
     council_after(gateway, job, ctx)  # Checkpoint-requested native council handoff.
 
 
@@ -453,12 +453,22 @@ def collab_after(gateway, job, ctx) -> None:
         feature.after_runner(job, ctx)
 
 
+def _settle_after_runner(gateway, job, ctx) -> None:
+    """Explicitly run project settlement, revisits, and butler quote relay in their original order."""
+    from covey.app import project_loop, revisits
+
+    project_loop.after_runner(gateway.runtime.log, ctx.state_dir, job)  # A project's task: its tokens, a thread's receipt.
+    revisits.after_runner(gateway.runtime.log, ctx.state_dir, job)  # 到点回来看: the topic's next look (COVEY_REVISIT=1).
+    butler_relay.after_runner(gateway, job, ctx)  # A butler card's quote handed on to one topic alone (引用直达).
+
+
 def council_after(gateway, job, ctx) -> None:
-    """Native multi-model council's part of a runner's end (app/council_cards.py CouncilCards.after_runner, attached
-    in app/unified.py): a done turn whose checkpoint asks for ``council`` opens one idempotently. Never raises."""
-    feature = getattr(gateway, "council_cards", None)
-    if feature is not None and callable(getattr(feature, "after_runner", None)):
-        feature.after_runner(gateway, job, ctx)
+    """Native multi-model council's part of a runner's end (app/model_council.py after_runner, attached
+    in app/unified.py as ``gateway.council_after``): a done turn whose checkpoint asks for ``council``
+    opens one idempotently. Never raises."""
+    hook = getattr(gateway, "council_after", None)
+    if callable(hook):
+        hook(gateway, job, ctx)
 
 
 def device_notice(record, job_id, directory) -> str:

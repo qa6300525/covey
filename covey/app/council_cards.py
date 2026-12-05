@@ -49,12 +49,6 @@ class CouncilCards:
         self.messenger = messenger
         self.voice = voice
 
-    def after_runner(self, gateway, job, ctx) -> None:
-        """Bridge hook once a task runner exits (app/detached.py council_after): hand off checkpoint ``council``."""
-        from covey.app import model_council
-
-        model_council.after_runner(gateway, job, ctx)
-
     def refresh(self, ctx, topic_id: str, council_id: str, *, create: bool = True) -> bool:
         """Send or whole-card update the in-thread live card for ``council_id``. Never sends to private-chat top level."""
         if getattr(self.runtime, "in_runner", False) or ctx is None or getattr(ctx, "profile", None) is None:

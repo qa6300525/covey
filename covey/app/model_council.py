@@ -2778,7 +2778,7 @@ def _checkpoint_council_id(spec: dict[str, Any], jkey: str) -> str:
 
 
 def after_runner(gateway, job, ctx) -> None:
-    """Bridge hook after a task runner exits (app/butler_relay.py after_runner): when an ordinary or project-member
+    """Bridge hook after a task runner exits (app/detached.py council_after): when an ordinary or project-member
     topic finishes ``done`` with a ``council`` handoff block in its checkpoint, start a native council idempotently.
     Never raises."""
     try:
