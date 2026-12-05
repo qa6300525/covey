@@ -47,16 +47,19 @@ class FailureBoundaryTests(unittest.TestCase):
     def test_failed_round_worker_settles_its_entry_and_lets_the_successful_result_through(self):
         env = SimpleNamespace(runtime=SimpleNamespace(log=mock.Mock()))
         parts = [{'key': k, 'harness': 'test', 'model': k} for k in ('bad', 'good')]
-        record = {'id': 'mc-test', 'entries': [{'round': 1, 'key': p['key'], 'status': 'running'} for p in parts]}
+        record = {'id': 'mc-test', 'status': 'running', 'entries': [{'round': 1, 'key': p['key'], 'status': 'running'} for p in parts]}
         def ask(env, state, harness, model, *args, **kwargs):
             if model == 'bad':
                 raise TypeError('synthetic private contents')
             return True, 'worked', ''
-        with tempfile.TemporaryDirectory() as folder, mock.patch.object(model_council, 'ask_council_model', side_effect=ask), mock.patch.object(model_council.store_mc, 'save_council'):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(model_council, 'ask_council_model', side_effect=ask):
+            model_council.store_mc.save_council(Path(folder), 'topic', record)
             result = model_council._run_round(env, Path(folder), 'topic', record, threading.Lock(), threading.Event(),
                                               1, [(p, '', '') for p in parts], None, None)
+            saved = model_council.store_mc.load_council(Path(folder), 'topic', record['id'])
         self.assertEqual(result, {'good': 'worked'})
         self.assertEqual([row['status'] for row in record['entries']], ['failed', 'done'])
+        self.assertEqual([row['status'] for row in saved['entries']], ['failed', 'done'])
         logs = str(env.runtime.log.call_args_list)
         self.assertIn('TypeError', logs)
         self.assertNotIn('synthetic private contents', logs)
