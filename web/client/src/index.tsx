@@ -11,6 +11,7 @@ import './index.css';
 import { createPortal } from 'react-dom';
 import { Toaster } from '@client/src/components/ui/sonner';
 import { ThemeLayer } from '@client/src/cv/ThemeLayer';
+import { installCoveyBrandHeadGuard } from './cv/brandHead';
 
 // 防御 Chrome 翻译或第三方浏览器插件外部改写 DOM 节点导致 React 抛出 NotFoundError (insertBefore / removeChild) 整页白屏（React #11538）
 if (typeof Node === 'function' && Node.prototype) {
@@ -33,6 +34,7 @@ if (typeof Node === 'function' && Node.prototype) {
 }
 
 const CLIENT_BASE_PATH = process.env.CLIENT_BASE_PATH || '/';
+installCoveyBrandHeadGuard(CLIENT_BASE_PATH);
 
 const MainApp = () => {
   return (

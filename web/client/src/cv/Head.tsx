@@ -7,6 +7,8 @@ import { useTick } from './ui';
 import { MarqueeTitle } from './MarqueeTitle';
 import { setMenu } from './store';
 import { useBack } from './navBack';
+import { formatDocTitle, APP_FULL_NAME } from '../../../shared/brand';
+import { setCoveyDocTitle } from './brandHead';
 
 export const SyncDot: React.FC<{ at: string | null | undefined }> = ({ at }) => {
   useTick(15000);
@@ -31,9 +33,9 @@ export const Head: React.FC<{
   const [full, setFull] = useState<boolean>(false);
   useEffect(() => {
     const raw: string = (docTitle ?? (typeof title === 'string' ? title : '')).trim();
-    document.title = raw && raw !== 'Covey' ? `${raw} · Covey` : 'Covey';
+    setCoveyDocTitle(formatDocTitle(raw));
     return () => {
-      document.title = 'Covey';
+      setCoveyDocTitle(APP_FULL_NAME);
     };
   }, [title, docTitle]);
   if (desktop) {

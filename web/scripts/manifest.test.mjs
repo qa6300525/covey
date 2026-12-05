@@ -12,12 +12,21 @@ import {
   isManifestRequest,
   normalizePublicBase,
 } from '../server/modules/view/manifest.ts';
+import { APP_FULL_NAME, APP_SHORT_NAME, formatDocTitle } from '../shared/brand.ts';
+import { restoreCoveyHeadHtml } from '../vite-web-build.ts';
+import { coveyFaviconSpecs, normalizeFaviconBase, syncCoveyFavicons } from '../client/src/cv/brandHead.ts';
 
 const WEB = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => readFileSync(join(WEB, rel), 'utf8');
 
 test('manifest.webmanifest 使用相对路径，在妙搭子路径和根路径下都覆盖全部路由', () => {
   const manifest = JSON.parse(read('client/public/manifest.webmanifest'));
+  assert.equal(manifest.name, APP_FULL_NAME);
+  assert.equal(manifest.short_name, APP_SHORT_NAME);
+  assert.ok(
+    typeof manifest.description === 'string' && manifest.description.startsWith(APP_FULL_NAME),
+    `manifest description 应以全名开头: ${manifest.description}`,
+  );
   assert.equal(manifest.start_url, './');
   assert.equal(manifest.scope, './');
   assert.ok(Array.isArray(manifest.icons) && manifest.icons.length > 0);
@@ -109,4 +118,78 @@ test('createManifestMiddleware 返回标准 application/manifest+json MIME 且�
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('restoreCoveyHeadHtml 在妙搭 ogMetaPlugin 之后还原 Covey 图标与全名标题', () => {
+  const afterOgMeta = [
+    '<html><head>',
+    '  <meta charset="UTF-8">',
+    '  <link rel="manifest" href="{{publicBase}}/manifest.webmanifest" crossorigin="use-credentials">',
+    '  <link rel="apple-touch-icon" sizes="180x180" href="{{publicBase}}/apple-touch-icon.png">',
+    '  <title>{{appName}}</title>',
+    '  <link rel="icon" href="{{appAvatar}}">',
+    '</head><body></body></html>',
+  ].join('\n');
+
+  const restored = restoreCoveyHeadHtml(afterOgMeta);
+  assert.doesNotMatch(restored, /href="\{\{appAvatar\}\}"/u);
+  assert.match(restored, /<title>Covey · 我的 AI 团队<\/title>/u);
+  assert.match(restored, /<link rel="icon" type="image\/svg\+xml" href="\{\{publicBase\}\}\/favicon\.svg">/u);
+  assert.match(restored, /<link rel="icon" type="image\/png" sizes="192x192" href="\{\{publicBase\}\}\/icon-192\.png">/u);
+  assert.match(read('vite.config.ts'), /coveyBrandHead\(\)/u);
+  assert.match(read('client/index.html'), /<title>Covey · 我的 AI 团队<\/title>/u);
+  assert.match(read('client/selfhost/index.html'), /<title>Covey · 我的 AI 团队<\/title>/u);
+});
+
+test('运行时 favicon 守卫与标题格式：还原被覆写的图标、幂等且兼容根路径与子路径', () => {
+  assert.equal(normalizeFaviconBase('/'), '');
+  assert.equal(normalizeFaviconBase(''), '');
+  assert.equal(normalizeFaviconBase('/app/app_demo/'), '/app/app_demo');
+  assert.equal(formatDocTitle(''), APP_FULL_NAME);
+  assert.equal(formatDocTitle('Covey'), APP_FULL_NAME);
+  assert.equal(formatDocTitle(APP_FULL_NAME), APP_FULL_NAME);
+  assert.equal(formatDocTitle('看板'), '看板 · Covey');
+
+  const makeLink = (attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    const el = {
+      removed: false,
+      getAttribute: (k) => (map.has(k) ? map.get(k) : null),
+      setAttribute: (k, v) => { map.set(k, v); },
+      remove: () => {
+        el.removed = true;
+        const i = links.indexOf(el);
+        if (i >= 0) links.splice(i, 1);
+      },
+    };
+    return el;
+  };
+  const links = [makeLink({ rel: 'icon', href: 'https://miaoda.example.com/default-avatar.png' })];
+  const doc = {
+    title: 'Covey 网页工作台',
+    head: {
+      querySelectorAll: () => [...links],
+      appendChild: (node) => { links.push(node); return node; },
+    },
+    createElement: () => makeLink(),
+  };
+
+  assert.equal(syncCoveyFavicons(doc, '/app/app_demo/'), true);
+  assert.deepEqual(
+    links.map((el) => ({
+      rel: el.getAttribute('rel'),
+      type: el.getAttribute('type'),
+      sizes: el.getAttribute('sizes'),
+      href: el.getAttribute('href'),
+    })),
+    coveyFaviconSpecs('/app/app_demo').map((s) => ({
+      rel: s.rel,
+      type: s.type,
+      sizes: s.sizes ?? null,
+      href: s.href,
+    })),
+  );
+  // 再次同步应为幂等 no-op，避免触发 MutationObserver 循环
+  assert.equal(syncCoveyFavicons(doc, '/app/app_demo/'), false);
+  assert.match(read('client/src/index.tsx'), /installCoveyBrandHeadGuard\(/u);
 });
