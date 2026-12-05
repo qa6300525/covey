@@ -29,7 +29,7 @@ if (typeof window !== 'undefined') void LANDING.find(([re]) => re.test(window.lo
 
 const MachineTopicRedirect: React.FC = () => {
   const { key = '' } = useParams();
-  return <Navigate to={key ? `/topics/${encodeURIComponent(key)}` : '/'} replace />;
+  return <Navigate to={key ? `/topics/${encodeURIComponent(key)}` : '/board'} replace />;
 };
 
 const MachineNewRedirect: React.FC = () => {
@@ -55,15 +55,16 @@ const RoutesComponent = () => {
   return (
     <Routes>
       <Route element={<Shell />}>
-        <Route path="machine" element={<Navigate to="/" replace />} />
+        <Route path="machine" element={<Navigate to="/board" replace />} />
         <Route path="machine/new" element={<MachineNewRedirect />} />
         <Route path="machine/topics/:key" element={<MachineTopicRedirect />} />
-        <Route index element={<Board />} />
+        <Route index element={<Navigate to="/board" replace />} />
+        <Route path="board" element={<Board />} />
         <Route path="new" element={<NewTopicPage />} />
         <Route path="butler" element={<ButlerPage />} />
         <Route path="projects" element={<ProjectsPage />} />
         <Route path="projects/:key/*" element={<ProjectPage />} />
-        <Route path="topics" element={<Navigate to="/" replace />} />
+        <Route path="topics" element={<Navigate to="/board" replace />} />
         <Route path="topics/:key" element={<TopicPage />} />
         <Route path="subagents/:tid" element={<SubagentPage />} />
         <Route path="settings" element={<SettingsPage />} />

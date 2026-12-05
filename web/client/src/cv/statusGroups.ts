@@ -62,7 +62,7 @@ export function statusGroups(a: Asks & { proposals?: TidyProposal[] }, snap: Sna
     sub: `停住了：${p.status_reason || '已自动暂停'}`, number: null, avatar: p.avatar, since: p.updated_at,
   }));
   const proposals: StatusRow[] = (a.proposals ?? []).map((p: TidyProposal): StatusRow => ({
-    key: `tidy:${p.id}`, to: '/', kind: 'tidy', tone: 'waiting', title: '整理专项',
+    key: `tidy:${p.id}`, to: '/board', kind: 'tidy', tone: 'waiting', title: '整理专项',
     sub: `要你定：${p.headline || p.verb || '一条建议'}`, number: null, since: p.at || undefined,
   }));
   return {

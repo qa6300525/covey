@@ -110,3 +110,30 @@ test('createManifestMiddleware 返回标准 application/manifest+json MIME 且�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('看板等全部主导航在妙搭 basename 下生成的 URL 均落在带尾斜杠的 PWA scope 内', () => {
+  const manifest = JSON.parse(read('client/public/manifest.webmanifest'));
+  const origin = 'https://example.feishuapp.com';
+  const basename = '/app/app_demo';
+  const scope = new URL(manifest.scope, `${origin}${basename}/manifest.webmanifest`).href;
+  assert.equal(scope, `${origin}${basename}/`);
+
+  // React Router BrowserRouter prependBasename 行为：pathname === "/" 时返回不含尾斜杠的 basename
+  const reactRouterHref = (to) => `${origin}${to === '/' ? basename : `${basename}${to}`}`;
+  assert.equal(reactRouterHref('/').startsWith(scope), false, '裸 "/" 会去掉尾斜杠从而掉出 PWA scope');
+
+  for (const to of ['/board', '/butler', '/new', '/projects', '/projects/p1', '/topics/t156', '/settings', '/search', '/usage']) {
+    const full = reactRouterHref(to);
+    assert.ok(full.startsWith(scope), `${to} -> ${full} 应落在 ${scope} 内`);
+  }
+
+  const appTsx = read('client/src/app.tsx');
+  assert.match(appTsx, /<Route\s+index\s+element=\{<Navigate\s+to="\/board"\s+replace\s*\/>\}\s*\/>/u);
+  assert.match(appTsx, /<Route\s+path="board"\s+element=\{<Board\s*\/>\}\s*\/>/u);
+
+  const shellTsx = read('client/src/cv/Shell.tsx');
+  assert.match(shellTsx, /<Link\s+to="\/board"[^>]*title="看板"/u);
+  assert.match(shellTsx, /onClick=\{\(\)\s*=>\s*goTab\('\/board'\)\}/u);
+  assert.doesNotMatch(shellTsx, /<Link\s+to="\/"[^>]*title="看板"/u);
+  assert.doesNotMatch(shellTsx, /goTab\('\/'\)/u);
+});

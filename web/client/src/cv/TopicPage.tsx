@@ -154,7 +154,7 @@ export const TopicHead: React.FC<{
       title={titleNode}
       docTitle={t.number ? `T${t.number} ${t.title}` : t.title}
       sub={desktop ? undefined : stateText}
-      back={desktop ? undefined : t.project_key ? `/projects/${encodeURIComponent(t.project_key)}` : '/'}
+      back={desktop ? undefined : t.project_key ? `/projects/${encodeURIComponent(t.project_key)}` : '/board'}
       tags={t.number && desktop ? <TopicBadge number={t.number} /> : undefined}
       badge={desktop ? <Pill tone={tn} text={stateText} /> : undefined}
       right={
