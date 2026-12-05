@@ -356,8 +356,10 @@ export function useRenameTopic() {
     onError: (_err, _vars, ctx) => {
       if (ctx?.prev) qc.setQueryData<SnapshotResponse>(SNAPSHOT_KEY, ctx.prev);
     },
-    onSettled: () => {
+    onSettled: (_data, _err, vars) => {
       void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
+      void qc.invalidateQueries({ queryKey: turnsKey(vars.key) });
+      void qc.invalidateQueries({ queryKey: ['search'] });
     },
   });
 }

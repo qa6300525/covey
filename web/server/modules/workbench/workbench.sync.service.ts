@@ -424,16 +424,37 @@ export class WorkbenchSyncService {
     );
   }
 
+  /** 游标以下有限回查窗口（覆盖双连接并发下低序号晚提交事务，同时避免无限回扫历史未清理行） */
+  static readonly INBOX_LOOKBACK_SEQ = 512;
+  static readonly INBOX_MAX_EXCLUDE = 64;
+
   /** node：来取的机器。一条操作归谁：对着话题的归话题所在的机器；不对着话题的（开新话题、改设置）看页面发时记的 _node，
-   * 没记的归主节点。_node 只在库里，交给 Covey 前去掉 */
-  async inbox(after: number, limit: number, waitMs = 0, signal?: AbortSignal, node = ''): Promise<InboxResponse> {
+   * 没记的归主节点。_node 只在库里，交给 Covey 前去掉。
+   * opts.lookback 为真且 after > 0 时，在 state='new' 中有限回查 (after - INBOX_LOOKBACK_SEQ, after] 之间晚提交的未确认操作，
+   * 并按 opts.excludeOpIds 排除当前在途操作，避免长轮询忙等。 */
+  async inbox(
+    after: number,
+    limit: number,
+    waitMs = 0,
+    signal?: AbortSignal,
+    node = '',
+    opts?: { lookback?: boolean; excludeOpIds?: string[] },
+  ): Promise<InboxResponse> {
+    const seqFloor: number = opts?.lookback && after > 0 ? Math.max(0, after - WorkbenchSyncService.INBOX_LOOKBACK_SEQ) : after;
+    const exclude: string[] = (opts?.excludeOpIds ?? [])
+      .map((s: string) => s.trim())
+      .filter((s: string) => s.length > 0 && s.length <= 64)
+      .slice(0, WorkbenchSyncService.INBOX_MAX_EXCLUDE);
+    const excludeClause = exclude.length
+      ? sql` and o.op_id not in (${sql.join(exclude.map((id: string) => sql`${id}`), sql`, `)})`
+      : sql``;
     const queryOnce = async (): Promise<OutboxRow[]> => {
       const res = await this.db.execute(
         sql`select o.seq::int as seq, o.op_id, o.kind, o.topic_key, o.project_key, o.payload - '_node' as payload,
             o._created_at as created_at
           from outbox o left join topics t on t.key = o.topic_key
-          where o.state = 'new' and o.seq > ${after}
-            and coalesce(nullif(t.data->>'node', ''), nullif(o.payload->>'_node', ''), '') = ${node}
+          where o.state = 'new' and o.seq > ${seqFloor}
+            and coalesce(nullif(t.data->>'node', ''), nullif(o.payload->>'_node', ''), '') = ${node}${excludeClause}
           order by o.seq asc limit ${limit}`,
       );
       return asRows<OutboxRow>(res);
