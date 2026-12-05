@@ -192,7 +192,7 @@ def step_app(ctx: Ctx) -> None:
         say(f"1. 应用：用已有的 {ctx.state['app_id']}")
         return
     env = cli(ctx, "apps", "+create", "--app-type", "full_stack", "--name", a.name,
-              "--description", "Covey 的网页工作台：在网页上看专项、话题和每一轮，也能说话、答题、改设置", write=True)
+              "--description", "Covey · 我的 AI 团队：在网页上看专项、话题和每一轮，也能说话、答题、改设置", write=True)
     app_id = (data(env).get("app") or {}).get("app_id") or ("app_dryrun" if a.dry_run else "")
     if not app_id:
         raise StepFailed("建应用成功了但没拿到 app_id，去妙搭后台看一眼再用 --app-id … --adopt-existing 接着做。")
@@ -259,7 +259,7 @@ def step_code(ctx: Ctx) -> None:
         # 应用仓库自带的提交前检查用的是模板装的依赖（+init 只装模板的），我们多出来的依赖（@tiptap 等）会被当成找不到而误报；
         # 同样的 lint、类型检查和单测已在 web/ 上跑过，所以这里跳过它。妙搭构建时会按我们的 package.json 装全依赖。
         git(repo, "-c", "user.name=Covey 部署", "-c", "user.email=covey-deploy@users.noreply.github.com",
-            "commit", "-q", "--no-verify", "-m", f"部署 Covey 网页工作台（web/ {web_revision()}）")
+            "commit", "-q", "--no-verify", "-m", f"部署 Covey · 我的 AI 团队（web/ {web_revision()}）")
         git(repo, "push", "origin", f"HEAD:{BRANCH}", retry_credentials=ctx)
         ctx.state["code_changed"] = True
     else:
@@ -527,7 +527,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--owner-open-id", default="", help="可选：主人的 open_id，给了就核对 lark-cli 登录的是不是这个人")
     ap.add_argument("--out-dir", help="web.json、密钥文件和进度文件放哪（默认 <covey-state>/web）")
     ap.add_argument("--profile", default=None, help="lark-cli 的 profile（不给用 lark-cli 的默认 profile）；要用你本人登录过、有妙搭权限的那个")
-    ap.add_argument("--name", default="Covey 网页工作台", help="新建应用的名字")
+    ap.add_argument("--name", default="Covey · 我的 AI 团队", help="新建应用的名字")
     ap.add_argument("--app-id", help="接着用一个已有的应用（不是本脚本建的要再加 --adopt-existing）")
     ap.add_argument("--adopt-existing", action="store_true", help="允许接手不是本脚本建的应用：会覆盖它的代码、改它的库和可见范围")
     ap.add_argument("--reapply-schema", action="store_true", help="表已在也按 schema.sql 再套一遍（表用 IF NOT EXISTS，策略先删后建）")

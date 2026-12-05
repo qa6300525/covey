@@ -30,7 +30,7 @@ python3 web/deploy/miaoda/deploy.py --covey-state /absolute/path/to/covey-state 
 
 脚本依次做：
 
-1. 建全栈应用 “Covey 网页工作台”（`--name` 可改）
+1. 建全栈应用 “Covey · 我的 AI 团队”（`--name` 可改）
 2. 开数据库
 3. 拉应用的代码仓库，把 `web/` 覆盖进去（平台自己的文件保留，`client/`、`server/`、`shared/` 里的模板残留删掉），提交并推到 `sprint/default`
 4. 建 10 张表，从建好那一刻起只有你能读（发件和附件只有你能写）；库是 dev/online 两套时，在 dev 建好后发布到 online

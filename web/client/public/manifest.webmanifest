@@ -1,7 +1,7 @@
 {
-  "name": "Covey 网页工作台",
+  "name": "Covey · 我的 AI 团队",
   "short_name": "Covey",
-  "description": "Covey 网页工作台：查看专项、话题与对话，随时回复与协作",
+  "description": "Covey · 我的 AI 团队：查看专项、话题与对话，随时回复与协作",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
