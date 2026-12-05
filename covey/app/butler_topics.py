@@ -483,6 +483,50 @@ def _open(env, request, path, record, chat, prompt, args):
     root = record["root_message_id"]
     event = {"chat_id": chat, "message_id": root, "root_id": root}
     label = bind_topic(env, app, request, path, record, args, event, config)
+    council_spec = args.get("council")
+    council_runner = getattr(env, "council_cards", None)
+    if isinstance(council_spec, dict) and plan.get("start") and callable(getattr(council_runner, "start_council", None)):
+        c_prompt = str(council_spec.get("prompt") or council_spec.get("text") or prompt).strip()
+        c_payload: dict = {
+            "text": c_prompt,
+            "models": council_spec.get("models") if isinstance(council_spec.get("models"), list) else [],
+            "mode": str(council_spec.get("mode") or "chatroom").strip() or "chatroom",
+            "angle": str(council_spec.get("angle") or "balanced").strip() or "balanced",
+        }
+        if isinstance(council_spec.get("preset"), str) and council_spec["preset"].strip():
+            c_payload["preset"] = council_spec["preset"].strip()
+        if isinstance(council_spec.get("focus_points"), list):
+            c_payload["focus_points"] = council_spec["focus_points"]
+        if isinstance(council_spec.get("decide_policy"), str) and council_spec["decide_policy"].strip():
+            c_payload["decide_policy"] = council_spec["decide_policy"].strip()
+        if isinstance(council_spec.get("auto_decide"), bool):
+            c_payload["auto_decide"] = council_spec["auto_decide"]
+        workdir = Path(plan["workdir"]) if plan.get("workdir") else None
+        touch = getattr(env, "web_touch", None)
+        on_update = (lambda: touch(record["topic_id"])) if callable(touch) else None
+        try:
+            receipt = council_runner.start_council(
+                env,
+                app,
+                env.state_dir,
+                chat,
+                record["topic_id"],
+                f"butler-{request.id[:12]}",
+                c_payload,
+                topic_title=title,
+                workdir=workdir,
+                message_id_override=f"cp-bt-{request.id[:12]}",
+                council_id_override=f"mc-bt-{request.id[:12]}",
+                tolerate_unavailable=True,
+                skip_history_user=False,
+                on_update=on_update,
+            )
+        except ValueError as exc:
+            return reply(False, f"{label or '话题'}已开，但讨论室未能拉起：{exc}",
+                         topic_id=record["topic_id"], label=label, root_message_id=root, started=False)
+        named = f"{label}「{title}」" if label else f"「{title}」"
+        text = joined(f"已开 {named} 并直接拉起讨论室：{receipt}", link_back(env, request, app.harness.context, record["topic_id"], text=c_prompt, after=0))
+        return done(path, record, reply(True, text, topic_id=record["topic_id"], label=label, root_message_id=root, started=True))
     failed = _enqueue(env, app, request, record, chat, prompt, event, token, label)
     if failed:
         return reply(False, f"{label or '话题'}已开，但第一轮没有提交：模型配置无法确认（见话题里的说明）。",

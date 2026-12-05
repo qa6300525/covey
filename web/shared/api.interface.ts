@@ -600,6 +600,8 @@ export interface QueuedInputView {
 }
 
 export type CouncilAngle = 'balanced' | 'critique' | 'architecture';
+export type CouncilPreset = 'quick' | 'debate' | 'deep';
+export type CouncilDecidePolicy = 'always' | 'on_consensus' | 'never';
 
 export interface CouncilParticipant {
   key: string;
@@ -659,6 +661,8 @@ export interface CouncilView {
   message_id: string;
   prompt: string;
   mode?: 'classic' | 'chatroom';
+  preset?: CouncilPreset;
+  decide_policy?: CouncilDecidePolicy;
   auto_decide?: boolean;
   rounds: number;
   angle: CouncilAngle | string;
@@ -685,6 +689,8 @@ export interface CouncilPayload {
   rounds?: 1 | 2;
   angle?: CouncilAngle;
   mode?: 'classic' | 'chatroom';
+  preset?: CouncilPreset;
+  decide_policy?: CouncilDecidePolicy;
   auto_decide?: boolean;
 }
 
