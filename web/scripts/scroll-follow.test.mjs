@@ -271,3 +271,11 @@ test('手机端 PWA 静态声明 black-translucent，底栏与输入框共享 --
   assert.match(mob, /\.cv\.m\.kb-open\s*\{[\s\S]*?--tabbar:\s*0px;/u, '键盘弹起时 --tabbar 归零');
   assert.doesNotMatch(mob, /\.cv\.m \.nb-tabs::after/u, '不再依赖易被裁切的伪元素遮底缝');
 });
+
+test('手机话题页顶部进度栏与对话区不共用同级 key，且按当前会话最新任务取步骤（T162）', () => {
+  const page = readFileSync(join(CV, 'TopicPage.tsx'), 'utf8');
+  const ov = readFileSync(join(CV, 'TopicOverview.tsx'), 'utf8');
+  assert.match(page, /<MobileStatus\s+key=\{`mstat:\$\{key\}`\}\s+topicKey=\{key\}\s*\/>/u, 'MobileStatus 需使用独立前缀 key，避免与同级 Conversation 冲突导致残留叠加');
+  assert.match(page, /<Conversation\s+key=\{`conv:\$\{key\}`\}/u, 'Conversation 需使用独立前缀 key');
+  assert.match(ov, /const latestTurn:\s*TurnView \| undefined = live \?\? last;\s*const plan:\s*PlanItem\[\] = latestTurn\?\.plan \?\? \[\];/u, '进度步骤仅取当前会话最新任务，不跨轮借用旧任务步骤');
+});

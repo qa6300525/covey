@@ -237,7 +237,7 @@ const TopicPage: React.FC = () => {
         {desktop ? (
           <div className="a-ovwrap">
             <TopicOverview
-              key={key}
+              key={`ov:${key}`}
               topicKey={key}
               compact={compact}
               onExpand={() => setOvState('open')}
@@ -245,10 +245,10 @@ const TopicPage: React.FC = () => {
             />
           </div>
         ) : (
-          <MobileStatus key={key} topicKey={key} />
+          <MobileStatus key={`mstat:${key}`} topicKey={key} />
         )}
         <Conversation
-          key={key}
+          key={`conv:${key}`}
           topicKey={key}
           mode="topic"
           placeholder={placeholder}
