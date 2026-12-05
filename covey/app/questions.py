@@ -479,32 +479,50 @@ class Questions:
         self.runtime.log(f"question set aside undone token={token[:10]} job=#{restored.get('job_id')}")
         return True
 
-    def take_set_aside(self, ctx, job):
-        """The topic's next turn takes the questions set aside there (不处理, ``set_aside``) as their answer: each record
-        is answered by ``job`` (``continuation_job_id``) with its saved answers, and ``job``'s request starts with them
-        (app/answers.py set_aside_message, the held notes too, as an answer takes them), so the model hears it once and 撤销
-        ends. Called for every job a topic submits (app/task_controls.py acknowledge_waiting_answer, the topic's lock held):
-        records only here, the cards painted on a thread of their own. The Bridge's alone. The records taken."""
+    def prepare_set_aside(self, ctx, job):
+        """Read the topic's SET_ASIDE questions and held notes without mutating disk records, and prepend their text
+        to ``job.prompt_text``. Returns a handle for ``confirm_set_aside`` once ``job`` is durably queued, or None."""
         if self.runtime.in_runner:
-            return []
+            return None
         topic, chat = getattr(job, "topic_id", "") or ctx.topic_id, job.chat_id
         rows = directory_store(ctx.state_dir / "questions").query(topic_id=topic, chat_id=chat, status=SET_ASIDE)
+        records = [row for _, row in sorted(rows, key=lambda row: row[1].get("created_at") or 0)]
+        if not records:
+            return None
+        scoped = dataclasses.replace(ctx, topic_id=topic)
+        notes = self.notes.held_notes(scoped, chat, "held")
+        text = set_aside_message(records, notes)
+        job.prompt_text = text + "\n\n" + (job.prompt_text or job.user_text)
+        return {"scoped": scoped, "chat": chat, "tokens": [r["token"] for r in records], "text": text}
+
+    def confirm_set_aside(self, ctx, job, prepared):
+        """Commit the SET_ASIDE questions prepared by ``prepare_set_aside`` once ``job`` has a durable queue entry."""
+        if not prepared or self.runtime.in_runner:
+            return []
+        scoped, chat = prepared["scoped"], prepared["chat"]
         taken = []
-        for path, _ in sorted(rows, key=lambda row: row[1].get("created_at") or 0):
+        for token in prepared["tokens"]:
+            path = question_path(scoped, token)
             record = transition_question(path, {SET_ASIDE}, status="answered", delivery_state="delivered",
                                          continuation_job_id=job.job_id)
             if record is not None:
                 taken.append(record)
         if not taken:
             return []
-        scoped = dataclasses.replace(ctx, topic_id=topic)
         notes = self.notes.claim_held(scoped, chat, taken[-1]["token"], "answer")
-        text = set_aside_message(taken, notes)
-        job.prompt_text = text + "\n\n" + (job.prompt_text or job.user_text)
-        append_history(ctx.history_path, "user", text)
+        append_history(ctx.history_path, "user", prepared["text"])
         self.runtime.log(f"questions set aside taken by job=#{job.job_id}: {','.join(r['token'][:10] for r in taken)}")
         background.start(background.CARD_UPDATES, self._show_taken, scoped, chat, taken, notes, job.job_id)
         return taken
+
+    def take_set_aside(self, ctx, job):
+        """The topic's next turn takes the questions set aside there (不处理, ``set_aside``) as their answer: each record
+        is answered by ``job`` (``continuation_job_id``) with its saved answers, and ``job``'s request starts with them
+        (app/answers.py set_aside_message, the held notes too, as an answer takes them), so the model hears it once and 撤销
+        ends. Called for every job a topic submits (app/task_controls.py acknowledge_waiting_answer, the topic's lock held):
+        records only here, the cards painted on a thread of their own. The Bridge's alone. The records taken."""
+        prepared = self.prepare_set_aside(ctx, job)
+        return self.confirm_set_aside(ctx, job, prepared)
 
     def _show_taken(self, ctx, chat, taken, notes, job_id):
         """``take_set_aside``'s cards: each question's, saying the turn took it, and the held notes it took. Never raises."""

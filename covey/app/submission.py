@@ -358,9 +358,12 @@ class Submission:
             if not job.progress and self.cards.streaming and not job.card_deferred:
                 # Read the failure now: later calls on this thread replace it.
                 card_notice = card_failure_notice(job)
-            answered = self.controls.acknowledge_waiting_answer(ctx, job)
+            custom_ack = "acknowledge_waiting_answer" in getattr(self.controls, "__dict__", {})
+            prepared_answer = None if custom_ack else self.controls.prepare_waiting_answer(ctx, job)
+            pending_fields = ({"pending_continuation": prepared_answer["record_meta"]}
+                              if prepared_answer and prepared_answer.get("record_meta") else {})
             # Not its history_snapshot: a restart rebuilds a queued job from queued/<key>.json (S41).
-            self.record_job_state(ctx, job, "queued", status)
+            self.record_job_state(ctx, job, "queued", status, **pending_fields)
             recorded = True
             timing.mark("recorded")
             # Read before it is queued: a task runner may take the job, and its card, at once (S37: the
@@ -373,6 +376,17 @@ class Submission:
             if recorded and isinstance(exc, Exception):
                 self.controls.not_queued(ctx, job, exc)  # Nor may its record stay queued with nothing to run it.
             raise
+        answered = None
+        if custom_ack:
+            try:
+                answered = self.controls.acknowledge_waiting_answer(ctx, job)
+            except Exception as exc:  # noqa: BLE001 - job is already queued
+                self.runtime.log(f"waiting answer confirmation deferred job=#{job.job_id}: {type(exc).__name__}")
+        elif prepared_answer:
+            try:
+                answered = self.controls.confirm_waiting_answer(ctx, job, prepared_answer)
+            except Exception as exc:  # noqa: BLE001 - job is already queued; startup reconciliation completes old records
+                self.runtime.log(f"waiting answer confirmation deferred job=#{job.job_id}: {type(exc).__name__}")
         if answered is not None:
             # The answered task's card, once the continuation is queued, beside what its caller does next: the
             # answer's question card waited 470 ms for it (S48). Writes to one card still go one at a time.

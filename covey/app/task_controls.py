@@ -16,7 +16,7 @@ from covey.core.checkpoint import read_checkpoint
 from covey.core.harness import BridgeContext
 from covey.core.jobs import BridgeReplyJob as ReplyJob
 from covey.core.jobs import (RECALLED, STOP_SOURCES, carry_device, context_for_job, find_job_record,
-                             parse_job_stop_action_value, upsert_job_record)
+                             parse_job_stop_action_value, transition_job_record, upsert_job_record)
 from covey.core.model_settings import recorded_work_mode, strict_recorded_model_settings
 from covey.core.process import signal_group
 from covey.core.state import utc_now_iso
@@ -290,6 +290,51 @@ class TaskControls(Redelivery):
             return "自动重试已经开始；要停止它，在新的任务卡上点“停止”。"
         return f"任务 #{job_id} 没有待执行的自动重试。"
 
+    def prepare_waiting_answer(self, ctx, job):
+        """Prepare ``job`` with any SET_ASIDE question text and the waiting task's checkpoint without mutating old
+        records yet. Returns a handle for ``confirm_waiting_answer`` once ``job`` is durably queued."""
+        set_aside = self.questions.prepare_set_aside(ctx, job)
+        mid = str(job.message_id or "")
+        previous = None
+        if not (mid.startswith(ASK_PREFIX) or projects.is_wake(mid) or not turn_source.behavior(job).answers_questions):
+            candidate = next(iter(self.harness.topic_records(ctx, job.chat_id, status="waiting_user")), None)
+            timing.mark("ack_query")
+            if candidate:
+                topic = str(getattr(job, "topic_id", "") or getattr(ctx, "topic_id", "") or "")
+                if not ((traits(topic, job.chat_id).top_level or is_lead(topic, job.chat_id))
+                        and not mid.startswith("answer-") and self._still_asked(ctx, candidate)):
+                    previous = candidate
+                    if job.recovery_context is None and previous.get("checkpoint_path"):
+                        job.recovery_context = read_checkpoint(Path(previous["checkpoint_path"]))
+        meta = {}
+        if set_aside:
+            meta["set_aside_tokens"] = list(set_aside["tokens"])
+        if previous:
+            meta["previous_key"] = previous["key"]
+        return {"set_aside": set_aside, "previous": previous, "record_meta": meta}
+
+    def confirm_waiting_answer(self, ctx, job, prepared):
+        """Commit the prepared SET_ASIDE questions and waiting task once ``job`` has a durable queue entry.
+        Returns what repaints the answered task's card (None: nothing to paint)."""
+        if not prepared:
+            return None
+        self.questions.confirm_set_aside(ctx, job, prepared.get("set_aside"))
+        previous = prepared.get("previous")
+        if not previous:
+            return None
+        updated = transition_job_record(
+            ctx.state_dir,
+            previous["key"],
+            {"waiting_user"},
+            status="continued",
+            status_message="已收到回答，后续任务继续处理",
+            resumed_by=job.message_id,
+        )
+        timing.mark("ack_upsert")
+        if updated is None or not previous.get("card_id"):
+            return None
+        return functools.partial(self.paint_answered, ctx, job.chat_id, job.job_id, previous)
+
     def acknowledge_waiting_answer(self, ctx, job):
         """``job`` continues the topic's task that waits for an answer: that task's record says so now,
         and ``job`` takes its checkpoint. Returns what repaints that task's card (None: nothing to
@@ -297,31 +342,8 @@ class TaskControls(Redelivery):
         continuation 1.2 s (S37). Not a 先问一句's turn (ASK_PREFIX, app/questions.py queue_ask): the question it
         asks about still waits for its answer, so that task waits on, and the turn has the checkpoint it was given.
         Every turn first takes the questions the owner set aside there (不处理: Questions.take_set_aside)."""
-        self.questions.take_set_aside(ctx, job)
-        mid = str(job.message_id or "")
-        if mid.startswith(ASK_PREFIX) or projects.is_wake(mid) or not turn_source.behavior(job).answers_questions:
-            return None
-        previous = next(iter(self.harness.topic_records(ctx, job.chat_id, status="waiting_user")), None)
-        timing.mark("ack_query")
-        if not previous:
-            return None
-        topic = str(getattr(job, "topic_id", "") or getattr(ctx, "topic_id", "") or "")
-        if ((traits(topic, job.chat_id).top_level or is_lead(topic, job.chat_id))
-                and not mid.startswith("answer-") and self._still_asked(ctx, previous)):
-            return None
-        if job.recovery_context is None and previous.get("checkpoint_path"):
-            job.recovery_context = read_checkpoint(Path(previous["checkpoint_path"]))
-        upsert_job_record(
-            ctx.state_dir,
-            previous["key"],
-            status="continued",
-            status_message="已收到回答，后续任务继续处理",
-            resumed_by=job.message_id,
-        )
-        timing.mark("ack_upsert")
-        if not previous.get("card_id"):
-            return None
-        return functools.partial(self.paint_answered, ctx, job.chat_id, job.job_id, previous)
+        prepared = self.prepare_waiting_answer(ctx, job)
+        return self.confirm_waiting_answer(ctx, job, prepared)
 
     @staticmethod
     def _still_asked(ctx, previous) -> bool:

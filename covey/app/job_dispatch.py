@@ -115,8 +115,17 @@ class JobDispatch:
         return True
 
     def notify_stale_jobs(self, ctx):
+        import os
+        from covey.core import queued_inputs
         recover_worktree_launches(self.topics, ctx)
         detached.adopt_runners(self, ctx)  # Live task runners keep their jobs; only the rest are interrupted.
+        detached.reconcile_pending_continuations(ctx.state_dir, log=self.runtime.log)
+        queued_inputs.reconcile_dispatching(
+            ctx.state_dir,
+            current_pid=os.getpid(),
+            live_keys=self.runtime.adopted_keys,
+            log=self.runtime.log,
+        )
         for app in self.apps.values():
             app.notify_stale_jobs(app.harness.context)
         self.close_retired_jobs(ctx)

@@ -1060,15 +1060,17 @@ class WebSync:
                 "state": saved["state"],
                 "message": raw_message if raw_message is not None else saved["message"],
             })
-            if timing is not None:
-                flush(timing, row=row)  # Acked at once, before the rest of the batch and before Feishu card follow-ups.
-            if touched:
-                self.touch_soon(touched)  # Built and pushed by web-touch immediately.
-            if later:
-                if async_slow:
-                    self.op_lanes.put(self.lane_of(row), functools.partial(self._run_follow_ups, later, list(touched)))
-                else:
-                    self._run_follow_ups(later, touched)
+            try:
+                if timing is not None:
+                    flush(timing, row=row)  # Acked at once, before the rest of the batch and before Feishu card follow-ups.
+            finally:
+                if touched:
+                    self.touch_soon(touched)  # Built and pushed by web-touch immediately.
+                if later:
+                    if async_slow:
+                        self.op_lanes.put(self.lane_of(row), functools.partial(self._run_follow_ups, later, list(touched)))
+                    else:
+                        self._run_follow_ups(later, touched)
         flush()
         self._inbox_after = max(self._inbox_after, through)
         chat = self.runtime.access.owner_chat()
