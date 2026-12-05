@@ -766,7 +766,7 @@ const UsagePage: React.FC = () => {
                 <>
                   Covey 还没推按天的用量：Covey 更新后一分钟内就有。
                   <br />
-                  <Link to="/">回看板</Link>
+                  <Link to="/board">回看板</Link>
                 </>
               )}
             </p>

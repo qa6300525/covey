@@ -847,7 +847,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
             <RoleAvatar name="butler" />
             {mini ? null : <span className="t">大厅</span>}
           </Link>
-          <Link to="/" className={`row a-nav ${loc.pathname === '/' ? 'on' : ''}`} title="看板">
+          <Link to="/board" className={`row a-nav ${loc.pathname === '/' || loc.pathname === '/board' ? 'on' : ''}`} title="看板">
             <LayoutDashboard className="ic" />
             {mini ? null : (
               <>
@@ -1115,7 +1115,7 @@ const TabBar: React.FC = () => {
         <ListTree />
         <span>话题</span>
       </button>
-      <button type="button" className={loc.pathname === '/' && !ui.menu ? 'on' : ''} onClick={() => goTab('/')}>
+      <button type="button" className={(loc.pathname === '/' || loc.pathname === '/board') && !ui.menu ? 'on' : ''} onClick={() => goTab('/board')}>
         <LayoutDashboard />
         <span>看板</span>
         {act ? <em>{act}</em> : null}
@@ -1360,7 +1360,7 @@ const Shell: React.FC = () => {
   // 看板页头自己写着“N 分钟没同步”，那一页只在连不上时出这一条
   const staleWordsLine: string = down
     ? `连不上服务器，显示的是${shownAt ? ` ${shownAt} 的` : '旧'}数据`
-    : behind && loc.pathname !== '/' ? `Covey ${behind}，显示的是${shownAt ? ` ${shownAt} 的` : '旧'}数据` : '';
+    : behind && loc.pathname !== '/' && loc.pathname !== '/board' ? `Covey ${behind}，显示的是${shownAt ? ` ${shownAt} 的` : '旧'}数据` : '';
   const [drawerReady, setDrawerReady] = useState<boolean>(false);
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
   const openSearch = useCallback(() => setSearchOpen(true), []);

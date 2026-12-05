@@ -120,7 +120,7 @@ const SubagentPage: React.FC = () => {
   }, [snapSig]);
   // 从哪个话题的卡片点进来的（SubagentCards 的链接带着）：数据还没到或取不到时，返回键也回那个话题，不去看板
   const fromTopic: unknown = (useLocation().state as { parent?: unknown } | null)?.parent;
-  const fromUrl: string = typeof fromTopic === 'string' && fromTopic ? `/topics/${encodeURIComponent(fromTopic)}` : '/';
+  const fromUrl: string = typeof fromTopic === 'string' && fromTopic ? `/topics/${encodeURIComponent(fromTopic)}` : '/board';
   // “返回 T84”：就是从它的话题点进来的，真的后退（话题还停在刚才看的那张子 Agent 卡）；从别处来的才跳过去
   const parentUrl: string = data?.parent ? `/topics/${encodeURIComponent(data.parent.key)}` : fromUrl;
   const backToParent = useBack(parentUrl, parentUrl);

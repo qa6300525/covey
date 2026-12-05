@@ -151,7 +151,7 @@ const ProjectPage: React.FC = () => {
           <p className="t3" style={{ margin: '6px 0 14px', fontSize: 13 }}>它可能已经结束，或者合并到别的专项里了；刚建的要等下一次同步才出现。</p>
           <span style={{ display: 'inline-flex', gap: 8 }}>
             <Link to="/projects" className="btn sm pri">看全部专项</Link>
-            <Link to="/" className="btn sm">去看板</Link>
+            <Link to="/board" className="btn sm">去看板</Link>
           </span>
         </div>
       </div>
