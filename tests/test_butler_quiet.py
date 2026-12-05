@@ -467,7 +467,8 @@ class SubmissionTest(Case):
         sub.runtime = mock.Mock()
         sub.harness = SimpleNamespace(name="claude")
         sub.controls = mock.Mock()
-        sub.controls.acknowledge_waiting_answer.return_value = None
+        sub.controls.prepare_waiting_answer.return_value = {"set_aside": None, "previous": None, "record_meta": {}}
+        sub.controls.confirm_waiting_answer.return_value = None
         sub.record_job_state = mock.Mock()
         sub.voice = mock.Mock()
         return sub

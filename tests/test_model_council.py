@@ -99,7 +99,7 @@ class ModelCouncilTest(unittest.TestCase):
             state, topic = Path(tmp), 'topic1'
             ctx = SimpleNamespace(state_dir=state)
             gateway = SimpleNamespace(topics=None, apps={}, close_retired_jobs=Mock(), release_started_launches=Mock(),
-                                      runtime=SimpleNamespace(log=Mock(), in_runner=False))
+                                      runtime=SimpleNamespace(log=Mock(), in_runner=False, adopted_keys=set()))
             cid = 'mc-old'
             core_mc.save_council(state, topic, dict(id=cid, topic_key=topic, status='synthesizing', synth_job_id='15'))
             mid = 'council-synth-' + cid  # Before the web-prefixed message ids.
