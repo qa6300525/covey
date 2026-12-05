@@ -80,10 +80,16 @@ test('服务端：project_pin 参数校验、OUTBOX_KINDS 注册且长度 <= 16�
   assert.deepEqual(pullPlan({ kind: 'project_pin', project_key: 'p1', payload: { pinned: true } }), { all: [{ t: 'snapshot' }], follow: [] });
 });
 
-test('前端接入：侧栏、专项一览、专项详情与看板均接入专项置顶', () => {
+test('前端接入：侧栏、专项一览、专项详情与看板均接入专项置顶，且 Hook 无条件位于早退之前', () => {
   assert.match(src('client/src/cv/Shell.tsx'), /ProjectPinButton/u);
   assert.match(src('client/src/cv/ProjectsPage.tsx'), /isPinnedProject/u);
   assert.match(src('client/src/cv/ProjectsPage.tsx'), /ProjectPinButton/u);
   assert.match(src('client/src/cv/ProjectPage.tsx'), /ProjectPinButton/u);
   assert.match(src('client/src/cv/Board.tsx'), /withProjectPinIntents/u);
+  for (const rel of ['client/src/cv/Board.tsx', 'client/src/cv/ProjectPage.tsx', 'client/src/cv/ProjectsPage.tsx']) {
+    const code = src(rel);
+    const hookIdx = code.indexOf('useProjectPinIntents()');
+    const guardIdx = code.indexOf('if (!snap) return null;');
+    assert.ok(hookIdx > 0 && guardIdx > 0 && hookIdx < guardIdx, `${rel}: useProjectPinIntents 必须在 if (!snap) return null 之前调用`);
+  }
 });

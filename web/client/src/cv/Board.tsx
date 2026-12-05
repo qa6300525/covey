@@ -430,6 +430,7 @@ const Board: React.FC = () => {
   const { data: st } = useStats();
   const tidyOn: boolean = !!useTidy().data;
   const now: number = useTick(30000);
+  const projectIntents = useProjectPinIntents();
   if (!snap) return null;
   const topics: SnapshotTopic[] = snap.topics.filter((t: SnapshotTopic) => t.kind === 'topic');
   const qBy = new Map<string, QuestionView>(snap.questions.map((q: QuestionView) => [q.topic_key, q]));
@@ -441,7 +442,6 @@ const Board: React.FC = () => {
   const act: number = askSum(c);
   const running: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => toneOf(t) === 'running' && !qBy.has(t.key)).sort(byNumberDesc);
   const unseen: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => toneOf(t) === 'result').sort(byRecent);
-  const projectIntents = useProjectPinIntents();
   const projectList: SnapshotProject[] = withProjectPinIntents(snap.projects, projectIntents, Date.now());
   const views: ProjectView[] = projectList.map((p: SnapshotProject): ProjectView => {
     const own: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key);
