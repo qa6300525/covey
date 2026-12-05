@@ -37,7 +37,6 @@ Two more cards of one line: ``settled_card`` (the project is done: ``pj_line``, 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from urllib.parse import quote
 
 from covey.cards import answer_card, ui
 from covey.cards.answer_card import literal_text
