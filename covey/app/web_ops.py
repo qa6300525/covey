@@ -99,7 +99,7 @@ from covey.core.attachments import message_words
 from covey.core.butler import is_butler_root, is_butler_topic
 from covey.core.history_storage import append_history
 from covey.core.jobs import JOB_STOP_ACTION_KIND, find_job_record, topic_job_records, upsert_job_record
-from covey.core.locks import topic_lock
+from covey.core.locks import resource_lock, topic_lock
 from covey.core.state import read_object
 from covey.core.steer import SteerRefused, SteerUncertain
 from covey.core.topics import remember_topic_message, topic_file
@@ -639,7 +639,8 @@ class Ops:
                 self.runtime.log(f"web end topic={topic[:12]} auto retry #{record.get('job_id')} kept: {exc}")
         if pending:
             done.append("取消了自动重试")
-        web_ended.mark(state, chat, topic, time.time())
+        with resource_lock("web-ended-topic", f"{Path(state).resolve()}:{chat}:{topic}"):
+            web_ended.mark(state, chat, topic, time.time())
         if dismissable():
             dismiss(state, chat, [topic], time.time(), "stopped")
         return "已终结" + (f"（{'，'.join(done)}）" if done else "") + "：不再算进要你处理，在话题里说一句就重新开始"
@@ -1449,57 +1450,81 @@ class Ops:
             raise ValueError("缺少话题或队列编号")
         if not projects.lead_record(state, topic, chat):
             self.topic(state, chat, topic)
-        taken = queued_inputs.take_item(state, topic, item_id)
-        if taken is None:
-            raise ValueError("这条排队消息已经发出或被移出了")
-        index, item = taken
+        message_id = PREFIX + str(row.get("op_id"))
+        item = queued_inputs.claim_item(state, topic, item_id, message_id=message_id, mode="steer")
+        if item is None:
+            raise ValueError("这条排队消息已经发出、正在发送或被移出了")
         try:
             # 立即发送: now, beside @-model subagents that run (say would queue it again behind their handover).
             result = self.say(state, chat, row, {"text": item["text"], "now": True})
-        except BaseException:
-            # Not said: it goes back where it was, unchanged, and the page shows the op failed.
-            queued_inputs.put_back(state, topic, item, index)
+        except Exception:
+            # Not said (unless already registered): release claim so original text stays where it was.
+            if any(str(getattr(j, "message_id", "") or "") == message_id for j in self.runtime.jobs.topic_jobs(topic, chat)):
+                queued_inputs.complete_claim(state, topic, item_id, message_id=message_id)
+            else:
+                queued_inputs.release_claim(state, topic, item_id)
             if self.on_touch is not None:
                 self.on_touch(topic)
             raise
+        queued_inputs.complete_claim(state, topic, item_id, message_id=message_id)
         if self.on_touch is not None:
             self.on_touch(topic)
         return result
 
     def drain_queued_inputs(self, state: Path, chat: str) -> list[str]:
-        """Pop and submit the head queued input for any topic whose previous turn ended normally. One that makes no task
-        goes back to the head with its failure counted and is tried again after a wait (queued_inputs.RETRY_SECONDS); after
-        queued_inputs.MAX_ATTEMPTS, or once the submission refused it outright, the topic waits for the owner."""
+        """Claim and submit the head queued input for any topic whose previous turn ended normally and is not
+        explicitly ended (web_ended.holds). The item stays on disk marked dispatching until its job is recoverable;
+        one that makes no task has its claim released with its failure counted and is tried again after a wait
+        (queued_inputs.RETRY_SECONDS); after queued_inputs.MAX_ATTEMPTS, or once the submission refused it outright,
+        the topic waits for the owner."""
+        import os
+        from covey.core import web_ended
         from covey.core.history_storage import recent_history
         from covey.core.statuses import RUNNING
         drained: list[str] = []
+        queued_inputs.reconcile_dispatching(
+            state,
+            current_pid=os.getpid(),
+            live_keys=getattr(self.runtime, "adopted_keys", ()) or (),
+            log=self.runtime.log,
+        )
         for topic in queued_inputs.topics_with_queue(state):
             if is_butler_root(topic, chat):
                 continue
             if self.subagents_hold(topic):
                 continue  # Its @-model subagents run or have not handed over yet: the queue goes after their handover.
-            topic_jobs = self.runtime.jobs.topic_jobs(topic, chat)
-            if any(job_stage(j) != "ended" for j in topic_jobs):
-                continue
-            if self.asking(state, chat, topic):
-                continue
-            records = sorted(topic_job_records(state, topic, chat_id=chat), key=lambda r: int(r.get("job_id") or 0))
-            latest = records[-1] if records else None
-            if latest is not None:
-                st = str(latest.get("status") or "")
-                if st in RUNNING or st == "waiting_user":
+            with resource_lock("web-ended-topic", f"{Path(state).resolve()}:{chat}:{topic}"):
+                topic_jobs = self.runtime.jobs.topic_jobs(topic, chat)
+                if any(job_stage(j) != "ended" for j in topic_jobs):
                     continue
-                if st == "cancelled" and str(latest.get("cancel_requested_by") or "") in look.OWNER_STOPS:
+                if self.asking(state, chat, topic):
                     continue
-            # Taken off under the queue's lock, so 立即发送 and this never both send it; put back at the head, unchanged
-            # but for its failure count, when no task came of it. A stuck head (MAX_ATTEMPTS) is left to the owner.
-            item = queued_inputs.pop_head(state, topic, skip_stuck=True)
+                records = sorted(topic_job_records(state, topic, chat_id=chat), key=lambda r: int(r.get("job_id") or 0))
+                latest = records[-1] if records else None
+                if latest is not None:
+                    st = str(latest.get("status") or "")
+                    if st in RUNNING or st == "waiting_user":
+                        continue
+                    if st == "cancelled" and str(latest.get("cancel_requested_by") or "") in look.OWNER_STOPS:
+                        continue
+                if web_ended.holds(web_ended.entry(state, chat, topic), latest):
+                    continue
+                # Claimed in-place under the queue's lock, so 立即发送 and this never both send it, and a sudden
+                # process exit leaves the original text on disk with its message_id for startup reconciliation.
+                item = queued_inputs.claim_head(
+                    state,
+                    topic,
+                    message_id_fn=lambda row: PREFIX + str(row["id"]),
+                    mode="drain",
+                    skip_stuck=True,
+                )
             if not item:
                 continue
             message = PREFIX + str(item["id"])
             error, refused = "", False
             try:
                 if any(str(r.get("message_id") or "") == message for r in records):
+                    queued_inputs.complete_claim(state, topic, item["id"], message_id=message)
                     continue  # Its task was made before (a removal that failed): never sent twice.
                 lead = projects.lead_record(state, topic, chat)
                 app = self.lead_app(state, lead) if lead else self.topic(state, chat, topic)[0]
@@ -1518,16 +1543,17 @@ class Ops:
                         error, refused = "排不上这一轮", True
             except Exception as exc:  # noqa: BLE001 - isolate per-topic drain errors
                 error = type(exc).__name__
-                # Raised after the task was registered: it was made, so it is not put back.
+                # Raised after the task was registered: it was made, so complete the claim.
                 if any(str(getattr(j, "message_id", "") or "") == message for j in self.runtime.jobs.topic_jobs(topic, chat)):
                     error = ""
             if not error:
+                queued_inputs.complete_claim(state, topic, item["id"], message_id=message)
                 drained.append(topic)
                 continue
             try:
-                back = queued_inputs.put_back(state, topic, item, 0, error=error, final=refused)
-            except Exception as exc:  # noqa: BLE001 - the item is logged, never silently dropped
-                self.runtime.log(f"queued input drain topic={topic[:12]} item={item['id']} lost: {error}; put back failed: {type(exc).__name__}")
+                back = queued_inputs.release_claim(state, topic, item["id"], error=error, final=refused)
+            except Exception as exc:  # noqa: BLE001 - the item stays on disk, never silently dropped
+                self.runtime.log(f"queued input drain topic={topic[:12]} item={item['id']} release failed: {error}; {type(exc).__name__}")
                 continue
             attempts = queued_inputs.attempts_of(back or item)
             gave_up = "; auto-drain paused for it" if queued_inputs.stuck(back) else ""

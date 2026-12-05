@@ -586,3 +586,59 @@ def adopt_runners(gateway, ctx) -> set:
         gateway.runtime.log(f"re-queued job=#{job.job_id} after restart")
     gateway.runtime.adopted_keys = kept
     return kept
+
+
+def reconcile_pending_continuations(state_dir: Path, *, log=None) -> int:
+    """Complete waiting_user jobs and SET_ASIDE questions whose continuation job was durably queued before a crash.
+
+    Only considers jobs that were not marked failed/cancelled (i.e. not rolled back by not_queued). Each transition is
+    monotonic and idempotent (waiting_user -> continued, set_aside -> answered/delivered). Returns the count of old
+    records updated."""
+    from covey.cards.question_cards import SET_ASIDE
+    from covey.core.jobs import transition_job_record
+    from covey.core.store import directory_store, transition_question
+
+    state = Path(state_dir)
+    updated_count = 0
+    for _, record in directory_store(state / "jobs").query():
+        meta = record.get("pending_continuation")
+        if not isinstance(meta, dict) or not meta:
+            continue
+        status = str(record.get("status") or "")
+        if status in {"failed", "cancelled"}:
+            continue
+        key = str(record.get("message_id") or record.get("key") or "")
+        job_id = record.get("job_id")
+        if not key or not job_id:
+            continue
+        prev_key = str(meta.get("previous_key") or "")
+        if prev_key:
+            done = transition_job_record(
+                state,
+                prev_key,
+                {"waiting_user"},
+                status="continued",
+                status_message="已收到回答，后续任务继续处理",
+                resumed_by=key,
+            )
+            if done is not None:
+                updated_count += 1
+                if log is not None:
+                    log(f"reconciled waiting job {prev_key[:16]} -> continued by job=#{job_id}")
+        for token in meta.get("set_aside_tokens") or ():
+            tok = str(token or "")
+            if not tok:
+                continue
+            qpath = state / "questions" / f"{tok}.json"
+            done_q = transition_question(
+                qpath,
+                {SET_ASIDE},
+                status="answered",
+                delivery_state="delivered",
+                continuation_job_id=job_id,
+            )
+            if done_q is not None:
+                updated_count += 1
+                if log is not None:
+                    log(f"reconciled set_aside question token={tok[:10]} -> answered by job=#{job_id}")
+    return updated_count
