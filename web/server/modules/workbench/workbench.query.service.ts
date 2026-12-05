@@ -633,20 +633,43 @@ export class WorkbenchQueryService {
     return out;
   }
 
-  /** 重命名话题（存 outbox 的专用行 web-topic-titles，state='done' 不进 Covey 收件箱；满足妙搭 RLS 主人读写策略，跨设备同步；传空串恢复原标题） */
+  /** 重命名话题（存 outbox 的专用行 web-topic-titles，state='done' 不进 Covey 收件箱；行内原子增删指定话题键，满足妙搭 RLS 主人读写策略，跨设备同步；传空串恢复原标题） */
   async setTopicTitle(key: string, title: string): Promise<RenameTopicResponse> {
     const k: string = str(key).trim();
     if (!isId(k)) throw new BadRequestException('话题 key 不合法');
     const clean: string = str(title).replace(/\s+/gu, ' ').trim().slice(0, 120);
-    const map: Record<string, string> = await this.customTitles();
-    if (clean) map[k] = clean;
-    else delete map[k];
-    const val: string = JSON.stringify({ titles: map, at: new Date().toISOString() });
-    await this.db.execute(
-      sql`insert into outbox(op_id, kind, topic_key, project_key, payload, state, message)
-        values ('web-topic-titles', 'title_state', null, null, ${val}::jsonb, 'done', '')
-        on conflict (op_id) do update set payload = excluded.payload, state = 'done', _updated_at = now()`,
-    );
+    const at: string = new Date().toISOString();
+    if (clean) {
+      const initVal: string = JSON.stringify({ titles: { [k]: clean }, at });
+      await this.db.execute(
+        sql`insert into outbox(op_id, kind, topic_key, project_key, payload, state, message)
+          values ('web-topic-titles', 'title_state', null, null, ${initVal}::jsonb, 'done', '')
+          on conflict (op_id) do update set
+            payload = jsonb_build_object(
+              'titles',
+              (case when jsonb_typeof(outbox.payload->'titles') = 'object' then outbox.payload->'titles' else '{}'::jsonb end)
+                || jsonb_build_object(${k}::text, ${clean}::text),
+              'at', ${at}::text
+            ),
+            state = 'done',
+            _updated_at = now()`,
+      );
+    } else {
+      const initVal: string = JSON.stringify({ titles: {}, at });
+      await this.db.execute(
+        sql`insert into outbox(op_id, kind, topic_key, project_key, payload, state, message)
+          values ('web-topic-titles', 'title_state', null, null, ${initVal}::jsonb, 'done', '')
+          on conflict (op_id) do update set
+            payload = jsonb_build_object(
+              'titles',
+              (case when jsonb_typeof(outbox.payload->'titles') = 'object' then outbox.payload->'titles' else '{}'::jsonb end)
+                - ${k}::text,
+              'at', ${at}::text
+            ),
+            state = 'done',
+            _updated_at = now()`,
+      );
+    }
     return { ok: true, key: k, title: clean };
   }
 
@@ -720,12 +743,13 @@ export class WorkbenchQueryService {
   async subagent(threadId: string): Promise<SubagentDetailResponse> {
     const tid: string = str(threadId).trim();
     if (!isId(tid)) throw new BadRequestException('threadId 不合法');
-    const [parentRes, turnRes] = await Promise.all([
+    const [parentRes, turnRes, titleMap] = await Promise.all([
       this.db.execute(sql`select key, number, title, data->>'workspace' as workspace, data->>'node' as node,
           coalesce(nullif(data->>'kind', ''), 'topic') as kind, data->'subagents' as subagents
         from topics where jsonb_typeof(data->'subagents') = 'array'`),
       this.db.execute(sql`select key, seq, role, status, body, data from turns
         where topic_key = ${`subagent:${tid}`} order by seq asc`),
+      this.customTitles(),
     ]);
     let card: SubagentCard | null = null;
     let parent: SubagentDetailResponse['parent'] = null;
@@ -741,7 +765,7 @@ export class WorkbenchQueryService {
         parent = {
           key: row.key,
           number: row.number,
-          title: row.title,
+          title: titleMap[row.key] || row.title,
           workspace: row.workspace ?? '',
           ...(rNode ? { node: rNode } : {}),
         };
@@ -804,11 +828,14 @@ export class WorkbenchQueryService {
     const extra = asRows<{ workspace: string | null; project_title: string | null; memory: unknown }>(extraRes)[0];
     const q: QuestionRow | undefined = asRows<QuestionRow>(qRes)[0];
     const memory: MemoryItem[] = arr<MemoryItem>(extra?.memory);
-    const [archState, settingsSnap] = await Promise.all([
+    const [archState, titleMap, settingsSnap] = await Promise.all([
       this.archiveState(),
+      this.customTitles(),
       this.snapshotData(nodeStateName('settings', str(head.node))),
     ]);
     const builtHead: SnapshotTopic = this.snapTopic(head);
+    const customTitle: string | undefined = titleMap[builtHead.key];
+    if (customTitle) builtHead.title = customTitle;
     const headArchived: boolean = this.resolveTopicArchived(builtHead, arr<unknown>(settingsSnap?.ops).includes('topic_archive'), archState);
     if (headArchived) builtHead.archived = true;
     else delete builtHead.archived;
@@ -1209,10 +1236,12 @@ export class WorkbenchQueryService {
         : sql`position(${needle} in lower(${expr}))`;
     const ART_HAYSTACK = sql.raw(`(coalesce(a->>'name', '') || ' ' || coalesce(a->>'path', '') || ' ' || coalesce(a->>'link', ''))`);
     const GIST_HAYSTACK = sql.raw(`(coalesce(t.data->'gist'->>'essence', '') || ' ' || coalesce(t.data->'gist'->>'goal', '') || ' ' || coalesce(t.data->'gist'->>'involves', ''))`);
+    const CUSTOM_TITLES_JOIN = sql.raw(`left join (select payload->'titles' as titles from outbox where op_id = 'web-topic-titles') ct on true`);
+    const EFFECTIVE_TITLE = sql.raw(`coalesce(nullif(btrim(ct.titles->>t.key), ''), t.title)`);
     const TITLE_COL = sql.raw(`t.title`);
 
     const [artifactRes, bodyRes, titleRes, gistRes] = await Promise.all([
-      this.db.execute(sql`select t.key as topic_key, t.number, t.title, coalesce(nullif(t.data->>'kind', ''), 'topic') as kind,
+      this.db.execute(sql`select t.key as topic_key, t.number, ${EFFECTIVE_TITLE} as title, coalesce(nullif(t.data->>'kind', ''), 'topic') as kind,
           t.project_key, u.seq, u.role, u.data->>'by' as by,
           coalesce(nullif(a->>'path', ''), nullif(a->>'link', ''), a->>'name', '') as snippet,
           a->>'name' as artifact_name, a->>'path' as artifact_path, a->>'link' as artifact_link,
@@ -1222,12 +1251,13 @@ export class WorkbenchQueryService {
             extract(epoch from u._updated_at)) as at
         from turns u
         join topics t on t.key = u.topic_key
+        ${CUSTOM_TITLES_JOIN}
         cross join lateral jsonb_array_elements(
           case when jsonb_typeof(u.data->'artifacts') = 'array' then u.data->'artifacts' else '[]'::jsonb end
         ) as a
         where ${matchExpr(ART_HAYSTACK)} and ${onNode('t', node)}
         order by at desc limit ${n}`),
-      this.db.execute(sql`select t.key as topic_key, t.number, t.title, coalesce(nullif(t.data->>'kind', ''), 'topic') as kind,
+      this.db.execute(sql`select t.key as topic_key, t.number, ${EFFECTIVE_TITLE} as title, coalesce(nullif(t.data->>'kind', ''), 'topic') as kind,
           t.project_key, u.seq, u.role, u.data->>'by' as by,
           substring(${SHOWN} from greatest(${posExpr(SHOWN)} - 40, 1) for 100) as snippet,
           'message'::text as source,
@@ -1235,27 +1265,34 @@ export class WorkbenchQueryService {
             case when jsonb_typeof(u.data->'started_at') = 'number' then (u.data->>'started_at')::float8 end,
             extract(epoch from u._updated_at)) as at
         from turns u join topics t on t.key = u.topic_key
+        ${CUSTOM_TITLES_JOIN}
         where ${matchExpr(SHOWN)} and ${onNode('t', node)}
         order by at desc limit ${n}`),
-      this.db.execute(sql`select t.key as topic_key, t.number, t.title, coalesce(nullif(t.data->>'kind', ''), 'topic') as kind,
-          t.project_key, null::int as seq, null::text as role, null::text as by, t.title as snippet,
+      this.db.execute(sql`select t.key as topic_key, t.number, ${EFFECTIVE_TITLE} as title, coalesce(nullif(t.data->>'kind', ''), 'topic') as kind,
+          t.project_key, null::int as seq, null::text as role, null::text as by, ${EFFECTIVE_TITLE} as snippet,
           'topic'::text as source, t.updated_at as at
-        from topics t where ${matchExpr(TITLE_COL)} and ${onNode('t', node)}
+        from topics t
+        ${CUSTOM_TITLES_JOIN}
+        where (${matchExpr(EFFECTIVE_TITLE)} or ${matchExpr(TITLE_COL)}) and ${onNode('t', node)}
         order by t.updated_at desc limit ${n}`),
-      this.db.execute(sql`select t.key as topic_key, t.number, t.title, coalesce(nullif(t.data->>'kind', ''), 'topic') as kind,
+      this.db.execute(sql`select t.key as topic_key, t.number, ${EFFECTIVE_TITLE} as title, coalesce(nullif(t.data->>'kind', ''), 'topic') as kind,
           t.project_key, null::int as seq, null::text as role, null::text as by,
           substring(${GIST_HAYSTACK} from greatest(${posExpr(GIST_HAYSTACK)} - 40, 1) for 100) as snippet,
           'gist'::text as source, t.updated_at as at
-        from topics t where t.data->'gist' is not null and ${matchExpr(GIST_HAYSTACK)} and ${onNode('t', node)}
+        from topics t
+        ${CUSTOM_TITLES_JOIN}
+        where t.data->'gist' is not null and ${matchExpr(GIST_HAYSTACK)} and ${onNode('t', node)}
         order by t.updated_at desc limit ${n}`),
     ]);
     // 搜的是 T 号（T514）：那个话题本身排第一；其次产物命中、标题/要点命中、对话正文，各自按时间新到旧
     const tNum: RegExpMatchArray | null = /^t\s*(\d{1,6})$/u.exec(needle);
     const numberRows: SearchRow[] = tNum
       ? asRows<SearchRow>(
-          await this.db.execute(sql`select t.key as topic_key, t.number, t.title, coalesce(nullif(t.data->>'kind', ''), 'topic') as kind,
-              t.project_key, null::int as seq, null::text as role, t.title as snippet, 'topic'::text as source, t.updated_at as at
-            from topics t where t.number = ${Number(tNum[1])} and coalesce(nullif(t.data->>'kind', ''), 'topic') = 'topic'
+          await this.db.execute(sql`select t.key as topic_key, t.number, ${EFFECTIVE_TITLE} as title, coalesce(nullif(t.data->>'kind', ''), 'topic') as kind,
+              t.project_key, null::int as seq, null::text as role, ${EFFECTIVE_TITLE} as snippet, 'topic'::text as source, t.updated_at as at
+            from topics t
+            ${CUSTOM_TITLES_JOIN}
+            where t.number = ${Number(tNum[1])} and coalesce(nullif(t.data->>'kind', ''), 'topic') = 'topic'
               and ${onNode('t', node)}
             order by t.updated_at desc limit 1`),
         )

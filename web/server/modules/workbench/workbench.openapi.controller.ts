@@ -24,16 +24,21 @@ function inboxFor(
   after?: string,
   limit?: string,
   waitMs?: string,
+  lookback?: string,
+  inFlight?: string,
 ): Promise<InboxResponse> {
   const a: number = Number(after ?? 0) || 0;
   const l: number = Math.min(Math.max(Number(limit ?? 100) || 100, 1), 500);
   const w: number = Number(waitMs ?? 0) || 0;
-  if (w <= 0) return svc.inbox(a, l, 0, undefined, node);
+  const useLookback: boolean = lookback === '1' || lookback === 'true';
+  const excludeOpIds: string[] = inFlight ? inFlight.split(',').map((s: string) => s.trim()).filter(Boolean) : [];
+  const opts = useLookback || excludeOpIds.length ? { lookback: useLookback, excludeOpIds } : undefined;
+  if (w <= 0) return svc.inbox(a, l, 0, undefined, node, opts);
   const ctrl = new AbortController();
   res.once('close', () => {
     if (!res.writableEnded) ctrl.abort();
   });
-  return svc.inbox(a, l, w, ctrl.signal, node);
+  return svc.inbox(a, l, w, ctrl.signal, node, opts);
 }
 
 function mustNode(v: string): string {
@@ -86,8 +91,10 @@ export class WorkbenchOpenApiController {
     @Query('after') after?: string,
     @Query('limit') limit?: string,
     @Query('wait_ms') waitMs?: string,
+    @Query('lookback') lookback?: string,
+    @Query('in_flight') inFlight?: string,
   ): Promise<InboxResponse> {
-    return inboxFor(this.svc, res, '', after, limit, waitMs);
+    return inboxFor(this.svc, res, '', after, limit, waitMs, lookback, inFlight);
   }
 
   @Post('ack')
@@ -142,8 +149,10 @@ export class WorkbenchNodeOpenApiController {
     @Query('after') after?: string,
     @Query('limit') limit?: string,
     @Query('wait_ms') waitMs?: string,
+    @Query('lookback') lookback?: string,
+    @Query('in_flight') inFlight?: string,
   ): Promise<InboxResponse> {
-    return inboxFor(this.svc, res, mustNode(node), after, limit, waitMs);
+    return inboxFor(this.svc, res, mustNode(node), after, limit, waitMs, lookback, inFlight);
   }
 
   @Post('ack')

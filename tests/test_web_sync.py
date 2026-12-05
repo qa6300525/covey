@@ -2948,7 +2948,7 @@ class RoomTest(WebCase):
         # The long poll waits beyond both received rows even while the first ack is outstanding.
         try:
             self.assertEqual(self.sync.inbox_once(async_slow=True, wait_ms=8000), 0)
-            self.assertIn(('GET', '/sync/inbox?after=2&limit=100&wait_ms=8000', 'Bearer ' + KEY), self.web.seen)
+            self.assertIn(('GET', '/sync/inbox?after=2&limit=100&lookback=1&in_flight=op-slow-1&wait_ms=8000', 'Bearer ' + KEY), self.web.seen)
             self.web.op('seen', 3, 'next-fast', TOPIC)
             self.assertEqual(self.sync.inbox_once(async_slow=True, wait_ms=8000), 1)
             self.assertIn('next-fast', [a['op_id'] for a in self.web.acks])

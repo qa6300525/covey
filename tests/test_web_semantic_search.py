@@ -309,7 +309,10 @@ class WebSemanticSearchTest(unittest.TestCase):
             )
 
         saved = ledger.get("op-sem-1")
-        self.assertEqual(saved["message"], "semantic_search ok")
+        self.assertEqual(saved["state"], "failed")
+        self.assertIn("重新搜索", saved["message"])
+        self.assertNotIn("手机打开停在中间", saved["message"])
+        self.assertEqual(acks[0][2]["results"][0]["state"], "done")
         ack_msg = acks[0][2]["results"][0]["message"]
         self.assertEqual(ack_msg, long_json)
         self.assertEqual(len(json.loads(ack_msg)["hits"]), 6)

@@ -41,6 +41,7 @@ import itertools
 import json
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -906,6 +907,22 @@ class WebSync:
 
     SLOW_INBOX_KINDS = frozenset({"settings", "tidy", "tidy_decide", "quota_refresh", "quota_config", "semantic_search"})
     FAST_INBOX_KINDS = frozenset({"file_preview", "file_open"})
+    # Operations whose full JSON body must not be persisted in the local inbox ledger:
+    # the initial online ack sends the raw JSON directly, while ledger retries report an explicit retryable failure
+    # (which the server's conditional WHERE state='new' update ignores if the original JSON was already committed).
+    EPHEMERAL_RESULT_RETRY_ERRORS = {
+        "semantic_search": "语义搜索结果回传中断，未保存原文，请重新搜索",
+        "file_preview": "文件预览结果回传中断，未保存原文，请重新预览",
+    }
+
+    @classmethod
+    def _finish_inbox_result(cls, ledger, op_id: str, kind_name: str, state: str, message: Any) -> str | None:
+        retry_err = cls.EPHEMERAL_RESULT_RETRY_ERRORS.get(kind_name) if state == "done" else None
+        if retry_err is not None:
+            ledger.finish(op_id, "failed", retry_err)
+            return str(message)
+        ledger.finish(op_id, state, message)
+        return None
 
     @staticmethod
     def lane_of(row) -> str:
@@ -929,12 +946,7 @@ class WebSync:
             ran = time.monotonic()
             with card_lanes.collecting() as later:
                 state, message = self.ops.run(row)
-            raw_message = None
-            if kind_name == "semantic_search" and state == "done":
-                raw_message = message
-                ledger.finish(op_id, state, "semantic_search ok")
-            else:
-                ledger.finish(op_id, state, message)
+            raw_message = self._finish_inbox_result(ledger, op_id, kind_name, state, message)
             run_ms = (time.monotonic() - ran) * 1000
             if row.get("topic_key"):
                 touched.append(str(row["topic_key"]))
@@ -955,7 +967,7 @@ class WebSync:
             self.client.request("POST", "/sync/ack", {"results": [{
                 "seq": seq,
                 "op_id": op_id,
-                "state": saved["state"],
+                "state": state if raw_message is not None else saved["state"],
                 "message": raw_message if raw_message is not None else saved["message"],
             }]})
             ledger.acked([op_id])
@@ -985,6 +997,7 @@ class WebSync:
         if effective_wait > INBOX_QUEUE_WAIT_MS and queued_inputs.topics_with_queue(self.env.state_dir):
             effective_wait = INBOX_QUEUE_WAIT_MS
         with self._in_flight_lock:
+            in_flight_ids = sorted(self._in_flight_ops)[:64]
             after, retry = ledger.poll(self._inbox_after, self._in_flight_ops)
         # An ack may have succeeded remotely even when its response was lost. Retry directly from the ledger.
         for offset in range(0, len(retry), 100):
@@ -992,6 +1005,10 @@ class WebSync:
             self.client.request("POST", "/sync/ack", {"results": chunk})
             ledger.acked([each["op_id"] for each in chunk])
         inbox_path = f"/sync/inbox?after={after}&limit=100"
+        if after > 0:
+            inbox_path += "&lookback=1"
+        if in_flight_ids:
+            inbox_path += "&in_flight=" + ",".join(urllib.parse.quote(op, safe="") for op in in_flight_ids)
         if effective_wait > 0:
             inbox_path += f"&wait_ms={effective_wait}"
         req_began = time.monotonic()
@@ -1056,11 +1073,7 @@ class WebSync:
                 ran = time.monotonic()
                 with card_lanes.collecting() as later:
                     state, message = self.ops.run(row)
-                if kind_name == "file_preview" and state == "done":
-                    raw_message = message
-                    ledger.finish(op_id, state, "file_preview ok")
-                else:
-                    ledger.finish(op_id, state, message)
+                raw_message = self._finish_inbox_result(ledger, op_id, kind_name, state, message)
                 timing = (kind_name, seq, (time.monotonic() - ran) * 1000)
                 if row.get("topic_key"):
                     tk = str(row["topic_key"])
@@ -1094,7 +1107,7 @@ class WebSync:
             results.append({
                 "seq": seq,
                 "op_id": op_id,
-                "state": saved["state"],
+                "state": state if raw_message is not None else saved["state"],
                 "message": raw_message if raw_message is not None else saved["message"],
             })
             try:
