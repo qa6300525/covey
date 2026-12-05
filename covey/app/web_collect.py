@@ -1575,11 +1575,15 @@ class Collector:
                 memory, library, version = [], [], ""
             from covey.core import project_checklist
             checklist_topics = sorted(project_checklist.active_topics(record))
-            item = web_sync.item("project", pid, {
+            body = {
                 "title": str(record.get("name") or ""), "goal": project_lead.lead_goal(record), "status": word, "status_reason": why,
                 "lead_topic_key": lead, "topic_keys": members, "checklist_topic_keys": checklist_topics,
                 "memory": memory, "memory_version": version, "library": library,
-                "started_at": web_pairing.moment(record.get("created_at")), "updated_at": web_pairing.moment(record.get("updated_at"))})
+                "started_at": web_pairing.moment(record.get("created_at")), "updated_at": web_pairing.moment(record.get("updated_at"))}
+            pat = projects.pinned_at(record)
+            if pat is not None:
+                body["pinned_at"] = pat
+            item = web_sync.item("project", pid, body)
             with self.shared.lock:
                 self.shared.project_rows[pid] = (basis, item)
             out.append(item)

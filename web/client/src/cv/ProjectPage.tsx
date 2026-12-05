@@ -14,7 +14,8 @@ import { ToneBar } from './ProjectsPage';
 import { Head } from './Head';
 import { setProjectRail, useUi } from './store';
 import { DurValue, Pill, Tile, useTick } from './ui';
-import { haltWords, isHalted, leadOf, metrics, ownTopics, projectNote, projectPill, toneCounts, type ProjectMetrics } from './projectData';
+import { haltWords, isHalted, isPinnedProject, leadOf, metrics, ownTopics, projectNote, projectPill, toneCounts, withProjectPinIntents, type ProjectMetrics } from './projectData';
+import { ProjectPinButton, useCanPinProject, useProjectPinIntents } from './PinBits';
 import { TopicBadge } from './RoleAvatar';
 import { ProjectOps } from './V34Bits';
 import { useOutboxOp } from './sendOp';
@@ -136,7 +137,10 @@ const ProjectPage: React.FC = () => {
   const ui = useUi();
   const { data: snap } = useSnapshot();
   const { data: rep } = useReport(key);
-  const p: SnapshotProject | undefined = snap?.projects.find((x: SnapshotProject) => x.key === key);
+  const projectIntents = useProjectPinIntents();
+  const canPinProject: boolean = useCanPinProject();
+  const rawP: SnapshotProject | undefined = snap?.projects.find((x: SnapshotProject) => x.key === key);
+  const p: SnapshotProject | undefined = rawP ? withProjectPinIntents([rawP], projectIntents, Date.now())[0] : undefined;
   if (!snap) return null;
   if (!p) {
     return (
@@ -166,6 +170,7 @@ const ProjectPage: React.FC = () => {
   const { tone: pillTone, text: pillText } = projectPill(p, topics.map(listTone), lead);
   const started: string = m.startedAt ? `${new Date(m.startedAt * 1000).toDateString() === new Date().toDateString() ? '今天' : shortTime(m.startedAt).split(' ')[0]} ${hhmm(m.startedAt)} 起` : '';
   const selTopic: string | undefined = rest.startsWith('/t/') ? decodeURIComponent(rest.slice(3)) : undefined;
+  const pinBtn = canPinProject || isPinnedProject(p) ? <ProjectPinButton p={p} className="btn sm a-hpin" label /> : null;
   return (
     <>
       <Head
@@ -178,6 +183,7 @@ const ProjectPage: React.FC = () => {
         right={
           desktop ? (
             <>
+              {pinBtn}
               {!isHalted(p) ? <ProjectOps key={p.key} p={p} /> : null}
               {started ? <span className="tag t">{started}</span> : null}
               <ProjectTabs base={base} view={view} />
@@ -195,7 +201,7 @@ const ProjectPage: React.FC = () => {
                 </button>
               ) : null}
             </>
-          ) : undefined
+          ) : pinBtn ?? undefined
         }
       />
       {isHalted(p) ? <HaltBar key={p.key} p={p} /> : !desktop ? <ProjectOps key={p.key} p={p} wrap /> : null}

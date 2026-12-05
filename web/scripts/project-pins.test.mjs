@@ -1,0 +1,89 @@
+// 专项置顶（project_pin / pinned_at）：排序置顶、豁免“更早的专项”、乐观更新与撤销、服务端参数校验与界面接入。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { OUTBOX_KINDS } from '../shared/api.interface.ts';
+import { byProjectStart, isEarlierProject, isPinnedProject, withProjectPinIntents } from '../client/src/cv/projectData.ts';
+import { pullPlan } from '../client/src/cv/opTrack.ts';
+import { projectPinShape } from '../server/modules/workbench/workbench.v4.ts';
+
+const DIR = path.dirname(fileURLToPath(import.meta.url));
+const src = (rel) => fs.readFileSync(path.join(DIR, '..', rel), 'utf8');
+
+const proj = (key, extra = {}) => ({
+  key,
+  title: `专项 ${key}`,
+  goal: '',
+  status: '在做',
+  status_reason: '',
+  lead_topic_key: `lead-${key}`,
+  started_at: 1000,
+  topic_keys: [],
+  memory: [],
+  library: [],
+  updated_at: 1000,
+  counts: { topics: 0, waiting: 0, running: 0 },
+  ...extra,
+});
+
+test('byProjectStart：置顶专项排在最前（先置顶的在前），未置顶按开专项时间新到旧排', () => {
+  const list = [
+    proj('new', { started_at: 5000 }),
+    proj('pin2', { started_at: 1000, pinned_at: 300 }),
+    proj('old', { started_at: 2000 }),
+    proj('pin1', { started_at: 500, pinned_at: 100 }),
+  ];
+  const ordered = [...list].sort(byProjectStart).map((p) => p.key);
+  assert.deepEqual(ordered, ['pin1', 'pin2', 'new', 'old']);
+});
+
+test('isEarlierProject：置顶专项永不自动归入“更早的专项”，即使多日无动静或已收起/做完', () => {
+  const now = 1000 + 30 * 86400;
+  const quietUnpinned = proj('p1', { updated_at: 1000 });
+  assert.equal(isEarlierProject(quietUnpinned, [], new Set(), now), true);
+
+  const quietPinned = proj('p2', { updated_at: 1000, pinned_at: 1500 });
+  assert.equal(isPinnedProject(quietPinned), true);
+  assert.equal(isEarlierProject(quietPinned, [], new Set(), now), false);
+  assert.equal(isEarlierProject({ ...quietPinned, status: '收起' }, [], new Set(), now), false);
+  assert.equal(isEarlierProject({ ...quietPinned, status: '做完' }, [], new Set(), now), false);
+});
+
+test('withProjectPinIntents：乐观置顶/取消置顶立即生效，超时后失效', () => {
+  const base = [proj('p1'), proj('p2', { pinned_at: 120 })];
+  const intents = new Map([
+    ['p1', { pinned: true, at: 200, t: 10000 }],
+    ['p2', { pinned: false, at: 210, t: 10000 }],
+  ]);
+  const applied = withProjectPinIntents(base, intents, 11000);
+  assert.equal(applied[0].pinned_at, 200);
+  assert.equal(applied[1].pinned_at, undefined);
+
+  const expired = withProjectPinIntents(base, intents, 40000);
+  assert.equal(expired[0].pinned_at, undefined);
+  assert.equal(expired[1].pinned_at, 120);
+});
+
+test('服务端：project_pin 参数校验、OUTBOX_KINDS 注册且长度 <= 16，pullPlan 拉取快照', () => {
+  assert.ok(OUTBOX_KINDS.includes('project_pin'));
+  assert.ok('project_pin'.length <= 16);
+  assert.deepEqual(projectPinShape({ pinned: true }, '', 'p1'), { pinned: true });
+  assert.deepEqual(projectPinShape({ pinned: true, at: 123.5 }, '', 'p1'), { pinned: true, at: 123.5 });
+  assert.deepEqual(projectPinShape({ pinned: false }, '', 'p1'), { pinned: false });
+  assert.ok('error' in projectPinShape({ pinned: true }, 't1', 'p1'));
+  assert.ok('error' in projectPinShape({ pinned: true }, '', ''));
+  assert.ok('error' in projectPinShape({ pinned: 'yes' }, '', 'p1'));
+  assert.ok('error' in projectPinShape({ pinned: true, at: -1 }, '', 'p1'));
+  assert.ok('error' in projectPinShape({ pinned: true, extra: 1 }, '', 'p1'));
+  assert.deepEqual(pullPlan({ kind: 'project_pin', project_key: 'p1', payload: { pinned: true } }), { all: [{ t: 'snapshot' }], follow: [] });
+});
+
+test('前端接入：侧栏、专项一览、专项详情与看板均接入专项置顶', () => {
+  assert.match(src('client/src/cv/Shell.tsx'), /ProjectPinButton/u);
+  assert.match(src('client/src/cv/ProjectsPage.tsx'), /isPinnedProject/u);
+  assert.match(src('client/src/cv/ProjectsPage.tsx'), /ProjectPinButton/u);
+  assert.match(src('client/src/cv/ProjectPage.tsx'), /ProjectPinButton/u);
+  assert.match(src('client/src/cv/Board.tsx'), /withProjectPinIntents/u);
+});

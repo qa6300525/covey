@@ -159,7 +159,7 @@ class Ops:
                        "council": self.council, "council_say": self.council_say, "council_decide": self.council_decide, "council_stop": self.council_stop,
                        "queue_edit": self.queue_edit, "queue_remove": self.queue_remove, "queue_steer": self.queue_steer,
                        "quota_refresh": self.quota_refresh, "quota_config": self.quota_config, "project_join": self.project_join,
-                       "topic_pin": self.topic_pin, "topic_archive": self.topic_archive}.get(kind)
+                       "project_pin": self.project_pin, "topic_pin": self.topic_pin, "topic_archive": self.topic_archive}.get(kind)
             if handler is None:
                 raise ValueError(f"不认识的操作：{kind[:20]}")
             chat = self.runtime.access.owner_chat()
@@ -684,6 +684,21 @@ class Ops:
         if pinned:
             return "已置顶" if changed else "已经置顶了"
         return "已取消置顶" if changed else "本来就没置顶"
+
+    # -- project_pin -------------------------------------------------------------------------------------------------------
+
+    def project_pin(self, state, chat, row, payload) -> str:
+        """置顶专项 on the page: ``payload.pinned`` pins or unpins the owner's project, ``payload.at`` (an unpin's 撤销) puts
+        it back where it was. Pinned projects stay at the top and are exempted from 更早的专项 and automatic idle folding."""
+        record = self.owned_project(state, chat, row, "置顶")
+        pinned = payload.get("pinned")
+        if not isinstance(pinned, bool):
+            raise ValueError("置顶还是取消置顶没说清")
+        pid = str(record["id"])
+        _, changed = projects.set_pin(state, pid, pinned, at=payload.get("at"))
+        if pinned:
+            return "已置顶专项" if changed else "这个专项已经置顶了"
+        return "已取消置顶专项" if changed else "这个专项本来就没置顶"
 
     # -- topic_archive -----------------------------------------------------------------------------------------------------
 

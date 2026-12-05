@@ -8,7 +8,8 @@ import { Dot, Pill, useTick } from './ui';
 import { STATES, TONE_KEYS } from './look.gen';
 import { byRecent, fmtDur, isRunningTone, isWaiting, pref, setPref, shortWhen, toneOf, TONE_RANK, type ToneKey } from './lib';
 import { isStopped, listTone } from './topicText';
-import { byProjectStart, isHalted, leadOf, projectNote, projectPill, toneCounts } from './projectData';
+import { byProjectStart, isHalted, isPinnedProject, leadOf, projectNote, projectPill, toneCounts, withProjectPinIntents } from './projectData';
+import { ProjectPinButton, useCanPinProject, useProjectPinIntents } from './PinBits';
 import { TopicBadge } from './RoleAvatar';
 import './projects.css';
 
@@ -44,7 +45,7 @@ interface View {
   rank: number;
 }
 
-const ProjectCard: React.FC<{ x: View; now: number }> = ({ x, now }) => {
+const ProjectCard: React.FC<{ x: View; now: number; canPin: boolean }> = ({ x, now, canPin }) => {
   const { p, lead } = x;
   const base: string = `/projects/${encodeURIComponent(p.key)}`;
   const tones: ToneKey[] = x.topics.map((t: SnapshotTopic) => x.tones.get(t.key) ?? listTone(t));
@@ -54,11 +55,13 @@ const ProjectCard: React.FC<{ x: View; now: number }> = ({ x, now }) => {
   const leadWaits: boolean = !!lead && isWaiting(lead);
   const shown: SnapshotTopic[] = x.hot.slice(0, HOT_SHOWN);
   const more: number = x.hot.length - shown.length;
+  const pinned: boolean = isPinnedProject(p);
   return (
-    <section className="pl-card">
+    <section className={`pl-card${pinned ? ' pinned' : ''}`}>
       <Link to={base} className="pl-head">
         <div className="pl-l1">
           <b className="pl-name">{p.title}</b>
+          {canPin || pinned ? <ProjectPinButton p={p} className="pl-pinb" /> : null}
           <Pill tone={pill.tone} text={pill.text} />
         </div>
         {goal ? <div className="pl-goal">{goal}</div> : null}
@@ -106,14 +109,17 @@ const ProjectCard: React.FC<{ x: View; now: number }> = ({ x, now }) => {
 const ProjectsPage: React.FC = () => {
   const { data: snap } = useSnapshot();
   const tidyOn: boolean = !!useTidy().data;
+  const projectIntents = useProjectPinIntents();
+  const canPinProject: boolean = useCanPinProject();
   const now: number = useTick(30000);
   const [oldOpen, setOldOpen] = useState<boolean>(() => pref('grp.old', '0') === '1');
   if (!snap) return null;
+  const projects: SnapshotProject[] = withProjectPinIntents(snap.projects, projectIntents, Date.now());
   const topics: SnapshotTopic[] = snap.topics.filter((t: SnapshotTopic) => t.kind === 'topic');
   const qKeys = new Set<string>(snap.questions.map((q) => q.topic_key));
   // 和侧栏一样读一个话题的状态：有题在等是等你；停住了跟看板走（点过“不管了”的不算）；其余按列表的颜色
   const toneFor = (t: SnapshotTopic): ToneKey => (qKeys.has(t.key) || isWaiting(t) ? 'waiting' : isStopped(t, now) ? 'stopped' : listTone(t));
-  const views: View[] = snap.projects.map((p: SnapshotProject): View => {
+  const views: View[] = projects.map((p: SnapshotProject): View => {
     const own: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key).sort(byRecent);
     const tones = new Map<string, ToneKey>(own.map((t: SnapshotTopic) => [t.key, toneFor(t)]));
     const k = (t: SnapshotTopic): ToneKey => tones.get(t.key) as ToneKey;
@@ -132,7 +138,7 @@ const ProjectsPage: React.FC = () => {
       rank: waitN || isHalted(p) ? 0 : hot.length || leadHot ? 1 : 2,
     };
   });
-  const quiet = (x: View): boolean => x.rank === 2 && (['做完', '收起', '已取消'].includes(x.p.status) || now - x.last > QUIET_DAYS * 86400);
+  const quiet = (x: View): boolean => !isPinnedProject(x.p) && x.rank === 2 && (['做完', '收起', '已取消'].includes(x.p.status) || now - x.last > QUIET_DAYS * 86400);
   const byStart = (a: View, b: View): number => byProjectStart(a.p, b.p);
   const live: View[] = views.filter((x: View) => !quiet(x)).sort(byStart);
   const old: View[] = views.filter(quiet).sort(byStart);
@@ -150,7 +156,7 @@ const ProjectsPage: React.FC = () => {
           {!views.length ? (
             <p className="pl-empty">{tidyOn ? '还没有专项。对管家说一件要做很久的事，它会开成专项；或在看板上点「整理」，Covey 会看看哪些话题该归到一起。' : '还没有专项。对管家说一件要做很久的事，它会开成专项。'}</p>
           ) : null}
-          {live.map((x: View) => <ProjectCard key={x.p.key} x={x} now={now} />)}
+          {live.map((x: View) => <ProjectCard key={x.p.key} x={x} now={now} canPin={canPinProject} />)}
           {old.length ? (
             <section className={`pl-old${oldOpen ? ' open' : ''}`}>
               <button type="button" className="pl-oldh" onClick={toggleOld} aria-expanded={oldOpen}>
@@ -161,8 +167,11 @@ const ProjectsPage: React.FC = () => {
               {oldOpen
                 ? old.map((x: View) => (
                     <Link key={x.p.key} to={`/projects/${encodeURIComponent(x.p.key)}`} className="pl-orow">
-                      <span className="pl-tt">{x.p.title}</span>
-                      <span className="pl-om">{x.topics.length} 个话题 · {x.p.status || '安静'} · {shortWhen(x.last, now)}</span>
+                      <span className="pl-orow-main">
+                        <span className="pl-tt">{x.p.title}</span>
+                        <span className="pl-om">{x.topics.length} 个话题 · {x.p.status || '安静'} · {shortWhen(x.last, now)}</span>
+                      </span>
+                      {canPinProject ? <ProjectPinButton p={x.p} className="pl-pinb" /> : null}
                     </Link>
                   ))
                 : null}

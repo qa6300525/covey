@@ -83,6 +83,7 @@ export const OP_NAME: Record<string, string> = {
   memory_undo: '撤销记忆',
   revisit_cancel: '取消定时回看',
   project_join: '收进专项',
+  project_pin: '置顶专项',
   quota_refresh: '刷新额度',
   quota_config: '监控配置',
   topic_pin: '置顶',

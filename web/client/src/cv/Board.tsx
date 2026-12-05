@@ -20,7 +20,8 @@ import { TidyPanel } from './Tidy';
 import { etaText, FALLBACK_FAILURE, listTone, progressNote, splitTitle } from './topicText';
 import { UsageBars } from './UsageBars';
 import { cachePct, costText, shownDays, spanOf, weekWord } from './usageData';
-import { askNumbers, asks, askSum, byProjectStart, haltWords, isHalted, type Asks } from './projectData';
+import { askNumbers, asks, askSum, byProjectStart, haltWords, isHalted, isPinnedProject, withProjectPinIntents, type Asks } from './projectData';
+import { useProjectPinIntents } from './PinBits';
 import { DismissButton, EndButton, RecoverActions, useBoardOn } from './RecoverBits';
 import { canDo } from './v34';
 import { RoleAvatar, TopicBadge } from './RoleAvatar';
@@ -440,12 +441,14 @@ const Board: React.FC = () => {
   const act: number = askSum(c);
   const running: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => toneOf(t) === 'running' && !qBy.has(t.key)).sort(byNumberDesc);
   const unseen: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => toneOf(t) === 'result').sort(byRecent);
-  const views: ProjectView[] = snap.projects.map((p: SnapshotProject): ProjectView => {
+  const projectIntents = useProjectPinIntents();
+  const projectList: SnapshotProject[] = withProjectPinIntents(snap.projects, projectIntents, Date.now());
+  const views: ProjectView[] = projectList.map((p: SnapshotProject): ProjectView => {
     const own: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key);
     return { p, tones: own.map(listTone), last: Math.max(p.updated_at, ...own.map((t: SnapshotTopic) => t.updated_at)) };
   });
-  // 专项按开的时间固定排（同侧栏、专项页，byProjectStart），话题有进展不挪位置；只按专项自己的状态把做完、收起、取消的放到后面
-  const ended = (x: ProjectView): number => (['做完', '收起', '已取消'].includes(x.p.status) ? 1 : 0);
+  // 专项按置顶优先、再按开的时间固定排（同侧栏、专项页，byProjectStart），话题有进展不挪位置；未置顶的做完、收起、取消放到后面
+  const ended = (x: ProjectView): number => (!isPinnedProject(x.p) && ['做完', '收起', '已取消'].includes(x.p.status) ? 1 : 0);
   views.sort((x: ProjectView, y: ProjectView) => ended(x) - ended(y) || byProjectStart(x.p, y.p));
   const feed: FeedItem[] = mergedFeed(st);
   // Covey 停推了（超过 3 分钟没同步）：右上和结论带都照实说，不再写“已同步”“都在掌握中”（T647 P1-C1）

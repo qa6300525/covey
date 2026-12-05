@@ -5,13 +5,14 @@ import React, { useSyncExternalStore } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { Pin } from 'lucide-react';
 import { toast } from 'sonner';
-import type { SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
+import type { SnapshotProject, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
 import { peerUrlForTopic } from '@client/src/api/peer';
 import { SNAPSHOT_KEY, newOpId, usePeerSettings, useSettings, useSettingsForTopic } from '@client/src/hooks/use-workbench';
 import { sendOp } from './sendOp';
 import { holdStill } from './flip';
 import { canDo } from './v34';
 import { INTENT_MS, PIN_LIMIT, canPinTopic, isPinned, pinnedTopics, withPinIntents, type PinIntent } from '@client/src/data/topicPins';
+import { isPinnedProject, withProjectPinIntents, type ProjectPinIntent } from './projectData';
 export { canPinTopic };
 
 const UNDO_MS = 5000;
@@ -117,6 +118,90 @@ export const PinButton: React.FC<{ t: SnapshotTopic; className?: string; label?:
         e.preventDefault();
         e.stopPropagation();
         pin(t, !on, (e.currentTarget as Element).closest('.a-tpw'));
+      }}
+    >
+      <Pin aria-hidden="true" className={on ? 'pin-on' : undefined} />
+      {label ? <span>{on ? '已置顶' : '置顶'}</span> : null}
+    </button>
+  );
+};
+
+/* ---- 专项置顶（project_pin）：置顶专项固定排在最前，且不会被自动放到“更早的专项”或自动收起 ---- */
+
+let projectIntents: ReadonlyMap<string, ProjectPinIntent> = new Map();
+const projectListeners = new Set<() => void>();
+function putProjectIntent(key: string, v: ProjectPinIntent | null): void {
+  const next = new Map(projectIntents);
+  if (v) next.set(key, v);
+  else next.delete(key);
+  projectIntents = next;
+  projectListeners.forEach((l: () => void) => l());
+}
+
+/** 还作数的专项置顶点击（侧栏、专项一览、专项页、看板叠到快照上画） */
+export const useProjectPinIntents = (): ReadonlyMap<string, ProjectPinIntent> =>
+  useSyncExternalStore(
+    (cb: () => void) => {
+      projectListeners.add(cb);
+      return () => projectListeners.delete(cb);
+    },
+    () => projectIntents,
+  );
+
+/** Covey 是否支持专项置顶（settings.ops 里有 project_pin） */
+export function useCanPinProject(): boolean {
+  const localOps: readonly string[] | undefined = useSettings().data?.data?.ops;
+  return canDo(localOps, 'project_pin');
+}
+
+/** 专项现在算不算置顶：先看还作数的点击，再看快照 */
+export function pinnedProjectNow(p: SnapshotProject, now: ReadonlyMap<string, ProjectPinIntent> = projectIntents): boolean {
+  return isPinnedProject(withProjectPinIntents([p], now, Date.now())[0]);
+}
+
+function pinProjectOp(qc: QueryClient, p: SnapshotProject, pinned: boolean, at?: number, row: Element | null = null): void {
+  const was: number | undefined = withProjectPinIntents([p], projectIntents, Date.now())[0].pinned_at;
+  const mark: ProjectPinIntent = { pinned, at: at ?? Date.now() / 1000, t: Date.now() };
+  holdStill(STILL_MS);
+  const keep = keepInPlace(row);
+  putProjectIntent(p.key, mark);
+  keep();
+  if (!pinned && typeof was === 'number') {
+    toast.message(`已取消置顶专项：${p.title}`, { action: { label: '撤销', onClick: () => pinProjectOp(qc, p, true, was) }, duration: UNDO_MS });
+  } else if (pinned && at === undefined) {
+    toast.success(`已置顶专项：${p.title}`, { description: '固定在专项顶部，不会自动移入「更早的专项」', duration: PINNED_MS });
+  }
+  const payload: Record<string, unknown> = pinned ? (at === undefined ? { pinned } : { pinned, at }) : { pinned };
+  void sendOp({ op_id: newOpId(), kind: 'project_pin', project_key: p.key, payload }, qc, undefined, undefined, INTENT_MS).then((r) => {
+    if (r.phase === 'done') return;
+    if (projectIntents.get(p.key) === mark) putProjectIntent(p.key, null);
+    if (r.phase === 'timeout') toast.message('置顶还在发件箱里，Covey 收到后会改');
+    else toast.error(r.message || (pinned ? '没置顶成' : '没取消成'));
+  });
+}
+
+/** 置顶、取消置顶一个专项（先按点的画，再发 project_pin） */
+export function usePinProject(): (p: SnapshotProject, pinned: boolean, row?: Element | null) => void {
+  const qc: QueryClient = useQueryClient();
+  return (p: SnapshotProject, pinned: boolean, row: Element | null = null) => pinProjectOp(qc, p, pinned, undefined, row);
+}
+
+/** 专项图钉按钮（开关）：已置顶是强调色实心图钉，未置顶是空心；label：页头带文字 */
+export const ProjectPinButton: React.FC<{ p: SnapshotProject; className?: string; label?: boolean }> = ({ p, className, label }) => {
+  useProjectPinIntents();
+  const pin = usePinProject();
+  const on: boolean = pinnedProjectNow(p);
+  return (
+    <button
+      type="button"
+      className={`${className ?? ''}${on ? ' on' : ''}`}
+      aria-pressed={on}
+      aria-label={on ? `取消置顶专项 ${p.title}` : `置顶专项 ${p.title}`}
+      title={on ? '已置顶（不会自动移入更早的专项），点一下取消' : '置顶专项：固定在顶部，不自动移入更早的专项'}
+      onClick={(e: React.MouseEvent) => {
+        e.preventDefault();
+        e.stopPropagation();
+        pin(p, !on, (e.currentTarget as Element).closest('.a-grph'));
       }}
     >
       <Pin aria-hidden="true" className={on ? 'pin-on' : undefined} />

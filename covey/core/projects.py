@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import math
 import re
 import threading
 import time
@@ -553,3 +554,45 @@ def reason_words(record) -> str:
     """What the card says of a project a guard paused ('' for any other record): 停住了 and the guard's words."""
     words = stop_reason(record)
     return f"停住了 · {words}" if words else ""
+
+
+PIN_SKEW = 60.0  # An ``at`` brought back by an unpin's 撤销 may be this far ahead of the Bridge's clock, no further.
+
+
+def _pin_seconds(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        return None
+    return float(value)
+
+
+def pinned_at(record):
+    """When ``record`` was pinned (epoch seconds), or None when it is not pinned."""
+    return _pin_seconds(record.get("pinned_at")) if isinstance(record, dict) else None
+
+
+def is_pinned(record) -> bool:
+    """Whether ``record`` is pinned (kept at the top and exempted from automatic idle folding / 更早的专项)."""
+    return pinned_at(record) is not None
+
+
+def set_pin(state_dir, project_id, pinned, at=None, now=None) -> tuple:
+    """Pin (``pinned``) or unpin ``project_id``; returns ``(record, changed)``. A pin keeps the ``pinned_at`` it already
+    has; a new pin uses ``at`` when given and valid (an unpin's 撤销 bringing its old position back), else ``now``."""
+    stamp = time.time() if now is None else now
+    wanted = _pin_seconds(at)
+    if wanted is not None and wanted > stamp + PIN_SKEW:
+        wanted = None
+    changed = []
+
+    def change(record):
+        current = pinned_at(record)
+        if pinned:
+            if current is None:
+                record["pinned_at"] = round(wanted if wanted is not None else stamp, 3)
+                changed.append(True)
+        elif "pinned_at" in record:
+            record.pop("pinned_at", None)
+            changed.append(True)
+
+    saved = update(state_dir, project_id, change)
+    return saved, bool(changed)

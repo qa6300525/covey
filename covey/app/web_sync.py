@@ -844,6 +844,40 @@ class WebSync:
         finally:
             self.post_lock.release()
 
+    def patch_project(self, project_id) -> int:
+        """Push the updated project item (e.g. after ``project_pin``) before the ack so the page sees ``pinned_at`` at once."""
+        with self.shared.lock:
+            kept = self.shared.project_rows.get(project_id)
+        if kept is None:
+            return 0
+        item = kept[1]
+        data = dict(item.get("data") or {})
+        from covey.core import projects as core_projects
+        record = core_projects.read_record(self.env.state_dir, project_id)
+        if not record:
+            return 0
+        pat = core_projects.pinned_at(record)
+        if pat is None:
+            data.pop("pinned_at", None)
+        else:
+            data["pinned_at"] = pat
+        made = web_sync.item("project", project_id, data)
+        if made["rev"] == item["rev"]:
+            return 0
+        if not self.post_lock.acquire(blocking=False):
+            return 0
+        try:
+            self.client.request("POST", "/sync/upsert", {"items": [made], "deleted": []})
+            with self.backlog_lock:
+                self.sent[("project", project_id)] = made["rev"]
+            self.sent_changed = True
+            return 1
+        except Exception as exc:  # noqa: BLE001 - the ack goes on; the next look builds the project all the same
+            self.runtime.log(f"web sync project before ack failed: {self.why(exc) or type(exc).__name__}")
+            return 0
+        finally:
+            self.post_lock.release()
+
     def prune_rewound_turns(self, topic_key: str, payload: Any) -> None:
         """Delete stale turn rows above the rewound seq from the web store immediately so discarded trajectory never reappears."""
         seq = payload.get("seq") if isinstance(payload, dict) else None
@@ -1049,6 +1083,9 @@ class WebSync:
                     self.settings_due = True  # Preselect refresh runs asynchronously so launch ack is not blocked.
                 if kind_name == "tidy_decide":
                     self.tidy_stamps, wanted = None, True  # Pushed below, before the ack, as the settings are.
+                if kind_name == "project_pin" and state == "done" and row.get("project_key"):
+                    self.collector.mark("projects")
+                    self.patch_project(str(row["project_key"]))
                 if kind_name in PATCHES and state == "done" and row.get("topic_key"):
                     self.patch_topic(str(row["topic_key"]), kind_name)  # 看过, 不管了, 置顶: the topic's flag on the page with the ack.
             elif known.get("state") == "received":

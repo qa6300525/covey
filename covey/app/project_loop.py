@@ -268,7 +268,8 @@ def room_possible(state_dir, now=None) -> bool:
     folded away for it (what a proposal of 整理专项 asks before it is shown)."""
     if projects.active_count(state_dir) < projects.MAX_ACTIVE:
         return True
-    return any(rests and quiet >= ROOM_IDLE for quiet, _, rests in quietest(state_dir, now))
+    return any(rests and quiet >= ROOM_IDLE and not projects.is_pinned(record)
+               for quiet, record, rests in quietest(state_dir, now))
 
 
 def make_room(state_dir, log=None, now=None) -> Room:
@@ -282,12 +283,12 @@ def make_room(state_dir, log=None, now=None) -> Room:
     now = time.time() if now is None else now
     ranked = quietest(state_dir, now)
     for quiet, record, rests in ranked:
-        if not rests or quiet < ROOM_IDLE:
+        if not rests or quiet < ROOM_IDLE or projects.is_pinned(record):
             continue
         days, done = max(1, int(quiet // 86400)), []
 
         def change(data):
-            if data.get("state") != projects.ACTIVE:
+            if data.get("state") != projects.ACTIVE or projects.is_pinned(data):
                 return
             data["state"], data["state_reason"] = projects.PAUSED, projects.IDLE
             data["idle"] = {"at": now, "days": days, "by": "room"}
@@ -934,15 +935,17 @@ class ProjectLoop:
 
     def rest(self, record, state, now) -> None:
         """Nothing to do: folded away once ``projects.idle_seconds()`` have passed since anything happened (a task ended, a receipt came, the
-        owner spoke, the project was opened or opened again). The pause card is not sent and nothing is asked."""
+        owner spoke, the project was opened or opened again). Pinned projects are kept active and not auto-folded. The pause card is not sent and nothing is asked."""
         pid = record["id"]
         self.unstall(record, state)  # Nothing left to do: a reminder of a stall is over.
+        if projects.is_pinned(record):
+            return
         if now - quiet_since(state, record) < projects.idle_seconds():
             return
         days = projects.idle_days()
 
         def change(data):
-            if data.get("state") != projects.ACTIVE:
+            if data.get("state") != projects.ACTIVE or projects.is_pinned(data):
                 return
             data["state"], data["state_reason"] = projects.PAUSED, projects.IDLE
             data["idle"] = {"at": now, "days": days}

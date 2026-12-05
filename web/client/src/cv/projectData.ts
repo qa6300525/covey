@@ -16,15 +16,56 @@ export function haltWords(p: Pick<SnapshotProject, 'status' | 'status_reason'>):
   return p.status_reason ? `停住了 · ${p.status_reason}` : '停住了';
 }
 
-/** 专项的固定顺序，侧栏、专项页、看板共用：新开的在前（started_at 是 Covey 记的开专项时间），同秒按 key；旧数据没有 started_at 的排最后。
+/** 专项是否已置顶（Covey 推来的 pinned_at，正数秒）。 */
+export const isPinnedProject = (p: Pick<SnapshotProject, 'pinned_at'>): boolean =>
+  typeof p.pinned_at === 'number' && Number.isFinite(p.pinned_at) && p.pinned_at > 0;
+
+/** 刚点过专项置顶/取消置顶的乐观状态（等待快照同步期间生效）。 */
+export interface ProjectPinIntent {
+  pinned: boolean;
+  at: number;
+  t: number;
+}
+export const PROJECT_PIN_INTENT_MS = 15000;
+
+export function withProjectPinIntents<T extends Pick<SnapshotProject, 'key' | 'pinned_at'>>(
+  projects: readonly T[],
+  intents: ReadonlyMap<string, ProjectPinIntent>,
+  nowMs: number,
+): T[] {
+  if (!intents.size) return projects as T[];
+  let changed = false;
+  const out = projects.map((p: T): T => {
+    const i: ProjectPinIntent | undefined = intents.get(p.key);
+    if (!i || nowMs - i.t > PROJECT_PIN_INTENT_MS) return p;
+    const cur: boolean = isPinnedProject(p);
+    if (i.pinned === cur && (!i.pinned || p.pinned_at === i.at)) return p;
+    changed = true;
+    if (i.pinned) return { ...p, pinned_at: i.at };
+    const rest: T = { ...p };
+    delete (rest as { pinned_at?: number }).pinned_at;
+    return rest;
+  });
+  return changed ? out : (projects as T[]);
+}
+
+/** 专项的固定顺序，侧栏、专项页、看板共用：置顶的排在最前（先置顶的在前、新置顶的在后，已有的不挪）；
+ * 未置顶的按开的时间固定排、新开的在前（started_at 是 Covey 记的开专项时间），同秒按 key；旧数据没有 started_at 的排最后。
  * 不看话题的动静和专项状态：话题有进展、有题等你时专项不挪位置，那些靠角标和色条看；专项里的话题照旧按动静排 */
-type ProjectOrd = Pick<SnapshotProject, 'key' | 'started_at'>;
-export const byProjectStart = (a: ProjectOrd, b: ProjectOrd): number => (b.started_at ?? 0) - (a.started_at ?? 0) || a.key.localeCompare(b.key);
+type ProjectOrd = Pick<SnapshotProject, 'key' | 'started_at' | 'pinned_at'>;
+export const byProjectStart = (a: ProjectOrd, b: ProjectOrd): number => {
+  const ap: number = isPinnedProject(a) ? 0 : 1;
+  const bp: number = isPinnedProject(b) ? 0 : 1;
+  if (ap !== bp) return ap - bp;
+  if (ap === 0) return (a.pinned_at as number) - (b.pinned_at as number) || a.key.localeCompare(b.key);
+  return (b.started_at ?? 0) - (a.started_at ?? 0) || a.key.localeCompare(b.key);
+};
 
 export const QUIET_DAYS = 3;
 
-/** 侧栏更早的专项：用全体成员判断活跃度，归档只隐藏话题，不改变专项分区。 */
+/** 侧栏更早的专项：用全体成员判断活跃度，归档只隐藏话题，不改变专项分区；置顶的专项永不自动归入更早的专项。 */
 export function isEarlierProject(p: SnapshotProject, members: SnapshotTopic[], qKeys: ReadonlySet<string>, now: number): boolean {
+  if (isPinnedProject(p)) return false;
   const active = members.some((t: SnapshotTopic) => isWaiting(t) || qKeys.has(t.key) || isStopped(t, now) || isRunning(t));
   const last = Math.max(p.updated_at, ...members.map((t: SnapshotTopic) => t.updated_at));
   return !active && !isHalted(p) && (['做完', '收起', '已取消'].includes(p.status) || now - last > QUIET_DAYS * 86400);

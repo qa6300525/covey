@@ -37,7 +37,7 @@ LEDGER_KEPT = 2000
 KINDS = ("say", "answer", "stop", "reopen", "seen", "forget", "tidy", "settings", "dismiss", "tidy_decide", "launch", "switch",
          "memory_fix", "recover", "login", "project_finish", "project_stop", "memory_undo", "revisit_cancel",
          "file_preview", "file_open", "semantic_search", "edit_resend", "end", "council", "council_say", "council_decide", "council_stop",
-         "queue_edit", "queue_remove", "queue_steer", "quota_refresh", "quota_config", "project_join", "topic_pin", "topic_archive")
+         "queue_edit", "queue_remove", "queue_steer", "quota_refresh", "quota_config", "project_join", "project_pin", "topic_pin", "topic_archive")
 TYPES = ("project", "topic", "turn", "question", "settings", "collab")
 SETTINGS_KEY = "settings"  # The one ``settings`` item's key (app/web_settings.py).
 USAGE_KEY = "usage"  # The ``settings`` item of 本周用量 as the bot menu's card counts it (app/web_settings.py usage).

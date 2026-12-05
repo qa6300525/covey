@@ -55,6 +55,7 @@ export function pullPlan(
   const kind: string = body.kind;
   // seen、topic_pin（v59 置顶）：回执前 Covey 已把话题条目推上来，乐观更新也先改好了，不用再取
   if (kind === 'seen' || kind === 'topic_pin' || (kind === 'topic_archive' && body.topic_key)) return { all: [], follow: [] };
+  if (kind === 'project_pin') return { all: [{ t: 'snapshot' }], follow: [] };
   const own: Pull[] = [];
   if (body.topic_key) own.push({ t: 'turns', key: body.topic_key });
   if (body.payload?.room === true) own.push({ t: 'room' });

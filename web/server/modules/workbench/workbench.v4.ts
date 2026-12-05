@@ -327,6 +327,17 @@ export function topicPinShape(payload: Record<string, unknown>, topicKey: string
   return { pinned: payload.pinned, at: payload.at };
 }
 
+/** 置顶、取消置顶专项：要 project_key、不带 topic_key，payload 是 pinned（真假）和可选的 at（撤销时放回原位，正数秒） */
+export function projectPinShape(payload: Record<string, unknown>, topicKey: string, projectKey: string): { pinned: boolean; at?: number } | { error: string } {
+  if (!projectKey || topicKey) return { error: 'project_pin 要 project_key、不带 topic_key' };
+  const extra = Object.keys(payload).filter((k: string) => k !== 'pinned' && k !== 'at');
+  if (extra.length) return { error: `project_pin 不认识 ${extra[0]}` };
+  if (typeof payload.pinned !== 'boolean') return { error: 'project_pin 的 pinned 要是 true 或 false' };
+  if (payload.at === undefined) return { pinned: payload.pinned };
+  if (typeof payload.at !== 'number' || !Number.isFinite(payload.at) || payload.at <= 0) return { error: 'project_pin 的 at 要是正数（秒）' };
+  return { pinned: payload.pinned, at: payload.at };
+}
+
 /** v60：网页侧栏话题归档、取消归档（记保留偏好）或一键扫描/撤销批次 */
 export function topicArchiveShape(
   payload: Record<string, unknown>,

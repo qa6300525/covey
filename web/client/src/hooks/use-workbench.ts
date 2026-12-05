@@ -426,7 +426,7 @@ export const useSendOutbox = () => {
       void trackOp(qc, vars);
       if (vars.topic_key) void qc.invalidateQueries({ queryKey: turnsKey(vars.topic_key) });
       if (vars.payload?.room === true) void qc.invalidateQueries({ queryKey: ROOM_KEY });
-      if (vars.kind !== 'seen' && vars.kind !== 'topic_pin') void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
+      if (vars.kind !== 'seen' && vars.kind !== 'topic_pin' && vars.kind !== 'project_pin') void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
     },
   });
 };

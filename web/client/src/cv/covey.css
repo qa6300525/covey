@@ -1136,10 +1136,10 @@ a.rtl-nm:hover span:last-child{color:var(--accent-t)}
 .cv .a-side .a-minisep{display:block;height:1px;margin:6px 8px;background:var(--line)}
 .cv .a-side .a-pinb{flex:none;display:grid;place-items:center;width:0;height:22px;margin-right:0;padding:0;border:0;border-radius:5px;overflow:hidden;background:none;color:var(--t3);cursor:pointer;opacity:0;pointer-events:none;transition:opacity .12s,background .12s,color .12s}
 .cv .a-side .a-pinb svg{width:13px;height:13px}
-.cv .a-side .a-tprow:hover .a-pinb,.cv .a-side .a-tprow:focus-within .a-pinb{width:22px;margin-right:2px;opacity:1;pointer-events:auto}
+.cv .a-side .a-tprow:hover .a-pinb,.cv .a-side .a-tprow:focus-within .a-pinb,.cv .a-side .a-grph:hover .a-pinb,.cv .a-side .a-grph:focus-within .a-pinb{width:22px;margin-right:2px;opacity:1;pointer-events:auto}
 .cv .a-side.drawer-side .a-pinb{width:22px;margin-right:2px;opacity:.75;pointer-events:auto}
 @media (hover:hover){.cv .a-side .a-pinb:hover{background:var(--hover);color:var(--t1)}}
-.cv .a-side .a-tpw.pinned .a-pinb{width:22px;margin-right:2px;opacity:1;pointer-events:auto;color:var(--a1)}
-@media (hover:hover){.cv .a-side .a-tpw.pinned .a-pinb:hover{background:var(--hover);color:var(--a1)}}
+.cv .a-side .a-tpw.pinned .a-pinb,.cv .a-side .a-grph.pinned .a-pinb{width:22px;margin-right:2px;opacity:1;pointer-events:auto;color:var(--a1)}
+@media (hover:hover){.cv .a-side .a-tpw.pinned .a-pinb:hover,.cv .a-side .a-grph.pinned .a-pinb:hover{background:var(--hover);color:var(--a1)}}
 .cv .a-side .a-pinb .pin-on{fill:currentColor}
 .cv .a-side :is(.a-nav,.a-tp,.a-gname,.a-chev,.a-more,.a-archive-toggle,.sidelink,.ss-h,.ss-more,.a-pinb):focus-visible{outline:2px solid var(--a1);outline-offset:-2px;border-radius:6px}

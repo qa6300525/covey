@@ -24,12 +24,12 @@ import { setBadgeStyle, setCollapsed, setMenu, setPalette, useUi, type UiState }
 import { notePath } from './navBack';
 import { BADGE_STYLES, PALETTES, paletteMeta } from './palettes';
 import { listTone } from './topicText';
-import { askNumbers, asks, askSum, byProjectStart, haltWords, isEarlierProject, isHalted, QUIET_DAYS, stoppedSet, type Asks } from './projectData';
+import { askNumbers, asks, askSum, byProjectStart, haltWords, isEarlierProject, isHalted, isPinnedProject, QUIET_DAYS, stoppedSet, withProjectPinIntents, type Asks, type ProjectPinIntent } from './projectData';
 import { TopicDragOn, topicDragProps, useJoinDrop } from './ProjectJoin';
 import { joinable } from './joinPlan';
 import { canDo } from './v34';
 import { useStaleReload } from './staleReload';
-import { canPinTopic, PinButton, usePinIntents } from './PinBits';
+import { canPinTopic, PinButton, ProjectPinButton, usePinIntents, useProjectPinIntents } from './PinBits';
 import { useFlip } from './flip';
 import { isPinned, pinnedTopics, pinsShown, withPinIntents, type PinIntent } from '@client/src/data/topicPins';
 import './covey.css';
@@ -268,10 +268,17 @@ const MiniTopics: React.FC<{
 };
 
 /** 快照叠上还作数的置顶点击（PinBits.tsx）：抽屉关着或刚点完时，自己刚点的也马上画出来 */
-function withPins(snap: SnapshotResponse | undefined, intents: ReadonlyMap<string, PinIntent>): SnapshotResponse | undefined {
-  if (!snap || !intents.size) return snap;
-  const topics = withPinIntents(snap.topics, intents, Date.now());
-  return topics === snap.topics ? snap : { ...snap, topics: topics as SnapshotTopic[] };
+function withPins(
+  snap: SnapshotResponse | undefined,
+  intents: ReadonlyMap<string, PinIntent>,
+  projectIntents: ReadonlyMap<string, ProjectPinIntent>,
+): SnapshotResponse | undefined {
+  if (!snap || (!intents.size && !projectIntents.size)) return snap;
+  const nowMs: number = Date.now();
+  const topics = withPinIntents(snap.topics, intents, nowMs);
+  const projects = withProjectPinIntents(snap.projects, projectIntents, nowMs);
+  if (topics === snap.topics && projects === snap.projects) return snap;
+  return { ...snap, topics: topics as SnapshotTopic[], projects: projects as SnapshotProject[] };
 }
 
 interface SideProject {
@@ -383,9 +390,10 @@ const ProjectGroup: React.FC<{
   snap: SnapshotResponse;
   stoppedKeys: ReadonlySet<string>;
   canPinFor: (t: SnapshotTopic) => boolean;
+  canPinProject: boolean;
   onArchive: (t: SnapshotTopic, archived: boolean) => void;
   onRename: (t: SnapshotTopic, title: string) => void;
-}> = ({ x, snap, stoppedKeys, canPinFor, onArchive, onRename }) => {
+}> = ({ x, snap, stoppedKeys, canPinFor, canPinProject, onArchive, onRename }) => {
   const loc = useLocation();
   const { p } = x;
   const base: string = `/projects/${encodeURIComponent(p.key)}`;
@@ -436,9 +444,10 @@ const ProjectGroup: React.FC<{
   const leadBusy: boolean = !!lead && (isRunning(lead) || isWaiting(lead));
   // 从侧栏拖来的话题放在这一组上就收进这个专项（v38 project_join）；收进了就展开，看得到它（不记成偏好）
   const drop = useJoinDrop(p, snap.projects, () => setOpen(true));
+  const pinned: boolean = isPinnedProject(p);
   return (
     <div className={`a-grp${show ? ' open' : ''}${drop.cls}`} {...drop.props}>
-      <div className={`a-grph${onProject ? ' on' : ''}`}>
+      <div className={`a-grph${onProject ? ' on' : ''}${pinned ? ' pinned' : ''}`}>
         <button type="button" className="a-chev" aria-label={show ? `收起 ${p.title}` : `展开 ${p.title}`} aria-expanded={show} onClick={toggle}>
           <ChevronRight />
         </button>
@@ -449,6 +458,7 @@ const ProjectGroup: React.FC<{
           </span>
           <MarqueeTitle text={p.title} className="a-gtitle" />
         </Link>
+        {canPinProject || pinned ? <ProjectPinButton p={p} className="a-pinb" /> : null}
         {cnt}
       </div>
       {drop.hint}
@@ -568,6 +578,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
   const localOps: readonly string[] | undefined = settingsQuery.data?.data?.ops;
   const peerOps: readonly string[] | undefined = peerSettingsQuery.data?.data?.ops;
   const canPinFor = useCallback((t: SnapshotTopic): boolean => canPinTopic(t, localOps, peerOps), [localOps, peerOps]);
+  const canPinProject: boolean = canDo(localOps, 'project_pin');
   const canAutoArchive: boolean = canDo(localOps, 'topic_archive');
   const [scanningArch, setScanningArch] = useState<boolean>(false);
   // 桌面上展开的侧栏里，普通话题能拖到专项上（v38，Covey 认 project_join 才开）；手机抽屉不开，不和滑动、侧栏手势抢
@@ -860,7 +871,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
                 </div>
               ) : null}
               {live.map((x: SideProject) => (
-                <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} canPinFor={canPinFor} onArchive={handleArchive} onRename={handleRename} />
+                <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} canPinFor={canPinFor} canPinProject={canPinProject} onArchive={handleArchive} onRename={handleRename} />
               ))}
               {old.length ? (
                 <section className={`a-archive${oldOpen ? ' open' : ''}`} aria-label="更早的专项">
@@ -873,7 +884,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
                   {oldOpen ? (
                     <div className="a-archive-list" id={`${drawer ? 'drawer' : 'side'}-earlier-projects`}>
                       {old.map((x: SideProject) => (
-                        <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} canPinFor={canPinFor} onArchive={handleArchive} onRename={handleRename} />
+                        <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} canPinFor={canPinFor} canPinProject={canPinProject} onArchive={handleArchive} onRename={handleRename} />
                       ))}
                     </div>
                   ) : null}
@@ -1030,11 +1041,12 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
 const Sidebar: React.FC<{ mini: boolean; drawer?: boolean; open?: boolean; onSearch: () => void }> = ({ mini, drawer, open = true, onSearch }) => {
   const { data } = useSnapshot();
   const intents = usePinIntents();
+  const projectIntents = useProjectPinIntents();
   const [held, setHeld] = useState<SnapshotResponse | undefined>(data);
   // 只有抽屉用得着留一份：开着时跟着换，关着时不动（还没有留过就先留下第一份）
   if (drawer && (open || !held) && held !== data) setHeld(data);
   const raw: SnapshotResponse | undefined = !drawer || open ? data : held ?? data;
-  const shown: SnapshotResponse | undefined = useMemo(() => withPins(raw, intents), [raw, intents]);
+  const shown: SnapshotResponse | undefined = useMemo(() => withPins(raw, intents, projectIntents), [raw, intents, projectIntents]);
   if (!shown) return null;
   return <SidebarBody data={shown} mini={mini} drawer={drawer} open={open} onSearch={onSearch} />;
 };
