@@ -166,8 +166,10 @@ class CouncilCards:
 
         if kind == view.STOP_KIND:
             def _do_stop() -> None:
-                model_council.stop_council(state, tid, cid)
-                self.refresh(ctx, tid, cid, create=False)
+                env = getattr(self, "env", None)
+                model_council.stop_council(state, tid, cid, env=env, ctx=ctx)
+                if env is None or getattr(env, "council_cards", None) is None:
+                    self.refresh(ctx, tid, cid, create=False)
 
             after_ack(_do_stop)
             return OUTCOMES["stopped"]
@@ -180,6 +182,7 @@ class CouncilCards:
             if env is not None:
                 try:
                     model_council.decide_council(env, app_obj, state, chat, tid, cid)
+                    return
                 except ValueError as exc:
                     self.runtime.log(f"council card decide refused council={cid[:12]}: {exc}")
             self.refresh(ctx, tid, cid, create=False)
@@ -223,9 +226,7 @@ def maybe_handle_topic_message(
         if "covey-mention:model:" in clean:
             return False
         if STOP_DISCUSS_RE.match(clean):
-            cards = getattr(env, "council_cards", None)
-            touch = getattr(env, "web_touch", None)
-            model_council.stop_council(state, topic_id, cid, on_update=lambda: (touch(topic_id) if callable(touch) else None, cards.refresh(ctx, topic_id, cid, create=False) if cards is not None else None))
+            model_council.stop_council(state, topic_id, cid, env=env, ctx=ctx)
             return True
         m_dec = DECIDE_TEXT_RE.match(clean)
         if clean.startswith("/") and not m_dec:
@@ -234,20 +235,12 @@ def maybe_handle_topic_message(
         topic_title = str(meta.get("title") or "")
         raw_dir = str(meta.get("workdir") or getattr(ctx, "workdir", "") or "").strip()
         workdir = Path(raw_dir) if raw_dir else None
-        cards = getattr(env, "council_cards", None)
-        touch = getattr(env, "web_touch", None)
-
-        def _sync() -> None:
-            if callable(touch):
-                touch(topic_id)
-            if cards is not None:
-                cards.refresh(ctx, topic_id, cid)
 
         try:
             if m_dec and active_chatroom.get("status") == "awaiting_owner":
                 note_txt = m_dec.group(1).strip()
                 model_council.decide_council(
-                    env, bridge_app, state, chat_id, topic_id, cid, owner_note=note_txt, message_id=message_id, on_update=_sync
+                    env, bridge_app, state, chat_id, topic_id, cid, owner_note=note_txt, message_id=message_id
                 )
             else:
                 model_council.interject_council(
@@ -261,7 +254,6 @@ def maybe_handle_topic_message(
                     message_id=message_id,
                     topic_title=topic_title,
                     workdir=workdir,
-                    on_update=_sync,
                 )
             return True
         except ValueError as exc:
@@ -303,15 +295,7 @@ def maybe_handle_topic_message(
         topic_title = str(meta.get("title") or "")
         raw_dir = str(meta.get("workdir") or getattr(ctx, "workdir", "") or "").strip()
         workdir = Path(raw_dir) if raw_dir else None
-        cards = getattr(env, "council_cards", None)
-        touch = getattr(env, "web_touch", None)
         cid = f"mc-fs-{message_id[-16:]}"
-
-        def _sync_start() -> None:
-            if callable(touch):
-                touch(topic_id)
-            if cards is not None:
-                cards.refresh(ctx, topic_id, cid)
 
         try:
             model_council.start_council(
@@ -326,7 +310,6 @@ def maybe_handle_topic_message(
                 workdir=workdir,
                 message_id_override=message_id,
                 council_id_override=cid,
-                on_update=_sync_start,
             )
             return True
         except ValueError as exc:

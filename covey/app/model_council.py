@@ -49,6 +49,117 @@ _STOP_EVENTS: dict[str, threading.Event] = {}
 _SYNTHESIS: set[tuple[Path, str, str]] = set()
 
 
+class _StopSignal(threading.Event):
+    """Stop event that distinguishes explicit owner stop from handoff to host synthesis."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reason: str = ""
+
+    def trigger(self, reason: str) -> None:
+        self.reason = str(reason or "")
+        self.set()
+
+
+def _trigger_signal(ev: threading.Event | None, reason: str) -> None:
+    if ev is None:
+        return
+    if isinstance(ev, _StopSignal):
+        ev.trigger(reason)
+    else:
+        ev.set()
+
+
+def _is_handed_to_decide(stop_event: threading.Event | None) -> bool:
+    return str(getattr(stop_event, "reason", "") or "") == "decide"
+
+
+def _resolve_card_ctx(env, ctx):
+    if ctx is not None:
+        return ctx
+    topics = getattr(env, "topics", None) if env is not None else None
+    apps = getattr(topics, "apps", None) if topics is not None else None
+    if isinstance(apps, dict) and apps:
+        default_name = getattr(topics, "default", "")
+        chosen = apps.get(default_name) or next(iter(apps.values()), None)
+        harness = getattr(chosen, "harness", None)
+        if harness is not None:
+            return getattr(harness, "context", None)
+    return None
+
+
+def _council_notifier(
+    env,
+    ctx,
+    topic_id: str,
+    council_id: str,
+    *,
+    on_update=None,
+    refresh_card: bool = True,
+    create_card: bool = False,
+):
+    """Unified dual-end notifier: one web refresh and one Feishu card refresh."""
+    cards = getattr(env, "council_cards", None) if env is not None else None
+    touch = getattr(env, "web_touch", None) if env is not None else None
+    card_ctx = _resolve_card_ctx(env, ctx)
+
+    def _notify() -> None:
+        if on_update is not None:
+            council_shared.notify_sync(on_update)
+        elif callable(touch):
+            council_shared.notify_sync(lambda: touch(topic_id))
+        if refresh_card and cards is not None and card_ctx is not None:
+            cards.refresh(card_ctx, topic_id, council_id, create=create_card)
+
+    return _notify
+
+
+def _mutate_record(
+    state: Path,
+    topic_id: str,
+    council_id: str,
+    record: dict[str, Any],
+    rec_lock: threading.Lock,
+    mutator,
+) -> tuple[bool, Any]:
+    changed, saved, result = store_mc.mutate_council(state, topic_id, council_id, mutator)
+    if isinstance(saved, dict):
+        with rec_lock:
+            record.clear()
+            record.update(saved)
+    return changed, result
+
+
+def _commit_guest_result(
+    state: Path,
+    topic_id: str,
+    council_id: str,
+    record: dict[str, Any],
+    rec_lock: threading.Lock,
+    *,
+    guest_key: str = "",
+    guest_session: dict[str, Any] | None = None,
+    entry_round: int | None = None,
+    entry_fields: dict[str, Any] | None = None,
+    msg_id: str = "",
+    msg_fields: dict[str, Any] | None = None,
+) -> bool:
+    """Update only this guest's bubble, entry, and session under the council record lock when still running."""
+    def _apply(cur: dict[str, Any]) -> bool:
+        if cur.get("status") != "running":
+            return False
+        if guest_key and guest_session:
+            cur.setdefault("guest_sessions", {})[guest_key] = dict(guest_session)
+        if entry_round is not None and guest_key and entry_fields:
+            _update_entry(cur, entry_round, guest_key, **entry_fields)
+        if msg_id and msg_fields:
+            store_mc.update_message(cur, msg_id, **msg_fields)
+        return True
+
+    changed, _ = _mutate_record(state, topic_id, council_id, record, rec_lock, _apply)
+    return changed
+
+
 def watch_synthesis(state: Path, topic: str, council: str) -> None:
     with _LOCK:
         _SYNTHESIS.add((state, topic, council))
@@ -915,16 +1026,20 @@ def _run_round(
                 key, ok, text, code, secs = futs[fut], False, "", "error", 0.0
                 env.runtime.log(f"council round {rnd} participant failed: {type(exc).__name__}")
             now = time.time()
-            with rec_lock:
-                if stop_event.is_set() and not ok:
-                    _update_entry(record, rnd, key, status="skipped", ended_at=now, seconds=secs, error="已停止")
-                elif ok:
-                    succeeded[key] = text
-                    _update_entry(record, rnd, key, status="done", ended_at=now, seconds=secs, body=text, error="")
-                else:
-                    _update_entry(record, rnd, key, status="failed", ended_at=now, seconds=secs, error=council_shared.human_error(code))
-                store_mc.save_council(state, topic_id, record)
-            council_shared.notify_sync(on_update)
+            if _is_handed_to_decide(stop_event):
+                continue
+            if stop_event.is_set() and not ok:
+                efields = {"status": "skipped", "ended_at": now, "seconds": secs, "error": "已停止"}
+            elif ok:
+                succeeded[key] = text
+                efields = {"status": "done", "ended_at": now, "seconds": secs, "body": text, "error": ""}
+            else:
+                efields = {"status": "failed", "ended_at": now, "seconds": secs, "error": council_shared.human_error(code)}
+            if _commit_guest_result(
+                state, topic_id, str(record["id"]), record, rec_lock,
+                guest_key=key, entry_round=rnd, entry_fields=efields,
+            ):
+                council_shared.notify_sync(on_update)
     return succeeded
 
 
@@ -939,24 +1054,41 @@ def _enqueue_council_synthesis(
     rec_lock: threading.Lock,
     stop_event: threading.Event,
     on_update,
+    *,
+    already_synthesizing: bool = False,
 ) -> bool:
     """Transition ``record`` to ``synthesizing`` and enqueue the synthesis job on the host topic."""
     council_id = str(record["id"])
-    with rec_lock:
-        if stop_event.is_set():
-            record["status"] = "stopped"
-            record["stage"] = "stopped"
-            record["ended_at"] = time.time()
-            record["updated_at"] = record["ended_at"]
-            store_mc.save_council(state, topic_id, record)
-            council_shared.notify_sync(on_update)
+    synth_prompt = ""
+    if already_synthesizing:
+        with rec_lock:
+            synth_prompt = _synthesis_prompt(record)
+        council_shared.notify_sync(on_update)
+    else:
+        def _enter_synth(cur: dict[str, Any]):
+            if stop_event.is_set():
+                if _is_handed_to_decide(stop_event) or cur.get("status") in ("synthesizing", "done", "stopped", "failed"):
+                    return False, "skip"
+                now_s = time.time()
+                cur["status"] = "stopped"
+                cur["stage"] = "stopped"
+                cur["ended_at"] = now_s
+                cur["updated_at"] = now_s
+                return True, "stopped"
+            if cur.get("status") not in ("running", "awaiting_owner"):
+                return False, "skip"
+            cur["status"] = "synthesizing"
+            cur["stage"] = "synthesizing"
+            cur["updated_at"] = time.time()
+            return True, _synthesis_prompt(cur)
+
+        changed, res = _mutate_record(state, topic_id, council_id, record, rec_lock, _enter_synth)
+        if not changed or res in ("stopped", "skip"):
+            if res == "stopped":
+                council_shared.notify_sync(on_update)
             return False
-        record["status"] = "synthesizing"
-        record["stage"] = "synthesizing"
-        record["updated_at"] = time.time()
-        synth_prompt = _synthesis_prompt(record)
-        store_mc.save_council(state, topic_id, record)
-    council_shared.notify_sync(on_update)
+        synth_prompt = str(res)
+        council_shared.notify_sync(on_update)
 
     latest_disk = store_mc.load_council(state, topic_id, council_id)
     if stop_event.is_set() or (latest_disk is not None and latest_disk.get("status") != "synthesizing"):
@@ -983,10 +1115,10 @@ def _enqueue_council_synthesis(
                 env, state, council_id, 0, mod_part, sys_synth, synth_prompt, workdir=mod_workdir, stop_event=stop_event
             )
             now_done = time.time()
-            with _LOCK:
-                cur = store_mc.load_council(state, topic_id, council_id)
-                if cur is None or cur.get("status") == "stopped":
-                    return
+
+            def _finish_mod(cur: dict[str, Any]):
+                if cur.get("status") != "synthesizing":
+                    return False, ""
                 if ok_m and out_m.strip():
                     verdict = out_m.strip()
                     store_mc.append_message(
@@ -1005,23 +1137,27 @@ def _enqueue_council_synthesis(
                     cur["stage"] = "done"
                     cur["ended_at"] = now_done
                     cur["updated_at"] = now_done
-                    store_mc.save_council(state, topic_id, cur)
-                    synth_msg_id = f"web-council-synth-{council_id}"
-                    remember_topic_message(state, topic_id, chat, synth_msg_id)
-                    where_m = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": synth_msg_id})
-                    append_history(
-                        where_m.history_path,
-                        "assistant",
-                        f"**[讨论室主持决断 · {mod_part['label']}]**\n\n{verdict}",
-                        {"message_id": synth_msg_id, "chat_id": chat},
-                    )
-                else:
-                    cur["status"] = "failed"
-                    cur["stage"] = "failed"
-                    cur["ended_at"] = now_done
-                    cur["updated_at"] = now_done
-                    cur["error"] = f"指定主持模型（{mod_part['label']}）决断失败：{council_shared.human_error(code_m)}"
-                    store_mc.save_council(state, topic_id, cur)
+                    return True, verdict
+                cur["status"] = "failed"
+                cur["stage"] = "failed"
+                cur["ended_at"] = now_done
+                cur["updated_at"] = now_done
+                cur["error"] = f"指定主持模型（{mod_part['label']}）决断失败：{council_shared.human_error(code_m)}"
+                return True, ""
+
+            changed_m, _, verdict = store_mc.mutate_council(state, topic_id, council_id, _finish_mod)
+            if not changed_m:
+                return
+            if verdict:
+                synth_msg_id = f"web-council-synth-{council_id}"
+                remember_topic_message(state, topic_id, chat, synth_msg_id)
+                where_m = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": synth_msg_id})
+                append_history(
+                    where_m.history_path,
+                    "assistant",
+                    f"**[讨论室主持决断 · {mod_part['label']}]**\n\n{verdict}",
+                    {"message_id": synth_msg_id, "chat_id": chat},
+                )
             council_shared.notify_sync(on_update)
 
         threading.Thread(target=_custom_mod_worker, name=f"council-mod-{council_id[:12]}", daemon=True).start()
@@ -1038,20 +1174,24 @@ def _enqueue_council_synthesis(
         prompt_content=synth_prompt,
         sender_id=owner,
     )
-    with rec_lock:
-        latest_after = store_mc.load_council(state, topic_id, council_id)
-        if stop_event.is_set() or (latest_after is not None and latest_after.get("status") == "stopped"):
+
+    def _record_synth_job(cur: dict[str, Any]) -> bool:
+        if stop_event.is_set() or cur.get("status") != "synthesizing":
             return False
         if queued is not None:
-            record["synth_job_id"] = str(queued.job_id)
-            record["updated_at"] = time.time()
+            cur["synth_job_id"] = str(queued.job_id)
+            cur["updated_at"] = time.time()
         else:
-            record["status"] = "failed"
-            record["stage"] = "failed"
-            record["ended_at"] = time.time()
-            record["updated_at"] = record["ended_at"]
-            record["error"] = "主模型汇总排队失败，可直接在上方查看各模型原始意见"
-        store_mc.save_council(state, topic_id, record)
+            cur["status"] = "failed"
+            cur["stage"] = "failed"
+            cur["ended_at"] = time.time()
+            cur["updated_at"] = cur["ended_at"]
+            cur["error"] = "主模型汇总排队失败，可直接在上方查看各模型原始意见"
+        return True
+
+    changed_job, _ = _mutate_record(state, topic_id, council_id, record, rec_lock, _record_synth_job)
+    if not changed_job:
+        return False
     if queued is not None:
         watch_synthesis(state, topic_id, council_id)
     council_shared.notify_sync(on_update)
@@ -1090,16 +1230,22 @@ def _run_guest_interjection_pass(
 
     now_start = time.time()
     msg_ids: dict[str, str] = {}
-    with rec_lock:
-        record["stage"] = "interject_reply"
-        record["current_round"] = int(record.get("current_round") or 2) + 1
-        cur_rnd = record["current_round"]
-        transcript_snap = _chatroom_transcript(record)
-        sessions_snap = dict(record.get("guest_sessions") or {})
+    transcript_snap = ""
+    sessions_snap: dict[str, Any] = {}
+
+    def _start_ij_pass(cur: dict[str, Any]):
+        if cur.get("status") != "running":
+            return False, None
+        cur["stage"] = "interject_reply"
+        cur["current_round"] = int(cur.get("current_round") or 2) + 1
+        cur_rnd = cur["current_round"]
+        t_snap = _chatroom_transcript(cur)
+        s_snap = dict(cur.get("guest_sessions") or {})
+        mids: dict[str, str] = {}
         for p in chosen:
             k = str(p["key"])
             m = store_mc.append_message(
-                record,
+                cur,
                 role="guest",
                 speaker_key=k,
                 speaker_label=str(p.get("label") or k),
@@ -1110,8 +1256,13 @@ def _run_guest_interjection_pass(
                 status="running",
                 now=now_start,
             )
-            msg_ids[k] = m["id"]
-        store_mc.save_council(state, topic_id, record)
+            mids[k] = m["id"]
+        return True, (t_snap, s_snap, mids)
+
+    started_ij, ij_meta = _mutate_record(state, topic_id, council_id, record, rec_lock, _start_ij_pass)
+    if not started_ij or not ij_meta:
+        return
+    transcript_snap, sessions_snap, msg_ids = ij_meta
     council_shared.notify_sync(on_update)
 
     sys_p = (
@@ -1156,24 +1307,29 @@ def _run_guest_interjection_pass(
                 k, ok, txt, code, new_sid, secs = futs[fut], False, "", "error", "", 0.0
                 env.runtime.log(f"council interject reply failed: {type(exc).__name__}")
             now_end = time.time()
-            with rec_lock:
-                mid = msg_ids.get(k, "")
-                if new_sid:
-                    part_meta = next((p for p in participants if str(p["key"]) == k), {})
-                    record.setdefault("guest_sessions", {})[k] = {
-                        "harness": str(part_meta.get("harness") or ""),
-                        "model": str(part_meta.get("model") or ""),
-                        "session_id": new_sid,
-                    }
-                if stop_event.is_set() and not ok:
-                    store_mc.update_message(record, mid, status="skipped", ended_at=now_end, seconds=secs, error="已停止")
-                elif ok:
-                    rep_to, cleaned = _parse_reply_to(txt, peer_labels, default_reply_to="你")
-                    store_mc.update_message(record, mid, status="done", ended_at=now_end, seconds=secs, body=cleaned, reply_to=rep_to, error="")
-                else:
-                    store_mc.update_message(record, mid, status="failed", ended_at=now_end, seconds=secs, error=council_shared.human_error(code))
-                store_mc.save_council(state, topic_id, record)
-            council_shared.notify_sync(on_update)
+            if _is_handed_to_decide(stop_event):
+                continue
+            mid = msg_ids.get(k, "")
+            sess_payload = None
+            if new_sid:
+                part_meta = next((p for p in participants if str(p["key"]) == k), {})
+                sess_payload = {
+                    "harness": str(part_meta.get("harness") or ""),
+                    "model": str(part_meta.get("model") or ""),
+                    "session_id": new_sid,
+                }
+            if stop_event.is_set() and not ok:
+                mfields = {"status": "skipped", "ended_at": now_end, "seconds": secs, "error": "已停止"}
+            elif ok:
+                rep_to, cleaned = _parse_reply_to(txt, peer_labels, default_reply_to="你")
+                mfields = {"status": "done", "ended_at": now_end, "seconds": secs, "body": cleaned, "reply_to": rep_to, "error": ""}
+            else:
+                mfields = {"status": "failed", "ended_at": now_end, "seconds": secs, "error": council_shared.human_error(code)}
+            if _commit_guest_result(
+                state, topic_id, council_id, record, rec_lock,
+                guest_key=k, guest_session=sess_payload, msg_id=mid, msg_fields=mfields,
+            ):
+                council_shared.notify_sync(on_update)
 
 
 def _drain_owner_queue(record: dict[str, Any], rec_lock: threading.Lock) -> list[dict[str, Any]]:
@@ -1187,24 +1343,18 @@ def _drain_owner_queue(record: dict[str, Any], rec_lock: threading.Lock) -> list
 
 
 def _sync_disk_owner_queue(state: Path, topic_id: str, council_id: str, record: dict[str, Any], rec_lock: threading.Lock) -> list[dict[str, Any]]:
-    """Pull any new ``messages`` (owner bubbles) and ``owner_queue`` written to disk by ``interject_council`` while a worker ran."""
-    with rec_lock:
-        disk = store_mc.load_council(state, topic_id, council_id)
-        if isinstance(disk, dict):
-            if disk.get("status") == "stopped":
-                record["status"] = "stopped"
-                return []
-            known_ids = {str(m.get("id") or "") for m in (record.get("messages") or ()) if isinstance(m, dict)}
-            for dm in disk.get("messages") or ():
-                if isinstance(dm, dict) and str(dm.get("id") or "") not in known_ids:
-                    record.setdefault("messages", []).append(dm)
-                    known_ids.add(str(dm.get("id") or ""))
-            q = [x for x in (disk.get("owner_queue") or ()) if isinstance(x, dict)]
-            record["owner_queue"] = []
-            if q:
-                store_mc.save_council(state, topic_id, record)
-            return q
-        return []
+    """Atomically take pending ``owner_queue`` items under the council record lock and refresh local ``record``."""
+    def _take(cur: dict[str, Any]):
+        if cur.get("status") != "running":
+            return False, []
+        q = [x for x in (cur.get("owner_queue") or ()) if isinstance(x, dict)]
+        if not q:
+            return False, []
+        cur["owner_queue"] = []
+        return True, q
+
+    _, taken = _mutate_record(state, topic_id, council_id, record, rec_lock, _take)
+    return list(taken or ())
 
 
 _VERDICT_RE = re.compile(
@@ -1299,19 +1449,25 @@ def _run_tiebreaker_pass(
     user_prompt = str(record.get("prompt") or "")
     brief_limit = CONTEXT_FILE_CHARS if has_context_file else BRIEF_CHARS
 
-    with rec_lock:
-        record["stage"] = "tiebreaker"
-        cur_rnd = int(record.get("current_round") or 2) + 1
-        record["current_round"] = cur_rnd
-        transcript_snap = _chatroom_transcript(record, max_chars=14000)
-        if not transcript_snap:
-            # Classic mode fallback: collect done entries
+    def _enter_tb(cur: dict[str, Any]):
+        if cur.get("status") != "running":
+            return False, None
+        cur["stage"] = "tiebreaker"
+        rnd_val = int(cur.get("current_round") or 2) + 1
+        cur["current_round"] = rnd_val
+        t_snap = _chatroom_transcript(cur, max_chars=14000)
+        if not t_snap:
             chunks = []
-            for e in record.get("entries") or ():
+            for e in cur.get("entries") or ():
                 if isinstance(e, dict) and e.get("status") == "done" and str(e.get("body") or "").strip():
                     chunks.append(f"### {e.get('label') or e.get('key')}（第 {e.get('round', 1)} 轮）\n{str(e.get('body'))[:ENTRY_PROMPT_CHARS]}")
-            transcript_snap = "\n\n".join(chunks)
-        store_mc.save_council(state, topic_id, record)
+            t_snap = "\n\n".join(chunks)
+        return True, (rnd_val, t_snap)
+
+    entered_tb, tb_meta = _mutate_record(state, topic_id, council_id, record, rec_lock, _enter_tb)
+    if not entered_tb or not tb_meta:
+        return False
+    cur_rnd, transcript_snap = tb_meta
     council_shared.notify_sync(on_update)
 
     sys_tb = (
@@ -1341,9 +1497,12 @@ def _run_tiebreaker_pass(
         cooling, info = model_health.is_cooling_down(state, tb_harness, tb_model)
         if cooling:
             err_lbl = model_health.error_label(str(info.get("error") or ""))
-            with rec_lock:
+
+            def _skip_cool(cur: dict[str, Any]) -> bool:
+                if cur.get("status") != "running":
+                    return False
                 store_mc.append_message(
-                    record,
+                    cur,
                     role="guest",
                     speaker_key=tb_key,
                     speaker_label=f"{tb_label}（仲裁）",
@@ -1353,14 +1512,19 @@ def _run_tiebreaker_pass(
                     status="skipped",
                     error=f"冷却中已跳过（{err_lbl}）",
                 )
-                store_mc.save_council(state, topic_id, record)
-            council_shared.notify_sync(on_update)
+                return True
+
+            if _mutate_record(state, topic_id, council_id, record, rec_lock, _skip_cool)[0]:
+                council_shared.notify_sync(on_update)
             continue
 
         now_start = time.time()
-        with rec_lock:
+
+        def _start_tb_msg(cur: dict[str, Any]):
+            if cur.get("status") != "running":
+                return False, ""
             m = store_mc.append_message(
-                record,
+                cur,
                 role="guest",
                 speaker_key=tb_key,
                 speaker_label=f"{tb_label}（仲裁）",
@@ -1370,8 +1534,11 @@ def _run_tiebreaker_pass(
                 status="running",
                 now=now_start,
             )
-            mid = m["id"]
-            store_mc.save_council(state, topic_id, record)
+            return True, m["id"]
+
+        ok_tb_msg, mid = _mutate_record(state, topic_id, council_id, record, rec_lock, _start_tb_msg)
+        if not ok_tb_msg or not mid:
+            return False
         council_shared.notify_sync(on_update)
 
         t0 = time.monotonic()
@@ -1389,21 +1556,26 @@ def _run_tiebreaker_pass(
         )
         secs = round(time.monotonic() - t0, 1)
         now_end = time.time()
-        with rec_lock:
-            if stop_event.is_set() and not ok:
-                store_mc.update_message(record, mid, status="skipped", ended_at=now_end, seconds=secs, error="已停止")
-                store_mc.save_council(state, topic_id, record)
-                return False
-            if ok and txt.strip():
-                store_mc.update_message(record, mid, status="done", ended_at=now_end, seconds=secs, body=txt.strip(), error="")
-                store_mc.save_council(state, topic_id, record)
-                council_shared.notify_sync(on_update)
-                return True
-            store_mc.update_message(
-                record, mid, status="skipped", ended_at=now_end, seconds=secs, error=council_shared.human_error(code)
+        if _is_handed_to_decide(stop_event):
+            return False
+        if stop_event.is_set() and not ok:
+            _commit_guest_result(
+                state, topic_id, council_id, record, rec_lock,
+                msg_id=mid, msg_fields={"status": "skipped", "ended_at": now_end, "seconds": secs, "error": "已停止"},
             )
-            store_mc.save_council(state, topic_id, record)
-        council_shared.notify_sync(on_update)
+            return False
+        if ok and txt.strip():
+            if _commit_guest_result(
+                state, topic_id, council_id, record, rec_lock,
+                msg_id=mid, msg_fields={"status": "done", "ended_at": now_end, "seconds": secs, "body": txt.strip(), "error": ""},
+            ):
+                council_shared.notify_sync(on_update)
+            return True
+        if _commit_guest_result(
+            state, topic_id, council_id, record, rec_lock,
+            msg_id=mid, msg_fields={"status": "skipped", "ended_at": now_end, "seconds": secs, "error": council_shared.human_error(code)},
+        ):
+            council_shared.notify_sync(on_update)
     return False
 
 
@@ -1450,13 +1622,18 @@ def _run_chatroom_council_bg(
         ext_context = _read_context_file(str(record.get("context_file") or ""), workdir=workdir)
         has_context_file = bool(ext_context)
         brief_limit = CONTEXT_FILE_CHARS if has_context_file else BRIEF_CHARS
-        with rec_lock:
-            record["stage"] = "framing"
+        def _set_framing(cur: dict[str, Any]) -> bool:
+            if cur.get("status") != "running":
+                return False
+            cur["stage"] = "framing"
             if ext_context:
-                record["brief"] = ext_context[:BRIEF_CHARS]
+                cur["brief"] = ext_context[:BRIEF_CHARS]
             elif local_facts:
-                record["brief"] = local_facts
-            store_mc.save_council(state, topic_id, record)
+                cur["brief"] = local_facts
+            return True
+
+        if not _mutate_record(state, topic_id, council_id, record, rec_lock, _set_framing)[0]:
+            return
         council_shared.notify_sync(on_update)
 
         if has_context_file:
@@ -1482,7 +1659,7 @@ def _run_chatroom_council_bg(
                 moderator=record.get("moderator") if isinstance(record.get("moderator"), dict) else None,
             )
         if stop_event.is_set():
-            _mark_council_stopped(state, topic_id, record, rec_lock, on_update)
+            _mark_council_stopped(state, topic_id, record, rec_lock, on_update, stop_event=stop_event)
             return
 
         focus_pts = agenda.get("focus_points") or []
@@ -1493,12 +1670,14 @@ def _run_chatroom_council_bg(
             framing_lines.append("**本场核心讨论点：**\n" + "\n".join(f"{i}. {pt}" for i, pt in enumerate(focus_pts, 1)))
 
         now_open = time.time()
-        open_msg_ids: dict[str, str] = {}
-        with rec_lock:
-            record["agenda"] = agenda
-            record["brief"] = context_brief[:BRIEF_CHARS] if has_context_file else context_brief
+
+        def _enter_opening(cur: dict[str, Any]):
+            if cur.get("status") != "running":
+                return False, {}
+            cur["agenda"] = agenda
+            cur["brief"] = context_brief[:BRIEF_CHARS] if has_context_file else context_brief
             store_mc.append_message(
-                record,
+                cur,
                 role="moderator",
                 speaker_key="moderator",
                 speaker_label=mod_label,
@@ -1509,13 +1688,14 @@ def _run_chatroom_council_bg(
                 body="\n\n".join(framing_lines),
                 now=now_open,
             )
-            record["stage"] = "opening"
-            record["current_round"] = 1
+            cur["stage"] = "opening"
+            cur["current_round"] = 1
+            mids: dict[str, str] = {}
             for p in participants:
                 k = str(p["key"])
-                _update_entry(record, 1, k, status="running", started_at=now_open)
+                _update_entry(cur, 1, k, status="running", started_at=now_open)
                 m = store_mc.append_message(
-                    record,
+                    cur,
                     role="guest",
                     speaker_key=k,
                     speaker_label=str(p.get("label") or k),
@@ -1525,8 +1705,12 @@ def _run_chatroom_council_bg(
                     status="running",
                     now=now_open,
                 )
-                open_msg_ids[k] = m["id"]
-            store_mc.save_council(state, topic_id, record)
+                mids[k] = m["id"]
+            return True, mids
+
+        entered_open, open_msg_ids = _mutate_record(state, topic_id, council_id, record, rec_lock, _enter_opening)
+        if not entered_open:
+            return
         council_shared.notify_sync(on_update)
 
         # Step 2: Blind parallel opening statements (each guest starts its own read-only native session)
@@ -1575,31 +1759,37 @@ def _run_chatroom_council_bg(
                     k, ok, txt, code, new_sid, secs = futs[fut], False, "", "error", "", 0.0
                     env.runtime.log(f"chatroom opening participant failed: {type(exc).__name__}")
                 now_done = time.time()
-                with rec_lock:
-                    mid = open_msg_ids.get(k, "")
-                    if new_sid:
-                        part_meta = next((p for p in participants if str(p["key"]) == k), {})
-                        record.setdefault("guest_sessions", {})[k] = {
-                            "harness": str(part_meta.get("harness") or ""),
-                            "model": str(part_meta.get("model") or ""),
-                            "session_id": new_sid,
-                        }
-                    if stop_event.is_set() and not ok:
-                        _update_entry(record, 1, k, status="skipped", ended_at=now_done, seconds=secs, error="已停止")
-                        store_mc.update_message(record, mid, status="skipped", ended_at=now_done, seconds=secs, error="已停止")
-                    elif ok:
-                        r1_ok[k] = txt
-                        _update_entry(record, 1, k, status="done", ended_at=now_done, seconds=secs, body=txt, error="")
-                        store_mc.update_message(record, mid, status="done", ended_at=now_done, seconds=secs, body=txt, error="")
-                    else:
-                        err_h = council_shared.human_error(code)
-                        _update_entry(record, 1, k, status="failed", ended_at=now_done, seconds=secs, error=err_h)
-                        store_mc.update_message(record, mid, status="failed", ended_at=now_done, seconds=secs, error=err_h)
-                    store_mc.save_council(state, topic_id, record)
-                council_shared.notify_sync(on_update)
+                if _is_handed_to_decide(stop_event):
+                    continue
+                mid = open_msg_ids.get(k, "")
+                sess_payload = None
+                if new_sid:
+                    part_meta = next((p for p in participants if str(p["key"]) == k), {})
+                    sess_payload = {
+                        "harness": str(part_meta.get("harness") or ""),
+                        "model": str(part_meta.get("model") or ""),
+                        "session_id": new_sid,
+                    }
+                if stop_event.is_set() and not ok:
+                    efields = {"status": "skipped", "ended_at": now_done, "seconds": secs, "error": "已停止"}
+                    mfields = dict(efields)
+                elif ok:
+                    r1_ok[k] = txt
+                    efields = {"status": "done", "ended_at": now_done, "seconds": secs, "body": txt, "error": ""}
+                    mfields = dict(efields)
+                else:
+                    err_h = council_shared.human_error(code)
+                    efields = {"status": "failed", "ended_at": now_done, "seconds": secs, "error": err_h}
+                    mfields = dict(efields)
+                if _commit_guest_result(
+                    state, topic_id, council_id, record, rec_lock,
+                    guest_key=k, guest_session=sess_payload, entry_round=1, entry_fields=efields,
+                    msg_id=mid, msg_fields=mfields,
+                ):
+                    council_shared.notify_sync(on_update)
 
         if stop_event.is_set():
-            _mark_council_stopped(state, topic_id, record, rec_lock, on_update)
+            _mark_council_stopped(state, topic_id, record, rec_lock, on_update, stop_event=stop_event)
             return
 
         if not r1_ok:
@@ -1610,36 +1800,46 @@ def _run_chatroom_council_bg(
                     "首轮受邀模型均未返回，启用仲裁模型兜底", context_brief, has_context_file, workdir, on_update,
                 )
             if not tb_rescued:
-                with rec_lock:
-                    record["status"] = "failed"
-                    record["stage"] = "failed"
-                    record["error"] = "受邀模型均未能返回结果，请检查模型健康状态后重试"
-                    record["ended_at"] = time.time()
-                    record["updated_at"] = record["ended_at"]
-                    store_mc.save_council(state, topic_id, record)
-                council_shared.notify_sync(on_update)
+                def _fail_r1(cur: dict[str, Any]) -> bool:
+                    if cur.get("status") != "running":
+                        return False
+                    now_f = time.time()
+                    cur["status"] = "failed"
+                    cur["stage"] = "failed"
+                    cur["error"] = "受邀模型均未能返回结果，请检查模型健康状态后重试"
+                    cur["ended_at"] = now_f
+                    cur["updated_at"] = now_f
+                    return True
+
+                if _mutate_record(state, topic_id, council_id, record, rec_lock, _fail_r1)[0]:
+                    council_shared.notify_sync(on_update)
                 return
 
         # Step 3: Short-bubble cross-debate (resuming each guest's native session)
         queued_early = _sync_disk_owner_queue(state, topic_id, council_id, record, rec_lock)
-        if record.get("status") == "stopped" or stop_event.is_set():
-            _mark_council_stopped(state, topic_id, record, rec_lock, on_update)
+        if record.get("status") != "running" or stop_event.is_set():
+            if stop_event.is_set() or record.get("status") == "stopped":
+                _mark_council_stopped(state, topic_id, record, rec_lock, on_update, stop_event=stop_event)
             return
 
         if int(record.get("rounds") or 1) >= 2 and len(r1_ok) >= 2:
             now_deb = time.time()
-            deb_msg_ids: dict[str, str] = {}
+            # Keep targeted interjections for _run_guest_interjection_pass so only the targeted guest replies once.
+            broadcast_early = [it for it in queued_early if not (it.get("target_keys") or ())]
+            queued_early = [it for it in queued_early if (it.get("target_keys") or ())]
             early_owner_note = ""
-            if queued_early:
+            if broadcast_early:
                 early_owner_note = "\n\n## 主人刚刚补充的插话（请一并回应）\n" + "\n".join(
-                    str(it.get("text") or "") for it in queued_early if str(it.get("text") or "").strip()
+                    str(it.get("text") or "") for it in broadcast_early if str(it.get("text") or "").strip()
                 )
-                queued_early = []
-            with rec_lock:
-                record["stage"] = "debate"
-                record["current_round"] = 2
+
+            def _enter_debate(cur: dict[str, Any]):
+                if cur.get("status") != "running":
+                    return False, None
+                cur["stage"] = "debate"
+                cur["current_round"] = 2
                 store_mc.append_message(
-                    record,
+                    cur,
                     role="moderator",
                     speaker_key="moderator",
                     speaker_label=mod_label,
@@ -1650,14 +1850,15 @@ def _run_chatroom_council_bg(
                     body="各方首轮独立立论已完成。下面进入短气泡交锋：请直击彼此方案的分歧、盲点或可吸收之处（首行可用 `[回应: 模型名]` 点名回应）。",
                     now=now_deb,
                 )
-                sessions_snap = dict(record.get("guest_sessions") or {})
-                transcript_snap = _chatroom_transcript(record)
+                s_snap = dict(cur.get("guest_sessions") or {})
+                t_snap = _chatroom_transcript(cur)
+                mids: dict[str, str] = {}
                 for p in participants:
                     k = str(p["key"])
                     if k in r1_ok:
-                        _update_entry(record, 2, k, status="running", started_at=now_deb)
+                        _update_entry(cur, 2, k, status="running", started_at=now_deb)
                         m = store_mc.append_message(
-                            record,
+                            cur,
                             role="guest",
                             speaker_key=k,
                             speaker_label=str(p.get("label") or k),
@@ -1667,10 +1868,15 @@ def _run_chatroom_council_bg(
                             status="running",
                             now=now_deb,
                         )
-                        deb_msg_ids[k] = m["id"]
+                        mids[k] = m["id"]
                     else:
-                        _update_entry(record, 2, k, status="skipped", ended_at=now_deb, error="首轮未返回，跳过交锋")
-                store_mc.save_council(state, topic_id, record)
+                        _update_entry(cur, 2, k, status="skipped", ended_at=now_deb, error="首轮未返回，跳过交锋")
+                return True, (s_snap, t_snap, mids)
+
+            entered_deb, deb_meta = _mutate_record(state, topic_id, council_id, record, rec_lock, _enter_debate)
+            if not entered_deb or not deb_meta:
+                return
+            sessions_snap, transcript_snap, deb_msg_ids = deb_meta
             council_shared.notify_sync(on_update)
 
             sys_deb = (
@@ -1718,35 +1924,39 @@ def _run_chatroom_council_bg(
                         k, ok, txt, code, new_sid, secs = futs[fut], False, "", "error", "", 0.0
                         env.runtime.log(f"chatroom debate participant failed: {type(exc).__name__}")
                     now_done = time.time()
-                    with rec_lock:
-                        mid = deb_msg_ids.get(k, "")
-                        if new_sid:
-                            part_meta = next((p for p in participants if str(p["key"]) == k), {})
-                            record.setdefault("guest_sessions", {})[k] = {
-                                "harness": str(part_meta.get("harness") or ""),
-                                "model": str(part_meta.get("model") or ""),
-                                "session_id": new_sid,
-                            }
-                        if stop_event.is_set() and not ok:
-                            _update_entry(record, 2, k, status="skipped", ended_at=now_done, seconds=secs, error="已停止")
-                            store_mc.update_message(record, mid, status="skipped", ended_at=now_done, seconds=secs, error="已停止")
-                        elif ok:
-                            my_lbl = next((str(p["label"]) for p in participants if str(p["key"]) == k), "")
-                            other_lbls = [lbl for lbl in peer_labels if lbl != my_lbl]
-                            rep_to, cleaned = _parse_reply_to(txt, other_lbls)
-                            _update_entry(record, 2, k, status="done", ended_at=now_done, seconds=secs, body=cleaned, error="")
-                            store_mc.update_message(
-                                record, mid, status="done", ended_at=now_done, seconds=secs, body=cleaned, reply_to=rep_to, error=""
-                            )
-                        else:
-                            err_h = council_shared.human_error(code)
-                            _update_entry(record, 2, k, status="failed", ended_at=now_done, seconds=secs, error=err_h)
-                            store_mc.update_message(record, mid, status="failed", ended_at=now_done, seconds=secs, error=err_h)
-                        store_mc.save_council(state, topic_id, record)
-                    council_shared.notify_sync(on_update)
+                    if _is_handed_to_decide(stop_event):
+                        continue
+                    mid = deb_msg_ids.get(k, "")
+                    sess_payload = None
+                    if new_sid:
+                        part_meta = next((p for p in participants if str(p["key"]) == k), {})
+                        sess_payload = {
+                            "harness": str(part_meta.get("harness") or ""),
+                            "model": str(part_meta.get("model") or ""),
+                            "session_id": new_sid,
+                        }
+                    if stop_event.is_set() and not ok:
+                        efields = {"status": "skipped", "ended_at": now_done, "seconds": secs, "error": "已停止"}
+                        mfields = dict(efields)
+                    elif ok:
+                        my_lbl = next((str(p["label"]) for p in participants if str(p["key"]) == k), "")
+                        other_lbls = [lbl for lbl in peer_labels if lbl != my_lbl]
+                        rep_to, cleaned = _parse_reply_to(txt, other_lbls)
+                        efields = {"status": "done", "ended_at": now_done, "seconds": secs, "body": cleaned, "error": ""}
+                        mfields = {"status": "done", "ended_at": now_done, "seconds": secs, "body": cleaned, "reply_to": rep_to, "error": ""}
+                    else:
+                        err_h = council_shared.human_error(code)
+                        efields = {"status": "failed", "ended_at": now_done, "seconds": secs, "error": err_h}
+                        mfields = dict(efields)
+                    if _commit_guest_result(
+                        state, topic_id, council_id, record, rec_lock,
+                        guest_key=k, guest_session=sess_payload, entry_round=2, entry_fields=efields,
+                        msg_id=mid, msg_fields=mfields,
+                    ):
+                        council_shared.notify_sync(on_update)
 
         # Step 3.5: Optional tiebreaker arbitration on disagreement or single-model Round 1 survival
-        if r1_ok and record.get("tiebreakers") and not stop_event.is_set() and record.get("status") != "stopped":
+        if r1_ok and record.get("tiebreakers") and not stop_event.is_set() and record.get("status") == "running":
             disagreed, dis_reason = _has_council_disagreement(record, r1_ok)
             if disagreed:
                 _run_tiebreaker_pass(
@@ -1756,14 +1966,17 @@ def _run_chatroom_council_bg(
 
         # Drain any owner interjections that arrived during opening or debate
         pending_owner = queued_early + _sync_disk_owner_queue(state, topic_id, council_id, record, rec_lock)
-        while pending_owner and not stop_event.is_set() and record.get("status") != "stopped":
+        while pending_owner and not stop_event.is_set() and record.get("status") == "running":
             _run_guest_interjection_pass(
                 env, state, topic_id, topic_title, record, rec_lock, stop_event, pending_owner, workdir, on_update
             )
             pending_owner = _sync_disk_owner_queue(state, topic_id, council_id, record, rec_lock)
 
         if stop_event.is_set() or record.get("status") == "stopped":
-            _mark_council_stopped(state, topic_id, record, rec_lock, on_update)
+            _mark_council_stopped(state, topic_id, record, rec_lock, on_update, stop_event=stop_event)
+            return
+
+        if record.get("status") != "running":
             return
 
         # Step 4 / Step 5: Either auto-decide or pause in awaiting_owner so the owner can interject or click Decide
@@ -1771,38 +1984,47 @@ def _run_chatroom_council_bg(
             _enqueue_council_synthesis(env, app, state, chat, topic_id, owner, record, rec_lock, stop_event, on_update)
             return
 
-        with rec_lock:
-            disk_check = store_mc.load_council(state, topic_id, council_id)
-            if disk_check and disk_check.get("status") in ("stopped", "synthesizing", "done"):
-                return
-            record["status"] = "awaiting_owner"
-            record["stage"] = "awaiting_owner"
+        def _enter_awaiting(cur: dict[str, Any]) -> bool:
+            if cur.get("status") != "running":
+                return False
+            cur["status"] = "awaiting_owner"
+            cur["stage"] = "awaiting_owner"
             store_mc.append_message(
-                record,
+                cur,
                 role="moderator",
                 speaker_key="moderator",
                 speaker_label=mod_label,
                 harness=mod_harness,
                 stage="awaiting_owner",
-                rnd=record.get("current_round") or 2,
+                rnd=cur.get("current_round") or 2,
                 status="done",
                 body="首轮立论与交叉交锋已完成。你可以在下方直接插话追问（可指定某位模型回应），或点击「请主模型决断」由我输出最终定稿方案。",
             )
-            store_mc.save_council(state, topic_id, record)
-        council_shared.notify_sync(on_update)
+            return True
+
+        if _mutate_record(state, topic_id, council_id, record, rec_lock, _enter_awaiting)[0]:
+            council_shared.notify_sync(on_update)
     except Exception as exc:  # noqa: BLE001
-        env.runtime.log(f"chatroom council {council_id} failed: {type(exc).__name__}")
-        with rec_lock:
-            record["status"] = "failed"
-            record["stage"] = "failed"
-            record["error"] = f"讨论室执行出错：{type(exc).__name__}"
-            record["ended_at"] = time.time()
-            record["updated_at"] = record["ended_at"]
-            store_mc.save_council(state, topic_id, record)
-        council_shared.notify_sync(on_update)
+        err_name = type(exc).__name__
+        env.runtime.log(f"chatroom council {council_id} failed: {err_name}")
+
+        def _mark_failed(cur: dict[str, Any]) -> bool:
+            if cur.get("status") != "running":
+                return False
+            now_f = time.time()
+            cur["status"] = "failed"
+            cur["stage"] = "failed"
+            cur["error"] = f"讨论室执行出错：{err_name}"
+            cur["ended_at"] = now_f
+            cur["updated_at"] = now_f
+            return True
+
+        if _mutate_record(state, topic_id, council_id, record, rec_lock, _mark_failed)[0]:
+            council_shared.notify_sync(on_update)
     finally:
         with _LOCK:
-            _STOP_EVENTS.pop(council_id, None)
+            if _STOP_EVENTS.get(council_id) is stop_event:
+                _STOP_EVENTS.pop(council_id, None)
 
 
 def _mark_council_stopped(
@@ -1811,25 +2033,35 @@ def _mark_council_stopped(
     record: dict[str, Any],
     rec_lock: threading.Lock,
     on_update,
+    *,
+    stop_event: threading.Event | None = None,
 ) -> None:
+    if _is_handed_to_decide(stop_event):
+        return
+    council_id = str(record["id"])
     now = time.time()
-    with rec_lock:
-        for e in record.get("entries") or ():
+
+    def _apply_stop(cur: dict[str, Any]) -> bool:
+        if cur.get("status") in ("synthesizing", "done", "stopped", "failed"):
+            return False
+        for e in cur.get("entries") or ():
             if e.get("status") in ("pending", "running"):
                 e["status"] = "skipped"
                 e["error"] = "已停止"
                 e["ended_at"] = now
-        for m in record.get("messages") or ():
+        for m in cur.get("messages") or ():
             if isinstance(m, dict) and m.get("status") in ("pending", "running"):
                 m["status"] = "skipped"
                 m["error"] = "已停止"
                 m["ended_at"] = now
-        record["status"] = "stopped"
-        record["stage"] = "stopped"
-        record["ended_at"] = now
-        record["updated_at"] = now
-        store_mc.save_council(state, topic_id, record)
-    council_shared.notify_sync(on_update)
+        cur["status"] = "stopped"
+        cur["stage"] = "stopped"
+        cur["ended_at"] = now
+        cur["updated_at"] = now
+        return True
+
+    if _mutate_record(state, topic_id, council_id, record, rec_lock, _apply_stop)[0]:
+        council_shared.notify_sync(on_update)
 
 
 def _run_council_bg(
@@ -1916,17 +2148,7 @@ def _run_council_bg(
         r1_ok = _run_round(env, state, topic_id, record, rec_lock, stop_event, 1, r1_tasks, workdir, on_update)
 
         if stop_event.is_set():
-            with rec_lock:
-                for e in record.get("entries") or ():
-                    if e.get("status") in ("pending", "running"):
-                        e["status"] = "skipped"
-                        e["error"] = "已停止"
-                record["status"] = "stopped"
-                record["stage"] = "stopped"
-                record["ended_at"] = time.time()
-                record["updated_at"] = record["ended_at"]
-                store_mc.save_council(state, topic_id, record)
-            council_shared.notify_sync(on_update)
+            _mark_council_stopped(state, topic_id, record, rec_lock, on_update, stop_event=stop_event)
             return
 
         # Round 2: cross-critique if requested and >= 2 models succeeded in Round 1
@@ -1966,13 +2188,7 @@ def _run_council_bg(
                 council_shared.notify_sync(on_update)
 
         if stop_event.is_set():
-            with rec_lock:
-                record["status"] = "stopped"
-                record["stage"] = "stopped"
-                record["ended_at"] = time.time()
-                record["updated_at"] = record["ended_at"]
-                store_mc.save_council(state, topic_id, record)
-            council_shared.notify_sync(on_update)
+            _mark_council_stopped(state, topic_id, record, rec_lock, on_update, stop_event=stop_event)
             return
 
         if not r1_ok:
@@ -2001,67 +2217,28 @@ def _run_council_bg(
                 )
 
         # Stage 3: hand synthesis to the current topic's native main model
-        with rec_lock:
-            if stop_event.is_set():
-                record["status"] = "stopped"
-                record["stage"] = "stopped"
-                record["ended_at"] = time.time()
-                record["updated_at"] = record["ended_at"]
-                store_mc.save_council(state, topic_id, record)
-                council_shared.notify_sync(on_update)
-                return
-            record["status"] = "synthesizing"
-            record["stage"] = "synthesizing"
-            record["updated_at"] = time.time()
-            synth_prompt = _synthesis_prompt(record)
-            store_mc.save_council(state, topic_id, record)
-        council_shared.notify_sync(on_update)
-
-        latest_disk = store_mc.load_council(state, topic_id, council_id)
-        if stop_event.is_set() or (latest_disk is not None and latest_disk.get("status") != "synthesizing"):
-            return
-
-        synth_msg_id = f"web-council-synth-{council_id}"
-        remember_topic_message(state, topic_id, chat, synth_msg_id)
-        where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": synth_msg_id})
-        queued = app.submission.enqueue_chat_job(
-            where,
-            synth_prompt,
-            chat,
-            synth_msg_id,
-            prompt_content=synth_prompt,
-            sender_id=owner,
-        )
-        with rec_lock:
-            latest_after = store_mc.load_council(state, topic_id, council_id)
-            if stop_event.is_set() or (latest_after is not None and latest_after.get("status") == "stopped"):
-                return
-            if queued is not None:
-                record["synth_job_id"] = str(queued.job_id)
-                record["updated_at"] = time.time()
-            else:
-                record["status"] = "failed"
-                record["stage"] = "failed"
-                record["ended_at"] = time.time()
-                record["updated_at"] = record["ended_at"]
-                record["error"] = "主模型汇总排队失败，可直接在上方查看各模型原始意见"
-            store_mc.save_council(state, topic_id, record)
-        if queued is not None:
-            watch_synthesis(state, topic_id, council_id)
-        council_shared.notify_sync(on_update)
+        _enqueue_council_synthesis(env, app, state, chat, topic_id, owner, record, rec_lock, stop_event, on_update)
     except Exception as exc:  # noqa: BLE001 - isolate background failures
-        env.runtime.log(f"model council {council_id} failed: {type(exc).__name__}")
-        with rec_lock:
-            record["status"] = "failed"
-            record["stage"] = "failed"
-            record["error"] = f"讨论执行出错：{type(exc).__name__}"
-            record["ended_at"] = time.time()
-            record["updated_at"] = record["ended_at"]
-            store_mc.save_council(state, topic_id, record)
-        council_shared.notify_sync(on_update)
+        err_name = type(exc).__name__
+        env.runtime.log(f"model council {council_id} failed: {err_name}")
+
+        def _mark_classic_failed(cur: dict[str, Any]) -> bool:
+            if cur.get("status") != "running":
+                return False
+            now_f = time.time()
+            cur["status"] = "failed"
+            cur["stage"] = "failed"
+            cur["error"] = f"讨论执行出错：{err_name}"
+            cur["ended_at"] = now_f
+            cur["updated_at"] = now_f
+            return True
+
+        if _mutate_record(state, topic_id, council_id, record, rec_lock, _mark_classic_failed)[0]:
+            council_shared.notify_sync(on_update)
     finally:
         with _LOCK:
-            _STOP_EVENTS.pop(council_id, None)
+            if _STOP_EVENTS.get(council_id) is stop_event:
+                _STOP_EVENTS.pop(council_id, None)
 
 
 def _resolve_catalog_entry(catalog: dict[str, dict[str, Any]], key: str) -> tuple[str, dict[str, Any] | None]:
@@ -2250,16 +2427,19 @@ def start_council(
         )
         store_mc.save_council(state, topic_id, record)
 
-        stop_event = threading.Event()
+        stop_event = _StopSignal()
         with _LOCK:
             _STOP_EVENTS[council_id] = stop_event
-    cards = getattr(env, "council_cards", None)
 
-    def _combined_update() -> None:
-        council_shared.notify_sync(on_update)
-        if mode == "chatroom" and cards is not None:
-            cards.refresh(app.harness.context, topic_id, council_id)
-
+    _combined_update = _council_notifier(
+        env,
+        getattr(getattr(app, "harness", None), "context", None),
+        topic_id,
+        council_id,
+        on_update=on_update,
+        refresh_card=(mode == "chatroom"),
+        create_card=(mode == "chatroom"),
+    )
     _combined_update()
 
     worker = threading.Thread(
@@ -2322,57 +2502,79 @@ def interject_council(
     council_shared.check_redaction(state, topic_id, "讨论室插话")
 
     spawn_record: dict[str, Any] | None = None
+    spawn_batch: list[dict[str, Any]] = []
     stop_event: threading.Event | None = None
-    with _LOCK:
-        record = store_mc.load_council(state, topic_id, council_id)
-        if record is None:
-            raise ValueError("找不到这场多模型讨论")
-        if record.get("mode") != "chatroom":
-            raise ValueError("只有讨论聊天室模式支持中途插话")
-        status = record.get("status")
-        if status not in ("running", "awaiting_owner"):
-            raise ValueError("这场讨论已经进入汇总或结束，不能再插话")
+    err_msg: str | None = None
 
-        participants = list(record.get("participants") or ())
+    def _apply_interject(cur: dict[str, Any]):
+        nonlocal spawn_record, spawn_batch, stop_event, err_msg
+        if cur.get("mode") != "chatroom":
+            err_msg = "只有讨论聊天室模式支持中途插话"
+            return False, None
+        status = cur.get("status")
+        if status not in ("running", "awaiting_owner"):
+            err_msg = "这场讨论已经进入汇总或结束，不能再插话"
+            return False, None
+
+        participants = list(cur.get("participants") or ())
         resolved_targets = _resolve_target_keys(clean, target_keys, participants)
         target_labels = [str(p.get("label") or p["key"]) for p in participants if str(p.get("key")) in resolved_targets]
+        own_msg_id = f"own-{uuid.uuid4().hex[:8]}"
+        if message_id:
+            existing_q = cur.get("owner_queue") or ()
+            if any(isinstance(x, dict) and str(x.get("message_id") or "") == message_id for x in existing_q):
+                return False, "dup"
         store_mc.append_message(
-            record,
+            cur,
             role="owner",
             speaker_key="owner",
             speaker_label="你",
-            stage=str(record.get("stage") or "awaiting_owner"),
-            rnd=int(record.get("current_round") or 2),
+            stage=str(cur.get("stage") or "awaiting_owner"),
+            rnd=int(cur.get("current_round") or 2),
             reply_to="、".join(target_labels) if target_labels else "",
             target_keys=resolved_targets,
             status="done",
             body=clean,
-            msg_id=f"own-{uuid.uuid4().hex[:8]}",
+            msg_id=own_msg_id,
         )
-        item = {"text": clean, "target_keys": resolved_targets, "message_id": message_id}
+        item = {"id": own_msg_id, "text": clean, "target_keys": resolved_targets, "message_id": message_id}
 
-        if status == "running" and council_id in _STOP_EVENTS:
-            record.setdefault("owner_queue", []).append(item)
-            store_mc.save_council(state, topic_id, record)
+        with _LOCK:
+            has_worker = status == "running" and council_id in _STOP_EVENTS
+            if not has_worker:
+                stop_event = _StopSignal()
+                _STOP_EVENTS[council_id] = stop_event
+
+        if has_worker:
+            cur.setdefault("owner_queue", []).append(item)
         else:
-            record["status"] = "running"
-            record["stage"] = "interject_reply"
-            record["owner_queue"] = []
-            store_mc.save_council(state, topic_id, record)
-            stop_event = threading.Event()
-            _STOP_EVENTS[council_id] = stop_event
-            spawn_record = record
+            prev_q = [x for x in (cur.get("owner_queue") or ()) if isinstance(x, dict)]
+            spawn_batch = prev_q + [item]
+            cur["status"] = "running"
+            cur["stage"] = "interject_reply"
+            cur["owner_queue"] = []
+            spawn_record = dict(cur)
+        return True, "ok"
 
-    cards = getattr(env, "council_cards", None)
+    changed, saved, _res = store_mc.mutate_council(state, topic_id, council_id, _apply_interject)
+    if saved is None:
+        raise ValueError("找不到这场多模型讨论")
+    if err_msg:
+        raise ValueError(err_msg)
 
-    def _combined_update() -> None:
-        council_shared.notify_sync(on_update)
-        if cards is not None:
-            cards.refresh(app.harness.context, topic_id, council_id)
+    _combined_update = _council_notifier(
+        env,
+        getattr(getattr(app, "harness", None), "context", None),
+        topic_id,
+        council_id,
+        on_update=on_update,
+        refresh_card=True,
+        create_card=False,
+    )
+    if changed:
+        _combined_update()
 
-    _combined_update()
-
-    if spawn_record is None:
+    if spawn_record is None or stop_event is None:
         return "已收到插话，当前发言完成后受邀模型将立即回应"
 
     def _interject_worker() -> None:
@@ -2380,45 +2582,54 @@ def interject_council(
         mod_label = str((spawn_record.get("moderator") or {}).get("label") or "主模型")
         mod_harness = str((spawn_record.get("moderator") or {}).get("harness") or "")
         try:
-            batch = [item]
-            while batch and not stop_event.is_set():
+            batch = list(spawn_batch)
+            while batch and not stop_event.is_set() and spawn_record.get("status") == "running":
                 _run_guest_interjection_pass(
                     env, state, topic_id, topic_title, spawn_record, rec_lock, stop_event, batch, workdir, _combined_update
                 )
                 batch = _sync_disk_owner_queue(state, topic_id, council_id, spawn_record, rec_lock)
             if stop_event.is_set() or spawn_record.get("status") == "stopped":
-                _mark_council_stopped(state, topic_id, spawn_record, rec_lock, _combined_update)
+                _mark_council_stopped(state, topic_id, spawn_record, rec_lock, _combined_update, stop_event=stop_event)
                 return
-            with rec_lock:
-                disk_check = store_mc.load_council(state, topic_id, council_id)
-                if disk_check and disk_check.get("status") in ("stopped", "synthesizing", "done"):
-                    return
-                spawn_record["status"] = "awaiting_owner"
-                spawn_record["stage"] = "awaiting_owner"
+
+            def _back_to_awaiting(cur: dict[str, Any]) -> bool:
+                if cur.get("status") != "running":
+                    return False
+                cur["status"] = "awaiting_owner"
+                cur["stage"] = "awaiting_owner"
                 store_mc.append_message(
-                    spawn_record,
+                    cur,
                     role="moderator",
                     speaker_key="moderator",
                     speaker_label=mod_label,
                     harness=mod_harness,
                     stage="awaiting_owner",
-                    rnd=int(spawn_record.get("current_round") or 2),
+                    rnd=int(cur.get("current_round") or 2),
                     status="done",
                     body="受邀模型已回应你的追问。可继续插话，或点击「请主模型决断」收敛最终方案。",
                 )
-                store_mc.save_council(state, topic_id, spawn_record)
-            _combined_update()
+                return True
+
+            if _mutate_record(state, topic_id, council_id, spawn_record, rec_lock, _back_to_awaiting)[0]:
+                _combined_update()
         except Exception as exc:  # noqa: BLE001
-            env.runtime.log(f"council interject worker {council_id} failed: {type(exc).__name__}")
-            with rec_lock:
-                spawn_record["status"] = "awaiting_owner"
-                spawn_record["stage"] = "awaiting_owner"
-                spawn_record["error"] = f"追问回应异常：{type(exc).__name__}"
-                store_mc.save_council(state, topic_id, spawn_record)
-            _combined_update()
+            err_name = type(exc).__name__
+            env.runtime.log(f"council interject worker {council_id} failed: {err_name}")
+
+            def _recover_ij_err(cur: dict[str, Any]) -> bool:
+                if cur.get("status") != "running":
+                    return False
+                cur["status"] = "awaiting_owner"
+                cur["stage"] = "awaiting_owner"
+                cur["error"] = f"追问回应异常：{err_name}"
+                return True
+
+            if _mutate_record(state, topic_id, council_id, spawn_record, rec_lock, _recover_ij_err)[0]:
+                _combined_update()
         finally:
             with _LOCK:
-                _STOP_EVENTS.pop(council_id, None)
+                if _STOP_EVENTS.get(council_id) is stop_event:
+                    _STOP_EVENTS.pop(council_id, None)
 
     threading.Thread(target=_interject_worker, name=f"council-ij-{council_id[:12]}", daemon=True).start()
     return "已发送插话，受邀模型正在回应"
@@ -2442,90 +2653,117 @@ def decide_council(
         raise ValueError("缺少 council_id")
     council_shared.check_redaction(state, topic_id, "多模型讨论决断")
 
-    with _LOCK:
-        record = store_mc.load_council(state, topic_id, council_id)
-        if record is None:
-            raise ValueError("找不到这场多模型讨论")
-        status = record.get("status")
-        if status == "synthesizing":
-            return "主模型已经在汇总决断了"
-        if status not in ("awaiting_owner", "running"):
-            raise ValueError("这场讨论已经结束了")
-        ev = _STOP_EVENTS.pop(council_id, None)
-        if ev is not None:
-            ev.set()
+    note_clean = str(owner_note or "").strip()
 
-        note_clean = str(owner_note or "").strip()
+    def _claim_decide(cur: dict[str, Any]):
+        status = cur.get("status")
+        if status == "synthesizing":
+            return False, "already"
+        if status not in ("awaiting_owner", "running"):
+            return False, "ended"
+        now = time.time()
         if note_clean:
             store_mc.append_message(
-                record,
+                cur,
                 role="owner",
                 speaker_key="owner",
                 speaker_label="你（决断指示）",
                 stage="synthesizing",
-                rnd=int(record.get("current_round") or 2),
+                rnd=int(cur.get("current_round") or 2),
                 status="done",
                 body=note_clean,
+                now=now,
             )
-        now = time.time()
-        for e in record.get("entries") or ():
+        for e in cur.get("entries") or ():
             if e.get("status") in ("pending", "running"):
                 e["status"] = "skipped"
                 e["error"] = "主人提前发起决断"
                 e["ended_at"] = now
-        for m in record.get("messages") or ():
+        for m in cur.get("messages") or ():
             if isinstance(m, dict) and m.get("status") in ("pending", "running"):
                 m["status"] = "skipped"
                 m["error"] = "主人提前发起决断"
                 m["ended_at"] = now
+        cur["status"] = "synthesizing"
+        cur["stage"] = "synthesizing"
+        cur["updated_at"] = now
+        with _LOCK:
+            old_ev = _STOP_EVENTS.pop(council_id, None)
+        _trigger_signal(old_ev, "decide")
+        return True, "claimed"
+
+    changed, saved, res = store_mc.mutate_council(state, topic_id, council_id, _claim_decide)
+    if saved is None:
+        raise ValueError("找不到这场多模型讨论")
+    if res == "already":
+        return "主模型已经在汇总决断了"
+    if res == "ended" or not changed:
+        raise ValueError("这场讨论已经结束了")
 
     owner = env.runtime.owner_open_id or ""
-    cards = getattr(env, "council_cards", None)
-
-    def _combined_update() -> None:
-        council_shared.notify_sync(on_update)
-        if cards is not None:
-            cards.refresh(app.harness.context, topic_id, council_id, create=False)
+    _combined_update = _council_notifier(
+        env,
+        getattr(getattr(app, "harness", None), "context", None),
+        topic_id,
+        council_id,
+        on_update=on_update,
+        refresh_card=True,
+        create_card=False,
+    )
 
     ok = _enqueue_council_synthesis(
-        env, app, state, chat, topic_id, owner, record, threading.Lock(), threading.Event(), _combined_update
+        env, app, state, chat, topic_id, owner, saved, threading.Lock(), _StopSignal(), _combined_update,
+        already_synthesizing=True,
     )
     if not ok:
         raise ValueError("主模型汇总排队失败，请稍后重试")
     return "已请当前主模型综合各方发言输出最终决断"
 
 
-def stop_council(state: Path, topic_id: str, council_id: str, *, on_update=None) -> str:
+def stop_council(
+    state: Path,
+    topic_id: str,
+    council_id: str,
+    *,
+    env=None,
+    ctx=None,
+    on_update=None,
+) -> str:
     """Stop a running or awaiting_owner multi-model council."""
     council_id = str(council_id or "").strip()
     if not council_id:
         raise ValueError("缺少 council_id")
-    with _LOCK:
-        ev = _STOP_EVENTS.get(council_id)
-    if ev is not None:
-        ev.set()
-    record = store_mc.load_council(state, topic_id, council_id)
-    if record is None:
+
+    def _claim_stop(cur: dict[str, Any]):
+        with _LOCK:
+            ev = _STOP_EVENTS.get(council_id)
+        _trigger_signal(ev, "stop")
+        if cur.get("status") not in store_mc.ACTIVE_STATUSES:
+            return False, "ended"
+        now = time.time()
+        for e in cur.get("entries") or ():
+            if e.get("status") in ("pending", "running"):
+                e["status"] = "skipped"
+                e["error"] = "已停止"
+                e["ended_at"] = now
+        for m in cur.get("messages") or ():
+            if isinstance(m, dict) and m.get("status") in ("pending", "running"):
+                m["status"] = "skipped"
+                m["error"] = "已停止"
+                m["ended_at"] = now
+        cur["status"] = "stopped"
+        cur["stage"] = "stopped"
+        cur["ended_at"] = now
+        cur["updated_at"] = now
+        return True, "stopped"
+
+    changed, saved, res = store_mc.mutate_council(state, topic_id, council_id, _claim_stop)
+    if saved is None:
         raise ValueError("找不到这场多模型讨论")
-    if record.get("status") not in store_mc.ACTIVE_STATUSES:
+    if res == "ended" or not changed:
         return "这场讨论已经结束了"
-    now = time.time()
-    for e in record.get("entries") or ():
-        if e.get("status") in ("pending", "running"):
-            e["status"] = "skipped"
-            e["error"] = "已停止"
-            e["ended_at"] = now
-    for m in record.get("messages") or ():
-        if isinstance(m, dict) and m.get("status") in ("pending", "running"):
-            m["status"] = "skipped"
-            m["error"] = "已停止"
-            m["ended_at"] = now
-    record["status"] = "stopped"
-    record["stage"] = "stopped"
-    record["ended_at"] = now
-    record["updated_at"] = now
-    store_mc.save_council(state, topic_id, record)
-    council_shared.notify_sync(on_update)
+    _notify = _council_notifier(env, ctx, topic_id, council_id, on_update=on_update, refresh_card=True, create_card=False)
+    _notify()
     return "已停止多模型讨论"
 
 
