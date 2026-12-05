@@ -15,8 +15,9 @@ body {
   overscroll-behavior: none;
 }
 
-/* 关键修复：iOS Chrome 添加到主屏幕（Standalone PWA）下 100dvh 可能大于物理可视区。
-   用 position: fixed; inset: 0; height: auto 紧贴真实视口，彻底解决底部导航与输入框被裁切的问题。 */
+/* 默认手机浏览器 / 飞书内置页：position: fixed; inset: 0 贴紧浏览器可见区（避开地址栏/工具栏）。
+   主屏幕独立窗口（Standalone PWA）在下方单独走正常流 100vh，绕开 iOS WebKit Bug 237961/254868
+   下 position: fixed 视口比物理整屏少一个 safe-area-inset-top（约 59pt）的问题。 */
 .cv.m {
   position: fixed;
   inset: 0;
@@ -24,17 +25,72 @@ body {
 }
 
 .cv.m.kb-open {
+  position: fixed;
   top: var(--vvt, 0px);
+  left: 0;
+  right: 0;
   bottom: auto;
   height: var(--vvh, 100%);
 }
 
 /* 底部标签栏占的高度只在这里定：输入框和各页滚动区的下边距都用 --tabbar，不各写各的数。
+   iPhone 底部安全区 34pt 中 Home 指示条只占最底 8~13pt，收紧 --tabbar-safe 让图标贴近底边且不撞条；
    键盘弹出时标签栏收起，是 0。手机版式跟脚本的判断走（.cv.m，宽度 <1024px），不再另按 767px 分 */
 .cv.m {
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
-  --tabbar: calc(53px + var(--safe-bottom));
+  --tabbar-safe: max(0px, calc(var(--safe-bottom) - 14px));
+  --tabbar: calc(52px + var(--tabbar-safe));
+}
+
+@media (display-mode: standalone), (display-mode: fullscreen) {
+  html,
+  body,
+  #root {
+    height: 100vh;
+    min-height: 100vh;
+    overflow: hidden;
+  }
+
+  .cv.m {
+    position: relative;
+    inset: auto;
+    width: 100%;
+    height: 100vh;
+  }
+
+  .cv.m.kb-open {
+    position: fixed;
+    top: var(--vvt, 0px);
+    left: 0;
+    right: 0;
+    bottom: auto;
+    height: var(--vvh, 100%);
+  }
+}
+
+html.covey-standalone,
+html.covey-standalone body,
+html.covey-standalone #root {
+  height: 100vh;
+  min-height: 100vh;
+  overflow: hidden;
+}
+
+html.covey-standalone .cv.m {
+  position: relative;
+  inset: auto;
+  width: 100%;
+  height: 100vh;
+}
+
+html.covey-standalone .cv.m.kb-open {
+  position: fixed;
+  top: var(--vvt, 0px);
+  left: 0;
+  right: 0;
+  bottom: auto;
+  height: var(--vvh, 100%);
 }
 
 /* 顶上有“显示的是旧数据”那一条时，刘海的留白由它来留，下面的顶栏不再留一遍 */
@@ -71,6 +127,7 @@ body {
 }
 
 .cv.m .app {
+  position: relative;
   height: 100%;
 }
 
@@ -150,7 +207,7 @@ body {
 
 /* ---------- 2. 手机端侧栏抽屉（固定在左侧，从左往右平滑滑出 + 左滑关闭） ---------- */
 .cv.m .scrim {
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: 49;
   background: rgb(10 12 18 / 42%);
@@ -165,9 +222,9 @@ body {
 }
 
 /* 关键修复：显式覆盖 craft.css 的 .cv .side { position: relative }，
-   确保抽屉脱离 flex 流固定在屏幕最左侧，从左往右滑出 */
+   抽屉相对 .app 绝对定位铺满整屏（含 standalone 100vh），从左往右滑出 */
 .cv.m .side.drawer-side {
-  position: fixed;
+  position: absolute;
   left: 0;
   right: auto;
   top: 0;
@@ -242,11 +299,15 @@ body {
   height: 52px;
 }
 
-/* ---------- 3. 底部 TabBar：轻盈高帧率切换 + 紧凑贴底 ---------- */
+/* ---------- 3. 底部 TabBar：相对 .app 贴紧底边 + 紧凑安全区 ---------- */
 .cv.m .nb-tabs {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
   height: var(--tabbar);
   min-height: 52px;
-  padding: 4px 4px calc(4px + var(--safe-bottom));
+  padding: 4px 4px calc(4px + var(--tabbar-safe));
   background: color-mix(in srgb, var(--s1) 96%, transparent);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);

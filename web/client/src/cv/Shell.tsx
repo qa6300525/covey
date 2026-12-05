@@ -1229,15 +1229,23 @@ function useMobileNativeShell(desktop: boolean, palette: UiState['palette'], lig
     }
     themeMeta.content = bg;
     const statusMeta: HTMLMetaElement | null = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
-    if (statusMeta) statusMeta.content = 'black-translucent';
+    if (statusMeta) statusMeta.content = light ? 'default' : 'black-translucent';
   }, [palette, light]);
 
   useEffect(() => {
+    const standalone: boolean =
+      !desktop &&
+      ((typeof window.matchMedia === 'function' &&
+        (window.matchMedia('(display-mode: standalone)').matches || window.matchMedia('(display-mode: fullscreen)').matches)) ||
+        (navigator as Navigator & { standalone?: boolean }).standalone === true);
+    document.documentElement.classList.toggle('covey-standalone', standalone);
     if (desktop) {
       setKbOpen(false);
       document.documentElement.style.removeProperty('--vvh');
       document.documentElement.style.removeProperty('--vvt');
-      return undefined;
+      return () => {
+        document.documentElement.classList.remove('covey-standalone');
+      };
     }
     let maxH: number = window.visualViewport?.height ?? window.innerHeight;
     let lastOrient: boolean = window.innerWidth > window.innerHeight;
@@ -1307,6 +1315,7 @@ function useMobileNativeShell(desktop: boolean, palette: UiState['palette'], lig
       document.removeEventListener('focusout', onFocusOut);
       document.documentElement.style.removeProperty('--vvh');
       document.documentElement.style.removeProperty('--vvt');
+      document.documentElement.classList.remove('covey-standalone');
     };
   }, [desktop]);
 

@@ -260,15 +260,17 @@ test('问题卡露在可视区里不画「回到最新」；短对话不贴底�
   assert.match(css, /prefers-reduced-motion:reduce[\s\S]*?\.cv \.dot\.tone-running/u, '保留减少动效降级');
 });
 
-test('手机端 PWA 静态声明 black-translucent，底栏与输入框共享 --safe-bottom / --tabbar 且无底部错位缝隙（T162）', () => {
-  const idx = readFileSync(join(CV, '..', '..', 'index.html'), 'utf8');
-  const selfIdx = readFileSync(join(CV, '..', '..', 'selfhost', 'index.html'), 'utf8');
+test('手机端 PWA 走正常流 100vh 避开 iOS fixed 59pt 截断，底栏相对 .app 贴底且收紧底部安全区（T162）', () => {
   const mob = readFileSync(join(CV, 'mobile-native.css'), 'utf8');
-  assert.match(idx, /name="apple-mobile-web-app-status-bar-style"\s+content="black-translucent"/u, '静态 HTML 需声明 black-translucent 避免 iOS PWA 底部少 59pt');
-  assert.match(selfIdx, /name="apple-mobile-web-app-status-bar-style"\s+content="black-translucent"/u, '自托管 HTML 同步声明 black-translucent');
-  assert.match(mob, /--safe-bottom:\s*env\(safe-area-inset-bottom,\s*0px\);[\s\S]*?--tabbar:\s*calc\(53px \+ var\(--safe-bottom\)\);/u, '--tabbar 与底部安全区联动');
-  assert.match(mob, /\.cv\.m \.nb-tabs\s*\{[\s\S]*?height:\s*var\(--tabbar\);[\s\S]*?padding:\s*4px 4px calc\(4px \+ var\(--safe-bottom\)\);/u, '底栏高度与 --tabbar 精确一致');
+  const shell = readFileSync(join(CV, 'Shell.tsx'), 'utf8');
+  assert.match(mob, /--safe-bottom:\s*env\(safe-area-inset-bottom,\s*0px\);[\s\S]*?--tabbar-safe:\s*max\(0px,\s*calc\(var\(--safe-bottom\) - 14px\)\);[\s\S]*?--tabbar:\s*calc\(52px \+ var\(--tabbar-safe\)\);/u, '--tabbar 使用收紧后的 --tabbar-safe');
+  assert.match(mob, /@media \(display-mode: standalone\), \(display-mode: fullscreen\)[\s\S]*?\.cv\.m\s*\{[\s\S]*?position:\s*relative;[\s\S]*?height:\s*100vh;/u, 'standalone 模式下 .cv.m 走正常流 100vh 铺满物理整屏');
+  assert.match(mob, /html\.covey-standalone \.cv\.m\s*\{[\s\S]*?position:\s*relative;[\s\S]*?height:\s*100vh;/u, 'navigator.standalone 兜底同步走 100vh');
+  assert.match(mob, /\.cv\.m \.app\s*\{[\s\S]*?position:\s*relative;[\s\S]*?height:\s*100%;/u, '.app 作为底栏与抽屉的定位容器');
+  assert.match(mob, /\.cv\.m \.nb-tabs\s*\{[\s\S]*?position:\s*absolute;[\s\S]*?bottom:\s*0;[\s\S]*?height:\s*var\(--tabbar\);[\s\S]*?padding:\s*4px 4px calc\(4px \+ var\(--tabbar-safe\)\);/u, '底栏相对 .app 贴紧底边且高度与 --tabbar 一致');
+  assert.match(mob, /\.cv\.m\.kb-open\s*\{[\s\S]*?position:\s*fixed;[\s\S]*?height:\s*var\(--vvh,\s*100%\);/u, '键盘弹起时切回 fixed 跟随可视区');
   assert.match(mob, /\.cv\.m\.kb-open\s*\{[\s\S]*?--tabbar:\s*0px;/u, '键盘弹起时 --tabbar 归零');
+  assert.match(shell, /document\.documentElement\.classList\.toggle\('covey-standalone',\s*standalone\)/u, 'Shell 同步检测 standalone 状态');
   assert.doesNotMatch(mob, /\.cv\.m \.nb-tabs::after/u, '不再依赖易被裁切的伪元素遮底缝');
 });
 
