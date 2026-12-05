@@ -279,10 +279,14 @@ class Submission:
         ``submit_topic_job`` says; the plan's ``steer`` is whether it goes into the task before it."""
         self.runtime.refuse_new_job()  # Not in a task runner: before the job is registered or any record written.
         data = read_topic(ctx)
+        current_rev = int(data.get('binding_revision', 1))
         if data.get('harness_id') != self.harness.spec.name:
             raise HarnessChanged('话题 Harness 已改变，请在当前选择下重新提交')
+        expected_rev = int(ctx.options.get('binding_revision') or getattr(job, 'binding_revision', 0) or 0)
+        if expected_rev and expected_rev != current_rev:
+            raise HarnessChanged('话题配置已改变，请在当前配置下重新提交')
         job.harness_id = self.harness.spec.name
-        job.binding_revision = int(data.get('binding_revision', 1))
+        job.binding_revision = current_rev
         locked = workspace_locked(ctx)  # Setting harness_locked below does not change it.
         if locked and data.get('harness_locked') is not True:  # Once: no rewrite of topic.json under LOCK per message (T680).
             data['harness_locked'] = True
@@ -548,6 +552,7 @@ class Submission:
             sessions_dir=ctx.sessions_dir,
             recent_questions=recent_user_questions(history_snapshot, content),
             history_snapshot=history_snapshot, recovery_context=recovery_context, title=title, sender_id=sender_id,
+            binding_revision=int(ctx.options.get("binding_revision") or 0),
         )
         carry_device(job, ctx)
         mark(job, 'received', received_at)

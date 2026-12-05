@@ -129,6 +129,34 @@ def run_mode_of(workdir):
         return "direct"
 
 
+def _active_in_memory_reason(topics, state_dir, topic_id, chat, action="确认更换"):
+    """Fast in-memory busy check suitable for holding under LOCK without scanning disk stores."""
+    if topics.runtime.jobs.in_topic(topic_id):
+        if projects.is_lead_topic(Path(state_dir), topic_id, chat or None):
+            return "负责人还有一轮在排队或在做，等它做完再" + action
+        return "本话题还有任务在排队或执行，请先在任务卡上停止，停止完成后再" + action
+    return ""
+
+
+def _collect_preswitch_targets(state_dir, topic_id, chat):
+    """Under topic_lock (outside LOCK), gather pre-switch open question paths and legacy records missing binding_revision."""
+    open_question_paths = []
+    legacy_tokens = set()
+    for path, record in directory_store(state_dir / "questions").query(topic_id=topic_id, chat_id=chat):
+        if record.get("status") in {"submitting", "uncertain"}:
+            raise ValueError("本话题有回答正在提交或送达未确认，先在问题卡上查看提交状态")
+        if record.get("status") in OPEN_FOR_THE_OWNER:
+            open_question_paths.append(path)
+            if not int(record.get("binding_revision") or 0) and record.get("token"):
+                legacy_tokens.add(record["token"])
+    legacy_job_keys = {
+        record["key"]
+        for _, record in directory_store(state_dir / "jobs").query(topic_id=topic_id, chat_id=chat)
+        if record.get("status") == "waiting_user" and not int(record.get("binding_revision") or 0) and record.get("key")
+    }
+    return open_question_paths, legacy_tokens, legacy_job_keys
+
+
 def switch_topic(topics, ctx, chat, form, name, model, effort, work_mode="", *, place=None, redaction=None,
                  reason=""):
     """Rebind the topic to `name`/`model`/`effort` in `work_mode` ("" the default) and, with ``place``
@@ -141,14 +169,13 @@ def switch_topic(topics, ctx, chat, form, name, model, effort, work_mode="", *, 
     old_sid = old_app.sessions.read_session_id(topic_dir / old_app.spec.session_filename) or ""
     # A glob on the NAS: outside LOCK. A device's transcript is on the device: none here.
     transcript = None if getattr(ctx, "device", "") else native_transcript(old_app, ctx.workdir, old_sid)
-    with topic_lock(ctx), LOCK:  # The topic lock waits out a submission or retry still sending its card.
+    legacy_tokens = set()
+    legacy_job_keys = set()
+    with topic_lock(ctx):  # The topic lock waits out a submission or retry still sending its card.
         topic = read_topic(ctx)
         if (topic.get("harness_id") != form["harness_id"]
                 or topic.get("binding_revision", 1) != form["binding_revision"]):
             raise ValueError("话题配置已变化，请在最新的任务卡上重新打开换配置")
-        busy = busy_reason(topics, ctx, chat)
-        if busy:
-            raise ValueError(busy)
         redacting = topic.get(REDACTION_KEY) is True
         redaction = redacting if redaction is None else redaction
         rebind = (place is not None or (name, model, effort, work_mode) != (
@@ -158,54 +185,82 @@ def switch_topic(topics, ctx, chat, form, name, model, effort, work_mode="", *, 
         # A Harness that cannot redact would send the terms out.
         if redaction and not backend_capabilities(new_app.backend, new_app.harness.context).redaction:
             raise ValueError(REDACTION_ONLY)
-        if not rebind:
-            # Only 敏感词脱敏: each request of a turn goes through the relay whole, the earlier rounds too, so
-            # the session goes on; turned on, it covers the turns from here (the earlier ones went out as they were).
+        # Slow per-topic directory queries stay under topic_lock only, never holding global LOCK.
+        busy = busy_reason(topics, ctx, chat)
+        if busy:
+            raise ValueError(busy)
+        open_question_paths = []
+        if rebind:
+            open_question_paths, legacy_tokens, legacy_job_keys = _collect_preswitch_targets(
+                ctx.state_dir, ctx.topic_id, chat)
+            # Re-verify independent question state under each question's own lock before atomic rebind.
+            for q_path in open_question_paths:
+                with resource_lock("question", q_path):
+                    try:
+                        current_q = read_json(q_path)
+                    except (OSError, ValueError):
+                        continue
+                    if current_q.get("status") in {"submitting", "uncertain"}:
+                        raise ValueError("本话题有回答正在提交或送达未确认，先在问题卡上查看提交状态")
+        with LOCK:  # Only atomic version, registration check and topic.json write hold global LOCK.
+            topic = read_topic(ctx)
+            if (topic.get("harness_id") != form["harness_id"]
+                    or topic.get("binding_revision", 1) != form["binding_revision"]):
+                raise ValueError("话题配置已变化，请在最新的任务卡上重新打开换配置")
+            if launch_in_progress(ctx):
+                raise ValueError("本话题正在创建独立 worktree，完成后再确认更换")
+            in_mem = _active_in_memory_reason(topics, ctx.state_dir, ctx.topic_id, chat)
+            if in_mem:
+                raise ValueError(in_mem)
+            if not rebind:
+                # Only 敏感词脱敏: each request of a turn goes through the relay whole, the earlier rounds too, so
+                # the session goes on; turned on, it covers the turns from here (the earlier ones went out as they were).
+                set_redaction(topic, redaction)
+                write_json(topic_dir / "topic.json", topic, ensure_ascii=False, indent=2)
+                topics.runtime.log(f"redaction {'on' if redaction else 'off'} topic={ctx.topic_id[:12]} by a switch")
+                return None
+            if (old_app.sessions.read_session_id(topic_dir / old_app.spec.session_filename) or "") != old_sid:
+                raise ValueError("会话状态正在变化，请稍后重试")
+            here = {"workspace": topic.get("workspace_name", ""), "workdir": str(topic.get("workdir") or ""),
+                    "run_mode": run_mode_of(topic.get("workdir") or "")}
+            outgoing = {"harness_id": topic["harness_id"], "title": old_app.spec.title, "model": topic.get("model", ""),
+                        "effort": topic.get("effort", ""), "work_mode": topic.get("work_mode", ""), "session_id": old_sid,
+                        "transcript": str(transcript) if transcript else "",
+                        # Whether its turns went through the term relay: so does the handoff summary (app/switch_handoff.py).
+                        "redaction": redacting, **here}
+            marker = read_marker(ctx)
+            if old_sid and marker is not None and marker.get("session_id") == old_sid:
+                # A ↩️ 回退 the next turn was to take: the session's tip still has the dropped round, so no summary
+                # is made from it (app/switch_handoff.py); the entry kept is noted.
+                outgoing["rewind_keep"] = str(marker.get("keep") or "")
+            incoming = {"harness_id": name, "title": new_app.spec.title, "model": model, "effort": effort,
+                        "work_mode": work_mode, **(place or here)}
+            # A pointer the new Harness kept from an earlier binding (or this one) would
+            # resume a session that missed the turns in between: it always starts fresh.
+            _clear_pointer(new_app, topic_dir / new_app.spec.session_filename)
+            # Drop any pending compaction or rollover from the old binding so it never fires on the new one.
+            (topic_dir / "compact-next.json").unlink(missing_ok=True)
+            (topic_dir / "handoff" / "rollover.json").unlink(missing_ok=True)
+            revision = int(topic.get("binding_revision", 1)) + 1
+            topic.update(harness_id=name, model=model, effort=effort, model_settings_snapshot=True,
+                         binding_revision=revision, harness_locked=True, workspace_locked=True)
+            if place:
+                topic.update(workspace_name=place["workspace"], workdir=place["workdir"])
+            if work_mode:
+                topic["work_mode"] = work_mode
+            else:
+                topic.pop("work_mode", None)
             set_redaction(topic, redaction)
+            topic.setdefault("switches", []).append({"at": time.time(), "revision": revision, "job_id": form.get("job_id"),
+                                                     "from": outgoing, "to": incoming,
+                                                     **({"reason": reason} if reason else {})})
             write_json(topic_dir / "topic.json", topic, ensure_ascii=False, indent=2)
-            topics.runtime.log(f"redaction {'on' if redaction else 'off'} topic={ctx.topic_id[:12]} by a switch")
-            return None
-        if (old_app.sessions.read_session_id(topic_dir / old_app.spec.session_filename) or "") != old_sid:
-            raise ValueError("会话状态正在变化，请稍后重试")
-        here = {"workspace": topic.get("workspace_name", ""), "workdir": str(topic.get("workdir") or ""),
-                "run_mode": run_mode_of(topic.get("workdir") or "")}
-        outgoing = {"harness_id": topic["harness_id"], "title": old_app.spec.title, "model": topic.get("model", ""),
-                    "effort": topic.get("effort", ""), "work_mode": topic.get("work_mode", ""), "session_id": old_sid,
-                    "transcript": str(transcript) if transcript else "",
-                    # Whether its turns went through the term relay: so does the handoff summary (app/switch_handoff.py).
-                    "redaction": redacting, **here}
-        marker = read_marker(ctx)
-        if old_sid and marker is not None and marker.get("session_id") == old_sid:
-            # A ↩️ 回退 the next turn was to take: the session's tip still has the dropped round, so no summary
-            # is made from it (app/switch_handoff.py); the entry kept is noted.
-            outgoing["rewind_keep"] = str(marker.get("keep") or "")
-        incoming = {"harness_id": name, "title": new_app.spec.title, "model": model, "effort": effort,
-                    "work_mode": work_mode, **(place or here)}
-        # A pointer the new Harness kept from an earlier binding (or this one) would
-        # resume a session that missed the turns in between: it always starts fresh.
-        _clear_pointer(new_app, topic_dir / new_app.spec.session_filename)
-        # Drop any pending compaction or rollover from the old binding so it never fires on the new one.
-        (topic_dir / "compact-next.json").unlink(missing_ok=True)
-        (topic_dir / "handoff" / "rollover.json").unlink(missing_ok=True)
-        revision = int(topic.get("binding_revision", 1)) + 1
-        topic.update(harness_id=name, model=model, effort=effort, model_settings_snapshot=True,
-                     binding_revision=revision, harness_locked=True, workspace_locked=True)
-        if place:
-            topic.update(workspace_name=place["workspace"], workdir=place["workdir"])
-        if work_mode:
-            topic["work_mode"] = work_mode
-        else:
-            topic.pop("work_mode", None)
-        set_redaction(topic, redaction)
-        topic.setdefault("switches", []).append({"at": time.time(), "revision": revision, "job_id": form.get("job_id"),
-                                                 "from": outgoing, "to": incoming,
-                                                 **({"reason": reason} if reason else {})})
-        write_json(topic_dir / "topic.json", topic, ensure_ascii=False, indent=2)
     if place:
         touch_workspace(ctx.state_dir, ctx.default_workdir, place["workspace"])
     topics.runtime.log(f"switched topic={ctx.topic_id[:12]} {outgoing['harness_id']} -> {name} revision={revision}"
                        + (f" run_mode={place['run_mode']}" if place else ""))
-    retire_open_questions(topics, old_app, ctx, chat)
+    retire_open_questions(topics, old_app, ctx, chat, before_revision=revision,
+                          legacy_tokens=legacy_tokens, legacy_job_keys=legacy_job_keys)
     return outgoing, incoming
 
 
@@ -221,21 +276,38 @@ def set_redaction(topic, on):
 OPEN_FOR_THE_OWNER = frozenset({"pending", "set_aside"})
 
 
+def _belongs_to_retired_revision(record, before_revision, legacy_ids, id_field):
+    if before_revision is None:
+        return True
+    rev = int(record.get("binding_revision") or 0)
+    if rev:
+        return rev < before_revision
+    return record.get(id_field) in legacy_ids
+
+
 def retire_open_questions(topics, old_app, ctx, chat, *, reason="switched", message="话题已更换配置，由新模型接着处理",
-                          job_status="continued", by="", tokens=None, note=""):
+                          job_status="continued", by="", tokens=None, note="",
+                          before_revision=None, legacy_tokens=None, legacy_job_keys=None):
     """Questions of the old binding (or of a turn ↩️ 回退 dropped, ``reason`` "rewound"; of an ended project's lead,
     app/project_end.py) are void: cancel them (OPEN_FOR_THE_OWNER) and end the jobs waiting on them (``job_status``:
     "continued", the turn goes on elsewhere; "cancelled" when it is stopped, as a project's lead does for the owner). ``by``:
     who stopped them (core/jobs.py STOP_SOURCES), the cancelled jobs' ``cancel_requested_by``: core/look.py says 已停止 for
     the owner's own stop, 停住了 for any other. ``tokens``: only those questions (a lead's project_ask_close), and only the
     jobs that wait on no other question then; ``note``: a line kept as the record's ``cancel_note`` (its card says it after
-    the reason). Each record moves and its card is redrawn under the card's lock; ``old_app`` None: the records alone."""
+    the reason). ``before_revision``: when set (by ``switch_topic``), only retire records strictly older than this revision
+    (plus pre-switch records missing ``binding_revision`` in ``legacy_tokens`` / ``legacy_job_keys``), leaving newly created
+    questions and waits of the new binding intact. Each record moves and its card is redrawn under the card's lock;
+    ``old_app`` None: the records alone."""
     store = directory_store(ctx.state_dir / "questions")
     wanted = None if tokens is None else set(tokens)
+    legacy_q = set(legacy_tokens or ())
+    legacy_j = set(legacy_job_keys or ())
     extra = {"cancel_note": " ".join(str(note).split())[:120]} if note else {}
     retired = []
     for path, record in store.query(topic_id=ctx.topic_id, chat_id=chat):
         if record.get("status") not in OPEN_FOR_THE_OWNER or (wanted is not None and record.get("token") not in wanted):
+            continue
+        if not _belongs_to_retired_revision(record, before_revision, legacy_q, "token"):
             continue
         with resource_lock("question-card", str(Path(path).absolute())):
             updated = transition_question(path, OPEN_FOR_THE_OWNER, status="cancelled", cancel_reason=reason,
@@ -252,6 +324,8 @@ def retire_open_questions(topics, old_app, ctx, chat, *, reason="switched", mess
                                           if row.get("status") in OPEN_FOR_THE_OWNER}
     for _, record in directory_store(ctx.state_dir / "jobs").query(topic_id=ctx.topic_id, chat_id=chat):
         if record.get("status") != "waiting_user" or not record.get("key"):
+            continue
+        if not _belongs_to_retired_revision(record, before_revision, legacy_j, "key"):
             continue
         if wanted is not None and (record["key"] not in ended or record["key"] in still):
             continue

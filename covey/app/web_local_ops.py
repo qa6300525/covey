@@ -277,7 +277,20 @@ def edit_resend(ops, state, chat, row: dict, payload: dict) -> str:
         text,
         {"message_id": message, "chat_id": chat, "edited_from_seq": seq, **({"sender_id": owner} if owner else {})},
     )
-    queued = app.submission.enqueue_chat_job(where, text, chat, message, prompt_content=text, sender_id=owner)
+    from covey.app.submission import HarnessChanged
+    from covey.app.topics import RetiredHarness
+    try:
+        queued = app.submission.enqueue_chat_job(where, text, chat, message, prompt_content=text, sender_id=owner)
+    except HarnessChanged:
+        try:
+            lead = projects.lead_record(state, topic, chat)
+            app = ops.lead_app(state, lead) if lead else ops.topic(state, chat, topic)[0]
+            where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": message})
+            if where.topic_id != topic:
+                raise ValueError("这个话题现在不能收话") from None
+            queued = app.submission.enqueue_chat_job(where, text, chat, message, prompt_content=text, sender_id=owner)
+        except (HarnessChanged, RetiredHarness):
+            raise ValueError("话题配置已变化，本轮未入队，请重新发送") from None
     if queued is None:
         raise ValueError("已回退历史但未能启动新一轮，请重新发送")
     if ops.on_touch is not None:

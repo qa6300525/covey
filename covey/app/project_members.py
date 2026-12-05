@@ -87,21 +87,27 @@ def join_topic(state, pid, topic, *, why="", by="tidy", log=None) -> dict:
     record = projects.read_record(state, pid)
     if not record or projects.state_of(record) not in (projects.ACTIVE, projects.PAUSED):
         raise ValueError("这个专项已经结束了")
-    found = projects.topic_project(state, topic)
-    if found is not None and (found.id != pid or found.role != projects.MEMBER):
-        raise ValueError("这个话题已经在别的专项里")
-    if found is None:
-        with topic_lock(topic_ctx(state, topic)):
+    added = False
+    with topic_lock(topic_ctx(state, topic)):
+        record = projects.read_record(state, pid)
+        if not record or projects.state_of(record) not in (projects.ACTIVE, projects.PAUSED):
+            raise ValueError("这个专项已经结束了")
+        found = projects.topic_project(state, topic)
+        if found is not None and (found.id != pid or found.role != projects.MEMBER):
+            raise ValueError("这个话题已经在别的专项里")
+        if found is None:
             set_topic_project(state, topic, pid, projects.MEMBER)
+        if topic not in (record.get("threads") or ()):
+            projects.add_member(state, pid, topic)
+            record = projects.log_join(state, pid, topic, by, why)
+            added = True
+        if projects.folded(record):
+            record = projects.update(state, pid, project_loop.reopen)
     revisits.drop_for_project(state, topic, log)
-    if topic not in (record.get("threads") or ()):
-        projects.add_member(state, pid, topic)
-        record = projects.log_join(state, pid, topic, by, why)
+    if added:
         title = cut(topic_title(state, topic), 30)
         project_lead.add_receipt(state, pid, JOINED, f"{BY_WORDS.get(by, BY_WORDS['tidy'])}把话题{f'「{title}」' if title else ''}"
                                  "归进了这个专项" + (f"：{cut(why, 120)}" if why else ""), thread=topic)
-    if projects.folded(record):
-        record = projects.update(state, pid, project_loop.reopen)
     return record
 
 
@@ -109,17 +115,29 @@ def leave_topic(state, pid, topic, *, why="", went="") -> bool:
     """移出: ``topic`` an ordinary topic again (app/project_clicks.py release), out of the record's ``threads``, and a ``left``
     receipt for the lead; whether it was the project's. ``went``: where 整理专项 takes it (拆去了新专项「X」), said to the lead
     instead of the owner's 移出 (which keeps it out of projects for good)."""
-    record = projects.read_record(state, pid)
-    if not record or topic not in (record.get("threads") or ()):
+    left = False
+    with topic_lock(topic_ctx(state, topic)):
+        record = projects.read_record(state, pid)
+        in_threads = bool(record and topic in (record.get("threads") or ()))
         found = projects.topic_project(state, topic)
-        if found is None or found.id != pid:
+        if found is not None and found.id != pid:
+            if in_threads:
+                projects.remove_member(state, pid, topic)
+                projects.log_leave(state, pid, topic)
             return False
-    project_clicks.release(state, topic, pid)
-    projects.remove_member(state, pid, topic)
-    projects.log_leave(state, pid, topic)
-    title = cut(topic_title(state, topic), 30)
-    named = f"「{title}」" if title else ""
-    words = (f"话题{named}{went}，不再归这个专项" if went
-             else f"主人把话题{named}移出了这个专项，以后它不再归进来" + (f"：{cut(why, 120)}" if why else ""))
-    project_lead.add_receipt(state, pid, LEFT, words, thread=topic)
-    return True
+        if not in_threads and (found is None or found.id != pid):
+            return False
+        if found is not None and found.id == pid:
+            if not project_clicks.release(state, topic, pid):
+                return False
+        if in_threads:
+            projects.remove_member(state, pid, topic)
+            projects.log_leave(state, pid, topic)
+        left = True
+    if left:
+        title = cut(topic_title(state, topic), 30)
+        named = f"「{title}」" if title else ""
+        words = (f"话题{named}{went}，不再归这个专项" if went
+                 else f"主人把话题{named}移出了这个专项，以后它不再归进来" + (f"：{cut(why, 120)}" if why else ""))
+        project_lead.add_receipt(state, pid, LEFT, words, thread=topic)
+    return left
