@@ -134,7 +134,7 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
              'settings_hub', 'overview', 'butler_env', 'butler_tools', 'butler_search', 'memguard_alerts', 'digest',
              'topic_seen', 'app_setup', 'dispatch_cards', 'project_cards', 'projects', 'project_tidy',
              'project_loop', 'patrol', 'devices', 'nodes', 'web_sync', 'web_login', 'source_watch', 'extension_features', 'features', 'menu', 'group_menu', 'group_boards',
-             'welcome', 'revisits', 'review', 'collab', 'council_cards')
+             'welcome', 'revisits', 'review', 'collab', 'council_cards', 'council_after')
 
     def __init__(self, *, script_path, component_factory=components, task_runner=False):
         self.runtime = Runtime(script_path=script_path)
@@ -316,10 +316,12 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             self.collab = Collaboration(self.runtime, self.topics, self.messenger, self.voice)
             # The web page's say/stop with a collaboration (app/web_ops.py) reach it through the butler's env, as WebSync's Ops does.
             self.butler_env.collab = self.collab
+            from covey.app import model_council
             from covey.app.council_cards import CouncilCards
             self.council_cards = CouncilCards(self.runtime, self.topics, self.messenger, self.voice)
             self.council_cards.env = self.butler_env
             self.butler_env.council_cards = self.council_cards
+            self.council_after = model_council.after_runner
             self.butler_env.web_touch = self.web_sync._touch_topic
             self.topics.butler_env = self.butler_env
             features = (self.weekly_usage, self.workspace_manager, self.memguard_alerts, self.proxy,

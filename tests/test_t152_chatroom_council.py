@@ -768,7 +768,6 @@ class CheckpointCouncilAndTiebreakerTests(unittest.TestCase):
             refreshed: list[tuple[str, str]] = []
             cards_ctrl = SimpleNamespace(
                 refresh=lambda _ctx, tid, cid, **_kw: refreshed.append((tid, cid)),
-                after_runner=lambda gw, jb, cx: app_mc.after_runner(gw, jb, cx),
             )
             runtime = SimpleNamespace(
                 in_runner=False,
@@ -784,7 +783,13 @@ class CheckpointCouncilAndTiebreakerTests(unittest.TestCase):
                 council_cards=cards_ctrl,
                 web_touch=lambda tid: touched.append(tid),
             )
-            gateway = SimpleNamespace(runtime=runtime, topics=topics, butler_env=env, council_cards=cards_ctrl)
+            gateway = SimpleNamespace(
+                runtime=runtime,
+                topics=topics,
+                butler_env=env,
+                council_cards=cards_ctrl,
+                council_after=app_mc.after_runner,
+            )
             job_obj = SimpleNamespace(job_id=42, message_id=msg_id, topic_id=topic_id, chat_id=chat_id)
 
             fake_catalog = {

@@ -1096,10 +1096,13 @@ class WiringTest(UnifiedCase):
         owner.assert_called_once_with(self.state, topic, "chat", "om_b")
 
     def test_a_runner_ending_tells_the_loop(self):
-        from covey.app import butler_relay
+        from covey.app import butler_relay, detached
         job = make_job(job_id=5, chat_id="chat", message_id="om_c", topic_id="t")
+        gateway = SimpleNamespace(runtime=SimpleNamespace(log=print, in_runner=False))
         with mock.patch.object(project_loop, "after_runner") as after:
-            butler_relay.after_runner(SimpleNamespace(runtime=SimpleNamespace(log=print)), job, self.ctx)
+            butler_relay.after_runner(gateway, job, self.ctx)
+            after.assert_not_called()
+            detached.after_job(gateway, SimpleNamespace(messenger=None), job, self.ctx)
         after.assert_called_once()
         self.assertEqual(after.call_args.args[1:], (self.state, job))
 
