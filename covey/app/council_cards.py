@@ -73,8 +73,8 @@ class CouncilCards:
         tdata = load_topic(state, topic_id)
         chat = str(tdata.get("chat_id") or "")
         root_id = str(tdata.get("root_id") or "")
-        if not chat or not root_id:
-            # Strict anti-spam: never post a chatroom live card to the private chat top-level when there is no thread root.
+        if not chat or not root_id.startswith("om_"):
+            # Strict anti-spam & quiet-topic guard: never post a chatroom live card without a real Feishu om_ thread root.
             return False
         place = projects.topic_project(state, topic_id) if projects.enabled() else None
         pid = place.id if (place is not None and place.role == projects.MEMBER) else ""

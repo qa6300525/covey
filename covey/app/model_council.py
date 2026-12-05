@@ -155,13 +155,16 @@ _ANGLE_INSTRUCTIONS = {
 
 
 def _normalize_agy_long_model(model: str, prompt_len: int) -> str:
-    """Map ``gemini-4-carbon`` (and high/medium on long inputs) to ``gemini-4-carbon-low`` to avoid first-token stalls."""
+    """Map ``gemini-4-carbon`` (and ``gemini-4-neon`` / high / medium on long inputs) to ``-low`` to avoid first-token stalls."""
     raw = str(model or "").strip()
     low = raw.lower()
     if low == "gemini-4-carbon":
         return "gemini-4-carbon-low"
-    if prompt_len >= AGY_LONG_INPUT_CHARS and low in ("gemini-4-carbon-high", "gemini-4-carbon-medium"):
-        return "gemini-4-carbon-low"
+    if prompt_len >= AGY_LONG_INPUT_CHARS:
+        if low in ("gemini-4-carbon-high", "gemini-4-carbon-medium"):
+            return "gemini-4-carbon-low"
+        if low in ("gemini-4-neon", "gemini-4-neon-high", "gemini-4-neon-medium"):
+            return "gemini-4-neon-low"
     return raw
 
 
@@ -306,7 +309,12 @@ def ask_council_model(
                            "--disable-slash-commands", "--model", eff_model,
                            "--settings", json.dumps(settings, separators=(",", ":"))]
                     with agy_home.ScratchHome(state / "tmp", proc_env) as home:
-                        rows = run_lines(cmd, line, env={**proc_env, "HOME": str(home)}, cwd=str(cwd),
+                        run_cwd = cwd
+                        if len(combined) >= AGY_LONG_INPUT_CHARS:
+                            empty_cwd = Path(home) / "empty_cwd"
+                            empty_cwd.mkdir(parents=True, exist_ok=True)
+                            run_cwd = empty_cwd
+                        rows = run_lines(cmd, line, env={**proc_env, "HOME": str(home)}, cwd=str(run_cwd),
                                          limit=eff_timeout, done=lambda row: row.get("event") == "result", skip=("oauth2",))
                     text = agy_judge.answer_of(rows)
                     ok, code = True, ""
@@ -633,13 +641,15 @@ def run_council_guest_turn(
     workdir: Path | None = None,
     stop_event: threading.Event | None = None,
     timeout: int = MODEL_TIMEOUT,
+    stateless_direct: bool = False,
 ) -> tuple[bool, str, str, str]:
     """Run one read-only chatroom turn for ``part``, continuing its native session ``prev_sid`` when supported.
-    Returns ``(ok, text, error_code, new_session_id)``."""
+    When ``stateless_direct`` is True (e.g. prebuilt ``context_file`` evidence pack), bypasses tool-capable sessions
+    and streams directly via ``ask_council_model``. Returns ``(ok, text, error_code, new_session_id)``."""
     harness = str(part.get("harness") or "").strip().lower()
     model_id = str(part.get("model") or "").strip()
+    combined_len = len(system) + len(prompt) + len(transcript_fallback)
     if harness == "agy":
-        combined_len = len(system) + len(prompt) + len(transcript_fallback)
         model_id = _normalize_agy_long_model(model_id, combined_len)
         if combined_len >= AGY_LONG_INPUT_CHARS:
             timeout = max(timeout, AGY_LONG_TIMEOUT)
@@ -654,7 +664,8 @@ def run_council_guest_turn(
 
     # Use native read-only backend session continuation when a full HarnessBackend is wired and ask_council_model isn't mocked
     use_backend = (
-        backend is not None
+        not stateless_direct
+        and backend is not None
         and base_tctx is not None
         and callable(getattr(backend, "run", None))
         and hasattr(base_tctx, "options")
@@ -666,7 +677,20 @@ def run_council_guest_turn(
         ok, txt, code = ask_council_model(env, state, harness, model_id, system, full_prompt, workdir=workdir, timeout=timeout)
         return ok, txt, code, ""
 
-    effort = str(getattr(base_tctx, "effort", "") or "")
+    explicit_effort = str(part.get("effort") or "").strip()
+    if explicit_effort:
+        effort = explicit_effort
+    elif harness == "agy" and (combined_len >= AGY_LONG_INPUT_CHARS or model_id.lower().endswith("-low")):
+        effort = ""
+    else:
+        cat_default = str(part.get("default_effort") or "").strip()
+        base_eff = str(getattr(base_tctx, "effort", "") or "").strip()
+        if cat_default:
+            effort = cat_default
+        elif base_eff.lower() in ("max", "xhigh"):
+            effort = "medium"
+        else:
+            effort = base_eff
     norm = getattr(backend, "normalize_model_settings", None)
     if callable(norm):
         try:
@@ -753,7 +777,7 @@ def run_council_guest_turn(
                     prompt=usr_prompt,
                     session_id=sid_in or None,
                     on_progress=None,
-                    callbacks=RunCallbacks(event=_on_event, session=_on_session, control=_on_control, process=None),
+                    callbacks=RunCallbacks(event=_on_event, session=_on_session, control=_on_control),
                     inputs=RunInputs(cancel_event=stop_ev, run_id=str(uuid.uuid4())),
                     instructions=ro_system,
                 )
@@ -763,12 +787,18 @@ def run_council_guest_turn(
             seen_sid[0] = str(res.session_id).strip()
         outcome = res.outcome
         fail_code = str(getattr(outcome, "error_code", "") or "")
+        backend_said = str(getattr(res, "backend_said", "") or "").strip()
         final_text = str(res.text or streamed[0] or "").replace("\x00", "").strip()
         if not res.is_error and final_text:
             model_health.observe(state, harness, model_id, status="responded", error="", cooldown=False)
             return True, final_text, "", seen_sid[0]
         if fail_code in model_health.FAILOVER_CODES:
             model_health.observe(state, harness, model_id, status="failed", error=fail_code, cooldown=True)
+        if fail_code in council_shared._ERROR_ZH:
+            return False, "", fail_code, seen_sid[0]
+        if backend_said:
+            combined_err = f"{fail_code}: {backend_said}" if fail_code else backend_said
+            return False, "", combined_err, seen_sid[0]
         return False, "", fail_code or "error", seen_sid[0]
 
     ok, text, code, new_sid = _invoke_once(prev_sid or None, prompt)
@@ -1355,6 +1385,7 @@ def _run_tiebreaker_pass(
             usr_tb,
             workdir=workdir,
             stop_event=stop_event,
+            stateless_direct=has_context_file,
         )
         secs = round(time.monotonic() - t0, 1)
         now_end = time.time()
@@ -1522,7 +1553,16 @@ def _run_chatroom_council_bg(
             k = str(part["key"])
             t0 = time.monotonic()
             ok, txt, code, new_sid = run_council_guest_turn(
-                env, state, council_id, slot_map.get(k, 1), part, sys_open, usr_open, workdir=workdir, stop_event=stop_event
+                env,
+                state,
+                council_id,
+                slot_map.get(k, 1),
+                part,
+                sys_open,
+                usr_open,
+                workdir=workdir,
+                stop_event=stop_event,
+                stateless_direct=has_context_file,
             )
             return k, ok, txt, code, new_sid, round(time.monotonic() - t0, 1)
 
@@ -1664,6 +1704,7 @@ def _run_chatroom_council_bg(
                     transcript_fallback=transcript_snap,
                     workdir=workdir,
                     stop_event=stop_event,
+                    stateless_direct=has_context_file,
                 )
                 return k, ok, txt, code, new_sid, round(time.monotonic() - t0, 1)
 
@@ -2108,12 +2149,14 @@ def start_council(
                 continue
             seen_part_keys.add(key)
             label = str(entry.get("display_name") or entry.get("label") or model_id)
+            default_effort = str(entry.get("default") or entry.get("recommended") or "").strip()
             participants.append({
                 "key": key,
                 "harness": harness,
                 "harness_title": names.get(harness, harness),
                 "model": model_id,
                 "label": label,
+                **({"default_effort": default_effort} if default_effort else {}),
             })
         if not participants:
             raise ValueError("所选模型均不在目录中或正处于冷却状态，至少需要 1 个可用模型")
@@ -2133,12 +2176,14 @@ def start_council(
                 tb_names, _, _ = tiers(catalog, tb_harness)
                 tb_model = str(tb_entry.get("model") or tb_key.partition(":")[2])
                 tb_label = str(tb_entry.get("display_name") or tb_entry.get("label") or tb_model)
+                tb_effort = str(tb_entry.get("default") or tb_entry.get("recommended") or "").strip()
                 tiebreaker_parts.append({
                     "key": tb_key,
                     "harness": tb_harness,
                     "harness_title": tb_names.get(tb_harness, tb_harness),
                     "model": tb_model,
                     "label": tb_label,
+                    **({"default_effort": tb_effort} if tb_effort else {}),
                 })
 
         raw_rounds = payload.get("rounds")

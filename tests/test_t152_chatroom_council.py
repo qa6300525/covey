@@ -827,6 +827,189 @@ class CheckpointCouncilAndTiebreakerTests(unittest.TestCase):
             self.assertIn(topic_id, touched)
             self.assertIn((topic_id, cid), refreshed)
 
+    def test_guest_turn_process_callback_effort_fallback_backend_said_and_appserver_guard(self) -> None:
+        from covey.app import council_shared
+        from covey.backends.codex import appserver
+
+        # 1) appserver.open_thread must tolerate observe=None without TypeError
+        fake_rpc = SimpleNamespace(
+            process=SimpleNamespace(pid=123),
+            request=MagicMock(side_effect=[{"ok": True}, {"thread": {"id": "thr_abc123"}}]),
+            send=MagicMock(),
+        )
+        fake_ctx = SimpleNamespace(
+            workdir=Path("/tmp"),
+            options={},
+            model="gpt-6.2-astra",
+            effort="medium",
+        )
+        fake_req = SimpleNamespace(
+            context=fake_ctx,
+            session_id=None,
+            observers=SimpleNamespace(session=MagicMock()),
+        )
+        fake_state = SimpleNamespace(invalidate=MagicMock())
+        with patch.object(appserver, "thread_params", return_value=({}, None)):
+            appserver.open_thread(fake_rpc, fake_req, fake_state, None, "inst")
+        fake_req.observers.session.assert_called_once_with("thr_abc123")
+
+        # 2) run_council_guest_turn passes callable process callback, avoids inheriting global max, and surfaces backend_said
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            workdir = root / "repo"
+            workdir.mkdir(parents=True, exist_ok=True)
+            seen_requests: list = []
+
+            class InspectBackend:
+                def normalize_model_settings(self, _ctx, model, effort):
+                    return model, effort
+
+                def run(self, request):
+                    seen_requests.append(request)
+                    # Must be callable (never None)
+                    request.observers.process(SimpleNamespace(pid=999))
+                    if request.context.model == "gpt-fail":
+                        return RunResult(
+                            text="",
+                            session_id=None,
+                            is_error=True,
+                            outcome=SimpleNamespace(error_code="protocol_error"),
+                            backend_said="upstream json-rpc closed unexpectedly",
+                        )
+                    return RunResult(text="评审通过", session_id="sid-1", is_error=False)
+
+            base_ctx = BridgeContext(
+                profile="prof_test",
+                workspace_name="covey",
+                default_workdir=workdir,
+                workdir=workdir,
+                state_dir=state,
+                history_path=root / "h.jsonl",
+                session_path=root / "sid",
+                sessions_dir=state / "sessions",
+                model="gpt-6.2-astra",
+                effort="max",
+                timeout=60,
+                backend_cmd=["codex"],
+                skip_permissions=True,
+                options={},
+            )
+            codex_app = SimpleNamespace(
+                spec=SimpleNamespace(name="codex"),
+                harness=SimpleNamespace(context=base_ctx, backend=InspectBackend()),
+            )
+            env = SimpleNamespace(topics=SimpleNamespace(apps={"codex": codex_app}))
+
+            # Without catalog default_effort, global max -> medium
+            ok1, txt1, _, _ = app_mc.run_council_guest_turn(
+                env, state, "mc-eff-1", 1,
+                {"key": "codex:gpt-6.2-astra", "harness": "codex", "model": "gpt-6.2-astra", "label": "GPT"},
+                "sys", "usr", workdir=workdir,
+            )
+            self.assertTrue(ok1)
+            self.assertEqual(txt1, "评审通过")
+            self.assertEqual(seen_requests[0].context.effort, "medium")
+
+            # With catalog default_effort="high", honors catalog default instead of max
+            ok2, _, _, _ = app_mc.run_council_guest_turn(
+                env, state, "mc-eff-2", 1,
+                {"key": "codex:gpt-6.2-astra", "harness": "codex", "model": "gpt-6.2-astra", "label": "GPT", "default_effort": "high"},
+                "sys", "usr", workdir=workdir,
+            )
+            self.assertTrue(ok2)
+            self.assertEqual(seen_requests[1].context.effort, "high")
+
+            # Error with backend_said surfaces through human_error
+            ok3, _, code3, _ = app_mc.run_council_guest_turn(
+                env, state, "mc-eff-3", 1,
+                {"key": "codex:gpt-fail", "harness": "codex", "model": "gpt-fail", "label": "GPT"},
+                "sys", "usr", workdir=workdir,
+            )
+            self.assertFalse(ok3)
+            self.assertIn("upstream json-rpc closed unexpectedly", council_shared.human_error(code3))
+
+    def test_long_context_normalizes_neon_low_and_uses_stateless_direct_and_quiet_topic_skips_card(self) -> None:
+        # 1) _normalize_agy_long_model covers gemini-4-neon on long inputs (>= 12000 chars)
+        self.assertEqual(app_mc._normalize_agy_long_model("gemini-4-neon", 15000), "gemini-4-neon-low")
+        self.assertEqual(app_mc._normalize_agy_long_model("gemini-4-neon-high", 15000), "gemini-4-neon-low")
+        self.assertEqual(app_mc._normalize_agy_long_model("gemini-4-neon-medium", 15000), "gemini-4-neon-low")
+        self.assertEqual(app_mc._normalize_agy_long_model("gemini-4-neon", 500), "gemini-4-neon")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            workdir = root / "repo"
+            workdir.mkdir(parents=True, exist_ok=True)
+
+            # 2) stateless_direct=True bypasses backend.run and calls ask_council_model with neon-low & >=210s timeout
+            class ForbiddenBackend:
+                def run(self, _req):
+                    raise AssertionError("stateless_direct must not invoke tool-capable backend.run")
+
+            base_ctx = BridgeContext(
+                profile="prof_test",
+                workspace_name="covey",
+                default_workdir=workdir,
+                workdir=workdir,
+                state_dir=state,
+                history_path=root / "h.jsonl",
+                session_path=root / "sid",
+                sessions_dir=state / "sessions",
+                model="gemini-4-neon",
+                effort="high",
+                timeout=60,
+                backend_cmd=["agy"],
+                skip_permissions=True,
+                options={},
+            )
+            agy_app = SimpleNamespace(
+                spec=SimpleNamespace(name="agy"),
+                harness=SimpleNamespace(context=base_ctx, backend=ForbiddenBackend()),
+            )
+            env = SimpleNamespace(topics=SimpleNamespace(apps={"agy": agy_app}))
+
+            asked: list[dict] = []
+
+            def fake_ask(_env, _state, harness, model, _sys, prompt, **kw):
+                asked.append({"harness": harness, "model": model, "timeout": kw.get("timeout"), "len": len(prompt)})
+                return True, "长证据包直出结论", ""
+
+            long_prompt = "X" * 15000
+            with patch.object(app_mc, "ask_council_model", side_effect=fake_ask):
+                ok, txt, _, sid = app_mc.run_council_guest_turn(
+                    env, state, "mc-long-1", 1,
+                    {"key": "agy:gemini-4-neon", "harness": "agy", "model": "gemini-4-neon", "label": "Gemini 4 Neon"},
+                    "sys", long_prompt, workdir=workdir, stateless_direct=True,
+                )
+            self.assertTrue(ok)
+            self.assertEqual(txt, "长证据包直出结论")
+            self.assertEqual(sid, "")
+            self.assertEqual(len(asked), 1)
+            self.assertEqual(asked[0]["model"], "gemini-4-neon-low")
+            self.assertGreaterEqual(asked[0]["timeout"], app_mc.AGY_LONG_TIMEOUT)
+
+            # 3) Quiet subtopic (root_id not starting with om_) skips sending Feishu reply card
+            tid = "quiet_subtopic_01"
+            write_topic(
+                state, {"topic_id": tid}, topic_id=tid, chat_id="oc_quiet", root_id="quiet-topic-abc123", harness_id="codex"
+            )
+            rec = core_mc.make_council(
+                council_id="mc-quiet-1",
+                topic_id=tid,
+                message_id="cp-mc-quiet-1",
+                prompt="静默子话题讨论",
+                participants=[{"key": "codex:gpt-6.2-astra", "harness": "codex", "model": "gpt-6.2-astra", "label": "GPT"}],
+                rounds=1,
+                mode="chatroom",
+            )
+            core_mc.save_council(state, tid, rec)
+            messenger = MagicMock()
+            runtime = SimpleNamespace(in_runner=False, log=MagicMock())
+            ctrl = app_cc.CouncilCards(runtime, SimpleNamespace(), messenger, SimpleNamespace(key=lambda p, c: f"{p}-{c}"))
+            self.assertFalse(ctrl.refresh(base_ctx, tid, "mc-quiet-1"))
+            messenger.create_and_send_card.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
