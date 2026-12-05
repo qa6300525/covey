@@ -239,8 +239,9 @@ def show(env, record) -> bool:
                         checkpoint_question_deferred=original.get("checkpoint_question_deferred", False))
     sent = bool(app.questions.deliver_checkpoint_questions(delivery_context(ctx, original, rebuilt), rebuilt, False))
     if sent:
+        current = read_object(question_path(state, record["token"])) or record
         try:
-            app.questions.display.paint_task_card(ctx, read_object(question_path(state, record["token"])))
+            app.questions.display.paint_task_card(ctx, current)
         except Exception as exc:  # noqa: BLE001 - the card is out; the task card keeps its older line
             env.runtime.log(f"question triage task card not repainted: {type(exc).__name__}")
         # The card above went to the topic's thread. The turn ended while the question was held, so its top-level
@@ -249,7 +250,7 @@ def show(env, record) -> bool:
         try:
             job = find_job_record(state, record.get("job_key")) or None
             notes = stage_notes((load_trace(state, job) or {}).get("steps")) if job else []
-            app.questions.display.mirror(ctx, read_object(question_path(state, record["token"])),
+            app.questions.display.mirror(ctx, current,
                                          with_stage_notes((job or {}).get("final_text") or "", notes), job=job)
         except Exception as exc:  # noqa: BLE001 - the card is in its thread and on the board
             env.runtime.log(f"question triage top-level copy failed: {type(exc).__name__}")

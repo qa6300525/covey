@@ -1243,6 +1243,22 @@ class UnshownLiveQuestionTest(HeldFixture):
         self.assertEqual(self.saved()["status"], "pending")
         self.app.questions.submit_answer.assert_not_called()
 
+    def test_paint_task_card_ignores_missing_or_non_numeric_job_id_without_value_error(self):
+        from covey.app.question_display import QuestionDisplay
+        cards = mock.Mock()
+        harness = SimpleNamespace(voice=None, topic_record=mock.Mock())
+        jobs = SimpleNamespace(lock=threading.Lock(), by_id={})
+        display = QuestionDisplay(harness, runtime=SimpleNamespace(jobs=jobs), messenger=None,
+                                  cards=cards, questions=None)
+        for bad_record in (
+            {"token": "tok1", "chat_id": "oc_1", "job_id": "", "status": "pending", "triage": {"state": triage.ESCALATED}},
+            {"token": "tok2", "chat_id": "oc_1", "job_id": "not-an-int", "status": "pending", "triage": {"state": triage.ESCALATED}},
+            {"token": "tok3", "chat_id": "oc_1", "status": "pending", "triage": {"state": triage.ESCALATED}},
+        ):
+            display.paint_task_card(self.ctx_topic, bad_record)
+        cards.update_record_panel.assert_not_called()
+        cards.set_task_element.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
