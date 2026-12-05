@@ -387,6 +387,76 @@ class PreDispatchAndInTurnFailoverTest(UnifiedCase):
         self.assertEqual(bad_res["error"], "rate_limited")
         self.assertEqual(seen, [(19999, "good", 12), (19999, "limited", 12)])
 
+    def test_region_blocked_cools_entire_backend_and_falls_back_to_healthy_list(self):
+        state = self.ctx.state_dir
+        now = 1_800_000_000.0
+        model_health.observe(state, "agy", "gemini-4-neon", status="failed", error="region_blocked", now=now)
+        # Another model on the same backend inherits the active region_blocked cooldown.
+        cooling, info = model_health.is_cooling_down(state, "agy", "gemini-4-carbon", now=now + 30)
+        self.assertTrue(cooling)
+        self.assertEqual(info["error"], "region_blocked")
+        choices = {
+            "agy:gemini-4-neon": {"harness": "agy", "model": "gemini-4-neon"},
+            "agy:gemini-4-carbon": {"harness": "agy", "model": "gemini-4-carbon"},
+            "codex:gpt-6.2-astra": {"harness": "codex", "model": "gpt-6.2-astra"},
+            "claude:auto/claude-opus-5-5": {"harness": "claude", "model": "auto/claude-opus-5-5"},
+        }
+        ordered = model_health.ordered_fallbacks(
+            state,
+            "agy",
+            "gemini-4-neon",
+            choices,
+            fallback_list=("codex:gpt-6.2-astra", "claude:auto/claude-opus-5-5"),
+            now=now + 30,
+        )
+        self.assertEqual([(h, m) for h, m, _, _ in ordered],
+                         [("codex", "gpt-6.2-astra"), ("claude", "auto/claude-opus-5-5")])
+        # A newer healthy response on agy clears the backend-wide region block.
+        model_health.observe(state, "agy", "gemini-4-neon", status="responded", now=now + 60)
+        cooling_after, _ = model_health.is_cooling_down(state, "agy", "gemini-4-carbon", now=now + 65)
+        self.assertFalse(cooling_after)
+
+    def test_region_blocked_failed_turn_does_not_retry_in_turn(self):
+        import dataclasses
+        import threading
+        from covey.app.runs import Runs
+        from covey.core.harness import RunResult
+        from covey.core.result import ExecutionOutcome
+
+        calls = []
+
+        class FakeBackend:
+            def run(self, request):
+                calls.append(request.context.model)
+                out = ExecutionOutcome("failed", "region_blocked", cleanup_confirmed=True,
+                                       protection_confirmed=True, session_untouched=True)
+                return RunResult(out.summary(), None, True, None, out)
+
+        harness = SimpleNamespace(
+            spec=SimpleNamespace(name="agy", title="Antigravity"),
+            backend=FakeBackend(),
+        )
+        runtime = SimpleNamespace(log=lambda *a, **k: None)
+        runs = Runs(harness, runtime=runtime, interaction=None, forks=None, switch=None,
+                    cards=None, questions=None, compaction=None, rewinds=None, record_job_state=None)
+        runs._backend_refusal = lambda ctx: None
+        runs._same_harness_fallbacks = lambda ctx, tried: [("gemini-4-carbon", {"levels": []})]
+        runs._leave_checkpoint_question = lambda ctx, job, result: None
+        ctx = dataclasses.replace(self.ctx, model="gemini-4-neon")
+        job = SimpleNamespace(
+            job_id=99, chat_id="oc_1", topic_id="t_1", message_id="m_1", user_text="hi",
+            prompt_text="hi", recovery_context={}, cancel_event=threading.Event(),
+            interrupted=False, checkpoint_path=self.ctx.state_dir / "cp.json",
+            bridge_run_id="run-99", tool_trace=SimpleNamespace(total=0),
+            verified_result_key="", session_touched=False,
+        )
+        callbacks = SimpleNamespace(session=lambda sid: None, process=lambda p: None, control=lambda c: None, event=lambda *a: None)
+        with mock.patch("covey.app.runs.stop_task_leftovers"):
+            res = runs._run(ctx, job, None, lambda *a: None, callbacks, "hi", "", ())
+        self.assertTrue(res.is_error)
+        self.assertEqual(res.outcome.error_code, "region_blocked")
+        self.assertEqual(calls, ["gemini-4-neon"])
+
 
 if __name__ == "__main__":
     unittest.main()

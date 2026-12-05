@@ -1141,3 +1141,43 @@ class CodexHandoffSummaryTests(unittest.TestCase):
             self.assertEqual(CodexBackend().handoff_summary(self.ctx, "not-a-thread", "写", redact=False),
                              ("", "原会话标识不对"))
         server.assert_not_called()
+
+    def test_failed_run_without_turn_error_emits_redacted_stderr_to_backend_failure(self):
+        from covey.backends.codex import appserver
+        from covey.backends.codex.rpc import RpcError
+        from covey.core.harness import RunCallbacks, RunInputs, RunRequest
+
+        seen = []
+
+        class FailingRpc:
+            thread_id = ""
+            turn_id = ""
+            turn_error = None
+            input_lock = threading.RLock()
+            accepting_input = False
+            control_error = False
+            cleanup_confirmed = True
+            error_lines = ["ERROR upstream gateway 502"]
+            stderr_tail = ["upstream detail token=sk-secret123456"]
+            process = SimpleNamespace(poll=lambda: 1)
+
+            def close(self):
+                return True
+
+        rpc = FailingRpc()
+        req = RunRequest(
+            self.ctx, "hello", None, lambda *a: None,
+            RunCallbacks(session=lambda *a: None, process=lambda *a: None, control=lambda *a: None,
+                         event=lambda kind, data, _rpc=None: seen.append((kind, data))),
+            RunInputs(threading.Event(), self.ctx.state_dir / "cp.json", (), "run-1"),
+        )
+        with mock.patch.object(appserver, "AppServer", return_value=rpc), \
+             mock.patch.object(appserver, "open_thread", side_effect=RpcError("App Server connection closed", "transport_error")):
+            res = appserver.run_appserver(req, dict(os.environ))
+        self.assertTrue(res.is_error)
+        self.assertEqual(res.outcome.error_code, "transport_error")
+        failures = [data for kind, data in seen if kind == "backend_failure"]
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0]["code"], "transport_error")
+        self.assertEqual(failures[0]["exit_code"], 1)
+        self.assertIn("ERROR upstream gateway 502", failures[0]["stderr"])

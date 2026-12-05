@@ -775,6 +775,17 @@ class AgyCacheAndSummaryTests(unittest.TestCase):
             self.assertEqual((adapter.tools["step-7"]["name"], adapter.tools["step-7"]["detail"]),
                              ("定时等待", "查看结果（3 分钟后）"))
 
+    def test_eligibility_check_location_error_classifies_as_region_blocked(self):
+        from types import SimpleNamespace
+        from covey.backends.agy.bridge import error_code, outcome
+        stderr = (
+            "error: Eligibility check failed: Your current account is not eligible for "
+            "Antigravity, because it is not currently available in your location.\n"
+        )
+        self.assertEqual(error_code(stderr), "region_blocked")
+        rows = SimpleNamespace(invalid=False, sid="conv-123", result={"status": "ERROR", "error": ""})
+        self.assertEqual(outcome(rows, 1, stderr, None), ("failed", "region_blocked"))
+
 
 if __name__ == "__main__":
     unittest.main()

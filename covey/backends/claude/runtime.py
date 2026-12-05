@@ -318,7 +318,8 @@ def run_stream(backend, request, env):
         if said:
             result = dataclasses.replace(result, backend_said=said)
     save_transport_details(state, transport_details)
-    diagnosis = failure_event(result.outcome, transport_details, stage, process, rc)
+    diagnosis = failure_event(result.outcome, transport_details, stage, process, rc,
+                              fallback_said=result.backend_said, env=child_env)
     if diagnosis is not None:
         emit("backend_failure", diagnosis)
     settle_subtasks(adapter, ctx, state.session_id, env)

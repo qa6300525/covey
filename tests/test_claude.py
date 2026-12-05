@@ -1931,3 +1931,16 @@ class ClaudeTransportDiagnosticsTests(unittest.TestCase):
         # Before the guard, a failed write turned the transport failure into the job's own exception.
         with mock.patch("covey.core.state.write_private_text", side_effect=OSError(28, "full")):
             self.assertIsNone(self.run_failure(stage="receive_events", error=OSError(32, "pipe"), saved=False))
+
+    def test_failure_event_uses_redacted_fallback_said_when_stderr_tail_empty(self):
+        from covey.backends.claude.process import failure_event
+        from covey.core.result import ExecutionOutcome
+        out = ExecutionOutcome("failed", "transport_error", cleanup_confirmed=True, protection_confirmed=True)
+        proc = SimpleNamespace(stderr_tail=[])
+        ev = failure_event(out, {}, "receive_events", proc, 1,
+                           fallback_said="gateway failed token=supersecret999", env={"API_TOKEN": "supersecret999"})
+        self.assertEqual(ev["status"], "failed")
+        self.assertEqual(ev["code"], "transport_error")
+        self.assertEqual(len(ev["stderr"]), 1)
+        self.assertNotIn("supersecret999", ev["stderr"][0])
+        self.assertIn("gateway failed", ev["stderr"][0])

@@ -82,7 +82,9 @@ STDERR_LINES = 40
 MODELS_SECONDS = 15  # Bound the periodic refresh of the local model menu.
 # What agy's error says when the turn failed for the account, not the task (its own words, matched loosely).
 REGION_RE = re.compile(
-    r"location is not supported|region.{0,24}not supported|country.{0,24}not supported|unsupported_country_region",
+    r"location is not supported|region.{0,24}not supported|country.{0,24}not supported|"
+    r"unsupported_country_region|not (?:currently )?available in your (?:location|region|country)|"
+    r"eligibility check failed.{0,120}(?:location|region|country)",
     re.I,
 )
 AUTH_RE = re.compile(r"authenticat|sign(ed)? ?in|log(ged)? ?in|unauthori[sz]ed|\b401\b|credential", re.I)
@@ -1595,7 +1597,7 @@ def outcome(rows, rc, stderr, cancel_event):
         code = "authentication_error"
     elif status == "failed" and code in UNSAID:
         said = error_code(error_words(rows, stderr))
-        code = said if said in ("policy_refusal", "model_unavailable") else code
+        code = said if said in ("policy_refusal", "model_unavailable", "region_blocked") else code
     return status, code
 
 

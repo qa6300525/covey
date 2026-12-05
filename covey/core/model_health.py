@@ -192,12 +192,45 @@ def evaluate(row: dict, now: float | None = None) -> dict:
     }
 
 
+def _backend_region_cooldown(state_dir, backend: str, now: float) -> dict | None:
+    """Latest active ``region_blocked`` cooldown for ``backend`` when no newer healthy observation supersedes it."""
+    rows = [r for r in snapshot(state_dir, now=now) if r.get("backend") == backend]
+    if not rows:
+        return None
+    latest_ok = max((float(r.get("checked_at") or 0) for r in rows if r.get("status") == "responded"), default=0.0)
+    blocked = [
+        r for r in rows
+        if r.get("health_state") == "cooldown"
+        and r.get("error") == "region_blocked"
+        and float(r.get("checked_at") or 0) > latest_ok
+    ]
+    if not blocked:
+        return None
+    return max(blocked, key=lambda r: float(r.get("cooldown_until") or 0))
+
+
 def model_state(state_dir, backend: str, model: str, now: float | None = None) -> dict:
     """Current evaluated health state for ``(backend, model)``."""
+    now = time.time() if now is None else now
     row = _read_existing(health_path(state_dir, backend, str(model or "")))
-    if not row or "checked_at" not in row:
-        return {"backend": backend, "model": str(model or ""), "health_state": "unknown", "cooldown_remaining": 0, "error": ""}
-    return evaluate(row, now=now)
+    if row and "checked_at" in row:
+        info = evaluate(row, now=now)
+        if info.get("health_state") == "cooldown":
+            return info
+        # A newer healthy observation on this model itself supersedes an older backend-wide region block.
+        if info.get("status") == "responded":
+            region = _backend_region_cooldown(state_dir, backend, now)
+            if region and float(region.get("checked_at") or 0) > float(info.get("checked_at") or 0):
+                return {**region, "model": str(model or "")}
+            return info
+        region = _backend_region_cooldown(state_dir, backend, now)
+        if region is not None:
+            return {**region, "model": str(model or "")}
+        return info
+    region = _backend_region_cooldown(state_dir, backend, now)
+    if region is not None:
+        return {**region, "model": str(model or "")}
+    return {"backend": backend, "model": str(model or ""), "health_state": "unknown", "cooldown_remaining": 0, "error": ""}
 
 
 def is_cooling_down(state_dir, backend: str, model: str, now: float | None = None) -> tuple[bool, dict]:

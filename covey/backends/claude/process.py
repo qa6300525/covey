@@ -88,7 +88,7 @@ def transport_failure_details(error, stage, process):
     return result
 
 
-def failure_event(outcome, details, stage, process, rc):
+def failure_event(outcome, details, stage, process, rc, *, fallback_said="", env=None):
     """The ``backend_failure`` event's data for a run that did not complete (core/protocol.py): what failed and how the CLI
     ended, for the Bridge's log; None for a run that completed or was stopped. ``details``: ``transport_failure_details``
     of the exception that ended it, if one did. Public fields only: types, codes, the exit code and the CLI's last lines
@@ -101,7 +101,12 @@ def failure_event(outcome, details, stage, process, rc):
     if "process_exit_code" not in data and type(rc) is int:
         data["exit_code"] = rc
     tail = getattr(process, "stderr_tail", None)
-    data["stderr"] = list(tail) if isinstance(tail, (collections.deque, list, tuple)) else []
+    lines = list(tail) if isinstance(tail, (collections.deque, list, tuple)) else []
+    if not lines and fallback_said:
+        cleaned = scrub(str(fallback_said).strip(), env or {})
+        if cleaned:
+            lines = [cleaned]
+    data["stderr"] = lines
     return data
 
 

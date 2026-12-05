@@ -12,6 +12,7 @@ import threading
 import time
 
 from covey.core.process import device_of, spawn_process, stop_group
+from covey.core.text import redact
 from covey.core.reply_state import ReplyError, failure_text
 from covey.core.result import is_identifier
 from covey.core.steer import SteerNotReady, SteerRefused
@@ -31,6 +32,7 @@ def failed(code):
 # turn error explains; anything else it writes there is dropped unread.
 ERROR_LINE = re.compile(r"\bERROR\b|panicked|^\s*error\b|\bfatal\b", re.I)
 ERROR_KEPT = 5
+STDERR_TAIL = 20
 ERROR_CHARS = 400
 
 
@@ -52,6 +54,7 @@ class AppServer:
             bufsize=1,
         )
         self.error_lines = collections.deque(maxlen=ERROR_KEPT)
+        self.stderr_tail = collections.deque(maxlen=STDERR_TAIL)
         self.events = queue.Queue()
         self.pending = {}
         self.lock = threading.RLock()
@@ -78,11 +81,15 @@ class AppServer:
             reader.start()
 
     def _stderr(self):
-        # Human stderr may contain prompts, tool output or reasoning: only its error lines are kept (ERROR_LINE), the
-        # last few, for a failure no turn error explains (appserver.py, the card's 技术详情, T872).
+        # Human stderr may contain prompts, tool output or reasoning: only its error lines are kept (ERROR_LINE) for
+        # card details (T872), while a redacted tail is retained for failure diagnostics in runner.log.
         for line in self.process.stderr:
+            text = line.strip()
+            if not text:
+                continue
+            self.stderr_tail.append(redact(text)[:ERROR_CHARS])
             if ERROR_LINE.search(line):
-                self.error_lines.append(line.strip()[:ERROR_CHARS])
+                self.error_lines.append(text[:ERROR_CHARS])
 
     def _read(self):
         try:

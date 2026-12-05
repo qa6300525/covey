@@ -235,6 +235,7 @@ def run_appserver(request, env):
     native_question = False
     paused_turn_id = ""
     legacy_exception = None
+    failure_logged = False
     try:
         # Bound before anything can fail, so that finally closes the server.
         # Pre-prompt thread initialization is side-effect-free: retry transient cold-start connection hiccups in-turn.
@@ -278,6 +279,7 @@ def run_appserver(request, env):
             # Only the run's log hears Codex's own words (app/runs.py); the card shows them too, secrets hidden (said_words).
             event("backend_failure", {"status": status, "code": code, "stage": "turn",
                                       "stderr": logged_words(rpc.turn_error)}, rpc)
+            failure_logged = True
     except JobCancelled as exc:
         status, code, legacy_exception = "cancelled", "cancelled", exc
     except subprocess.TimeoutExpired:
@@ -297,6 +299,17 @@ def run_appserver(request, env):
                 except Exception:
                     pass
             status, code, cleanup, protection = close_turn(rpc, control, event, status, code)
+            if status in ("failed", "timed_out") and not failure_logged:
+                stderr_lines = []
+                for line in list(getattr(rpc, "error_lines", ()) or ()) + list(getattr(rpc, "stderr_tail", ()) or ()):
+                    if isinstance(line, str) and line.strip() and line not in stderr_lines:
+                        stderr_lines.append(line)
+                data = {"status": status, "code": code, "stage": "turn" if turn_sent else "open", "stderr": stderr_lines}
+                proc = getattr(rpc, "process", None)
+                rc = proc.poll() if proc is not None and callable(getattr(proc, "poll", None)) else None
+                if type(rc) is int:
+                    data["exit_code"] = rc
+                event("backend_failure", data, rpc)
     sid = rpc.thread_id if rpc is not None and rpc.thread_id else (session_id if turn_sent or code == "identity_mismatch" else None)
     cancel = request.inputs.cancel_event
     if native_question and status == "completed" and not cancel.is_set():
