@@ -308,6 +308,7 @@ def make_council(
                 "harness_title": str(t.get("harness_title") or t.get("harness") or ""),
                 "model": str(t.get("model") or ""),
                 "label": str(t.get("label") or t["key"]),
+                **({"default_effort": str(t["default_effort"])} if t.get("default_effort") else {}),
             }
             for t in (tiebreakers or ())
             if isinstance(t, dict) and t.get("key")
@@ -319,6 +320,7 @@ def make_council(
                 "harness_title": str(p.get("harness_title") or p.get("harness") or ""),
                 "model": str(p.get("model") or ""),
                 "label": str(p.get("label") or p["key"]),
+                **({"default_effort": str(p["default_effort"])} if p.get("default_effort") else {}),
             }
             for p in participants
         ],

@@ -202,7 +202,8 @@ def open_thread(rpc, request, state, observe, instructions):
     rpc.paused_question_proof = None
     rpc._question_request_id = None
     rpc._paused_question = None
-    observe(rpc.process)
+    if callable(observe):
+        observe(rpc.process)
     rpc.request("initialize", {"clientInfo": {"name": "feishu_bridge", "version": "1.0"},
                 "capabilities": {"experimentalApi": True}})
     rpc.send({"method": "initialized"})

@@ -64,6 +64,8 @@ def human_error(code: str, detail: str = "") -> str:
         return _ERROR_ZH[code]
     if detail:
         return detail[:120]
+    if code and code not in ("error", "root_failed", "unknown"):
+        return code[:120]
     return "未能返回结果"
 
 
