@@ -1607,8 +1607,8 @@ export class WorkbenchQueryService {
       if (!text) throw new BadRequestException('请先写清楚要讨论的问题');
       if (Array.from(text).length > 20000) throw new BadRequestException('话太长（最多 20000 字）');
       const models: unknown = payload.models;
-      if (!Array.isArray(models) || !models.length || models.length > 4) {
-        throw new BadRequestException('models 要是 1–4 个模型');
+      if (!Array.isArray(models) || models.length > 4) {
+        throw new BadRequestException('models 要是自动选择的空数组或 1–4 个模型');
       }
       if (!models.every((m: unknown) => typeof m === 'string' && m.trim().length > 0 && m.length <= 200)) {
         throw new BadRequestException('models 里有不合法的模型名');

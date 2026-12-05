@@ -8,7 +8,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from covey.app import butler_topics, model_council as app_mc, prompts
+from covey.app import butler_handoff, butler_topics, model_council as app_mc, prompts, track_judge
+from covey.core.attachments import ListedAttachment, parse_attachment_block
 from covey.core import butler_tool_specs, checkpoint as core_cp, model_council as core_mc, model_health
 from covey.core.state import write_json
 from support.records import write_job, write_topic
@@ -144,6 +145,44 @@ class CouncilOptimizationTests(unittest.TestCase):
         app_mc.after_runner(gateway, job2, ctx)
         self.assertTrue(any("讨论室未拉起" in r for r in replies))
 
+    def test_auto_pick_never_fills_with_cooling_models(self):
+        state = Path(self.tempdir)
+        catalog = _fake_catalog()
+        keys = list(catalog)
+        for key in keys[:-1]:
+            entry = catalog[key]
+            model_health.observe(state, entry["harness"], entry["model"], status="failed", error="quota_exhausted", cooldown=True)
+        self.assertEqual(app_mc.pick_healthy_models(state, catalog), [keys[-1]])
+        entry = catalog[keys[-1]]
+        model_health.observe(state, entry["harness"], entry["model"], status="failed", error="quota_exhausted", cooldown=True)
+        self.assertEqual(app_mc.pick_healthy_models(state, catalog), [])
+
+    def test_checkpoint_defaults_to_debate_and_keeps_explicit_policy(self):
+        state = Path(self.tempdir)
+        chat_id, topic_id = "oc_default", "t_default"
+        write_topic(state, topic_id=topic_id, chat_id=chat_id, root_id="om_default", harness_id="claude", model="auto/claude-opus-5-5", title="默认预设")
+        env, host_app, _, _ = _make_host_env(state, chat_id, topic_id)
+        gateway = SimpleNamespace(runtime=env.runtime, topics=env.topics, butler_env=env)
+        ctx = SimpleNamespace(state_dir=state, workdir=state)
+        for index, extra, expected in [(1, {}, "on_consensus"), (2, {"auto_decide": False}, "never"), (3, {"decide_policy": "always"}, "always")]:
+            with self.subTest(extra=extra):
+                mid, jid = f"m_default_{index}", str(index)
+                cp_path = state / "checkpoints" / f"{mid}-{jid}.json"
+                write_json(cp_path, {"council": {"prompt": "讨论默认行为", **extra}})
+                write_job(state, app_mc.job_key(mid, jid), message_id=mid, job_id=jid, topic_id=topic_id, chat_id=chat_id, status="done", checkpoint_path=str(cp_path))
+                job = SimpleNamespace(message_id=mid, job_id=jid, topic_id=topic_id, chat_id=chat_id)
+                with (
+                    patch("covey.app.launch_models.available_models", return_value=_fake_catalog()),
+                    patch("covey.app.web_launch.base_app", return_value=(host_app, host_app.harness.context)),
+                    patch.object(app_mc, "_run_council_bg"),
+                ):
+                    app_mc.after_runner(gateway, job, ctx)
+                record = next(r for r in core_mc.list_councils(state, topic_id) if r["status"] == "running")
+                self.assertEqual(record["preset"], "debate")
+                self.assertEqual(record["decide_policy"], expected)
+                record["status"] = "done"
+                core_mc.save_council(state, topic_id, record)
+
     def test_p1_quick_preset_skips_framing_and_debate_and_auto_synthesizes(self):
         state = Path(self.tempdir)
         chat_id, topic_id = "oc_chat_q", "t_quick"
@@ -191,7 +230,15 @@ class CouncilOptimizationTests(unittest.TestCase):
             "root_message_id": "om_root_bt",
             "topic_id": topic_id,
         }
-        request = SimpleNamespace(id="req-1234567890ab", job_key="j-1", args={"council": {"preset": "debate"}})
+        source = state / "source" / "requirements.txt"
+        source.parent.mkdir()
+        source.write_text("附件里的验收条件", encoding="utf-8")
+        owner = butler_handoff.Asked(
+            said=(("只评审附件中的需求，不修改代码", 0),),
+            attachments=(ListedAttachment("file", "requirements.txt", str(source)),),
+            roots=(source.parent,),
+        )
+        request = SimpleNamespace(id="req-1234567890ab", job_key="j-1", args={"council": {"preset": "debate"}, "attachments": "all"})
         started_calls: list[dict] = []
 
         def fake_start(_env, _app, _state, _chat, tid, _op, payload, **_kw):
@@ -206,12 +253,20 @@ class CouncilOptimizationTests(unittest.TestCase):
             patch.object(butler_topics, "bind_topic", return_value="T200"),
             patch.object(butler_topics, "_enqueue", side_effect=AssertionError("must not enqueue empty host turn")),
             patch.object(butler_topics, "link_back", return_value=""),
+            patch.object(butler_handoff, "asked", return_value=owner),
         ):
             res = butler_topics._open(env, request, path, record, chat_id, "讨论一下方案", request.args)
 
         self.assertTrue(res["ok"])
         self.assertEqual(len(started_calls), 1)
         self.assertEqual(started_calls[0]["payload"]["preset"], "debate")
+        received = started_calls[0]["payload"]["text"]
+        self.assertIn("讨论一下方案", received)
+        self.assertIn(owner.words, received)
+        carried = parse_attachment_block(received)
+        self.assertEqual(len(carried), 1)
+        self.assertEqual(Path(carried[0].path).parent, state / "topics" / topic_id / "incoming_media")
+        self.assertEqual(Path(carried[0].path).read_text(encoding="utf-8"), "附件里的验收条件")
         self.assertIn("直接拉起讨论室", res["text"])
 
     def test_p2_high_consensus_skips_debate_and_respects_decide_policy(self):
@@ -236,10 +291,13 @@ class CouncilOptimizationTests(unittest.TestCase):
         core_mc.save_council(state, topic_id, rec)
 
         high_verdict = {"consensus": "high", "unresolved_focus": "", "needs_owner": False, "reason": "双方均推荐方案A"}
+        backend = SimpleNamespace(ask_once=lambda *_a, **_kw: json.dumps(high_verdict))
         with (
             patch.object(app_mc, "_run_moderator_framing", side_effect=AssertionError("focus_points should skip framing")),
             patch.object(app_mc, "run_council_guest_turn", return_value=(True, "推荐方案A，简单稳妥。", "", "sid1")),
-            patch.object(app_mc, "_judge_council_convergence", return_value=high_verdict),
+            patch.object(track_judge, "available", return_value=True),
+            patch.object(track_judge, "tools", return_value=(backend, host_app.harness.context)),
+            patch.object(track_judge, "ask", side_effect=track_judge.ask_native),
         ):
             app_mc._run_council_bg(env, host_app, state, chat_id, topic_id, "共识跳轮", state, "ou_owner", rec, app_mc.threading.Event(), None)
 

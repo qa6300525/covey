@@ -487,14 +487,17 @@ def _open(env, request, path, record, chat, prompt, args):
     council_runner = getattr(env, "council_cards", None)
     if isinstance(council_spec, dict) and plan.get("start") and callable(getattr(council_runner, "start_council", None)):
         c_prompt = str(council_spec.get("prompt") or council_spec.get("text") or prompt).strip()
+        ctx = app.submission.event_context(app.harness.context, event)
+        owner, items = handed(env, request, ctx)
         c_payload: dict = {
-            "text": c_prompt,
+            "text": butler_handoff.handoff_prompt(
+                butler_handoff.START, label=label, title=title, task=c_prompt, owner=owner, items=items
+            ),
             "models": council_spec.get("models") if isinstance(council_spec.get("models"), list) else [],
             "mode": str(council_spec.get("mode") or "chatroom").strip() or "chatroom",
             "angle": str(council_spec.get("angle") or "balanced").strip() or "balanced",
+            "preset": str(council_spec.get("preset") or "debate").strip(),
         }
-        if isinstance(council_spec.get("preset"), str) and council_spec["preset"].strip():
-            c_payload["preset"] = council_spec["preset"].strip()
         if isinstance(council_spec.get("focus_points"), list):
             c_payload["focus_points"] = council_spec["focus_points"]
         if isinstance(council_spec.get("decide_policy"), str) and council_spec["decide_policy"].strip():

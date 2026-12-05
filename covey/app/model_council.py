@@ -1415,7 +1415,7 @@ def _judge_council_convergence(
             lines.append(f"### {lbl}\n{str(body or '').strip()[:1500]}")
         cwd = workdir if (workdir is not None and workdir.is_dir()) else Path.cwd()
         raw = track_judge.ask(_CONVERGENCE_SYSTEM, "\n\n".join(lines), backend=backend, ctx=ctx, limit=18.0, cwd=cwd)
-        obj = track_judge.first_object(raw)
+        obj = json.loads(track_judge.answer_text(raw, "claude"))
         if not isinstance(obj, dict):
             return None
         consensus = str(obj.get("consensus") or "").strip().lower()
@@ -2595,14 +2595,6 @@ def pick_healthy_models(
                 continue
             picked.append(key)
 
-    # Pass 3: fallback to remaining catalog entries so at least 2 (or catalog size) are picked
-    if len(picked) < min(2, len(catalog), limit):
-        for key in catalog:
-            if len(picked) >= min(2, len(catalog), limit):
-                break
-            if key not in picked:
-                picked.append(key)
-
     return picked
 
 
@@ -3280,11 +3272,10 @@ def after_runner(gateway, job, ctx) -> None:
             "mode": str(spec.get("mode") or "chatroom").strip() or "chatroom",
             "angle": str(spec.get("angle") or "balanced").strip() or "balanced",
             "context_file": str(spec.get("context_file") or "").strip(),
+            "preset": str(spec.get("preset") or "debate").strip(),
         }
         if "rounds" in spec:
             payload["rounds"] = spec["rounds"]
-        if isinstance(spec.get("preset"), str) and spec["preset"].strip():
-            payload["preset"] = spec["preset"].strip()
         if isinstance(spec.get("focus_points"), list):
             payload["focus_points"] = spec["focus_points"]
         if isinstance(spec.get("decide_policy"), str) and spec["decide_policy"].strip():
