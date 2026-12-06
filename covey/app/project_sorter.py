@@ -322,9 +322,13 @@ def parse(text, records, items, *, focus=None, run="", source="tidy") -> list:
                     continue
                 made = proposals.new_proposal(kind, topics=[item.topic], project=pid, **common)
             elif kind == proposals.MERGE:
-                chosen = [records[i - 1]["id"] for i in _indexes(raw.get("projects"), size_p)]
-                if len(chosen) < 2:
+                chosen_records = [records[i - 1] for i in _indexes(raw.get("projects"), size_p)]
+                if len(chosen_records) < 2:
                     continue
+                # Never propose cancelling a pinned project (projects[1:]) or auto-merging two pinned projects.
+                if any(projects.is_pinned(record) for record in chosen_records[1:]):
+                    continue
+                chosen = [record["id"] for record in chosen_records]
                 members = [t for record in records if record["id"] in chosen for t in record.get("threads") or ()]
                 made = proposals.new_proposal(kind, topics=members, project=chosen[0], projects_=chosen, name=raw.get("name"), **common)
             elif kind == proposals.SPLIT:
@@ -344,7 +348,7 @@ def parse(text, records, items, *, focus=None, run="", source="tidy") -> list:
                     continue
             else:  # FOLD
                 record = records[project - 1] if project else None
-                if record is None or record.get("state") != projects.ACTIVE:
+                if record is None or record.get("state") != projects.ACTIVE or projects.is_pinned(record):
                     continue
                 made = proposals.new_proposal(kind, topics=list(record.get("threads") or ()), project=pid, **common)
         except (ValueError, IndexError):

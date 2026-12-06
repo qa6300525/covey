@@ -37,7 +37,8 @@ class SqliteWalStoreTest(unittest.TestCase):
             jobs_dir = Path(root) / "jobs"
             for i in range(1, 26):
                 write_json(jobs_dir / f"k{i}.json", {"key": f"k{i}", "topic_id": f"t{i % 3}", "job_id": i, "status": "done"})
-            self.assertTrue((jobs_dir / sqlite_cache.DB_FILENAME).is_file())
+            self.assertFalse((jobs_dir / sqlite_cache.DB_FILENAME).exists())
+            self.assertTrue(sqlite_cache.db_path(jobs_dir).is_file())
 
             # Simulate a brand-new process opening JsonDirectoryStore cold:
             # All 25 records are already in .store.sqlite3 WAL, so Path.read_bytes is NOT called for k*.json!

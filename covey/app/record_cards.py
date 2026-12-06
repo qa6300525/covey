@@ -57,42 +57,42 @@ class RecordCards:
         # advance only the persisted sequence, breaking the live writer.
         job = next((j for j in self.cards.runtime.jobs.topic_jobs(ctx.topic_id, chat) if j.job_id == record["job_id"]), None)
         progress = job.progress if job and job.progress and job.progress.card_id == cid else None
+        # Rule 1: reserve the monotonic sequence under the card lock, then perform network I/O outside it.
         with resource_lock("card", cid):
             live = (progress.sequence,) if progress else ()
             sequence = reserve(self._open_record_card(ctx, record, cid, mapping, live))
             if progress:
                 progress.sequence = sequence  # Its live writer goes on from here, whatever this update's outcome.
-            result = self.cards.messenger.write_card(ctx.profile, "PUT", cid, f"elements/{panel['element_id']}",
-                                               element_body(panel),
-                                               sequence=sequence, key=self.cards.voice.key("trace-page", mid))
-            if result is None:
-                raise ValueError("翻页更新失败，请在原卡片重试")
-            if progress:
-                note_element(progress, panel)
-            if progress and panel["element_id"] == "process_panel":
-                job.trace_rendered_panel = panel
-                job.trace_rendered_card = cid
+        result = self.cards.messenger.write_card(ctx.profile, "PUT", cid, f"elements/{panel['element_id']}",
+                                           element_body(panel),
+                                           sequence=sequence, key=self.cards.voice.key("trace-page", mid))
+        if result is None:
+            raise ValueError("翻页更新失败，请在原卡片重试")
+        if progress:
+            with resource_lock("card", cid):
+                if progress.sequence == sequence:
+                    note_element(progress, panel)
+                    if panel["element_id"] == "process_panel":
+                        job.trace_rendered_panel = panel
+                        job.trace_rendered_card = cid
 
     def repaint_browse_card(self, ctx, chat, mid, source, card):
-        mapping = self._browse_file(ctx, source)
         try:
-            saved_card = read_json(mapping)
-            with resource_lock("card", saved_card["card_id"]):
-                self.cards.messenger.publish_card(ctx, chat, mid, card, source_message=source, update_only=True, voice=self.cards.voice)
+            self.cards.messenger.publish_card(ctx, chat, mid, card, source_message=source, update_only=True, voice=self.cards.voice)
             return True
         except Exception as exc:  # noqa: BLE001 - the delivery state is already saved
             self.cards.runtime.log(f"browse card update failed: {type(exc).__name__}")
             return False
 
     def _record_write(self, ctx, record, tag, send):
-        """One write to the card of a finished job's ``record``, ``send(sequence=, key=)``, under the card's lock;
-        whether CardKit took it, False without a card. Its sequence is saved in the record before the write goes
-        out: an unconfirmed one never lends its sequence."""
+        """One write to the card of a finished job's ``record``, ``send(sequence=, key=)``. Its sequence is
+        reserved under the card's lock before the write goes out outside the lock: an unconfirmed one never
+        lends its sequence (rule 1 + rule 3)."""
         if not record.get("card_id"):
             return False
         with resource_lock("card", record["card_id"]):
             sequence = reserve(job_card(ctx.state_dir, record["key"], record["card_id"]))
-            return send(sequence=sequence, key=self.cards.voice.key(tag, f"{record['key']}-{sequence}")) is not None
+        return send(sequence=sequence, key=self.cards.voice.key(tag, f"{record['key']}-{sequence}")) is not None
 
     def _record_part(self, ctx, record, tag, method, part, body):
         """``_record_write`` of ``body`` to ``part`` of the card."""
@@ -105,10 +105,9 @@ class RecordCards:
         if not record.get("card_id"):
             return False
         ok = True
-        with resource_lock("card", record["card_id"]):
-            for element in elements:
-                ok = self._record_part(ctx, record, "record-element", "PUT", f"elements/{element['element_id']}",
-                                       element_body(element)) and ok
+        for element in elements:
+            ok = self._record_part(ctx, record, "record-element", "PUT", f"elements/{element['element_id']}",
+                                   element_body(element)) and ok
         return ok
 
     def set_record_summary(self, ctx, record, summary):

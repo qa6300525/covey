@@ -3,11 +3,12 @@ Takes no click and draws no proposal or 整理专项 card (docs/projects.md 整�
 parts that ask for it (app/tidy_proposals.py, app/tidy_realtime.py, app/tidy_run.py, app/tidy_clicks.py) come above it."""
 from __future__ import annotations
 
+import inspect
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from covey.app import project_end, project_loop
+from covey.app import card_lanes, project_end, project_loop
 from covey.app import tidy_facts as facts
 from covey.cards import project_proposal as cards
 from covey.core import butler_opened
@@ -32,9 +33,17 @@ class Applier:
         projects_ = getattr(self.env, "projects", None)
         if projects_ is None:
             return ""
-        return projects_.gather(chat=chat, name=name or record.get("name"), goal=goal or record.get("goal") or "",
-                                topics=record.get("topics") or (), key=record["id"], why=record.get("why") or "",
-                                owner_named=owner_named)
+        kwargs = dict(chat=chat, name=name or record.get("name"), goal=goal or record.get("goal") or "",
+                      topics=record.get("topics") or (), key=record["id"], why=record.get("why") or "",
+                      owner_named=owner_named)
+        if card_lanes.is_collecting():
+            try:
+                params = inspect.signature(projects_.gather).parameters
+                if "defer_card" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                    kwargs["defer_card"] = True
+            except (TypeError, ValueError):
+                pass
+        return projects_.gather(**kwargs)
 
     def join(self, ctx, made, chat, *, by="tidy") -> bool:
         """A sure join done (app/project_members.py join_topic; ``by`` "rule" when the 话题要点 decided it) and the topic's cards marked;
@@ -94,10 +103,16 @@ class Applier:
             projects.update(state, pid, lambda data: data.update(name=record["name"]))
             return True, f"已改名「{record['name']}」"
         if kind == proposals.FOLD:
+            if projects.is_pinned(current):
+                return False, "这个专项已置顶，不收起"
             self.fold(state, pid)
             return True, f"已收起「{current.get('name')}」"
         if kind == proposals.MERGE:
             kept = record["projects"][0]
+            for other in record["projects"][1:]:
+                gone = projects.read_record(state, other)
+                if gone and projects.is_pinned(gone):
+                    return False, f"专项「{gone.get('name') or '专项'}」已置顶，不能被合并取消"
             into = f"随合并转进专项「{facts.project_name(state, kept)[:30]}」"
             for other in record["projects"][1:]:
                 gone = projects.read_record(state, other)
@@ -144,10 +159,10 @@ class Applier:
         return False, "不认识的建议"
 
     def fold_if_empty(self, state, pid) -> bool:
-        """收起 a project 整理专项 or 移出 left without topics, when nothing of it runs (the
+        """收起 a project 整理专项 or 移出 left without topics, when nothing of it runs and it is not pinned (the
         owner's word in it opens it again, app/project_loop.py reopen); whether it was."""
         record = projects.read_record(state, pid)
-        if not record or record.get("threads") or not facts.foldable(state, pid):
+        if not record or record.get("threads") or projects.is_pinned(record) or not facts.foldable(state, pid):
             return False
         self.fold(state, pid)
         return projects.folded(projects.read_record(state, pid))
@@ -178,7 +193,10 @@ class Applier:
 
     def mark(self, ctx, chat, topic, pid, name) -> None:
         """The topic card and the status card of ``topic`` drawn with 已归进「name」 · 移出 (``name`` '': without it); a topic that has
-        neither gets the line as a card of its own in its thread (once)."""
+        neither gets the line as a card of its own in its thread (once). Deferred via card_lanes.after_ack when collecting."""
+        card_lanes.after_ack(lambda: self._mark_now(ctx, chat, topic, pid, name))
+
+    def _mark_now(self, ctx, chat, topic, pid, name) -> None:
         joined = cards.joined_element(name, topic, pid) if name else None
         drawn = self.topic_card(ctx, topic, joined)
         drawn = self.status_card(ctx, topic, [name, topic, pid] if name else None) or drawn

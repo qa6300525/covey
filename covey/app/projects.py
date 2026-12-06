@@ -619,10 +619,44 @@ class Projects:
         parts.append(GATHERED_NOTE)
         return "；".join(parts)
 
-    def gather(self, *, chat, name, goal, topics, key, why="", owner_named=False) -> str:
+    def _advance_steps(self, pid, step_names) -> bool:
+        """Run selected idempotent steps of project ``pid`` in order, ticking each one once finished."""
+        state, log = Path(self.env.state_dir), self.env.runtime.log
+        with _busy_lock:
+            if pid in _busy:
+                return False
+            _busy.add(pid)
+        try:
+            record = projects.read_record(state, pid)
+            if not record or projects.state_of(record) != projects.ACTIVE:
+                return False
+            for name in step_names:
+                if name in (record.get("steps") or {}):
+                    continue
+                try:
+                    done = getattr(self, "step_" + name)(record)
+                except Exception as exc:  # noqa: BLE001 - a later run goes on from here
+                    log(f"project step failed project={pid[:8]} step={name}: {type(exc).__name__}")
+                    return False
+                if not done:
+                    log(f"project step not done project={pid[:8]} step={name}")
+                    return False
+
+                def tick(data, name=name):
+                    done_steps = data.get("steps") if isinstance(data.get("steps"), dict) else {}
+                    done_steps[name] = round(time.time(), 3)
+                    data["steps"] = done_steps
+                record = projects.update(state, pid, tick)
+            return True
+        finally:
+            with _busy_lock:
+                _busy.discard(pid)
+
+    def gather(self, *, chat, name, goal, topics, key, why="", owner_named=False, defer_card=False) -> str:
         """整理专项's 建专项: a project of the existing ``topics`` (GATHER_STEPS), named ``name``; its id, '' when MAX_ACTIVE
         projects are on and none could be folded away for it (app/project_loop.py make_room). ``key`` (the proposal's id)
-        makes the id: the same click twice finds the same project."""
+        makes the id: the same click twice finds the same project. ``defer_card=True`` persists the project and its
+        local steps (lead, members, receipt) immediately and defers Feishu card creation via card_lanes.after_ack."""
         state = Path(self.env.state_dir)
         topics = [topic for topic in dict.fromkeys(topics) if isinstance(topic, str) and projects.TOPIC_RE.fullmatch(topic)]
         if not topics:
@@ -643,7 +677,12 @@ class Projects:
                 made["name_by"] = "owner"  # 改个名再建: 整理专项 never renames it (core/project_proposals.py owner_named).
             self.seed_style(made)
             projects.create(state, made)
-        self.advance(pid)
+        if defer_card:
+            from covey.app.card_lanes import after_ack
+            self._advance_steps(pid, ("lead", "members", "receipt"))
+            after_ack(lambda: self.advance(pid))
+        else:
+            self.advance(pid)
         return pid
 
     @staticmethod

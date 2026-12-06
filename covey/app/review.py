@@ -75,26 +75,28 @@ def record_path(state_dir, token) -> Path:
 def owner_words(history_path, message_id, rows=OWNER_ROWS, chars=OWNER_CHARS) -> list:
     """[(HH:MM or '', words)] of the owner's latest ``rows`` messages in a topic's history (its user rows, as its cards
     show them) up to the one ``message_id`` names, oldest first; all of them up to now when it names none there."""
+    from contextlib import closing
     from covey.core.history_storage import history_lines
 
     found, seen = [], not message_id
     try:
-        for line in history_lines(Path(history_path), newest_first=True):
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(row, dict) or row.get("role") != "user":
-                continue
-            seen = seen or row.get("message_id") == message_id
-            if not seen:
-                continue
-            words = str(row.get("display_content") or row.get("content") or "").strip()
-            if words:
-                at = str(row.get("time") or "")
-                found.append((at[11:16] if len(at) >= 16 else "", words if len(words) <= chars else words[:chars - 1] + "…"))
-            if len(found) >= rows:
-                break
+        with closing(history_lines(Path(history_path), newest_first=True)) as lines:
+            for line in lines:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict) or row.get("role") != "user":
+                    continue
+                seen = seen or row.get("message_id") == message_id
+                if not seen:
+                    continue
+                words = str(row.get("display_content") or row.get("content") or "").strip()
+                if words:
+                    at = str(row.get("time") or "")
+                    found.append((at[11:16] if len(at) >= 16 else "", words if len(words) <= chars else words[:chars - 1] + "…"))
+                if len(found) >= rows:
+                    break
     except OSError:
         return []
     if not found and message_id:

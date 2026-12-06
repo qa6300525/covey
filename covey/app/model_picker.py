@@ -65,6 +65,7 @@ class LaunchModelPicker(CardActionQueue):
         if (retired := retired_form_at(path, event)) is not None:
             self.submit('retired form notice dropped', refuse_retired_form, self.topics, ctx, retired, event)
             return
+        removed_notice = None
         with resource_lock(LAUNCH_FORM_LOCK, path):
             try:
                 record = read_json(path)
@@ -132,15 +133,18 @@ class LaunchModelPicker(CardActionQueue):
                           selected_effort=budget or (record.get('selected_effort', '') if same else ''))
             if not choice:
                 self.save(path, record)
-                self.topics.messenger.send_message(ctx.profile, record['chat_id'],
-                    '该模型已不在当前可用目录中，尚未启动任务；请选择其他模型。',
-                    self.topics.voice.key('launch-model-removed', token + '-' + str(revision)),
-                    reply_to_message_id=topic['root_id'], voice=self.topics.voice)
-                return
-            record['models'][model] = choice
-            self.save(path, record)
-            # A full queue must fail closed; an older budget may never start.
-            self.submit('configuration remains pending', self.process, ctx, path, revision)
+                removed_notice = (record['chat_id'], topic['root_id'], revision)
+            else:
+                record['models'][model] = choice
+                self.save(path, record)
+                # A full queue must fail closed; an older budget may never start.
+                self.submit('configuration remains pending', self.process, ctx, path, revision)
+        if removed_notice is not None:
+            chat_id, root_id, revision = removed_notice
+            self.topics.messenger.send_message(ctx.profile, chat_id,
+                '该模型已不在当前可用目录中，尚未启动任务；请选择其他模型。',
+                self.topics.voice.key('launch-model-removed', token + '-' + str(revision)),
+                reply_to_message_id=root_id, voice=self.topics.voice)
 
     @staticmethod
     def fit_device(ctx, record, workspace):
@@ -182,16 +186,31 @@ class LaunchModelPicker(CardActionQueue):
         return True
 
     def process(self, ctx, path, revision):
+        # Rule 1: persist publishing intent and snapshot under the record lock, then send Feishu requests outside it.
         with resource_lock(LAUNCH_FORM_LOCK, path):
             record = read_json(path)
             if (record.get('status') != 'ready' or record.get('picker')
-                    or record.get('config_revision') != revision):
+                    or record.get('config_revision') != revision
+                    or record.get('publishing_revision') == revision):
                 return
-            if not self.replace_card(ctx, path, record):
-                self.topics.messenger.send_message(ctx.profile, record['chat_id'],
+            record['publishing_revision'] = revision
+            self.save(path, record)
+            snapshot = dict(record)
+        if not self.replace_card(ctx, path, snapshot):
+            with resource_lock(LAUNCH_FORM_LOCK, path):
+                try:
+                    current = read_json(path)
+                except (OSError, ValueError):
+                    current = snapshot
+                if current.get('status') == 'ready' and current.get('publishing_revision') == revision:
+                    current.pop('publishing_revision', None)
+                    self.save(path, current)
+                notify = current.get('status') == 'ready' and current.get('config_revision') == revision
+            if notify:
+                self.topics.messenger.send_message(ctx.profile, snapshot['chat_id'],
                     '配置没有更新，尚未启动任务；请重新选择后再开始。',
                     self.topics.voice.key('launch-model-failed', path.stem + '-' + str(revision)),
-                    reply_to_message_id=form_topic_root(ctx, record), voice=self.topics.voice)
+                    reply_to_message_id=form_topic_root(ctx, snapshot), voice=self.topics.voice)
 
     def replace_card(self, ctx, path, record):
         """Rebuild the whole launch card for the new model, like a directory-picker return.

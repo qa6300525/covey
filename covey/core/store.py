@@ -5,6 +5,7 @@ import copy
 import itertools
 import json
 import os
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -24,6 +25,7 @@ SCAN_THREADS = 8
 # so a store catches up from the names added since its last look instead of listing the directory:
 # with ~1000 job records a changed directory's listing took about 100 ms on NFS, the new lines 1-3 ms (S45).
 JOURNAL = ".journal"  # Not *.json: Path.glob('*.json') matches dot files too.
+JOURNAL_MAX_BYTES = 1024 * 1024  # Rotate .journal atomically once it reaches 1 MiB.
 JOURNALED = frozenset({"jobs", "questions", "held-notes"})
 LIST_SECONDS = 60.0  # A full listing still runs this often: for a write the journal missed (a hand edit).
 INDEX = ".index"  # JsonDirectoryStore.save_index; not *.json either.
@@ -74,18 +76,45 @@ def unlisten(callback):
         _listeners.remove(callback)
 
 
+def _rotate_journal(folder: Path, name: str) -> None:
+    """Atomically replace an oversized .journal with a fresh file containing ``name`` (new inode forces a safe rescan)."""
+    tmp_name = ""
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=JOURNAL + ".", suffix=".tmp", dir=folder)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        try:
+            os.write(fd, (name + "\n").encode())
+        finally:
+            os.close(fd)
+        Path(tmp_name).replace(folder / JOURNAL)
+    except OSError:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
 def note_change(folder, name):
     """A writer's note that it wrote record ``name`` in ``folder``, for the folders that keep a journal.
     One short append (2-4 ms on NAS); if it fails, readers see the write at their next full listing."""
     folder = Path(folder)
     if folder.name not in JOURNALED:
         return
+    rotate = False
     try:
         fd = os.open(folder / JOURNAL, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
             os.write(fd, (name + "\n").encode())
+            if JOURNAL_MAX_BYTES > 0 and os.fstat(fd).st_size >= JOURNAL_MAX_BYTES:
+                rotate = True
         finally:
             os.close(fd)
+        if rotate:
+            _rotate_journal(folder, name)
     except OSError:
         pass
     for callback in tuple(_listeners):
