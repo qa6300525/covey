@@ -176,19 +176,21 @@ def owner_words(state_dir, topic_id, message_id, key) -> str:
     """The owner's words the turn began with, as the Bridge took them in: the user line of ``message_id`` in the topic's
     history (core/attachments.py message_words: without the blocks the Bridge added), else the turn's record
     (app/butler_handoff.py asked)."""
+    from contextlib import closing
     path = topic_file(Path(state_dir), topic_id).parent / "history.jsonl"
     try:
-        for number, line in enumerate(history_lines(path, newest_first=True)):
-            if number >= HISTORY_LOOK:
-                break
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(row, dict) and row.get("role") == "user" and row.get("message_id") == message_id:
-                words = message_words(str(row.get("display_content") or row.get("content") or ""))
-                if words:
-                    return words
+        with closing(history_lines(path, newest_first=True)) as lines:
+            for number, line in enumerate(lines):
+                if number >= HISTORY_LOOK:
+                    break
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and row.get("role") == "user" and row.get("message_id") == message_id:
+                    words = message_words(str(row.get("display_content") or row.get("content") or ""))
+                    if words:
+                        return words
     except OSError:
         pass
     return asked(state_dir, key).words

@@ -24,7 +24,7 @@ import time
 from covey.app.card_queue import CardActionQueue
 from covey.app.card_actions import action_value
 from covey.app.binding import busy_reason, marker_path, read_marker, retire_open_questions
-from covey.app.form_cards import click_token, publish_form, refused, replace_form_card
+from covey.app.form_cards import click_token, refused, replace_form_card, save_record
 from covey.cards.elements import notice_card
 from covey.cards.rewind import CANCEL, CONFIRM, KINDS, OPEN, UNDO, done_card, rewind_card
 from covey.core.harness import backend_capabilities
@@ -35,7 +35,7 @@ from covey.core.state import keyed_json_path, read_json, write_json
 from covey.core.session_state import compare_and_set_session, capture_session_state
 from covey.core.history_storage import drop_last_round, restore_rounds
 from covey.core.store import directory_store
-from covey.core.topics import proxy_topic, read_topic, topic_label
+from covey.core.topics import proxy_topic, read_topic, remember_topic_message, topic_label
 
 UNSUPPORTED = "本话题的 Harness 不能回退（目前只有 Claude Code 可以）"
 STALE = "话题换过配置，这一轮在换之前的会话里，不能回退"
@@ -227,6 +227,9 @@ class RewindCards(CardActionQueue):
             return
         token = click_token(target.topic_id, "rewind", click)
         path = self.path(ctx, token)
+        refusal = ""
+        form = None
+        # Rule 1: persist publishing intent under rewind-form lock, perform Feishu network I/O outside the lock.
         with resource_lock("rewind-form", path):
             if path.exists():
                 return  # A redelivered click.
@@ -235,18 +238,31 @@ class RewindCards(CardActionQueue):
                 record, session = check_rewind(self.topics, app, target, chat, job_id)
                 point = app.backend.rewind_point(target, session, record["prompt_uuid"])
             except (ValueError, OSError) as exc:
-                text = str(exc) if isinstance(exc, ValueError) else f"读不到会话记录（{type(exc).__name__}）"
-                app.messenger.reply(target, chat, "不能回退：" + text, app.key("rewind-refused", click), voice=app.voice)
-                return
-            form = {"token": token, "topic_id": target.topic_id, "chat_id": chat, "job_id": job_id,
-                    "status": "publishing", "user_text": record.get("user_text") or "", "point": point,
-                    "workdir": str(target.workdir), "topic": topic_label(ctx.state_dir, target.topic_id)}
-            publish_form(path, form, lambda: app.messenger.create_and_send_card(
-                ctx.profile, chat, rewind_card(form), app.key("rewind-card", token),
-                reply_to_message_id=target.reply_to_message_id, voice=app.voice), topic=(ctx.state_dir, target.topic_id, chat))
+                refusal = str(exc) if isinstance(exc, ValueError) else f"读不到会话记录（{type(exc).__name__}）"
+            else:
+                form = {"token": token, "topic_id": target.topic_id, "chat_id": chat, "job_id": job_id,
+                        "status": "publishing", "user_text": record.get("user_text") or "", "point": point,
+                        "workdir": str(target.workdir), "topic": topic_label(ctx.state_dir, target.topic_id)}
+                save_record(path, form)
+        if refusal:
+            app.messenger.reply(target, chat, "不能回退：" + refusal, app.key("rewind-refused", click), voice=app.voice)
+            return
+        if form is None:
+            return
+        cid, mid = app.messenger.create_and_send_card(
+            ctx.profile, chat, rewind_card(form), app.key("rewind-card", token),
+            reply_to_message_id=target.reply_to_message_id, voice=app.voice)
+        if not mid:
+            with resource_lock("rewind-form", path):
+                save_record(path, {**form, "status": "delivery_failed"})
+            return
+        remember_topic_message(ctx.state_dir, target.topic_id, chat, mid)
+        with resource_lock("rewind-form", path):
+            save_record(path, {**form, "status": "ready", "card_id": cid, "message_id": mid, "sequence": 0})
 
     def click(self, ctx, event, raw, path):
         chat = str(event.get("chat_id") or "")
+        pending = None
         with resource_lock("rewind-form", path):
             try:
                 form = read_json(path)
@@ -259,30 +275,42 @@ class RewindCards(CardActionQueue):
                 return
             kind = raw["kind"]
             if kind == CANCEL and form.get("status") == "ready":
-                self.replace(ctx, path, form, {**form, "status": "cancelled"},
-                             notice_card("已取消回退，话题没有变化。", "已取消回退"), "rewind-cancel")
+                pending = ("cancel", form, {**form, "status": "cancelled"},
+                           notice_card("已取消回退，话题没有变化。", "已取消回退"), "rewind-cancel")
             elif kind == CONFIRM and form.get("status") == "ready":
                 try:
                     done = rewind_turn(self.topics, app, target, chat, form, raw.get("files") is True)
                 except (ValueError, OSError) as exc:
-                    self.refuse(ctx, path, form, str(exc) if isinstance(exc, ValueError)
-                                else f"内部错误（{type(exc).__name__}）", rewind_card)
-                    return
-                finished = {**form, "status": "done", "done": done, "notice": ""}
-                if not self.replace(ctx, path, form, finished, done_card(finished), "rewind-done"):
-                    # With the sequence that write reserved (form holds it), never the one before it (rule 3).
-                    write_json(path, {**finished, "sequence": form["sequence"]}, ensure_ascii=False)
+                    reason = str(exc) if isinstance(exc, ValueError) else f"内部错误（{type(exc).__name__}）"
+                    pending = ("refuse", form, reason, rewind_card)
+                else:
+                    finished = {**form, "status": "done", "done": done, "notice": ""}
+                    pending = ("settle", form, finished, done_card(finished), "rewind-done")
             elif kind == UNDO and form.get("status") == "done" and not form["done"].get("files"):
                 try:
                     undo_rewind(self.topics, app, target, chat, form)
                 except (ValueError, OSError) as exc:
-                    self.refuse(ctx, path, form, str(exc) if isinstance(exc, ValueError)
-                                else f"内部错误（{type(exc).__name__}）", done_card)
-                    return
-                undone = {**form, "status": "undone"}
-                if not self.replace(ctx, path, form, undone, notice_card(
-                        "已撤销回退，话题恢复到回退之前。", "已撤销回退"), "rewind-undo"):
-                    write_json(path, {**undone, "sequence": form["sequence"]}, ensure_ascii=False)
+                    reason = str(exc) if isinstance(exc, ValueError) else f"内部错误（{type(exc).__name__}）"
+                    pending = ("refuse", form, reason, done_card)
+                else:
+                    undone = {**form, "status": "undone"}
+                    pending = ("settle", form, undone,
+                               notice_card("已撤销回退，话题恢复到回退之前。", "已撤销回退"), "rewind-undo")
+        if pending is None:
+            return
+        action = pending[0]
+        if action == "refuse":
+            _, form, reason, draw = pending
+            self.refuse(ctx, path, form, reason, draw)
+        elif action == "cancel":
+            _, form, candidate, card, card_kind = pending
+            self.replace(ctx, path, form, candidate, card, card_kind)
+        else:
+            _, form, candidate, card, card_kind = pending
+            if not self.replace(ctx, path, form, candidate, card, card_kind):
+                # With the sequence that write reserved (form holds it), never the one before it (rule 3).
+                with resource_lock("rewind-form", path):
+                    write_json(path, {**candidate, "sequence": form["sequence"]}, ensure_ascii=False)
 
     def replace(self, ctx, path, form, candidate, card, kind):
         return replace_form_card(ctx, path, form, candidate, card, self.topics.messenger, kind)

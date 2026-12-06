@@ -184,7 +184,8 @@ class WebSync:
         self._inbox_after = 0
         self._in_flight_ops: set[str] = set()
         self._in_flight_lock = threading.Lock()
-        self._slow_inbox_pool: ThreadPoolExecutor | None = None
+        self._slow_inbox_pool: ThreadPoolExecutor | None = None  # Write slow-op pool (settings, tidy, tidy_decide, quota_config).
+        self._probe_inbox_pool: ThreadPoolExecutor | None = None  # Read-only probe pool (quota_refresh, semantic_search) with hard timeout.
         self.down = {}  # thread name -> failures in a row.
         self.images_wait, self.images_down = 0.0, 0  # push_images: no sending before this time; failures in a row.
 
@@ -906,6 +907,8 @@ class WebSync:
             self.runtime.log(f"web prune rewound turns failed topic={topic_key[:12]}: {type(exc).__name__}")
 
     SLOW_INBOX_KINDS = frozenset({"settings", "tidy", "tidy_decide", "quota_refresh", "quota_config", "semantic_search"})
+    PROBE_INBOX_KINDS = frozenset({"quota_refresh", "semantic_search"})
+    PROBE_OP_TIMEOUT_SECONDS = 25.0
     FAST_INBOX_KINDS = frozenset({"file_preview", "file_open"})
     # Operations whose full JSON body must not be persisted in the local inbox ledger:
     # the initial online ack sends the raw JSON directly, while ledger retries report an explicit retryable failure
@@ -938,14 +941,41 @@ class WebSync:
         if touched:
             self.touch_soon(touched)
 
+    def _run_probe_with_timeout(self, row: dict, timeout: float) -> tuple[str, str, list]:
+        """Run a read-only probe operation with a hard timeout so a stalled probe never blocks acks or write ops."""
+        box: dict[str, object] = {}
+        done = threading.Event()
+
+        def _worker() -> None:
+            try:
+                with card_lanes.collecting() as collected:
+                    box["result"] = self.ops.run(row)
+                box["later"] = collected
+            except BaseException as exc:  # noqa: BLE001 - surface error to caller thread
+                box["error"] = exc
+            finally:
+                done.set()
+
+        t = threading.Thread(target=_worker, name=f"web-probe-{str(row.get('kind') or 'op')}", daemon=True)
+        t.start()
+        if not done.wait(timeout=max(0.05, float(timeout))):
+            return "failed", f"探活或查询超时（>{timeout:.0f}s），请稍后重试", []
+        if "error" in box:
+            raise box["error"]  # type: ignore[misc]
+        state, message = box["result"]  # type: ignore[misc]
+        return state, message, list(box.get("later") or ())
+
     def _run_slow_inbox_op(self, ledger, row: dict, op_id: str, seq: int, kind_name: str) -> None:
-        """Execute a potentially slow settings/tidy operation off the main inbox lane so fast user clicks never stall."""
+        """Execute a potentially slow settings/tidy/probe operation off the main inbox lane so fast user clicks never stall."""
         later = []
         touched: list[str] = []
         try:
             ran = time.monotonic()
-            with card_lanes.collecting() as later:
-                state, message = self.ops.run(row)
+            if kind_name in self.PROBE_INBOX_KINDS:
+                state, message, later = self._run_probe_with_timeout(row, self.PROBE_OP_TIMEOUT_SECONDS)
+            else:
+                with card_lanes.collecting() as later:
+                    state, message = self.ops.run(row)
             raw_message = self._finish_inbox_result(ledger, op_id, kind_name, state, message)
             run_ms = (time.monotonic() - ran) * 1000
             if row.get("topic_key"):
@@ -997,7 +1027,7 @@ class WebSync:
         if effective_wait > INBOX_QUEUE_WAIT_MS and queued_inputs.topics_with_queue(self.env.state_dir):
             effective_wait = INBOX_QUEUE_WAIT_MS
         with self._in_flight_lock:
-            in_flight_ids = sorted(self._in_flight_ops)[:64]
+            in_flight_ids = sorted(self._in_flight_ops)
             after, retry = ledger.poll(self._inbox_after, self._in_flight_ops)
         # An ack may have succeeded remotely even when its response was lost. Retry directly from the ledger.
         for offset in range(0, len(retry), 100):
@@ -1065,9 +1095,14 @@ class WebSync:
                     flush()
                     with self._in_flight_lock:
                         self._in_flight_ops.add(op_id)
-                        if self._slow_inbox_pool is None:
-                            self._slow_inbox_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="web-inbox-slow")
-                        pool = self._slow_inbox_pool
+                        if kind_name in self.PROBE_INBOX_KINDS:
+                            if self._probe_inbox_pool is None:
+                                self._probe_inbox_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="web-inbox-probe")
+                            pool = self._probe_inbox_pool
+                        else:
+                            if self._slow_inbox_pool is None:
+                                self._slow_inbox_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="web-inbox-write")
+                            pool = self._slow_inbox_pool
                     pool.submit(self._run_slow_inbox_op, ledger, dict(row), op_id, seq, kind_name)
                     continue
                 ran = time.monotonic()
@@ -1122,6 +1157,9 @@ class WebSync:
                     else:
                         self._run_follow_ups(later, touched)
         flush()
+        if raw_items and fresh == 0 and not results:
+            # All returned items were already in-flight: back off instead of tight-looping when long-poll returned immediately.
+            self.inbox_waited = False
         self._inbox_after = max(self._inbox_after, through)
         chat = self.runtime.access.owner_chat()
         if chat:

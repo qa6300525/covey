@@ -274,21 +274,20 @@ def topic_title(state_dir: Path, topic_id: str) -> str:
 
 def _first_user_message(path: Path) -> str:
     """The text of the first user message the topic's history keeps (among its first 20 rows), '' without one."""
-    lines = history_lines(path)
+    from contextlib import closing
     try:
-        for count, line in enumerate(lines):
-            if count >= 20:
-                break
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(row, dict) and row.get("role") == "user":
-                return str(row.get("display_content") or row.get("content") or "")
+        with closing(history_lines(path)) as lines:
+            for count, line in enumerate(lines):
+                if count >= 20:
+                    break
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and row.get("role") == "user":
+                    return str(row.get("display_content") or row.get("content") or "")
     except OSError:
         return ""
-    finally:
-        lines.close()
     return ""
 
 

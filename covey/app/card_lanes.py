@@ -44,6 +44,11 @@ DRAIN_SECONDS = 6  # Within the Manager's 15 s between SIGTERM and SIGKILL, with
 _click = threading.local()  # On a thread handling a click: its follow-ups, and how they report a failure.
 
 
+def is_collecting() -> bool:
+    """Whether the current thread is inside ``collecting()`` or a card click lane deferring follow-ups."""
+    return getattr(_click, "pending", None) is not None
+
+
 def after_ack(work, *, beside=False):
     """Run ``work()`` once the click being handled is acknowledged, in its topic's follow-up lane;
     ``beside``: in a second lane of the topic, so the follow-ups need not wait for it nor it for them

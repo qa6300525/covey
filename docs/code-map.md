@@ -396,7 +396,7 @@
 | `core/slash_catalog.py` | Catalog of slash commands and locally installed skills for the Web Workbench composer |
 | `core/source_book.py` | The owner's messages the Bridge still acts on, kept so a recall or an edit of one is noticed |
 | `core/spaces.py` | Spaces: the chats the Bridge works in, and what each is for |
-| `core/sqlite_cache.py` | SQLite WAL-mode cache for JsonDirectoryStore: single-file C-engine storage and batch reads of JSON records |
+| `core/sqlite_cache.py` | SQLite WAL-mode cache for JsonDirectoryStore: host-local cache storage and bounded LRU connection pool |
 | `core/stale.py` | Which waiting jobs and pending questions waited too long (`stale_records`), and the notes they are closed with |
 | `core/state.py` | Shared local state and workspace helpers for Feishu bridge scripts |
 | `core/status_line.py` | The task card's status line as pure functions of what one TaskMonitor tick saw |

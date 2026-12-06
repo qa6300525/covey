@@ -96,17 +96,22 @@ def reverse_lines(path):
 
 
 def history_lines(path: Path, newest_first=False):
-    with HISTORY_LOCK.shared(), resource_lock('history', path.absolute()):
+    """Yield lines from archived and active history files without holding locks across ``yield``."""
+    abs_path = path.absolute()
+    with HISTORY_LOCK.shared(), resource_lock('history', abs_path):
         files = history_files(path)
-        for p in reversed(files) if newest_first else files:
+    order = list(reversed(files)) if newest_first else list(files)
+    for p in order:
+        with HISTORY_LOCK.shared(), resource_lock('history', abs_path):
             if not p.exists():
                 continue
             if newest_first:
-                yield from reverse_lines(p)
+                chunk = list(reverse_lines(p))
             else:
                 opener = gzip.open if p.suffix == '.gz' else open
                 with opener(p, 'rt', encoding='utf-8', errors='replace') as handle:
-                    yield from handle
+                    chunk = handle.readlines()
+        yield from chunk
 
 
 CHAT_ROLES = ("user", "assistant")
