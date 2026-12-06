@@ -397,7 +397,7 @@ html.covey-standalone .cv.m.kb-open {
 .cv.m .mcomp {
   margin: 0 0 var(--tabbar);
   padding: 6px 10px 8px;
-  gap: 6px;
+  gap: 8px;
   background: color-mix(in srgb, var(--s1) 96%, transparent);
   border-top: 1px solid var(--line);
   transition: margin-bottom 0.18s var(--ease);
@@ -409,8 +409,8 @@ html.covey-standalone .cv.m.kb-open {
 }
 
 .cv.m .mcomp .in {
-  min-height: 40px;
-  border-radius: 20px;
+  min-height: 44px;
+  border-radius: 22px;
   background: var(--s2);
   border: 1px solid var(--line2);
   box-shadow: none;
@@ -434,11 +434,25 @@ html.covey-standalone .cv.m.kb-open {
   line-height: 1.45;
 }
 
-.cv.m .mcomp .pl,
-.cv.m .mcomp .send {
-  width: 38px;
-  height: 38px;
+.cv.m .mcomp .pl {
+  width: 40px;
+  height: 40px;
   transition: transform 0.08s var(--ease), opacity 0.12s var(--ease);
+}
+
+.cv.m .mcomp .send {
+  width: 46px;
+  height: 46px;
+  min-width: 46px;
+  padding: 0;
+  border-radius: 50%;
+  transition: transform 0.08s var(--ease), opacity 0.12s var(--ease), box-shadow 0.14s var(--ease);
+}
+
+.cv.m .mcomp .send svg {
+  width: 20px;
+  height: 20px;
+  stroke-width: 2.25;
 }
 
 .cv.m .mcomp .pl:active:not(:disabled),
@@ -751,8 +765,8 @@ html.covey-standalone .cv.m.kb-open {
 }
 
 .cv.m .mcomp .send.mstop svg {
-  width: 13px;
-  height: 13px;
+  width: 15px;
+  height: 15px;
   fill: currentColor;
 }
 

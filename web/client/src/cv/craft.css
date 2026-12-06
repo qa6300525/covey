@@ -62,11 +62,13 @@
 .cv.light .composer{background:#ffffff;border:1px solid rgba(15, 23, 42, 0.13);box-shadow:0 2px 6px rgba(15, 23, 42, 0.04), 0 14px 34px -10px rgba(15, 23, 42, 0.11)}
 .cv .composer:focus-within{border-color:color-mix(in srgb, var(--a1) 48%, var(--line2));box-shadow:0 0 0 3px color-mix(in srgb, var(--a1) 12%, transparent), 0 16px 38px -12px rgba(0, 0, 0, 0.55)}
 .cv.light .composer:focus-within{border-color:rgba(79, 70, 229, 0.42);box-shadow:0 0 0 3px rgba(79, 70, 229, 0.09), 0 14px 34px -10px rgba(15, 23, 42, 0.13)}
-.cv .send{width:30px;height:30px;border-radius:999px;background:#f2f4f8;color:#0c0d10;box-shadow:0 1px 3px rgba(0, 0, 0, 0.28);transition:transform 0.12s var(--ease), opacity 0.14s var(--ease), filter 0.14s var(--ease)}
-.cv.light .send{background:#14171f;color:#ffffff;box-shadow:0 2px 6px rgba(15, 23, 42, 0.22)}
-.cv .send:hover:not(:disabled){filter:brightness(1.08);transform:translateY(-0.5px)}
-.cv .send:active:not(:disabled){transform:scale(0.94)}
-.cv .send:disabled{opacity:0.28;box-shadow:none}
+.cv .send{display:inline-flex;align-items:center;justify-content:center;flex:none;border-radius:999px;background:#f2f4f8;color:#0c0d10;box-shadow:0 2px 6px rgba(0, 0, 0, 0.28);cursor:pointer;transition:transform 0.12s var(--ease), opacity 0.14s var(--ease), filter 0.14s var(--ease), box-shadow 0.14s var(--ease)}
+.cv.light .send{background:#14171f;color:#ffffff;box-shadow:0 2px 8px rgba(15, 23, 42, 0.24)}
+.cv .send:hover:not(:disabled){filter:brightness(1.08);transform:translateY(-0.5px) scale(1.02);box-shadow:0 4px 14px rgba(0, 0, 0, 0.34), 0 0 0 3px color-mix(in srgb, var(--a1) 24%, transparent)}
+.cv.light .send:hover:not(:disabled){box-shadow:0 4px 14px color-mix(in srgb, var(--a1) 36%, transparent), 0 0 0 3px color-mix(in srgb, var(--a1) 22%, transparent)}
+.cv .send:focus-visible{outline:2px solid var(--a1);outline-offset:2px}
+.cv .send:active:not(:disabled){transform:scale(0.96)}
+.cv .send:disabled{opacity:0.32;box-shadow:none;cursor:not-allowed}
 .cv .cp-qmode{border-radius:9px;background:var(--s3);border:1px solid var(--line)}
 .cv .cp-qmode button.on{background:var(--s1);box-shadow:0 1px 2px rgba(15, 23, 42, 0.1)}
 .cv .cp-slash{border-radius:12px;border:1px solid var(--line2);background:var(--craft-hd-bg);backdrop-filter:saturate(180%) blur(18px);-webkit-backdrop-filter:saturate(180%) blur(18px);box-shadow:var(--craft-pop-shadow)}
@@ -293,7 +295,8 @@
 .cv .composer .bar{gap:6px;margin-top:2px}
 .cv .cp-ic{width:26px;height:26px;border-radius:7px}
 .cv .cp-ic svg{width:15px;height:15px}
-.cv .send{width:27px;height:27px}
+.cv .composer .bar .send{min-width:84px;height:44px;padding:0 18px;margin-left:10px;gap:6px;white-space:nowrap;font-size:13.5px;font-weight:600;line-height:1}
+.cv .composer .bar .send svg{width:17px;height:17px;stroke-width:2.25;flex:none}
 .cv .stopb{height:27px;padding:0 10px;font-size:12px}
 .cv .cp-kbhint{font-size:11.5px;color:var(--t4);white-space:nowrap;margin-right:2px;overflow:hidden;text-overflow:ellipsis;max-width:220px}
 @media (max-width: 1100px){

@@ -875,6 +875,7 @@ export const Composer: React.FC<{
           ) : null}
           <button type="button" className="send" onClick={submit} disabled={!sendable} aria-label={sendLabel} title={route?.blocked || `${route?.title ? `${route.title}：` : ''}${sendLabel}（${SEND_KEY}）`} style={{ border: 0 }}>
             <ArrowUp />
+            <span className="send-lbl">{sendLabel}</span>
           </button>
         </div>
         {drag ? <div className="cp-drop">松开就加进附件</div> : null}
