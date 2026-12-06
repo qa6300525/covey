@@ -2706,11 +2706,13 @@ def start_council(
     council_id_override: str = "",
     tolerate_unavailable: bool = False,
     skip_history_user: bool | None = None,
+    default_preset: str = "",
     on_update=None,
 ) -> str:
     """Validate and start a multi-model council inside ``topic_id``; returns user-facing receipt message."""
     from covey.app.launch_models import available_models
     from covey.app.web_launch import base_app
+    from covey.core import butler_settings
     from covey.core.menu_choice import tiers
 
     text = str(payload.get("text") or payload.get("prompt") or "").strip()
@@ -2720,22 +2722,33 @@ def start_council(
         raise ValueError("话太长（超过 20000 字）")
     council_shared.check_redaction(state, topic_id, "多模型讨论")
 
+    saved_defaults = butler_settings.load(state).council
+
     raw_models = payload.get("models")
+    explicit_auto = False
     explicit_keys: list[str] = []
     if isinstance(raw_models, list):
-        explicit_keys = list(dict.fromkeys(
-            str(m or "").strip() for m in raw_models
-            if isinstance(m, str) and str(m).strip() and str(m).strip().lower() != "auto"
-        ))
-    elif raw_models is not None and str(raw_models).strip().lower() not in ("", "auto"):
-        raise ValueError("models 参数格式不正确")
+        tokens = [str(m or "").strip() for m in raw_models if isinstance(m, str) and str(m).strip()]
+        if tokens and all(t.lower() == "auto" for t in tokens):
+            explicit_auto = True
+        else:
+            explicit_keys = list(dict.fromkeys(t for t in tokens if t.lower() != "auto"))
+    elif raw_models is not None:
+        raw_str = str(raw_models).strip().lower()
+        if raw_str == "auto":
+            explicit_auto = True
+        elif raw_str:
+            raise ValueError("models 参数格式不正确")
     if len(explicit_keys) > store_mc.MAX_PARTICIPANTS:
         raise ValueError(f"受邀模型需在 1–{store_mc.MAX_PARTICIPANTS} 个之间")
 
-    tolerant = bool(tolerate_unavailable or payload.get("tolerate_unavailable") or not explicit_keys)
-    raw_mode = str(payload.get("mode") or "chatroom").strip()
+    used_default_models = not explicit_keys and not explicit_auto and bool(saved_defaults.models)
+    configured_keys = list(saved_defaults.models) if used_default_models else explicit_keys
+
+    tolerant = bool(tolerate_unavailable or payload.get("tolerate_unavailable") or not explicit_keys or used_default_models)
+    raw_mode = str(payload.get("mode") or saved_defaults.mode or "chatroom").strip().lower()
     mode = raw_mode if raw_mode in store_mc.MODES else "chatroom"
-    raw_preset = str(payload.get("preset") or "").strip().lower()
+    raw_preset = str(payload.get("preset") or saved_defaults.preset or default_preset or "").strip().lower()
     preset = raw_preset if raw_preset in store_mc.PRESETS else ""
     preset_cfg = store_mc.PRESETS.get(preset) or {}
     raw_policy = str(payload.get("decide_policy") or "").strip().lower()
@@ -2766,9 +2779,9 @@ def start_council(
         topic_model = str(tdata.get("model") or getattr(getattr(getattr(app, "harness", None), "context", None), "model", "") or "")
         topic_mod_key = f"{topic_harness}:{topic_model}" if (topic_harness and topic_model) else ""
 
-        auto_picked = not explicit_keys
+        auto_picked = not configured_keys
         default_guests = int(preset_cfg.get("default_guests") or 3)
-        model_keys = explicit_keys if explicit_keys else pick_healthy_models(
+        model_keys = configured_keys if configured_keys else pick_healthy_models(
             state, catalog, exclude_key=topic_mod_key, max_count=default_guests
         )
         if not model_keys:
@@ -2777,21 +2790,11 @@ def start_council(
         participants: list[dict[str, str]] = []
         seen_part_keys: set[str] = set()
         skipped_models: list[str] = []
-        for raw_key in model_keys:
-            key, entry = _resolve_catalog_entry(catalog, raw_key)
-            if entry is None:
-                if tolerant:
-                    skipped_models.append(raw_key)
-                    continue
-                raise ValueError(f"模型 {raw_key} 已不在可选目录中")
+
+        def _append_part(key: str, entry: dict[str, Any]) -> None:
             harness = harness_of(key, entry)
             names, _, _ = tiers(catalog, harness)
             model_id = str(entry.get("model") or key.partition(":")[2])
-            if tolerant and not auto_picked and model_health.is_cooling_down(state, harness, model_id)[0]:
-                skipped_models.append(str(entry.get("display_name") or entry.get("label") or raw_key))
-                continue
-            if key in seen_part_keys:
-                continue
             seen_part_keys.add(key)
             label = str(entry.get("display_name") or entry.get("label") or model_id)
             default_effort = str(entry.get("default") or entry.get("recommended") or "").strip()
@@ -2803,26 +2806,38 @@ def start_council(
                 "label": label,
                 **({"default_effort": default_effort} if default_effort else {}),
             })
-        if not participants and tolerant and not auto_picked:
-            # Explicit choices were all cooling/missing; auto-fill healthy diverse models when tolerant.
-            for key in pick_healthy_models(state, catalog, exclude_key=topic_mod_key, max_count=3):
+
+        for raw_key in model_keys:
+            key, entry = _resolve_catalog_entry(catalog, raw_key)
+            if entry is None:
+                if tolerant:
+                    skipped_models.append(raw_key)
+                    continue
+                raise ValueError(f"模型 {raw_key} 已不在可选目录中")
+            harness = harness_of(key, entry)
+            model_id = str(entry.get("model") or key.partition(":")[2])
+            if tolerant and not auto_picked and model_health.is_cooling_down(state, harness, model_id)[0]:
+                skipped_models.append(str(entry.get("display_name") or entry.get("label") or raw_key))
+                continue
+            if key in seen_part_keys:
+                continue
+            _append_part(key, entry)
+
+        # Backfill with healthy diverse models when configured default models had unavailable/cooling entries,
+        # or when all explicit tolerant picks were unavailable.
+        backfill_target = 0
+        if used_default_models and skipped_models:
+            backfill_target = min(len(configured_keys), store_mc.MAX_PARTICIPANTS)
+        elif not participants and tolerant and not auto_picked:
+            backfill_target = min(default_guests, store_mc.MAX_PARTICIPANTS)
+        if backfill_target and len(participants) < backfill_target:
+            for key in pick_healthy_models(state, catalog, exclude_key=topic_mod_key, max_count=store_mc.MAX_PARTICIPANTS):
+                if len(participants) >= backfill_target:
+                    break
                 entry = catalog.get(key)
                 if entry is None or key in seen_part_keys:
                     continue
-                harness = harness_of(key, entry)
-                names, _, _ = tiers(catalog, harness)
-                model_id = str(entry.get("model") or key.partition(":")[2])
-                seen_part_keys.add(key)
-                label = str(entry.get("display_name") or entry.get("label") or model_id)
-                default_effort = str(entry.get("default") or entry.get("recommended") or "").strip()
-                participants.append({
-                    "key": key,
-                    "harness": harness,
-                    "harness_title": names.get(harness, harness),
-                    "model": model_id,
-                    "label": label,
-                    **({"default_effort": default_effort} if default_effort else {}),
-                })
+                _append_part(key, entry)
         if not participants:
             raise ValueError("所选模型均不在目录中或正处于冷却状态，至少需要 1 个可用模型")
 
@@ -3362,11 +3377,13 @@ def after_runner(gateway, job, ctx) -> None:
             "text": prompt,
             "models": models_list,
             "tiebreakers": spec.get("tiebreakers") if isinstance(spec.get("tiebreakers"), list) else [],
-            "mode": str(spec.get("mode") or "chatroom").strip() or "chatroom",
             "angle": str(spec.get("angle") or "balanced").strip() or "balanced",
             "context_file": str(spec.get("context_file") or "").strip(),
-            "preset": str(spec.get("preset") or "debate").strip(),
         }
+        if isinstance(spec.get("mode"), str) and spec["mode"].strip():
+            payload["mode"] = spec["mode"].strip()
+        if isinstance(spec.get("preset"), str) and spec["preset"].strip():
+            payload["preset"] = spec["preset"].strip()
         if "rounds" in spec:
             payload["rounds"] = spec["rounds"]
         if isinstance(spec.get("focus_points"), list):
@@ -3389,6 +3406,7 @@ def after_runner(gateway, job, ctx) -> None:
             council_id_override=council_id,
             tolerate_unavailable=True,
             skip_history_user=True,
+            default_preset="debate",
             on_update=on_update,
         )
         gateway.runtime.log(f"checkpoint council started topic={topic_id[-8:]} id={council_id}")

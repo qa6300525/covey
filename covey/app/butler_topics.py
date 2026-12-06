@@ -493,11 +493,14 @@ def _open(env, request, path, record, chat, prompt, args):
             "text": butler_handoff.handoff_prompt(
                 butler_handoff.START, label=label, title=title, task=c_prompt, owner=owner, items=items
             ),
-            "models": council_spec.get("models") if isinstance(council_spec.get("models"), list) else [],
-            "mode": str(council_spec.get("mode") or "chatroom").strip() or "chatroom",
             "angle": str(council_spec.get("angle") or "balanced").strip() or "balanced",
-            "preset": str(council_spec.get("preset") or "debate").strip(),
         }
+        if isinstance(council_spec.get("models"), list):
+            c_payload["models"] = council_spec["models"]
+        if isinstance(council_spec.get("mode"), str) and council_spec["mode"].strip():
+            c_payload["mode"] = council_spec["mode"].strip()
+        if isinstance(council_spec.get("preset"), str) and council_spec["preset"].strip():
+            c_payload["preset"] = council_spec["preset"].strip()
         if isinstance(council_spec.get("focus_points"), list):
             c_payload["focus_points"] = council_spec["focus_points"]
         if isinstance(council_spec.get("decide_policy"), str) and council_spec["decide_policy"].strip():
@@ -522,6 +525,7 @@ def _open(env, request, path, record, chat, prompt, args):
                 council_id_override=f"mc-bt-{request.id[:12]}",
                 tolerate_unavailable=True,
                 skip_history_user=False,
+                default_preset="debate",
                 on_update=on_update,
             )
         except ValueError as exc:

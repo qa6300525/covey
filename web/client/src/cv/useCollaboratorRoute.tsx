@@ -110,6 +110,11 @@ export function useCollaboratorRoute({
   const [sel, setSel] = useState<TextSelectionQuote | null>(null);
 
   const currentModelKey: string | undefined = topic?.config?.model;
+  const councilDefaults = useMemo(() => {
+    const cfg = settings?.data?.config;
+    if (!cfg || 'error' in cfg) return undefined;
+    return cfg.council;
+  }, [settings]);
   const sortedCouncilModels: SortedCouncilModel[] = useMemo(() => {
     const raw: LaunchModel[] = settings?.data?.launch?.models ?? [];
     return sortModels(
@@ -438,6 +443,7 @@ export function useCollaboratorRoute({
       maxSeq={maxSeq}
       models={sortedCouncilModels}
       currentModelKey={currentModelKey}
+      defaults={councilDefaults}
       initialPrompt={text}
       busyReason={councilBusyReason}
       onLaunched={(usedInitialPrompt: boolean) => {

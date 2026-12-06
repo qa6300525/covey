@@ -24,6 +24,9 @@ RUN_MODES = ("direct", "worktree")  # core/workspaces.py RUN_MODES: 原目录, �
 # ; backends/claude/subagents.py): "light" Sonnet, with a read-only Explore on Haiku; "same" Claude Code's own
 # way (each on the turn's model). Bot-wide, under 更多 on the 设置 card's 配置; missing or unknown reads as "light".
 SUBAGENTS = ("light", "same")
+COUNCIL_PRESETS = ("", "quick", "debate", "deep")
+COUNCIL_MODES = ("", "chatroom", "classic")
+COUNCIL_MAX_MODELS = 4
 
 
 @dataclasses.dataclass(frozen=True)
@@ -59,6 +62,15 @@ class LeadModel:
 
 
 @dataclasses.dataclass(frozen=True)
+class CouncilDefaults:
+    """Default form and invited models for multi-model councils (app/model_council.py): "" / () keeps built-in defaults
+    (debate / chatroom / auto-pick healthy diverse models)."""
+    preset: str = ""
+    mode: str = ""
+    models: tuple[str, ...] = ()
+
+
+@dataclasses.dataclass(frozen=True)
 class Settings:
     # The private chat mode (docs/butler.md 私聊模式): True 管家, False 纯话题, the chat's top level
     # opening topics as before. Saved as ``mode``, and as ``enabled`` for an older release.
@@ -80,6 +92,7 @@ class Settings:
     subagents: str = SUBAGENTS[0]  # SUBAGENTS.
     review: ReviewModel = ReviewModel()  # 独立复核's model (ReviewModel); saved as ``review``.
     lead: LeadModel = LeadModel()  # A new project's lead's model (LeadModel); saved as ``lead``.
+    council: CouncilDefaults = CouncilDefaults()  # 多模型讨论室 defaults (CouncilDefaults); saved as ``council``.
     # Retired: main-thread.json's desk_topics opened front-desk topics in older releases, frozen since
     # (core/migrate.py desk-retire). It is no longer read, so every topic the butler
     #  opens is a 话题区; a file that says true gets one warning line at the Bridge's start
@@ -97,6 +110,30 @@ class Settings:
 
 def _text(value, default=""):
     return value.strip() if isinstance(value, str) else default
+
+
+def _council_from_json(raw) -> CouncilDefaults:
+    if not isinstance(raw, dict):
+        return CouncilDefaults()
+    preset = _text(raw.get("preset")).lower()
+    mode = _text(raw.get("mode")).lower()
+    raw_models = raw.get("models")
+    models: list[str] = []
+    if isinstance(raw_models, (list, tuple)):
+        seen: set[str] = set()
+        for item in raw_models:
+            key = _text(item)
+            if not key or key.lower() == "auto" or key in seen:
+                continue
+            seen.add(key)
+            models.append(key)
+            if len(models) >= COUNCIL_MAX_MODELS:
+                break
+    return CouncilDefaults(
+        preset=preset if preset in COUNCIL_PRESETS else "",
+        mode=mode if mode in COUNCIL_MODES else "",
+        models=tuple(models),
+    )
 
 
 def from_json(data) -> Settings:
@@ -122,13 +159,19 @@ def from_json(data) -> Settings:
         subagents=data["subagents"] if data.get("subagents") in SUBAGENTS else base.subagents,
         review=ReviewModel(harness=_text(review.get("harness")), model=_text(review.get("model")),
                            effort=_text(review.get("effort"))),
-        lead=LeadModel(harness=_text(lead.get("harness")), model=_text(lead.get("model")), effort=_text(lead.get("effort"))))
+        lead=LeadModel(harness=_text(lead.get("harness")), model=_text(lead.get("model")), effort=_text(lead.get("effort"))),
+        council=_council_from_json(data.get("council")))
 
 
 def to_json(settings: Settings) -> dict:
     data = dataclasses.asdict(settings)
     data.update(schema_version=SCHEMA, mode=contract.AGENT if settings.enabled else contract.TOPICS,
-                workspace_notes=dict(settings.workspace_notes))
+                workspace_notes=dict(settings.workspace_notes),
+                council={
+                    "preset": settings.council.preset,
+                    "mode": settings.council.mode,
+                    "models": list(settings.council.models),
+                })
     return data
 
 

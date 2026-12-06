@@ -1,0 +1,228 @@
+"""T192 讨论室默认配置（默认加入模型与默认讨论形式）单测：
+覆盖 butler_settings 读写与向后兼容、start_council 默认值生效与显式覆盖、部分默认模型不可用/冷却补齐、
+web_settings 快照与单一真源写入。"""
+from __future__ import annotations
+
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from covey.app import model_council as app_mc, web_settings
+from covey.core import butler_settings, model_council as core_mc, model_health
+from covey.core.state import write_json
+from support.records import write_topic
+
+
+def _fake_catalog() -> dict[str, dict[str, object]]:
+    return {
+        "claude:auto/claude-opus-5-5": {
+            "harness": "claude",
+            "model": "auto/claude-opus-5-5",
+            "display_name": "Claude Opus 5.5",
+        },
+        "codex:gpt-6.2-astra": {
+            "harness": "codex",
+            "model": "gpt-6.2-astra",
+            "display_name": "GPT-6.2 Astra",
+        },
+        "codex:maso-cowork/gemini-4-neon": {
+            "harness": "codex",
+            "model": "maso-cowork/gemini-4-neon",
+            "display_name": "Gemini 4 Neon",
+        },
+        "agy:gemini-4-carbon-low": {
+            "harness": "agy",
+            "model": "gemini-4-carbon-low",
+            "display_name": "Gemini 4 Carbon",
+        },
+    }
+
+
+def _make_env(state: Path, chat_id: str, topic_id: str):
+    class _Submission:
+        def event_context(self, base_ctx, event):
+            return SimpleNamespace(
+                topic_id=topic_id,
+                history_path=state / "topics" / topic_id / "history.jsonl",
+                state_dir=state,
+                chat_id=chat_id,
+            )
+
+    base_ctx = SimpleNamespace(state_dir=state, workdir=state, model="auto/claude-opus-5-5", topic_id="", root_id="")
+    host_app = SimpleNamespace(
+        spec=SimpleNamespace(name="claude"),
+        harness=SimpleNamespace(context=base_ctx),
+        submission=_Submission(),
+    )
+    jobs = SimpleNamespace(topic_jobs=lambda tid, cid: [])
+    runtime = SimpleNamespace(in_runner=False, owner_open_id="ou_owner", jobs=jobs, log=lambda *_a, **_k: None)
+    topics = SimpleNamespace(default="claude", apps={"claude": host_app})
+    env = SimpleNamespace(runtime=runtime, topics=topics, council_cards=None, web_touch=None, state_dir=state, profile=None)
+    return env, host_app
+
+
+class CouncilDefaultsSettingsTests(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.state = Path(self._td.name)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_butler_settings_council_roundtrip_and_backward_compat(self):
+        # Missing council field in legacy file loads defaults cleanly
+        write_json(butler_settings.path(self.state), {"schema_version": 1, "mode": "agent"})
+        loaded = butler_settings.load(self.state)
+        self.assertEqual(loaded.council, butler_settings.CouncilDefaults())
+
+        # Corrupted / invalid values gracefully fall back without raising
+        bad = butler_settings.from_json({
+            "council": {
+                "preset": "unknown_preset",
+                "mode": "bogus",
+                "models": ["codex:a", "", "auto", "codex:a", 123, "claude:b", "agy:c", "codex:d", "codex:e"],
+            }
+        })
+        self.assertEqual(bad.council.preset, "")
+        self.assertEqual(bad.council.mode, "")
+        self.assertEqual(bad.council.models, ("codex:a", "claude:b", "agy:c", "codex:d"))
+
+        # Persist and reload via update()
+        updated = butler_settings.update(
+            self.state,
+            council=butler_settings.CouncilDefaults(
+                preset="deep",
+                mode="classic",
+                models=("codex:gpt-6.2-astra", "agy:gemini-4-carbon-low"),
+            ),
+        )
+        self.assertEqual(updated.council.preset, "deep")
+        reloaded = butler_settings.load(self.state)
+        self.assertEqual(reloaded.council.preset, "deep")
+        self.assertEqual(reloaded.council.mode, "classic")
+        self.assertEqual(reloaded.council.models, ("codex:gpt-6.2-astra", "agy:gemini-4-carbon-low"))
+
+    def test_start_council_applies_defaults_and_allows_explicit_override_and_auto(self):
+        chat_id, topic_id = "oc_cdef", "t_cdef_1"
+        write_topic(self.state, topic_id=topic_id, chat_id=chat_id, root_id="om_root", harness_id="claude", model="auto/claude-opus-5-5", title="默认配置测试")
+        butler_settings.update(
+            self.state,
+            council=butler_settings.CouncilDefaults(
+                preset="quick",
+                mode="classic",
+                models=("codex:gpt-6.2-astra", "agy:gemini-4-carbon-low"),
+            ),
+        )
+        env, host_app = _make_env(self.state, chat_id, topic_id)
+
+        with (
+            patch("covey.app.launch_models.available_models", return_value=_fake_catalog()),
+            patch("covey.app.web_launch.base_app", return_value=(host_app, host_app.harness.context)),
+            patch.object(app_mc, "_run_council_bg", return_value=None),
+        ):
+            # 1) Omitting preset/mode/models inherits saved defaults
+            app_mc.start_council(env, host_app, self.state, chat_id, topic_id, "op1", {"text": "用默认配置开讨论"}, council_id_override="mc-def-1")
+            rec1 = core_mc.load_council(self.state, topic_id, "mc-def-1")
+            assert rec1 is not None
+            self.assertEqual(rec1["preset"], "quick")
+            self.assertEqual(rec1["mode"], "classic")
+            self.assertEqual([p["key"] for p in rec1["participants"]], ["codex:gpt-6.2-astra", "agy:gemini-4-carbon-low"])
+            rec1["status"] = "done"
+            core_mc.save_council(self.state, topic_id, rec1)
+
+            # 2) Explicit per-call override wins over defaults
+            app_mc.start_council(
+                env, host_app, self.state, chat_id, topic_id, "op2",
+                {"text": "单次覆盖", "preset": "deep", "mode": "chatroom", "models": ["claude:auto/claude-opus-5-5", "codex:maso-cowork/gemini-4-neon"]},
+                council_id_override="mc-def-2",
+            )
+            rec2 = core_mc.load_council(self.state, topic_id, "mc-def-2")
+            assert rec2 is not None
+            self.assertEqual(rec2["preset"], "deep")
+            self.assertEqual(rec2["mode"], "chatroom")
+            self.assertEqual([p["key"] for p in rec2["participants"]], ["claude:auto/claude-opus-5-5", "codex:maso-cowork/gemini-4-neon"])
+            rec2["status"] = "done"
+            core_mc.save_council(self.state, topic_id, rec2)
+
+            # 3) Explicit models=["auto"] overrides saved default model list with live healthy auto-pick
+            app_mc.start_council(
+                env, host_app, self.state, chat_id, topic_id, "op3",
+                {"text": "单次改回自动选模", "preset": "debate", "mode": "chatroom", "models": ["auto"]},
+                council_id_override="mc-def-3",
+            )
+            rec3 = core_mc.load_council(self.state, topic_id, "mc-def-3")
+            assert rec3 is not None
+            self.assertEqual(rec3["preset"], "debate")
+            self.assertGreaterEqual(len(rec3["participants"]), 2)
+
+    def test_start_council_backfills_when_default_model_unavailable_or_cooling(self):
+        chat_id, topic_id = "oc_cdef_fb", "t_cdef_fb"
+        write_topic(self.state, topic_id=topic_id, chat_id=chat_id, root_id="om_root_fb", harness_id="claude", model="auto/claude-opus-5-5", title="降级补齐")
+        butler_settings.update(
+            self.state,
+            council=butler_settings.CouncilDefaults(
+                preset="debate",
+                mode="chatroom",
+                models=("codex:gpt-6.2-astra", "codex:removed-model", "agy:gemini-4-carbon-low"),
+            ),
+        )
+        # Put one configured default model into cooldown too
+        model_health.observe(self.state, "codex", "gpt-6.2-astra", status="failed", error="quota_exhausted", cooldown=True)
+        env, host_app = _make_env(self.state, chat_id, topic_id)
+
+        with (
+            patch("covey.app.launch_models.available_models", return_value=_fake_catalog()),
+            patch("covey.app.web_launch.base_app", return_value=(host_app, host_app.harness.context)),
+            patch.object(app_mc, "_run_council_bg", return_value=None),
+        ):
+            receipt = app_mc.start_council(
+                env, host_app, self.state, chat_id, topic_id, "op-fb", {"text": "测试默认模型降级补齐"}, council_id_override="mc-fb-1"
+            )
+        rec = core_mc.load_council(self.state, topic_id, "mc-fb-1")
+        assert rec is not None
+        keys = [p["key"] for p in rec["participants"]]
+        self.assertIn("agy:gemini-4-carbon-low", keys)
+        self.assertNotIn("codex:gpt-6.2-astra", keys)
+        self.assertNotIn("codex:removed-model", keys)
+        self.assertEqual(len(keys), 3)
+        self.assertIn("不可用已跳过", receipt)
+
+    def test_web_settings_change_council_persists_and_validates(self):
+        env, _ = _make_env(self.state, "oc_ws", "t_ws")
+        env.settings = SimpleNamespace()
+        ws = web_settings.WebSettings(env)
+        ctx = ws.context()
+
+        msg = ws.change({"what": "council", "preset": "deep", "mode": "classic", "models": ["codex:gpt-6.2-astra", "agy:gemini-4-carbon-low"]}, owner=True)
+        self.assertIn("深度共创", msg)
+        self.assertIn("经典互评", msg)
+        self.assertIn("默认模型 2 个", msg)
+
+        saved = butler_settings.load(self.state)
+        self.assertEqual(saved.council.preset, "deep")
+        self.assertEqual(saved.council.mode, "classic")
+        self.assertEqual(saved.council.models, ("codex:gpt-6.2-astra", "agy:gemini-4-carbon-low"))
+
+        snap = ws.council(saved)
+        self.assertEqual(snap["preset"], "deep")
+        self.assertEqual(snap["mode"], "classic")
+        self.assertEqual(snap["models"], ["codex:gpt-6.2-astra", "agy:gemini-4-carbon-low"])
+
+        # Clearing models resets to auto-pick
+        msg_clear = ws.change({"what": "council", "preset": "", "mode": "", "models": []}, owner=True)
+        self.assertIn("自动按健康状态选模", msg_clear)
+        self.assertEqual(butler_settings.load(self.state).council, butler_settings.CouncilDefaults())
+
+        # Reject invalid inputs
+        with self.assertRaises(ValueError):
+            ws.change({"what": "council", "preset": "bad", "mode": "", "models": []}, owner=True)
+        with self.assertRaises(ValueError):
+            ws.change({"what": "council", "preset": "", "mode": "bad", "models": []}, owner=True)
+        with self.assertRaises(ValueError):
+            ws.change({"what": "council", "preset": "", "mode": "", "models": ["a", "b", "c", "d", "e"]}, owner=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

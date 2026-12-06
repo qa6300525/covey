@@ -1,9 +1,12 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { Navigate, NavLink, useParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { ExternalLink } from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, ExternalLink, Sparkles, X } from 'lucide-react';
 import { SELFHOST } from '@client/src/selfhost/flag';
 import type {
+  CouncilPreset,
+  LaunchModel,
+  SettingsConfigCouncil,
   SettingsConfigPage,
   SettingsData,
   SettingsError,
@@ -28,7 +31,8 @@ import { TopicBadge } from './RoleAvatar';
 import { setBadgeStyle, setPalette, useUi } from './store';
 import { ago } from './topicText';
 import { ConfirmButton, useTick } from './ui';
-import { CustomSelect, parseOptionHealth } from './CustomSelect';
+import { CustomSelect, HealthDot, parseOptionHealth } from './CustomSelect';
+import './council.css';
 import { sortModels } from './modelSort';
 import { pickKind } from './launch';
 import { appendLines, dropLine, planTerms, type TermLine, type TermPlan } from './redactionTerms';
@@ -336,8 +340,237 @@ const Trusted: React.FC<{ items: { key: string; text: string }[]; ops: Ops }> = 
   </>
 );
 
+const CouncilDefaultsSection: React.FC<{
+  cfg: SettingsConfigCouncil;
+  launchModels: LaunchModel[];
+  ops: Ops;
+}> = ({ cfg, launchModels, ops }) => {
+  const maxModels = cfg.max_models ?? 4;
+  const [preset, setPreset] = useState<'' | CouncilPreset>(cfg.preset ?? '');
+  const [mode, setMode] = useState<'' | 'chatroom' | 'classic'>(cfg.mode ?? '');
+  const [models, setModels] = useState<string[]>(() => (cfg.models ?? []).slice(0, maxModels));
+  const id = 'council';
+  const s: Phase | undefined = ops.st[id];
+  const busy: boolean = s?.phase === 'saving';
+
+  useEffect(() => {
+    setPreset(cfg.preset ?? '');
+    setMode(cfg.mode ?? '');
+    setModels((cfg.models ?? []).slice(0, maxModels));
+  }, [cfg.preset, cfg.mode, cfg.models, maxModels]);
+
+  const sorted = React.useMemo(
+    () => sortModels(launchModels, (m: LaunchModel) => m.key, (m: LaunchModel) => m.label, (m: LaunchModel) => m.health),
+    [launchModels],
+  );
+  const labelMap = React.useMemo(() => {
+    const m = new Map<string, string>();
+    for (const { item } of sorted) m.set(item.key, `${item.label} · ${item.harness_title}`);
+    return m;
+  }, [sorted]);
+
+  const toggleModel = (key: string): void => {
+    setModels((prev: string[]) => {
+      if (prev.includes(key)) return prev.filter((k: string) => k !== key);
+      if (prev.length >= maxModels) return prev;
+      return [...prev, key];
+    });
+  };
+  const moveModel = (idx: number, delta: -1 | 1): void => {
+    setModels((prev: string[]) => {
+      const next = idx + delta;
+      if (next < 0 || next >= prev.length) return prev;
+      const copy = [...prev];
+      const [item] = copy.splice(idx, 1);
+      copy.splice(next, 0, item);
+      return copy;
+    });
+  };
+
+  const dirty =
+    preset !== (cfg.preset ?? '')
+    || mode !== (cfg.mode ?? '')
+    || models.length !== (cfg.models ?? []).length
+    || models.some((k: string, idx: number) => k !== (cfg.models ?? [])[idx]);
+
+  const save = (): void => {
+    void ops.run(id, { what: 'council', preset, mode, models });
+  };
+
+  const presetOpts = cfg.presets ?? [
+    { value: '', label: '默认（方案辩论）' },
+    { value: 'quick', label: '快速把关' },
+    { value: 'debate', label: '方案辩论' },
+    { value: 'deep', label: '深度共创' },
+  ];
+  const modeOpts = cfg.modes ?? [
+    { value: '', label: '默认（主持讨论室）' },
+    { value: 'chatroom', label: '主持讨论室' },
+    { value: 'classic', label: '经典互评' },
+  ];
+
+  return (
+    <section className="st-sec" data-testid="settings-council-section">
+      <h3 className="st-h">{cfg.title}</h3>
+      <div className="mc-opts-row">
+        <span className="mc-opts-label">默认形式</span>
+        <div className="mc-seg" role="group" aria-label="默认讨论形式">
+          {presetOpts.map((opt) => (
+            <button
+              type="button"
+              key={opt.value || 'default'}
+              className={preset === opt.value ? 'on' : undefined}
+              disabled={busy}
+              onClick={() => setPreset(opt.value as '' | CouncilPreset)}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="mc-opts-row" style={{ marginTop: 8 }}>
+        <span className="mc-opts-label">默认模式</span>
+        <div className="mc-seg" role="group" aria-label="默认讨论模式">
+          {modeOpts.map((opt) => (
+            <button
+              type="button"
+              key={opt.value || 'default'}
+              className={mode === opt.value ? 'on' : undefined}
+              disabled={busy}
+              onClick={() => setMode(opt.value as '' | 'chatroom' | 'classic')}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="mc-field" style={{ marginTop: 10 }}>
+        <div className="mc-field-lbl">
+          <span>
+            {models.length === 0
+              ? '默认加入模型（留空：每次按实时健康状态自动挑选异构模型）'
+              : `默认加入模型（已选 ${models.length} / ${maxModels} 个，按顺序优先邀请）`}
+          </span>
+          <span className="mc-field-actions">
+            {models.length > 0 ? (
+              <button
+                type="button"
+                className="mc-preset-btn ghost"
+                disabled={busy}
+                onClick={() => setModels([])}
+              >
+                <Sparkles /> 清空回退自动选模
+              </button>
+            ) : null}
+          </span>
+        </div>
+        {models.length > 0 ? (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
+            {models.map((k: string, idx: number) => (
+              <span
+                key={k}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  padding: '3px 8px',
+                  borderRadius: 6,
+                  border: '1px solid var(--border)',
+                  background: 'var(--bg-subtle, transparent)',
+                  fontSize: 12,
+                }}
+              >
+                <span>{idx + 1}. {labelMap.get(k) ?? k}</span>
+                <button
+                  type="button"
+                  className="mc-preset-btn ghost"
+                  disabled={busy || idx === 0}
+                  aria-label="上移"
+                  title="上移"
+                  onClick={() => moveModel(idx, -1)}
+                >
+                  <ArrowUp size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="mc-preset-btn ghost"
+                  disabled={busy || idx === models.length - 1}
+                  aria-label="下移"
+                  title="下移"
+                  onClick={() => moveModel(idx, 1)}
+                >
+                  <ArrowDown size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="mc-preset-btn ghost"
+                  disabled={busy}
+                  aria-label="移除"
+                  title="移除"
+                  onClick={() => toggleModel(k)}
+                >
+                  <X size={12} />
+                </button>
+              </span>
+            ))}
+          </div>
+        ) : null}
+        {sorted.length > 0 ? (
+          <div className="mc-list" role="listbox" aria-multiselectable="true" data-testid="settings-council-models">
+            {(() => {
+              let lastGroup = '';
+              return sorted.map(({ item: m, family }) => {
+                const checked = models.includes(m.key);
+                const atMax = !checked && models.length >= maxModels;
+                const needHead = family.label !== lastGroup;
+                lastGroup = family.label;
+                return (
+                  <React.Fragment key={m.key}>
+                    {needHead ? <div className="mc-group" role="presentation">{family.label}</div> : null}
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={checked}
+                      className={`mc-opt${checked ? ' on' : ''}`}
+                      disabled={busy || atMax}
+                      onClick={() => toggleModel(m.key)}
+                    >
+                      <span className="mc-chk">{checked ? <Check /> : null}</span>
+                      <HealthDot health={m.health} />
+                      <span className="mc-mname" title={`${m.harness_title} · ${m.label}`}>{m.label}</span>
+                      <span className="mc-mmeta">{m.harness_title}</span>
+                    </button>
+                  </React.Fragment>
+                );
+              });
+            })()}
+          </div>
+        ) : null}
+      </div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 10 }}>
+        <button
+          type="button"
+          className="btn sm pri"
+          disabled={busy || !dirty}
+          onClick={save}
+          data-testid="settings-council-save"
+        >
+          {busy ? '保存中…' : '保存讨论室默认配置'}
+        </button>
+        <Receipt s={s} />
+      </div>
+      <Note text={cfg.note} />
+    </section>
+  );
+};
+
 /** 配置（v22）：和飞书设置卡的「配置」同一页同几段；卡片一次只展开一段（放不下），网页没有这个限制，各段都展开 */
-const ConfigTab: React.FC<{ p: SettingsConfigPage; ops: Ops; feishu: string }> = ({ p, ops, feishu }) => (
+const ConfigTab: React.FC<{ p: SettingsConfigPage; ops: Ops; feishu: string; launchModels: LaunchModel[] }> = ({
+  p,
+  ops,
+  feishu,
+  launchModels,
+}) => (
   <>
     <Top summary={p.summary} feishu={feishu} />
     <Note text={p.locked} />
@@ -369,6 +602,7 @@ const ConfigTab: React.FC<{ p: SettingsConfigPage; ops: Ops; feishu: string }> =
         <Note text={p.lead.note} />
       </section>
     ) : null}
+    {p.council ? <CouncilDefaultsSection cfg={p.council} launchModels={launchModels} ops={ops} /> : null}
     {p.more.length ? (
       <section className="st-sec">
         <h3 className="st-h">更多</h3>
@@ -948,7 +1182,7 @@ const Body: React.FC<{ data: SettingsData; tab: string; ops: Ops }> = ({ data, t
   if (isErr(page)) return <ErrorPage error={page.error} feishu={f} />;
   if (!page) return <ErrorPage error="这一页 Covey 还没推过来" feishu={f} />;
   switch (tab) {
-    case 'config': return <ConfigTab p={page as SettingsConfigPage} ops={ops} feishu={f} />;
+    case 'config': return <ConfigTab p={page as SettingsConfigPage} ops={ops} feishu={f} launchModels={data.launch?.models ?? []} />;
     case 'workspace': return <WorkspaceTab p={page as SettingsWorkspacePage} ops={ops} feishu={f} />;
     case 'redaction': return <RedactionTab p={page as SettingsRedactionPage} ops={ops} feishu={f} />;
     case 'groups': return <GroupsTab p={page as SettingsGroupsPage} ops={ops} feishu={f} />;
