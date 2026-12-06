@@ -56,7 +56,7 @@ EDITABLE = frozenset({cards.TOPIC_HARNESS, cards.TOPIC_PROVIDER, cards.TOPIC_MOD
 BUTLER_KINDS = frozenset({cards.HARNESS, cards.PROVIDER, cards.MODEL, cards.EFFORT, cards.COMPACT, cards.REDACTION,
                           cards.SPACE})
 CHANGES = ("row", "untrust", "note", "redaction", "terms", "group", "free", "workspace_add", "workspace_remove", "workspace_prune",
-           "node_add", "node_remove", "refresh", "proxy", "probe_model", "model_pricing")  # payload["what"].
+           "node_add", "node_remove", "refresh", "proxy", "probe_model", "model_pricing", "council")  # payload["what"].
 PROXY_TAB, PROXY_LABEL = "proxy", "代答"  # The bot menu's own 代答 card, a tab of the page's 设置 (not of the card's).
 FREE_ON_PAGE = ("", "owner")  # 免@ the page may set: only ever tighter; 你和选中的人 and 群里所有人 stay on the card.
 MODE_TOPICS = "topics"  # cards/butler_panel.py MODE_CHOICES: 每条直接开一个话题, saved only with ``confirm`` (the card's 确定改).
@@ -233,8 +233,32 @@ class WebSettings:
         if projects.enabled():
             found["lead"] = {"title": cards.SECTIONS[cards.LEAD_PART], "note": cards.LEAD_NOTE,
                              "rows": rows_of(cards.lead_setting_list(settings, choices, LIMIT))}
+        found["council"] = self.council(settings)
         return {**found, "more": rows_of([cards.subagent_setting(settings)]), "more_note": cards.SUBAGENT_NOTE,
                 "locked": cards.LOCKED if on else ""}
+
+    def council(self, settings) -> dict:
+        """配置's 多模型讨论室 defaults (core/butler_settings.py CouncilDefaults)."""
+        c = settings.council
+        return {
+            "title": "多模型讨论室",
+            "note": "默认加入的模型留空时，每次发起会按实时健康状态自动挑选 2–3 个异构模型；单次发起讨论室时仍可临时调整。",
+            "preset": c.preset,
+            "mode": c.mode,
+            "models": list(c.models),
+            "max_models": butler_settings.COUNCIL_MAX_MODELS,
+            "presets": [
+                {"value": "", "label": "默认（方案辩论）"},
+                {"value": "quick", "label": "快速把关"},
+                {"value": "debate", "label": "方案辩论"},
+                {"value": "deep", "label": "深度共创"},
+            ],
+            "modes": [
+                {"value": "", "label": "默认（主持讨论室）"},
+                {"value": "chatroom", "label": "主持讨论室"},
+                {"value": "classic", "label": "经典互评"},
+            ],
+        }
 
     def topic(self, ctx, settings, choices, chat) -> dict:
         """配置's 新话题: its rows (every one the page may change), in the card's two lines."""
@@ -561,3 +585,34 @@ class WebSettings:
         if not isinstance(rate_fields, dict):
             raise ValueError("请填写完整的模型单价")
         return model_pricing.update_custom_rate(ctx.state_dir, model_key, rate_fields)
+
+    def change_council(self, ctx, payload) -> str:
+        """Save default multi-model council preset, mode and invited models into ``main-thread.json``."""
+        raw_preset = payload.get("preset", "")
+        raw_mode = payload.get("mode", "")
+        raw_models = payload.get("models", [])
+        if not isinstance(raw_preset, str) or raw_preset.strip().lower() not in butler_settings.COUNCIL_PRESETS:
+            raise ValueError("不支持的默认讨论形式")
+        if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in butler_settings.COUNCIL_MODES:
+            raise ValueError("不支持的默认讨论模式")
+        if not isinstance(raw_models, list) or not all(isinstance(item, str) for item in raw_models):
+            raise ValueError("默认加入模型的格式不正确")
+        preset = raw_preset.strip().lower()
+        mode = raw_mode.strip().lower()
+        models: list[str] = []
+        seen: set[str] = set()
+        for item in raw_models:
+            key = item.strip()
+            if not key or key.lower() == "auto" or key in seen:
+                continue
+            seen.add(key)
+            models.append(key)
+        if len(models) > butler_settings.COUNCIL_MAX_MODELS:
+            raise ValueError(f"默认加入模型最多选 {butler_settings.COUNCIL_MAX_MODELS} 个")
+        _update_settings(ctx.state_dir, {
+            "council": butler_settings.CouncilDefaults(preset=preset, mode=mode, models=tuple(models)),
+        })
+        preset_words = {"": "默认（方案辩论）", "quick": "快速把关", "debate": "方案辩论", "deep": "深度共创"}
+        mode_words = {"": "默认（主持讨论室）", "chatroom": "主持讨论室", "classic": "经典互评"}
+        model_word = f"默认模型 {len(models)} 个" if models else "自动按健康状态选模"
+        return f"已保存讨论室默认配置：{preset_words[preset]} · {mode_words[mode]} · {model_word}"

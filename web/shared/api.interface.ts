@@ -1236,6 +1236,20 @@ export interface SettingsConfigTopic extends SettingsConfigSection {
 export interface SettingsConfigMain extends SettingsConfigSection {
   on: boolean;
 }
+export interface SettingsConfigCouncilOption {
+  value: string;
+  label: string;
+}
+export interface SettingsConfigCouncil {
+  title: string;
+  note?: string;
+  preset: '' | CouncilPreset;
+  mode: '' | 'chatroom' | 'classic';
+  models: string[];
+  max_models?: number;
+  presets?: SettingsConfigCouncilOption[];
+  modes?: SettingsConfigCouncilOption[];
+}
 export interface SettingsConfigPage {
   summary: string;
   topic: SettingsConfigTopic;
@@ -1244,6 +1258,8 @@ export interface SettingsConfigPage {
   /** v36：专项负责人（开了 COVEY_PROJECTS 才有）：新建的专项，负责人用这里选的 Harness、模型、思考预算；行的 key 是 l_harness、l_provider、l_model、l_effort，
    * 改行同独立复核（settings 的 row）。已有专项的负责人在它自己的配置栏换（话题条目 kind=lead 的 config） */
   lead?: SettingsConfigSection;
+  /** 多模型讨论室默认配置（main-thread.json council）：默认讨论形式、模式与默认加入模型列表 */
+  council?: SettingsConfigCouncil;
   more: SettingsRow[];
   more_note: string;
   locked: string;

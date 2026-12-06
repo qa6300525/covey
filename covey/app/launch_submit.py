@@ -400,6 +400,7 @@ def _start_topic(app, ctx, path, record, plan, directory, branch):
                     council_id_override=str(pending_council.get('council_id_override') or f'mc-lc-{path.stem[:12]}'),
                     tolerate_unavailable=True,
                     skip_history_user=True,
+                    default_preset='debate',
                     on_update=on_update,
                 )
             except Exception as exc:  # noqa: BLE001 - launch binding succeeded; surface council failure cleanly

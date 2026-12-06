@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, MessagesSquare, Sparkles, X } from 'lucide-react';
 import { toast } from 'sonner';
-import type { CouncilAngle, CouncilPreset, LaunchModel } from '@shared/api.interface';
+import type { CouncilAngle, CouncilPreset, LaunchModel, SettingsConfigCouncil } from '@shared/api.interface';
 import { newOpId, useSendOutbox } from '@client/src/hooks/use-workbench';
 import { addPending, patchPending } from '@client/src/lib/conv-store';
 import { errorText } from '@client/src/lib/workbench-format';
@@ -15,6 +15,11 @@ export interface SortedCouncilModel {
   item: LaunchModel;
   family: ModelFamily;
 }
+
+const MODE_OPTIONS: Array<{ value: 'chatroom' | 'classic'; label: string }> = [
+  { value: 'chatroom', label: '主持讨论室' },
+  { value: 'classic', label: '经典互评' },
+];
 
 const PRESET_OPTIONS: Array<{ value: CouncilPreset; label: string; hint: string }> = [
   { value: 'quick', label: '快速把关', hint: '跳过梳理与交锋，2 位异构盲审后直接出结论' },
@@ -73,6 +78,7 @@ export const CouncilLauncherModal: React.FC<{
   maxSeq: number;
   models: SortedCouncilModel[];
   currentModelKey?: string;
+  defaults?: SettingsConfigCouncil;
   initialPrompt?: string;
   busyReason?: string;
   onLaunched?: (usedInitialPrompt: boolean) => void;
@@ -83,6 +89,7 @@ export const CouncilLauncherModal: React.FC<{
   maxSeq,
   models,
   currentModelKey,
+  defaults,
   initialPrompt = '',
   busyReason = '',
   onLaunched,
@@ -92,10 +99,11 @@ export const CouncilLauncherModal: React.FC<{
   const [guests, setGuests] = useState<string[]>([]);
   const [autoGuests, setAutoGuests] = useState<boolean>(true);
   const [preset, setPreset] = useState<CouncilPreset>('debate');
+  const [mode, setMode] = useState<'chatroom' | 'classic'>('chatroom');
   const [angle, setAngle] = useState<CouncilAngle>('balanced');
   const [prompt, setPrompt] = useState<string>('');
   const [seededFromInput, setSeededFromInput] = useState<boolean>(false);
-  const initializedTopicRef = useRef<string>('');
+  const prevOpenRef = useRef<boolean>(false);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
 
   const effectiveHostKey: string = moderatorKey || currentModelKey || '';
@@ -106,12 +114,23 @@ export const CouncilLauncherModal: React.FC<{
   }, [models, currentModelKey]);
 
   useEffect(() => {
+    const justOpened = open && !prevOpenRef.current;
+    prevOpenRef.current = open;
     if (!open) return;
-    if (initializedTopicRef.current !== topicKey) {
-      initializedTopicRef.current = topicKey;
-      setAutoGuests(true);
-      setGuests([]);
-      setPreset('debate');
+    if (justOpened) {
+      const defPreset: CouncilPreset = defaults?.preset || 'debate';
+      const defMode: 'chatroom' | 'classic' = defaults?.mode || 'chatroom';
+      const availableKeys = new Set(models.map((x: SortedCouncilModel) => x.item.key));
+      const defModels = (defaults?.models ?? []).filter((k: string) => availableKeys.has(k)).slice(0, 4);
+      setPreset(defPreset);
+      setMode(defMode);
+      if (defModels.length > 0) {
+        setAutoGuests(false);
+        setGuests(defModels);
+      } else {
+        setAutoGuests(true);
+        setGuests([]);
+      }
     }
     const cleanSeed = initialPrompt.trim();
     if (cleanSeed && !cleanSeed.includes('covey-mention:')) {
@@ -168,11 +187,11 @@ export const CouncilLauncherModal: React.FC<{
     const id = newOpId();
     const payload: Record<string, unknown> = {
       text: cleanText,
-      models: autoGuests ? [] : guests,
+      models: autoGuests ? ['auto'] : guests,
       ...(moderatorKey ? { moderator_model: moderatorKey } : {}),
       preset,
       angle,
-      mode: 'chatroom',
+      mode,
     };
     addPending(topicKey, {
       id,
@@ -312,8 +331,8 @@ export const CouncilLauncherModal: React.FC<{
             </div>
 
             <div className="mc-opts-row">
-              <span className="mc-opts-label">讨论模式</span>
-              <div className="mc-seg" role="group" aria-label="讨论模式">
+              <span className="mc-opts-label">讨论形式</span>
+              <div className="mc-seg" role="group" aria-label="讨论形式">
                 {PRESET_OPTIONS.map((opt) => (
                   <button
                     type="button"
@@ -321,6 +340,22 @@ export const CouncilLauncherModal: React.FC<{
                     className={preset === opt.value ? 'on' : undefined}
                     title={opt.hint}
                     onClick={() => setPreset(opt.value)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="mc-opts-row">
+              <span className="mc-opts-label">讨论模式</span>
+              <div className="mc-seg" role="group" aria-label="讨论模式">
+                {MODE_OPTIONS.map((opt) => (
+                  <button
+                    type="button"
+                    key={opt.value}
+                    className={mode === opt.value ? 'on' : undefined}
+                    onClick={() => setMode(opt.value)}
                   >
                     {opt.label}
                   </button>

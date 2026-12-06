@@ -284,7 +284,7 @@ def maybe_handle_topic_message(
                 chat_id,
                 topic_id,
                 f"fs-{message_id[-16:]}",
-                {"text": question, "models": [], "mode": "chatroom"},
+                {"text": question},
                 topic_title=topic_title,
                 workdir=workdir,
                 message_id_override=message_id,
