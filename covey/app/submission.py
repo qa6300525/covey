@@ -475,7 +475,7 @@ class Submission:
         job.binding_revision = int(r.get('binding_revision') or ctx.options.get('binding_revision', 1))
         return job
 
-    def start_workspace(self, ctx, chat_id, name, directory=None, *, on_bound=None):
+    def start_workspace(self, ctx, chat_id, name, directory=None, *, on_bound=None, release=True):
         """Bind the topic and release its waiting messages; `directory` overrides the
         workspace's own path (a topic worktree). `on_bound()` runs once the binding is saved
         (the launch card's receipt). The messages' task cards (seconds each) follow once the click
@@ -499,7 +499,8 @@ class Submission:
                                            sessions_dir=self.harness.store.sessions_dir(binding.workdir))
             if on_bound is not None:
                 on_bound()  # Outside LOCK: it may talk to Feishu.
-        after_ack(functools.partial(self.release_waiting, ctx, chat_id))
+        if release:
+            after_ack(functools.partial(self.release_waiting, ctx, chat_id))
         return ""
 
     def selection_card(self, ctx, chat_id, message_id, *, new_topic=False):

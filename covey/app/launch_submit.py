@@ -304,6 +304,7 @@ def _start_topic(app, ctx, path, record, plan, directory, branch):
     # '' for the default mode, so a default-mode or no-mode binding is written as before work modes.
     mode = {'work_mode': plan['work_mode']} if plan.get('work_mode') else {}
     # One topic is the authority for future messages, including after restart.
+    pending_council = None
     with LOCK:
         topic = read_topic(target)
         topic.pop('launching', None)
@@ -314,12 +315,26 @@ def _start_topic(app, ctx, path, record, plan, directory, branch):
             topic[REDACTION_KEY] = True
         else:
             topic.pop(REDACTION_KEY, None)
+        origin = topic.get('origin') if isinstance(topic.get('origin'), dict) else None
+        launch_cfg = origin.get('launch') if isinstance(origin, dict) and isinstance(origin.get('launch'), dict) else None
+        if isinstance(launch_cfg, dict) and isinstance(launch_cfg.get('council'), dict):
+            raw_c = launch_cfg.get('council')
+            if isinstance(raw_c.get('payload'), dict):
+                pending_council = dict(raw_c)
+                launch_cfg.pop('council', None)
         save_record(target.history_path.parent / 'topic.json', topic)
     for job in pending:
-        upsert_job_record(ctx.state_dir, job['key'], backend=name, harness_id=name,
-                          timings={'submitted': plan['submitted_at']},
-                          binding_revision=topic['binding_revision'], model=plan['model'], effort=plan['effort'],
-                          model_settings_snapshot=True, **mode)
+        if pending_council is not None:
+            upsert_job_record(ctx.state_dir, job['key'], backend=name, harness_id=name,
+                              status='cancelled', cancel_requested_by='council_launch',
+                              timings={'submitted': plan['submitted_at']},
+                              binding_revision=topic['binding_revision'], model=plan['model'], effort=plan['effort'],
+                              model_settings_snapshot=True, **mode)
+        else:
+            upsert_job_record(ctx.state_dir, job['key'], backend=name, harness_id=name,
+                              timings={'submitted': plan['submitted_at']},
+                              binding_revision=topic['binding_revision'], model=plan['model'], effort=plan['effort'],
+                              model_settings_snapshot=True, **mode)
 
     def bound():
         # The binding decides it: the form is done, and a click on it again only repaints the
@@ -336,9 +351,54 @@ def _start_topic(app, ctx, path, record, plan, directory, branch):
         save_record(path, record)
         after_ack(functools.partial(publish_receipt, app, ctx, path), beside=True)
     result = target_app.submission.start_workspace(target_app.models.configured_context(target), chat_id, plan['workspace'],
-                                        directory=directory, on_bound=bound)
+                                        directory=directory, on_bound=bound, release=(pending_council is None))
     if result:
         raise ValueError(result)
+    if pending_council is not None:
+        def _start_deferred_council():
+            import importlib
+
+            env = getattr(app.topics, 'butler_env', None)
+            if env is None:
+                app.runtime.log(f'deferred council skipped topic={ctx.topic_id[-8:]}: butler_env unavailable')
+                return
+            start_fn = getattr(env, 'council_start', None)
+            if not callable(start_fn):
+                start_fn = importlib.import_module('covey.app.model_council').start_council
+            touch = getattr(env, 'web_touch', None)
+            on_update = (lambda: touch(ctx.topic_id)) if callable(touch) else None
+            c_workdir = None if plan.get('device') else Path(directory)
+            try:
+                start_fn(
+                    env,
+                    target_app,
+                    ctx.state_dir,
+                    chat_id,
+                    ctx.topic_id,
+                    str(pending_council.get('op_id') or f'launch-{path.stem[:12]}'),
+                    dict(pending_council['payload']),
+                    topic_title=str(pending_council.get('topic_title') or topic.get('title') or ''),
+                    workdir=c_workdir,
+                    message_id_override=str(pending_council.get('message_id_override') or f'cp-lc-{path.stem[:12]}'),
+                    council_id_override=str(pending_council.get('council_id_override') or f'mc-lc-{path.stem[:12]}'),
+                    tolerate_unavailable=True,
+                    skip_history_user=True,
+                    on_update=on_update,
+                )
+            except Exception as exc:  # noqa: BLE001 - launch binding succeeded; surface council failure cleanly
+                app.runtime.log(f'deferred council start failed topic={ctx.topic_id[-8:]}: {type(exc).__name__}: {exc}')
+                try:
+                    app.messenger.reply(
+                        target,
+                        chat_id,
+                        f'工作区已就绪，但多模型讨论室未能自动拉起：{exc}',
+                        app.key('launch-council-failed', path.stem),
+                        voice=app.voice,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
+        after_ack(_start_deferred_council)
     remember_launch(ctx.state_dir, chat_id, {**plan, 'workdir': plan['source']}, form=path.stem, log=app.runtime.log)
 
 

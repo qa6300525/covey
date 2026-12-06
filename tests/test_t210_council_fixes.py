@@ -8,9 +8,18 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from covey.app import binding, butler_topics, detached, model_council as app_council, project_loop, web_collect, web_ops
+from covey.app import (
+    binding,
+    butler_topics,
+    detached,
+    launch_submit,
+    model_council as app_council,
+    project_loop,
+    web_collect,
+    web_ops,
+)
 from covey.core import model_council as core_council, projects, queued_inputs, turn_source
-from covey.core.state import write_json
+from covey.core.state import read_json, write_json
 
 
 def _make_topic_dir(state: Path, topic_id: str, chat_id: str = "oc_chat", *, title: str = "测试话题") -> Path:
@@ -94,7 +103,7 @@ class C1WebCollectCouncilVisibilityTests(unittest.TestCase):
 
 
 class C1ButlerDirectCouncilHandoffTests(unittest.TestCase):
-    def test_butler_direct_council_strips_bridge_wrapper_handles_worktree_and_calls_model_council_directly(self):
+    def test_butler_direct_council_strips_bridge_wrapper_and_calls_model_council_directly(self):
         with tempfile.TemporaryDirectory() as td:
             state = Path(td)
             chat = "oc_chat_bt"
@@ -112,10 +121,10 @@ class C1ButlerDirectCouncilHandoffTests(unittest.TestCase):
                 "effort": "",
                 "workspace": "covey",
                 "workdir": str(state),
-                "run_mode": "worktree",
-                "worktree_wanted": True,
+                "run_mode": "direct",
+                "worktree_wanted": False,
                 "redaction": False,
-                "start": False,
+                "start": True,
             }
             record = {
                 "request": req.id,
@@ -129,14 +138,6 @@ class C1ButlerDirectCouncilHandoffTests(unittest.TestCase):
                 "root_message_id": "om_root_bt",
                 "topic_id": topic_id,
             }
-            # Simulate topic_start plan normalization when council is requested with worktree mode
-            plan_norm = dict(plan)
-            if isinstance(req.args.get("council"), dict) and (plan_norm["run_mode"] != "direct" or plan_norm.get("worktree_wanted")):
-                plan_norm["run_mode"] = "direct"
-                plan_norm["worktree_wanted"] = False
-                plan_norm["council_forced_direct"] = True
-            plan_norm["start"] = plan_norm["run_mode"] == "direct" and not plan_norm.get("worktree_wanted")
-            record["plan"] = plan_norm
             write_json(path, record, ensure_ascii=False)
 
             captured = {}
@@ -175,7 +176,195 @@ class C1ButlerDirectCouncilHandoffTests(unittest.TestCase):
             self.assertNotIn("[Bridge 说明]", captured["payload"]["text"])
             self.assertIn("主人原话", captured["payload"].get("handoff_context", ""))
             self.assertNotIn("[Bridge 说明]", captured["payload"].get("handoff_context", ""))
-            self.assertIn("未建独立 worktree", res["text"])
+
+    def test_butler_worktree_council_preserves_launch_draft_and_starts_in_confirmed_worktree(self):
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            repo_dir = state / "orig-repo"
+            repo_dir.mkdir()
+            wt_dir = state / "worktree-t210"
+            wt_dir.mkdir()
+            chat = "oc_chat_wt"
+            topic_id = "9" * 64
+            tdir = state / "topics" / topic_id
+            tdir.mkdir(parents=True, exist_ok=True)
+            write_json(
+                tdir / "topic.json",
+                {
+                    "topic_id": topic_id,
+                    "chat_id": chat,
+                    "root_id": "om_root_wt",
+                    "title": "独立工作树讨论",
+                    "harness_id": "codex",
+                    "binding_revision": 1,
+                    "origin": {
+                        "launch": {
+                            "workspace": "covey",
+                            "run_mode": "worktree",
+                            "model": "gpt-5",
+                            "effort": "",
+                        }
+                    },
+                },
+                ensure_ascii=False,
+            )
+            path = state / "butler-open-wt.json"
+            req = SimpleNamespace(
+                id="reqwt1234567890ab",
+                job_key="jk-wt",
+                args={"council": {"prompt": "评审独立工作树改造方案", "preset": "debate"}},
+            )
+            plan = {
+                "harness": "codex",
+                "model": "gpt-5",
+                "effort": "",
+                "workspace": "covey",
+                "workdir": str(repo_dir),
+                "run_mode": "worktree",
+                "worktree_wanted": False,
+                "redaction": False,
+                "start": False,
+            }
+            record = {
+                "request": req.id,
+                "job_key": req.job_key,
+                "chat_id": chat,
+                "title": "独立工作树讨论",
+                "why": "",
+                "plan": plan,
+                "at": 1_800_000_000.0,
+                "sequence": 0,
+                "root_message_id": "om_root_wt",
+                "topic_id": topic_id,
+            }
+            write_json(path, record, ensure_ascii=False)
+
+            ctx = SimpleNamespace(
+                state_dir=state,
+                topic_id=topic_id,
+                history_path=tdir / "history.jsonl",
+                default_workdir=repo_dir,
+            )
+            enqueued_calls: list[tuple] = []
+
+            def fake_enqueue(env_, app_, req_, rec_, ch_, pr_, ev_, tok_, lbl_):
+                from covey.core.jobs import upsert_job_record
+
+                enqueued_calls.append((pr_, rec_["plan"]["start"]))
+                upsert_job_record(
+                    state,
+                    f"main-{tok_}",
+                    job_id=101,
+                    topic_id=topic_id,
+                    chat_id=chat,
+                    message_id=f"main-{tok_}",
+                    status="waiting_workspace",
+                    user_text=pr_,
+                )
+                return False
+
+            started_councils: list[dict] = []
+
+            def fake_start_council(env_, app_, st_, ch_, tid_, op_id_, payload_, **kwargs_):
+                started_councils.append({"topic_id": tid_, "payload": dict(payload_), "kwargs": dict(kwargs_)})
+                return "已开启讨论聊天室（受邀：GPT-5）"
+
+            app = SimpleNamespace(
+                harness=SimpleNamespace(context=ctx),
+                submission=SimpleNamespace(event_context=lambda base, ev: ctx),
+                models=SimpleNamespace(configured_context=lambda c: c),
+                runtime=SimpleNamespace(log=lambda m: None),
+            )
+            env = SimpleNamespace(
+                state_dir=state,
+                topics=SimpleNamespace(apps={"codex": app}),
+                council_start=fake_start_council,
+                web_touch=None,
+            )
+            owner = SimpleNamespace(model_words="主人原话：不要动原仓库", said=(("主人原话：不要动原仓库", 0),))
+
+            with (
+                mock.patch.object(butler_topics, "_place"),
+                mock.patch.object(butler_topics, "send_root", return_value=True),
+                mock.patch.object(butler_topics, "bind_topic", return_value="T211"),
+                mock.patch.object(butler_topics, "handed", return_value=(owner, ())),
+                mock.patch.object(butler_topics, "link_back", return_value=""),
+                mock.patch.object(butler_topics, "config_line", return_value="codex"),
+                mock.patch.object(butler_topics, "_enqueue", side_effect=fake_enqueue),
+            ):
+                res = butler_topics._open(env, req, path, record, chat, "评审独立工作树改造方案", req.args)
+
+            # 1) Must NOT start council on original repo or lock original repo; must keep launch draft + council spec
+            self.assertTrue(res["ok"])
+            self.assertFalse(res.get("started", False))
+            self.assertIn("确认启动后将自动拉起多模型讨论室", res["text"])
+            self.assertEqual(started_councils, [])
+            self.assertEqual(len(enqueued_calls), 1)
+            tdata = read_json(tdir / "topic.json")
+            self.assertFalse(tdata.get("workspace_locked"))
+            self.assertNotEqual(tdata.get("workdir"), str(repo_dir))
+            draft = tdata["origin"]["launch"]
+            self.assertEqual(draft["run_mode"], "worktree")
+            self.assertEqual(draft["council"]["payload"]["text"], "评审独立工作树改造方案")
+            self.assertNotIn("[Bridge 说明]", draft["council"]["payload"]["text"])
+            self.assertIn("不要动原仓库", draft["council"]["payload"].get("handoff_context", ""))
+
+            # 2) Confirming launch card after worktree creation starts council inside wt_dir and skips normal turn
+            deferred_callbacks: list = []
+            start_ws_calls: list[dict] = []
+
+            def fake_start_workspace(c_, ch_, ws_, directory=None, on_bound=None, release=True):
+                start_ws_calls.append({"directory": directory, "release": release})
+                if on_bound:
+                    on_bound()
+                return ""
+
+            app.submission.start_workspace = fake_start_workspace
+            topics_obj = SimpleNamespace(
+                apps={"codex": app},
+                butler_env=env,
+                select_harness=lambda c_, ch_, h_: ctx,
+            )
+            app.topics = topics_obj
+            form_path = state / "launch-forms" / "form123.json"
+            form_path.parent.mkdir(parents=True, exist_ok=True)
+            form_rec = {"status": "creating_worktree", "topic_id": topic_id, "chat_id": chat}
+            write_json(form_path, form_rec, ensure_ascii=False)
+            launch_plan = {
+                "chat_id": chat,
+                "harness": "codex",
+                "model": "gpt-5",
+                "effort": "",
+                "label": "GPT-5",
+                "work_mode": "",
+                "model_key": "codex:gpt-5",
+                "preference_effort": "",
+                "workspace": "covey",
+                "source": str(repo_dir),
+                "run_mode": "worktree",
+                "submitted_at": 1_800_000_010.0,
+                "topic": "T211",
+            }
+            with (
+                mock.patch.object(launch_submit, "after_ack", side_effect=lambda fn, **kw: deferred_callbacks.append(fn)),
+                mock.patch.object(launch_submit, "remember_launch"),
+                mock.patch.object(launch_submit, "publish_receipt"),
+            ):
+                launch_submit._start_topic(app, ctx, form_path, form_rec, launch_plan, wt_dir, "covey/t211")
+
+            self.assertEqual(len(start_ws_calls), 1)
+            self.assertEqual(start_ws_calls[0]["directory"], wt_dir)
+            self.assertFalse(start_ws_calls[0]["release"], "must not release waiting placeholder job as normal turn")
+            # Run deferred callbacks (starts council in wt_dir)
+            for cb in deferred_callbacks:
+                cb()
+            self.assertEqual(len(started_councils), 1)
+            self.assertEqual(started_councils[0]["kwargs"]["workdir"], wt_dir)
+            self.assertTrue(started_councils[0]["kwargs"]["skip_history_user"])
+            self.assertEqual(started_councils[0]["payload"]["text"], "评审独立工作树改造方案")
+            # Council spec consumed from topic.json so it never double-triggers
+            tdata_after = read_json(tdir / "topic.json")
+            self.assertNotIn("council", (tdata_after.get("origin") or {}).get("launch") or {})
 
 
 class C2CouncilSynthTurnSourceTests(unittest.TestCase):
@@ -364,6 +553,149 @@ class U5ActiveCouncilGatesTests(unittest.TestCase):
 
             self.assertEqual(call_order, ["council_after"])
             self.assertEqual(receipts, [], "project thread_end receipt must be held when council self-starts")
+
+    def test_member_council_stopped_before_synthesis_emits_exactly_one_thread_end_receipt(self):
+        from covey.core.jobs import upsert_job_record
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            chat = "oc_chat_proj_stop"
+            lead_topic = "1" * 64
+            member_topic = "2" * 64
+            _make_topic_dir(state, lead_topic, chat, title="专项负责人")
+            _make_topic_dir(state, member_topic, chat, title="成员话题")
+
+            with mock.patch.dict("os.environ", {"COVEY_PROJECTS": "1"}, clear=False):
+                pid = "projstop01"
+                projects.create(
+                    state,
+                    {
+                        "id": pid,
+                        "name": "测试专项",
+                        "chat_id": chat,
+                        "lead_topic_id": lead_topic,
+                        "lead_root_id": "om_lead_root",
+                        "goal": "测试讨论室中途停止补发回执",
+                        "status": projects.ACTIVE,
+                        "threads": [member_topic],
+                    },
+                )
+                tpath = state / "topics" / member_topic / "topic.json"
+                tdata = read_json(tpath)
+                tdata["project"] = projects.project_field(pid, projects.MEMBER)
+                write_json(tpath, tdata, ensure_ascii=False)
+
+                upsert_job_record(
+                    state,
+                    "om_mem_1",
+                    job_id=11,
+                    topic_id=member_topic,
+                    chat_id=chat,
+                    message_id="om_mem_1",
+                    status="done",
+                    reply_summary="已发起讨论室",
+                )
+                _make_active_council(state, member_topic, council_id="mc-stop-receipt", status="running", stage="opening")
+
+                job = SimpleNamespace(job_id=11, message_id="om_mem_1", topic_id=member_topic, chat_id=chat)
+                # 1) Member job ends while council is active: held in council_held, 0 thread_end receipts yet
+                project_loop.after_runner(lambda m: None, state, job)
+                ends_before = [r for r in project_loop.receipts(state, pid) if r.get("kind") == "thread_end"]
+                self.assertEqual(len(ends_before), 0)
+                self.assertEqual(len(projects.read_record(state, pid).get(project_loop.COUNCIL_HELD) or ()), 1)
+
+                # 2) Stop council before synthesis: immediately emits exactly 1 thread_end receipt
+                app_council.stop_council(state, member_topic, "mc-stop-receipt")
+                ends_after = [r for r in project_loop.receipts(state, pid) if r.get("kind") == "thread_end"]
+                self.assertEqual(len(ends_after), 1)
+                self.assertEqual(ends_after[0]["thread"], member_topic)
+                self.assertFalse(projects.read_record(state, pid).get(project_loop.COUNCIL_HELD))
+
+                # 3) Repeated after_runner / release calls remain strictly idempotent (still 1 receipt)
+                project_loop.after_runner(lambda m: None, state, job)
+                project_loop.release_council_ends(state, topic_id=member_topic)
+                ends_repeat = [r for r in project_loop.receipts(state, pid) if r.get("kind") == "thread_end"]
+                self.assertEqual(len(ends_repeat), 1)
+
+    def test_member_council_with_synthesis_job_does_not_duplicate_thread_end_receipt(self):
+        from covey.core.jobs import upsert_job_record
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            chat = "oc_chat_proj_synth"
+            lead_topic = "3" * 64
+            member_topic = "4" * 64
+            _make_topic_dir(state, lead_topic, chat, title="专项负责人")
+            _make_topic_dir(state, member_topic, chat, title="成员话题汇总")
+
+            with mock.patch.dict("os.environ", {"COVEY_PROJECTS": "1"}, clear=False):
+                pid = "projsynth01"
+                projects.create(
+                    state,
+                    {
+                        "id": pid,
+                        "name": "汇总专项",
+                        "chat_id": chat,
+                        "lead_topic_id": lead_topic,
+                        "lead_root_id": "om_lead_root_2",
+                        "goal": "验证正常汇总不重复发回执",
+                        "status": projects.ACTIVE,
+                        "threads": [member_topic],
+                    },
+                )
+                tpath = state / "topics" / member_topic / "topic.json"
+                tdata = read_json(tpath)
+                tdata["project"] = projects.project_field(pid, projects.MEMBER)
+                write_json(tpath, tdata, ensure_ascii=False)
+
+                upsert_job_record(
+                    state,
+                    "om_mem_2",
+                    job_id=21,
+                    topic_id=member_topic,
+                    chat_id=chat,
+                    message_id="om_mem_2",
+                    status="done",
+                    reply_summary="发起讨论室",
+                )
+                rec = _make_active_council(state, member_topic, council_id="mc-synth-ok", status="running", stage="debate")
+                job1 = SimpleNamespace(job_id=21, message_id="om_mem_2", topic_id=member_topic, chat_id=chat)
+                project_loop.after_runner(lambda m: None, state, job1)
+                self.assertEqual(len([r for r in project_loop.receipts(state, pid) if r.get("kind") == "thread_end"]), 0)
+
+                # Council transitions to synthesis and completes with synth_job_id=22
+                synth_mid = "council-synth-mc-synth-ok"
+                upsert_job_record(
+                    state,
+                    synth_mid,
+                    job_id=22,
+                    topic_id=member_topic,
+                    chat_id=chat,
+                    message_id=synth_mid,
+                    status="done",
+                    reply_summary="最终汇总定稿",
+                    turn_source=turn_source.make(
+                        turn_source.COUNCIL_SYNTH,
+                        asserted_by=turn_source.PARTY_BRIDGE,
+                        origin={"topic": member_topic, "chat": chat},
+                    ),
+                )
+                rec["synth_job_id"] = "22"
+                rec["status"] = "done"
+                rec["stage"] = "done"
+                core_council.save_council(state, member_topic, rec)
+
+                # Releasing council_held sees synth_job_id=22 and does NOT emit stale receipt for job #21
+                emitted = project_loop.release_council_ends(state, topic_id=member_topic)
+                self.assertEqual(emitted, 0)
+                self.assertFalse(projects.read_record(state, pid).get(project_loop.COUNCIL_HELD))
+
+                # Synthesis job #22's own after_runner emits the single authoritative thread_end receipt
+                job2 = SimpleNamespace(job_id=22, message_id=synth_mid, topic_id=member_topic, chat_id=chat)
+                project_loop.after_runner(lambda m: None, state, job2)
+                ends = [r for r in project_loop.receipts(state, pid) if r.get("kind") == "thread_end"]
+                self.assertEqual(len(ends), 1)
+                self.assertIn("#22", ends[0]["text"])
 
 
 if __name__ == "__main__":

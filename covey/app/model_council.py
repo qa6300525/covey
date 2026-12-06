@@ -89,6 +89,18 @@ def _resolve_card_ctx(env, ctx):
     return None
 
 
+def _release_project_council_ends(state: Path, topic_id: str) -> None:
+    """When ``topic_id`` no longer has an active council, release any project ``thread_end`` receipt held for it."""
+    try:
+        if store_mc.topic_council_active(state, topic_id):
+            return
+        import importlib
+
+        importlib.import_module("covey.app.project_loop").release_council_ends(state, topic_id=topic_id)
+    except Exception:  # noqa: BLE001 - never break council teardown
+        return
+
+
 def _council_notifier(
     env,
     ctx,
@@ -1228,6 +1240,7 @@ def _enqueue_council_synthesis(
                     {"message_id": synth_msg_id, "chat_id": chat},
                 )
             council_shared.notify_sync(on_update)
+            _release_project_council_ends(state, topic_id)
 
         threading.Thread(target=_custom_mod_worker, name=f"council-mod-{council_id[:12]}", daemon=True).start()
         return True
@@ -1284,6 +1297,8 @@ def _enqueue_council_synthesis(
         return False
     if queued is not None:
         watch_synthesis(state, topic_id, council_id)
+    else:
+        _release_project_council_ends(state, topic_id)
     council_shared.notify_sync(on_update)
     return queued is not None
 
@@ -2457,9 +2472,28 @@ def _run_council_bg(
     stop_event: threading.Event,
     on_update,
 ) -> None:
-    if record.get("mode") == "chatroom":
-        _run_chatroom_council_bg(env, app, state, chat, topic_id, topic_title, workdir, owner, record, stop_event, on_update)
-        return
+    try:
+        if record.get("mode") == "chatroom":
+            _run_chatroom_council_bg(env, app, state, chat, topic_id, topic_title, workdir, owner, record, stop_event, on_update)
+            return
+        _run_classic_council_bg(env, app, state, chat, topic_id, topic_title, workdir, owner, record, stop_event, on_update)
+    finally:
+        _release_project_council_ends(state, topic_id)
+
+
+def _run_classic_council_bg(
+    env,
+    app,
+    state: Path,
+    chat: str,
+    topic_id: str,
+    topic_title: str,
+    workdir: Path | None,
+    owner: str,
+    record: dict[str, Any],
+    stop_event: threading.Event,
+    on_update,
+) -> None:
     council_id = str(record["id"])
     rec_lock = threading.Lock()
     try:
@@ -3273,6 +3307,7 @@ def stop_council(
         return "这场讨论已经结束了"
     _notify = _council_notifier(env, ctx, topic_id, council_id, on_update=on_update, refresh_card=True, create_card=False)
     _notify()
+    _release_project_council_ends(state, topic_id)
     return "已停止多模型讨论"
 
 

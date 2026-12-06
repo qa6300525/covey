@@ -461,12 +461,6 @@ def topic_start(env, request):
             return reply(False, plan)
         # A worktree takes minutes to check out; the launch card creates it and survives a restart. A device's workspace
         # runs in 原目录 only: with 独立 worktree in the settings the owner's click on the launch card starts it there.
-        # A read-only multi-model council does not edit the repo, so start it directly in the original directory instead
-        # of dropping the council config behind a worktree launch card.
-        if isinstance(args.get("council"), dict) and (plan["run_mode"] != "direct" or plan.get("worktree_wanted")):
-            plan["run_mode"] = "direct"
-            plan["worktree_wanted"] = False
-            plan["council_forced_direct"] = True
         plan["start"] = plan["run_mode"] == "direct" and not plan.get("worktree_wanted")
         # No read-only first turn any more (T956); a plan saved with ``read_only`` by an older release keeps it.
         record = {"request": request.id, "job_key": request.job_key, "chat_id": chat, "title": title,
@@ -490,22 +484,8 @@ def _open(env, request, path, record, chat, prompt, args):
     event = {"chat_id": chat, "message_id": root, "root_id": root}
     label = bind_topic(env, app, request, path, record, args, event, config)
     council_spec = args.get("council")
+    council_deferred = False
     if isinstance(council_spec, dict):
-        if not plan.get("start"):
-            return reply(
-                False,
-                f"{label or '话题'}已开，但当前处于启动卡等待模式，无法自动拉起讨论室；请在话题内直接发起讨论。",
-                topic_id=record["topic_id"],
-                label=label,
-                root_message_id=root,
-                started=False,
-            )
-        import importlib
-
-        start_council_fn = getattr(env, "council_start", None)
-        if not callable(start_council_fn):
-            start_council_fn = importlib.import_module("covey.app.model_council").start_council
-
         c_prompt = str(council_spec.get("prompt") or council_spec.get("text") or prompt).strip()
         ctx = app.submission.event_context(app.harness.context, event)
         owner, items = handed(env, request, ctx)
@@ -538,36 +518,61 @@ def _open(env, request, path, record, chat, prompt, args):
             c_payload["decide_policy"] = council_spec["decide_policy"].strip()
         if isinstance(council_spec.get("auto_decide"), bool):
             c_payload["auto_decide"] = council_spec["auto_decide"]
-        workdir = Path(plan["workdir"]) if plan.get("workdir") else None
-        touch = getattr(env, "web_touch", None)
-        on_update = (lambda: touch(record["topic_id"])) if callable(touch) else None
-        try:
-            receipt = start_council_fn(
-                env,
-                app,
-                env.state_dir,
-                chat,
-                record["topic_id"],
-                f"butler-{request.id[:12]}",
-                c_payload,
-                topic_title=title,
-                workdir=workdir,
-                message_id_override=f"cp-bt-{request.id[:12]}",
-                council_id_override=f"mc-bt-{request.id[:12]}",
-                tolerate_unavailable=True,
-                skip_history_user=False,
-                on_update=on_update,
+        if plan.get("start"):
+            import importlib
+
+            start_council_fn = getattr(env, "council_start", None)
+            if not callable(start_council_fn):
+                start_council_fn = importlib.import_module("covey.app.model_council").start_council
+            workdir = Path(plan["workdir"]) if plan.get("workdir") else None
+            touch = getattr(env, "web_touch", None)
+            on_update = (lambda: touch(record["topic_id"])) if callable(touch) else None
+            try:
+                receipt = start_council_fn(
+                    env,
+                    app,
+                    env.state_dir,
+                    chat,
+                    record["topic_id"],
+                    f"butler-{request.id[:12]}",
+                    c_payload,
+                    topic_title=title,
+                    workdir=workdir,
+                    message_id_override=f"cp-bt-{request.id[:12]}",
+                    council_id_override=f"mc-bt-{request.id[:12]}",
+                    tolerate_unavailable=True,
+                    skip_history_user=False,
+                    on_update=on_update,
+                )
+            except ValueError as exc:
+                return reply(False, f"{label or '话题'}已开，但讨论室未能拉起：{exc}",
+                             topic_id=record["topic_id"], label=label, root_message_id=root, started=False)
+            named = f"{label}「{title}」" if label else f"「{title}」"
+            text = joined(
+                f"已开 {named} 并直接拉起讨论室：{receipt}",
+                link_back(env, request, app.harness.context, record["topic_id"], text=c_prompt, after=0),
             )
-        except ValueError as exc:
-            return reply(False, f"{label or '话题'}已开，但讨论室未能拉起：{exc}",
-                         topic_id=record["topic_id"], label=label, root_message_id=root, started=False)
-        named = f"{label}「{title}」" if label else f"「{title}」"
-        direct_note = "（讨论室为只读模式，已在原目录直接拉起，未建独立 worktree）" if plan.get("council_forced_direct") else ""
-        text = joined(
-            f"已开 {named} 并直接拉起讨论室：{receipt}{direct_note}",
-            link_back(env, request, app.harness.context, record["topic_id"], text=c_prompt, after=0),
-        )
-        return done(path, record, reply(True, text, topic_id=record["topic_id"], label=label, root_message_id=root, started=True))
+            return done(path, record, reply(True, text, topic_id=record["topic_id"], label=label, root_message_id=root, started=True))
+        # plan["start"] == False (e.g. run_mode="worktree" or worktree_wanted): preserve the launch draft and
+        # persist the council spec into topic.json's origin.launch so confirming the launch card starts the council
+        # inside the confirmed workspace / newly created worktree instead of locking the original repository.
+        council_launch = {
+            "op_id": f"butler-{request.id[:12]}",
+            "message_id_override": f"cp-bt-{request.id[:12]}",
+            "council_id_override": f"mc-bt-{request.id[:12]}",
+            "topic_title": title,
+            "payload": c_payload,
+        }
+        with topic_lock(ctx), LOCK:
+            tdata = read_topic(ctx)
+            origin = tdata.get("origin") if isinstance(tdata.get("origin"), dict) else {}
+            draft = origin.get("launch") if isinstance(origin.get("launch"), dict) else launch_draft(plan)
+            draft["council"] = council_launch
+            origin["launch"] = draft
+            tdata["origin"] = origin
+            write_json(ctx.history_path.parent / "topic.json", tdata, ensure_ascii=False, indent=2)
+        council_deferred = True
+        prompt = c_prompt
     failed = _enqueue(env, app, request, record, chat, prompt, event, token, label)
     if failed:
         return reply(False, f"{label or '话题'}已开，但第一轮没有提交：模型配置无法确认（见话题里的说明）。",
@@ -581,7 +586,8 @@ def _open(env, request, path, record, chat, prompt, args):
             else f"已开 {named}：启动卡在话题里，等主人点开始{on}{where}"
             + ("（运行方式是独立 worktree，由启动卡创建）" if plan["run_mode"] == "worktree" else "")
             + ("（设备上的工作区只能用原目录运行，设置里的独立 worktree 用不了，启动卡预选了原目录）"
-               if plan.get("worktree_wanted") else ""))
+               if plan.get("worktree_wanted") else "")
+            + ("（确认启动后将自动拉起多模型讨论室）" if council_deferred else ""))
     text += f"。可能重复：{'、'.join(twins)} 也在同一个仓库做相近的事（照开，没拦）" if twins else ""
     fb = plan.get("fallback_from")
     if isinstance(fb, dict) and fb.get("model"):

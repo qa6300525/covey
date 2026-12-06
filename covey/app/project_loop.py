@@ -109,6 +109,8 @@ GATHER_SECONDS = 120
 RETRY_AHEAD = (*RETRY_COMING, "queued")
 RETRY_HELD = "retry_held"
 RETRY_HELD_KEPT = 50
+COUNCIL_HELD = "council_held"
+COUNCIL_HELD_KEPT = 50
 TAKEN_OVER = ("manual", "new_message", "stopped")
 # A lead's turn that failed in a way the next one fails the same (``stuck``): a refusal of its content, a model its
 # account cannot use, a login or an account block.
@@ -233,7 +235,7 @@ def receipts(state_dir, project_id) -> list:
 def resting(state_dir, record, pending) -> bool:
     """Whether ``record``'s project has nothing the lead or the Bridge could move: nothing to do, or only the owner's answer
     awaited (``ProjectLoop.look`` folds such a one away after the idle days, ``rest``)."""
-    if record.get(RETRY_HELD):
+    if record.get(RETRY_HELD) or record.get(COUNCIL_HELD):
         return False
     topics = [str(record.get("lead_topic_id") or ""), *(record.get("threads") or ())]
     return not has_work(state_dir, record, pending) or not (running_turns(state_dir, topics) or movable(state_dir, topics, pending))
@@ -711,7 +713,13 @@ def after_runner(log, state_dir, job) -> None:
         held = ended and topic_first.enabled() and record.get("auto_retry_state") in RETRY_AHEAD
         quiet = ended and not held and topic_first.enabled() and revisits.quiet_turn(state_dir, record)
         council_live = ended and not held and not quiet and core_council.topic_council_active(state_dir, topic)
-        also = (lambda data: hold_end(data, key, topic, time.time())) if held else None
+        also = (
+            (lambda data: hold_end(data, key, topic, time.time()))
+            if held
+            else (lambda data: hold_council_end(data, key, topic, time.time()))
+            if council_live
+            else None
+        )
         first = count_tokens(state_dir, found.id, key, record_tokens(record), also=also)
         if first and ended and (held or quiet or council_live):
             why_hold = "its retry is to come" if held else "a quiet look" if quiet else "a multi-model council started"
@@ -720,6 +728,8 @@ def after_runner(log, state_dir, job) -> None:
             end_receipt(state_dir, found.id, topic, key, record)
         elif first and found.role == projects.MEMBER and status == "waiting_user" and topic_first.enabled() and not triage.enabled():
             asked_receipt(state_dir, found.id, topic, record)
+        if not first and found.role == projects.MEMBER:
+            release_council_ends(state_dir, topic_id=topic, project_id=found.id, log=log)
         if first and found.role == projects.MEMBER:
             project_context.turn_to_library(state_dir, found.id, topic, record, log)  # COVEY_PROJECT_MEMORY=1: its artifacts and delivery.
     except KeyError:
@@ -759,6 +769,101 @@ def asked_receipt(state_dir, project_id, topic, record) -> dict:
 def hold_end(data, key, topic, now) -> None:
     held = [item for item in data.get(RETRY_HELD) or () if isinstance(item, dict) and item.get("key") != key]
     data[RETRY_HELD] = (held + [{"key": key, "topic": topic, "at": now}])[-RETRY_HELD_KEPT:]
+
+
+def hold_council_end(data, key, topic, now) -> None:
+    held = [item for item in data.get(COUNCIL_HELD) or () if isinstance(item, dict) and item.get("key") != key]
+    data[COUNCIL_HELD] = (held + [{"key": key, "topic": topic, "at": now}])[-COUNCIL_HELD_KEPT:]
+
+
+def _council_launched_synthesis(state: Path, topic: str, held_at: float) -> bool:
+    """Whether a council on ``topic`` from this turn's window actually enqueued a main-model synthesis job."""
+    from covey.core import model_council as core_council
+    from covey.core.jobs import topic_job_records
+
+    councils = core_council.list_councils(state, topic)
+    if not councils:
+        return False
+    jobs: list[dict] | None = None
+    for rec in councils:
+        sjid = str(rec.get("synth_job_id") or "").strip()
+        if not sjid:
+            continue
+        ts = float(rec.get("updated_at") or rec.get("created_at") or 0.0)
+        if held_at > 0 and ts > 0 and ts < held_at - 60.0:
+            continue
+        if jobs is None:
+            jobs = topic_job_records(state, topic)
+        if any(str(r.get("job_id") or "") == sjid for r in jobs):
+            return True
+    return False
+
+
+def release_council_ends(state_dir, *, topic_id: str = "", project_id: str = "", log=None) -> int:
+    """Atomically release member ``thread_end`` receipts that waited for an active council once that council
+    reaches a terminal state without starting a main-model synthesis turn. Idempotent across concurrent callers."""
+    if not projects.enabled() or not state_dir:
+        return 0
+    from covey.core import model_council as core_council
+
+    state = Path(state_dir)
+    pid = str(project_id or "").strip()
+    tid_filter = str(topic_id or "").strip()
+    if not pid:
+        if not tid_filter:
+            return 0
+        found = projects.topic_project(state, tid_filter)
+        if found is None or found.role != projects.MEMBER:
+            return 0
+        pid = found.id
+    record = projects.read_record(state, pid)
+    if not record or not record.get(COUNCIL_HELD):
+        return 0
+    ready_keys: set[str] = set()
+    for item in record.get(COUNCIL_HELD) or ():
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "")
+        topic = str(item.get("topic") or "")
+        if not key or not topic:
+            continue
+        if tid_filter and topic != tid_filter:
+            continue
+        if not core_council.topic_council_active(state, topic):
+            ready_keys.add(key)
+    if not ready_keys:
+        return 0
+    mine: list[dict] = []
+
+    def change(data):
+        kept = []
+        for item in data.get(COUNCIL_HELD) or ():
+            key = str(item.get("key") or "") if isinstance(item, dict) else ""
+            (mine if key in ready_keys else kept).append(item)
+        if kept:
+            data[COUNCIL_HELD] = kept
+        else:
+            data.pop(COUNCIL_HELD, None)
+
+    try:
+        projects.update(state, pid, change)
+    except KeyError:
+        return 0
+    emitted = 0
+    for item in mine:
+        key = str(item.get("key") or "")
+        topic = str(item.get("topic") or "")
+        held_at = float(item.get("at") or 0.0)
+        job = find_job_record(state, key) if key else None
+        if not job:
+            continue
+        if _council_launched_synthesis(state, topic, held_at):
+            continue
+        end_receipt(state, pid, topic, key, job)
+        emitted += 1
+        if callable(log):
+            log(f"project receipt released after council ended job=#{job.get('job_id')} topic={topic[-8:]}")
+    return emitted
 
 
 def relayed_to_owner(state_dir, key) -> bool:
@@ -871,6 +976,8 @@ class ProjectLoop:
             return self.pause(record, "tokens", now)
         if record.get(RETRY_HELD):
             self.held_ends(record, state)
+        if record.get(COUNCIL_HELD):
+            release_council_ends(state, project_id=pid, log=self.runtime.log)
         if record.get("lead_wakes_paused"):
             return
         pending = unread(state, pid)
