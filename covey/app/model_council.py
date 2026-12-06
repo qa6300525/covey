@@ -42,12 +42,25 @@ BRIEF_CHARS = 5500
 CONTEXT_FILE_CHARS = store_mc.CONTEXT_FILE_CHARS
 AGY_LONG_INPUT_CHARS = 12000
 AGY_LONG_TIMEOUT = 210
+AGY_LAUNCH_STAGGER_SECS = 5.0
 ENTRY_PROMPT_CHARS = 5000
 
 _LOCK = threading.Lock()
+_AGY_LAUNCH_LOCK = threading.Lock()
+_AGY_NEXT_LAUNCH_MONO = 0.0
 _STOP_EVENTS: dict[str, threading.Event] = {}
 # Only synthesizing councils are polled. The Bridge rebuilds this set once on cold start.
 _SYNTHESIS: set[tuple[Path, str, str]] = set()
+_COUNCIL_RO_SYSTEM_NOTE = (
+    "\n\n【严格只读约束】你正处于多模型讨论聊天室发言，禁止执行命令与联网搜索，"
+    "严禁修改任何文件、调用子代理或提问弹窗，请直接基于题面与背景包作答。"
+)
+_REPO_READ_HINT_RE = re.compile(
+    r"(?:covey/|tests/|src/|web/|docs/|scripts/|"
+    r"\b[\w.-]+\.(?:py|tsx?|jsx?|go|rs|java|cpp|c|h|json|ya?ml|toml|sh|md)\b|"
+    r"读代码|看代码|查代码|核查代码|源码|代码仓库|代码路径|工作区|文件行号)",
+    re.I,
+)
 
 
 class _StopSignal(threading.Event):
@@ -297,6 +310,66 @@ def _normalize_agy_long_model(model: str, prompt_len: int) -> str:
     return raw
 
 
+def _normalize_agy_council_model_effort(model: str, prompt_len: int, explicit_effort: str = "") -> tuple[str, str]:
+    """Converge council ``agy`` guest model/effort so guests never inherit workspace ``high`` thinking budgets.
+
+    - ``gemini-4-carbon*`` always converges to ``gemini-4-carbon-low`` (``effort=""``) to avoid first-token stalls.
+    - ``gemini-4-neon*`` defaults to ``gemini-4-neon-low`` (allows explicit ``medium`` only on short inputs).
+    - Other ``agy`` models cap at ``low`` unless explicitly given ``low``/``medium`` (or already suffixed ``-low``/``-medium``).
+    """
+    raw = str(model or "").strip()
+    low = raw.lower()
+    exp = str(explicit_effort or "").strip().lower()
+    if low in ("gemini-4-carbon", "gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-carbon-low"):
+        return "gemini-4-carbon-low", ""
+    if low in ("gemini-4-neon", "gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-neon-low"):
+        if prompt_len >= AGY_LONG_INPUT_CHARS:
+            return "gemini-4-neon-low", ""
+        if exp in ("low", "medium"):
+            return f"gemini-4-neon-{exp}", ""
+        if low == "gemini-4-neon-medium" and not exp:
+            return "gemini-4-neon-medium", ""
+        return "gemini-4-neon-low", ""
+    norm = _normalize_agy_long_model(raw, prompt_len)
+    norm_low = norm.lower()
+    if norm_low.endswith("-low") or norm_low.endswith("-medium"):
+        return norm, ""
+    if exp in ("low", "medium"):
+        return norm, exp
+    return norm, "low"
+
+
+def _council_needs_repo_read(prompt: str, workdir: Path | None) -> bool:
+    """Return True only when a council turn has a real workdir and the prompt signals repo/file inspection."""
+    if workdir is None or not workdir.is_dir():
+        return False
+    return bool(_REPO_READ_HINT_RE.search(str(prompt or "")))
+
+
+def _wait_agy_launch_slot(stop_event: threading.Event | None = None, *, stagger: float | None = None) -> bool:
+    """Stagger concurrent ``agy`` guest launches to avoid language-server cold-start contention.
+
+    Returns False if ``stop_event`` is triggered while waiting.
+    """
+    if stop_event is not None and stop_event.is_set():
+        return False
+    gap = AGY_LAUNCH_STAGGER_SECS if stagger is None else float(stagger)
+    if gap <= 0:
+        return True
+    global _AGY_NEXT_LAUNCH_MONO
+    with _AGY_LAUNCH_LOCK:
+        now = time.monotonic()
+        slot_at = max(now, _AGY_NEXT_LAUNCH_MONO)
+        _AGY_NEXT_LAUNCH_MONO = slot_at + gap
+    wait_s = slot_at - now
+    if wait_s <= 0:
+        return not (stop_event is not None and stop_event.is_set())
+    if stop_event is not None:
+        return not stop_event.wait(wait_s)
+    time.sleep(wait_s)
+    return True
+
+
 _SENSITIVE_DIR_PARTS = frozenset({".ssh", ".aws", ".gnupg", ".kube", ".docker"})
 _SENSITIVE_FILE_NAMES = frozenset({
     "auth.json",
@@ -471,6 +544,7 @@ def ask_council_model(
     *,
     workdir: Path | None = None,
     timeout: int = MODEL_TIMEOUT,
+    stop_event: threading.Event | None = None,
 ) -> tuple[bool, str, str]:
     """Run one read-only ephemeral turn on ``(harness, model)`` and return ``(ok, text, error_code)``."""
     harness = str(harness or "").strip().lower()
@@ -490,19 +564,22 @@ def ask_council_model(
         elif harness == "agy":
             if not agy_home.signed_in(proc_env):
                 ok, text, code = False, "", "authentication_error"
+            elif not _wait_agy_launch_slot(stop_event):
+                ok, text, code = False, "", "stopped"
             else:
                 try:
-                    combined = f"{system}\n\n{prompt}"
-                    eff_model = _normalize_agy_long_model(model, len(combined))
+                    sys_text = system if "禁止执行命令与联网搜索" in system else (system + _COUNCIL_RO_SYSTEM_NOTE)
+                    combined = f"{sys_text}\n\n{prompt}"
+                    eff_model, _ = _normalize_agy_council_model_effort(model, len(combined))
                     eff_timeout = max(timeout, AGY_LONG_TIMEOUT) if len(combined) >= AGY_LONG_INPUT_CHARS else timeout
                     line = json.dumps({"event": "user", "message": {"content": combined}}, ensure_ascii=False) + "\n"
-                    settings = agy_bridge.READ_ONLY_SETTINGS
+                    settings = agy_bridge.COUNCIL_READ_ONLY_SETTINGS
                     cmd = [exe, "--output-format", "stream-json", "--input-format", "stream-json",
                            "--disable-slash-commands", "--model", eff_model,
                            "--settings", json.dumps(settings, separators=(",", ":"))]
                     with agy_home.ScratchHome(state / "tmp", proc_env) as home:
                         run_cwd = cwd
-                        if len(combined) >= AGY_LONG_INPUT_CHARS:
+                        if len(combined) >= AGY_LONG_INPUT_CHARS or not _council_needs_repo_read(prompt, workdir):
                             empty_cwd = Path(home) / "empty_cwd"
                             empty_cwd.mkdir(parents=True, exist_ok=True)
                             run_cwd = empty_cwd
@@ -840,9 +917,11 @@ def run_council_guest_turn(
     and streams directly via ``ask_council_model``. Returns ``(ok, text, error_code, new_session_id)``."""
     harness = str(part.get("harness") or "").strip().lower()
     model_id = str(part.get("model") or "").strip()
+    explicit_effort = str(part.get("effort") or "").strip()
     combined_len = len(system) + len(prompt) + len(transcript_fallback)
+    agy_effort = ""
     if harness == "agy":
-        model_id = _normalize_agy_long_model(model_id, combined_len)
+        model_id, agy_effort = _normalize_agy_council_model_effort(model_id, combined_len, explicit_effort)
         if combined_len >= AGY_LONG_INPUT_CHARS:
             timeout = max(timeout, AGY_LONG_TIMEOUT)
     stop_ev = stop_event or threading.Event()
@@ -866,14 +945,15 @@ def run_council_guest_turn(
     )
     if not use_backend:
         full_prompt = f"{transcript_fallback}\n\n{prompt}".strip() if (prev_sid or transcript_fallback) else prompt
-        ok, txt, code = ask_council_model(env, state, harness, model_id, system, full_prompt, workdir=workdir, timeout=timeout)
+        ok, txt, code = ask_council_model(
+            env, state, harness, model_id, system, full_prompt, workdir=workdir, timeout=timeout
+        )
         return ok, txt, code, ""
 
-    explicit_effort = str(part.get("effort") or "").strip()
-    if explicit_effort:
+    if harness == "agy":
+        effort = agy_effort
+    elif explicit_effort:
         effort = explicit_effort
-    elif harness == "agy" and (combined_len >= AGY_LONG_INPUT_CHARS or model_id.lower().endswith("-low")):
-        effort = ""
     else:
         cat_default = str(part.get("default_effort") or "").strip()
         base_eff = str(getattr(base_tctx, "effort", "") or "").strip()
@@ -892,7 +972,7 @@ def run_council_guest_turn(
 
     clean_opts = {
         k: v for k, v in dict(base_tctx.options or {}).items()
-        if k not in (TOOL_LIMIT, "mcp_config", "fork_session", "fork_at", "resume_at")
+        if k not in (TOOL_LIMIT, "mcp_config", "fork_session", "fork_at", "resume_at", "council_read_only")
     }
     if harness == "maso":
         opts = {**{k: v for k, v in clean_opts.items() if k == "maso_port"}, TOOL_LIMIT: READ}
@@ -901,7 +981,7 @@ def run_council_guest_turn(
         opts = {**clean_opts, TOOL_LIMIT: READ, "sandbox": "read-only"}
         guest_topic_id = ""
     elif harness == "agy":
-        opts = {**clean_opts, TOOL_LIMIT: READ}
+        opts = {**clean_opts, TOOL_LIMIT: READ, "council_read_only": True}
         guest_topic_id = f"council-{council_id}-{slot_idx}"
     else:
         opts = {**clean_opts, TOOL_LIMIT: READ}
@@ -910,6 +990,10 @@ def run_council_guest_turn(
     cwd = workdir if (workdir is not None and workdir.is_dir()) else getattr(base_tctx, "default_workdir", Path.cwd())
     guest_dir = state / "subagents" / "runs" / f"council-{council_id}-{slot_idx}"
     ensure_private_dir(guest_dir)
+    if harness == "agy" and not _council_needs_repo_read(f"{prompt}\n{transcript_fallback}", workdir):
+        empty_cwd = guest_dir / "empty_cwd"
+        ensure_private_dir(empty_cwd)
+        cwd = empty_cwd
     sub_ctx = dataclasses.replace(
         base_tctx,
         workdir=cwd,
@@ -958,10 +1042,9 @@ def run_council_guest_turn(
                 if atext:
                     streamed[0] = atext[:12000]
 
-        ro_system = (
-            system
-            + "\n\n【严格只读约束】你正处于多模型讨论聊天室发言，只能只读查看代码或文件，严禁修改任何文件、严禁执行写操作命令或调用提问弹窗。"
-        )
+        ro_system = system + _COUNCIL_RO_SYSTEM_NOTE
+        if harness == "agy" and not _wait_agy_launch_slot(stop_ev):
+            return False, "", "stopped", seen_sid[0]
         res = normalize_run_result(
             backend.run(
                 RunRequest(
@@ -992,6 +1075,13 @@ def run_council_guest_turn(
             combined_err = f"{fail_code}: {backend_said}" if fail_code else backend_said
             return False, "", combined_err, seen_sid[0]
         return False, "", fail_code or "error", seen_sid[0]
+
+    if harness == "agy":
+        # agy council guests run in an ephemeral ScratchHome (no persistent conversation store),
+        # so carry transcript_fallback directly on follow-up turns instead of attempting session resume.
+        agy_prompt = f"{transcript_fallback}\n\n{prompt}".strip() if (prev_sid or transcript_fallback) else prompt
+        ok, text, code, _ = _invoke_once(None, agy_prompt)
+        return ok, text, code, ""
 
     ok, text, code, new_sid = _invoke_once(prev_sid or None, prompt)
     if not ok and prev_sid and not stop_ev.is_set() and transcript_fallback:

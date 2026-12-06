@@ -126,6 +126,13 @@ READ_ONLY_SETTINGS = {"permissions": {"deny": [
     "write_file(*)", "write_to_file(*)", "edit_file(*)", "replace_file_content(*)",
     "multi_replace_file_content(*)", "command(*)", "read_url(*)",
 ]}}
+# Council guest turns (app/model_council.py): also deny web search, subagents, workflows, timers and background tasks
+# so guests answer directly from the prompt and context pack instead of looping on search_web or hitting command deny walls.
+COUNCIL_READ_ONLY_SETTINGS = {"permissions": {"deny": [
+    *READ_ONLY_SETTINGS["permissions"]["deny"],
+    "search_web(*)", "invoke_subagent(*)", "define_subagent(*)",
+    "run_workflow(*)", "schedule(*)", "manage_task(*)",
+]}}
 HELD = (LEAD, READ, CONSULT)
 OUTSIDE = {"allowNonWorkspaceAccess": True}
 # A session with the rules at system level gets the turn's context in this file of its topic (core/harness.py split_turn).
@@ -900,10 +907,11 @@ class AntigravityBackend(BackendRuntime):
             model = f"{model}-{effort}"
             effort = ""
         is_consult = consulting(ctx)
+        is_council = council_guest(ctx)
         return [*ctx.backend_cmd, "--output-format", "stream-json", "--input-format", "stream-json",
-                *([] if allow_slash and not is_consult else ["--disable-slash-commands"]),
+                *([] if allow_slash and not is_consult and not is_council else ["--disable-slash-commands"]),
                 *(["--dangerously-skip-permissions"] if ctx.skip_permissions and not is_consult else []),
-                *(["--conversation", session_id] if session_id and not is_consult else []),
+                *(["--conversation", session_id] if session_id and not is_consult and not is_council else []),
                 *(["--model", model] if model else []),
                 *(["--effort", effort] if effort else []),
                 *settings_args(ctx)]
@@ -911,8 +919,8 @@ class AntigravityBackend(BackendRuntime):
     def run(self, request):
         request.check_cancelled()
         ctx = request.context
-        if consulting(ctx) and request.session_id:
-            # Its scratch home went with its last turn (``Homes``): a consult always starts a new conversation.
+        if (consulting(ctx) or council_guest(ctx)) and request.session_id:
+            # Its scratch home went with its last turn (``Homes``): always starts a fresh conversation.
             request = dataclasses.replace(request, session_id=None)
         self.normalize_model_settings(ctx, ctx.model, ctx.effort)
         options = {**ctx.options, "harness_id": "agy", "harness_label": "Antigravity",
@@ -959,12 +967,23 @@ def consulting(ctx) -> bool:
     return ctx.options.get(TOOL_LIMIT) == CONSULT and not device_of(ctx)
 
 
+def council_guest(ctx) -> bool:
+    """Whether ``ctx`` is a council guest turn on this machine: runs in a clean ScratchHome without owner MCP/plugins."""
+    return bool(ctx.options.get("council_read_only")) and not device_of(ctx)
+
+
 def settings_args(ctx) -> list:
-    """agy's ``--settings`` of a turn: READ_ONLY_SETTINGS for LEAD/READ, plus ``OUTSIDE`` for CONSULT."""
+    """agy's ``--settings`` of a turn: READ_ONLY_SETTINGS for LEAD/READ, COUNCIL_READ_ONLY_SETTINGS for council guests,
+    plus ``OUTSIDE`` for CONSULT."""
     limit = ctx.options.get(TOOL_LIMIT)
-    found = READ_ONLY_SETTINGS if limit in HELD else None
     if limit == CONSULT:
         found = {**READ_ONLY_SETTINGS, **OUTSIDE}
+    elif ctx.options.get("council_read_only"):
+        found = COUNCIL_READ_ONLY_SETTINGS
+    elif limit in HELD:
+        found = READ_ONLY_SETTINGS
+    else:
+        found = None
     return ["--settings", json.dumps(found, separators=(",", ":"))] if found else []
 
 
@@ -1001,6 +1020,11 @@ class Homes:
         self.close()
         if consulting(self.ctx):
             return self.consult_env(env)
+        if council_guest(self.ctx):
+            scratch = ScratchHome(Path(self.ctx.state_dir) / "tmp", env)
+            path = scratch.__enter__()
+            self.home = scratch
+            return {**env, "HOME": str(path)}
         config = self.ctx.options.get("mcp_config")
         key = "" if device_of(self.ctx) else str(getattr(self.ctx, "topic_id", "") or "")
         if not config and not self.rules and not key:
