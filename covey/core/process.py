@@ -475,6 +475,7 @@ def stream_subprocess_lines(
         )
     lines_q: queue.Queue[object] = queue.Queue()
     eof_sentinel = object()
+    error_sentinel = object()
     stdout_thread: threading.Thread | None = None
     stderr_thread, timer, cancel_thread = _watch_process(proc, stderr_parts, timeout, timed_out, cancel_event,
                                                          cancelled, finished)
@@ -494,8 +495,9 @@ def stream_subprocess_lines(
             try:
                 for raw in proc.stdout:
                     lines_q.put(raw)
-            except (OSError, ValueError):
-                pass
+            except BaseException as exc:
+                if not (finished.is_set() or timed_out.is_set() or cancelled.is_set()):
+                    lines_q.put((error_sentinel, exc))
             finally:
                 lines_q.put(eof_sentinel)
                 if finished.is_set():
@@ -526,6 +528,12 @@ def stream_subprocess_lines(
                 continue
             if item is eof_sentinel:
                 break
+            if isinstance(item, tuple) and len(item) == 2 and item[0] is error_sentinel:
+                if cancelled.is_set():
+                    raise JobCancelled("任务已手动停止")
+                if timed_out.is_set():
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                raise item[1]
             if cancelled.is_set() or timed_out.is_set():
                 break
             line = str(item).strip()
@@ -562,8 +570,9 @@ def _watch_process(proc, stderr_parts, timeout, timed_out, cancel_event, cancell
         try:
             for line in proc.stderr:
                 stderr_parts.append(line)
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as exc:
+            if isinstance(exc, UnicodeDecodeError) or not (finished.is_set() or timed_out.is_set() or cancelled.is_set()):
+                raise
         finally:
             if finished.is_set():
                 with contextlib.suppress(OSError):
