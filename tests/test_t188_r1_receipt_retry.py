@@ -116,6 +116,7 @@ class TestR1ReceiptRetry(unittest.TestCase):
         sync._in_flight_lock = threading.Lock()
         sync._in_flight_ops = set()
         sync._slow_inbox_pool = None
+        sync._probe_inbox_pool = None
         sync.inbox_waited = False
         sync.settings_due = False
         sync.tidy_stamps = None
@@ -126,6 +127,9 @@ class TestR1ReceiptRetry(unittest.TestCase):
         if sync._slow_inbox_pool is not None:
             sync._slow_inbox_pool.shutdown(wait=True)
             sync._slow_inbox_pool = None
+        if sync._probe_inbox_pool is not None:
+            sync._probe_inbox_pool.shutdown(wait=True)
+            sync._probe_inbox_pool = None
 
     def test_semantic_search_uncommitted_retries_as_explicit_failure_once(self) -> None:
         long_payload = json.dumps(
