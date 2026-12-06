@@ -605,6 +605,164 @@ class CouncilFactsAndHistoryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "多模型讨论"):
             app_sub.start_model_subagents(env, app, self.state, CHAT, TOPIC, "op-s-busy", "查代码", ["codex:gpt"])
 
+    def test_custom_moderator_cold_restart_falls_back_to_awaiting_owner_and_refreshes_card(self) -> None:
+        self.seed(redaction=False)
+        rec = core_mc.make_council(
+            council_id="mc-custom-mod-cold",
+            topic_id=TOPIC,
+            message_id="web-cm-1",
+            prompt="自定义主持人冷重启测试",
+            rounds=1,
+            mode="chatroom",
+            participants=[{"key": "codex:gpt", "harness": "codex", "harness_title": "Codex", "model": "gpt", "label": "GPT"}],
+            moderator_custom=True,
+            moderator_harness="agy",
+            moderator_model="gemini-4-neon-low",
+            moderator_label="Gemini 4 Neon",
+        )
+        core_mc.append_message(
+            rec,
+            role="guest",
+            speaker_key="codex:gpt",
+            speaker_label="GPT",
+            harness="codex",
+            stage="opening",
+            rnd=1,
+            status="done",
+            body="这是已完成的一轮嘉宾发言。",
+        )
+        rec["status"] = "synthesizing"
+        rec["stage"] = "synthesizing"
+        core_mc.save_council(self.state, TOPIC, rec)
+
+        refreshed: list[tuple[str, str, bool]] = []
+        cards = SimpleNamespace(refresh=lambda ctx, tid, cid, create=False: refreshed.append((tid, cid, create)))
+        touched: list[str] = []
+        ctx = SimpleNamespace(state_dir=self.state)
+        gateway = SimpleNamespace(
+            runtime=SimpleNamespace(in_runner=False, log=lambda _msg: None),
+            council_cards=cards,
+            web_touch=touched.append,
+            topics=None,
+        )
+        app_mc.recover_on_start(gateway, ctx)
+        after = core_mc.load_council(self.state, TOPIC, "mc-custom-mod-cold")
+        self.assertIsNotNone(after)
+        self.assertEqual(after["status"], "awaiting_owner")
+        self.assertEqual(after["stage"], "awaiting_owner")
+        self.assertIn("重启", str(after.get("error") or ""))
+        self.assertNotIn("ended_at", after)
+        self.assertEqual(refreshed, [(TOPIC, "mc-custom-mod-cold", False)])
+        self.assertEqual(touched, [TOPIC])
+
+    def test_default_synthesis_enqueue_exception_recovers_instead_of_orphan_synthesizing(self) -> None:
+        import threading
+        self.seed(redaction=False)
+        rec = core_mc.make_council(
+            council_id="mc-synth-exc",
+            topic_id=TOPIC,
+            message_id="web-se-1",
+            prompt="入队异常兜底测试",
+            rounds=1,
+            mode="chatroom",
+            participants=[{"key": "codex:gpt", "harness": "codex", "harness_title": "Codex", "model": "gpt", "label": "GPT"}],
+        )
+        core_mc.append_message(
+            rec,
+            role="guest",
+            speaker_key="codex:gpt",
+            speaker_label="GPT",
+            harness="codex",
+            stage="opening",
+            rnd=1,
+            status="done",
+            body="已完成嘉宾发言。",
+        )
+        rec["status"] = "awaiting_owner"
+        rec["stage"] = "awaiting_owner"
+        core_mc.save_council(self.state, TOPIC, rec)
+
+        class BrokenSubmission:
+            def event_context(self, _ctx, _evt):
+                return SimpleNamespace(topic_id=TOPIC)
+
+            def enqueue_chat_job(self, *args, **kwargs):
+                raise RuntimeError("queue backend down")
+
+        app = SimpleNamespace(
+            submission=BrokenSubmission(),
+            harness=SimpleNamespace(context=SimpleNamespace(workdir=str(self.state))),
+        )
+        env = SimpleNamespace(state_dir=self.state, runtime=SimpleNamespace(log=lambda _m: None))
+        ok = app_mc._enqueue_council_synthesis(
+            env,
+            app,
+            self.state,
+            CHAT,
+            TOPIC,
+            "ou_owner",
+            rec,
+            threading.Lock(),
+            threading.Event(),
+            None,
+        )
+        self.assertFalse(ok)
+        after = core_mc.load_council(self.state, TOPIC, "mc-synth-exc")
+        self.assertIsNotNone(after)
+        self.assertEqual(after["status"], "awaiting_owner")
+        self.assertIn("入队异常", str(after.get("error") or ""))
+
+    def test_read_context_file_enforces_workdir_sandbox_and_blocks_sensitive_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            workdir = base / "repo"
+            topic_dir = base / "state" / "topics" / TOPIC
+            outside = base / "outside"
+            workdir.mkdir(parents=True)
+            topic_dir.mkdir(parents=True)
+            outside.mkdir(parents=True)
+
+            ok_in_work = workdir / "evidence.md"
+            ok_in_work.write_text("VALID_WORK_EVIDENCE", encoding="utf-8")
+            ok_in_topic = topic_dir / "pack.txt"
+            ok_in_topic.write_text("VALID_TOPIC_EVIDENCE", encoding="utf-8")
+            outside_secret = outside / "secret.txt"
+            outside_secret.write_text("TOP_SECRET_OUTSIDE", encoding="utf-8")
+            symlink_escape = workdir / "link.txt"
+            symlink_escape.symlink_to(outside_secret)
+
+            # Allowed paths inside workdir / topic dir
+            self.assertEqual(app_mc._read_context_file(str(ok_in_work), workdir=workdir), "VALID_WORK_EVIDENCE")
+            self.assertEqual(app_mc._read_context_file("evidence.md", workdir=workdir), "VALID_WORK_EVIDENCE")
+            self.assertEqual(
+                app_mc._read_context_file(str(ok_in_topic), workdir=workdir, allowed_roots=(topic_dir,)),
+                "VALID_TOPIC_EVIDENCE",
+            )
+
+            # Out-of-bounds absolute, traversal, symlink escape, and missing workdir must be rejected
+            self.assertEqual(app_mc._read_context_file(str(outside_secret), workdir=workdir), "")
+            self.assertEqual(app_mc._read_context_file("../outside/secret.txt", workdir=workdir), "")
+            self.assertEqual(app_mc._read_context_file(str(symlink_escape), workdir=workdir), "")
+            self.assertEqual(app_mc._read_context_file(str(ok_in_work), workdir=None), "")
+
+            # Sensitive files inside workdir must be rejected
+            (workdir / ".ssh").mkdir()
+            for rel, body in (
+                (".env", "API_KEY=secret"),
+                (".env.local", "TOKEN=secret"),
+                ("private.key", "KEYDATA"),
+                ("cert.pem", "PEMDATA"),
+                ("auth.json", '{"token":"x"}'),
+                (".ssh/id_rsa", "SSHKEY"),
+            ):
+                p = workdir / rel
+                p.write_text(body, encoding="utf-8")
+                self.assertEqual(app_mc._read_context_file(str(p), workdir=workdir), "", f"should block {rel}")
+
+            env_example = workdir / ".env.example"
+            env_example.write_text("FOO=bar", encoding="utf-8")
+            self.assertEqual(app_mc._read_context_file(str(env_example), workdir=workdir), "FOO=bar")
+
 
 if __name__ == "__main__":
     unittest.main()

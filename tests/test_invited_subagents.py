@@ -752,5 +752,146 @@ class InvitedSubagentsTest(unittest.TestCase):
             self.assertFalse(hasattr(council_shared, leaked), leaked)
 
 
+class InvitedSubagentOrphanProcessRecoveryTest(unittest.TestCase):
+    def test_recover_orphan_invites_kills_persisted_orphan_process_group(self) -> None:
+        import json
+        import os
+        import signal
+        import subprocess
+        import sys
+        import time
+        from covey.core import process as core_process, subagents as core_subagents
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            orphan = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                ident = core_process.process_identity(orphan.pid)
+                self.assertIsNotNone(ident)
+                now = int(time.time())
+                rec = {
+                    "thread_id": "inv-orphan-proc-1",
+                    "topic_id": "topic_orphan",
+                    "source": "invited",
+                    "status": "running",
+                    "started_at": now,
+                    "last_activity_at": now,
+                    "process": {
+                        "pid": orphan.pid,
+                        "pgid": os.getpgid(orphan.pid),
+                        "started_at": now,
+                        "identity": ident,
+                    },
+                }
+                core_subagents.save_invited_subagent(state, rec)
+                logs: list[str] = []
+                app_sub.recover_orphan_invites(state, logs.append)
+                deadline = time.monotonic() + 4.0
+                while orphan.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertIsNotNone(orphan.poll(), "orphan invited subagent process should be terminated on cold restart")
+                saved = json.loads((state / "subagents" / "inv-orphan-proc-1.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved["status"], "interrupted")
+            finally:
+                if orphan.poll() is None:
+                    try:
+                        os.killpg(orphan.pid, signal.SIGKILL)
+                    except OSError:
+                        orphan.kill()
+                    orphan.wait(timeout=3)
+
+    def test_save_and_recover_use_cross_process_record_lock(self) -> None:
+        import time
+        from covey.core import subagents as core_subagents
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            locked: list[tuple[str, str]] = []
+            real_lock = core_subagents.resource_lock
+
+            def spy_lock(kind, key):
+                locked.append((str(kind), str(key)))
+                return real_lock(kind, key)
+
+            with patch.object(core_subagents, "resource_lock", side_effect=spy_lock):
+                core_subagents.save_invited_subagent(
+                    state,
+                    {"thread_id": "inv-lock-1", "topic_id": "t_lock", "status": "running", "started_at": int(time.time())},
+                    turns=[{"role": "agent", "status": "running", "body": ""}],
+                )
+                core_subagents.interrupt_orphan_invites(state, set(), lambda _m: None)
+            self.assertTrue(any(k == "record" and p.endswith("inv-lock-1.json") for k, p in locked))
+            self.assertGreaterEqual(sum(1 for k, p in locked if k == "record" and p.endswith("inv-lock-1.json")), 2)
+
+    def test_on_process_persists_pid_pgid_started_at_to_disk(self) -> None:
+        import json
+        import os
+        import threading
+        import time
+        from covey.core.harness import RunResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            workdir = state / "work"
+            workdir.mkdir(parents=True)
+            seen_disk: dict = {}
+
+            class FakeBackend:
+                def run(self, req):
+                    fake_proc = SimpleNamespace(pid=os.getpid())
+                    req.callbacks.process(fake_proc)
+                    p = state / "subagents" / "inv-persist-pid.json"
+                    if p.is_file():
+                        seen_disk.update(json.loads(p.read_text(encoding="utf-8")))
+                    return RunResult(text="done", session_id="sid-1", is_error=False)
+
+            tctx = SimpleNamespace(
+                timeout=60,
+                options={},
+                default_workdir=workdir,
+                workdir=workdir,
+                state_dir=state,
+                history_path=workdir / "h.jsonl",
+                session_path=workdir / "s",
+                model="gpt",
+                effort="",
+                topic_id="",
+                reply_to_message_id="",
+                device="",
+                remote_workdir="",
+            )
+            target_app = SimpleNamespace(harness=SimpleNamespace(context=tctx, backend=FakeBackend()))
+            env = SimpleNamespace(
+                runtime=SimpleNamespace(log=lambda _m: None),
+                topics=SimpleNamespace(apps={"codex": target_app}),
+            )
+            now = int(time.time())
+            rec = {
+                "thread_id": "inv-persist-pid",
+                "topic_id": "t_pid",
+                "source": "invited",
+                "status": "preparing",
+                "started_at": now,
+                "last_activity_at": now,
+            }
+            part = {"harness": "codex", "model": "gpt", "label": "GPT", "harness_title": "Codex", "effort": ""}
+            with patch.object(app_sub.dataclasses, "replace", side_effect=lambda obj, **kw: SimpleNamespace(**{**vars(obj), **kw})):
+                app_sub._run_one_invited_subagent(
+                    env, state, "t_pid", "测试", workdir, "", "", "查代码", part, ["GPT"], rec, threading.Event(), None
+                )
+            proc_meta = seen_disk.get("process") or {}
+            self.assertEqual(proc_meta.get("pid"), os.getpid())
+            self.assertEqual(proc_meta.get("pgid"), os.getpgid(os.getpid()))
+            self.assertIsInstance(proc_meta.get("started_at"), int)
+            self.assertEqual(seen_disk.get("pid"), os.getpid())
+            self.assertEqual(seen_disk.get("pgid"), os.getpgid(os.getpid()))
+
+
 if __name__ == "__main__":
     unittest.main()

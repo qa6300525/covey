@@ -227,5 +227,106 @@ class TurnTests(LeftoverCase):
                 self.assertFalse(alive(self.turn(failing)), failing)
 
 
+class StreamSubprocessTimeoutTest(unittest.TestCase):
+    def test_grandchild_holding_stdout_after_leader_exits_raises_timeout_promptly(self):
+        from covey.core.process import stream_subprocess_lines
+
+        with tempfile.TemporaryDirectory() as root:
+            pid_file = Path(root) / "gc.pid"
+            script = (
+                "import subprocess, sys, pathlib\n"
+                f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'])\n"
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid))\n"
+                "print('leader-done', flush=True)\n"
+            )
+            seen: list[str] = []
+            t0 = time.monotonic()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                stream_subprocess_lines(
+                    [sys.executable, "-c", script],
+                    stdin_text=None,
+                    timeout=1,
+                    on_line=seen.append,
+                )
+            elapsed = time.monotonic() - t0
+            self.assertIn("leader-done", seen)
+            self.assertLess(elapsed, 2.5, f"should timeout near 1s, took {elapsed:.2f}s")
+            gc_pid = int(pid_file.read_text().strip())
+            deadline = time.monotonic() + 1.0
+            while alive(gc_pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(alive(gc_pid), "grandchild in process group should be killed on timeout")
+
+    def test_detached_grandchild_holding_stdout_still_times_out(self):
+        from covey.core.process import stream_subprocess_lines
+
+        with tempfile.TemporaryDirectory() as root:
+            pid_file = Path(root) / "detached.pid"
+            script = (
+                "import subprocess, sys, pathlib\n"
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], start_new_session=True)\n"
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid))\n"
+                "print('detached-ready', flush=True)\n"
+            )
+            gc_pid = None
+            try:
+                t0 = time.monotonic()
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    stream_subprocess_lines(
+                        [sys.executable, "-c", script],
+                        stdin_text=None,
+                        timeout=1,
+                        on_line=lambda _line: None,
+                    )
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 2.5, f"detached grandchild should not hang past timeout, took {elapsed:.2f}s")
+                if pid_file.exists():
+                    gc_pid = int(pid_file.read_text().strip())
+            finally:
+                if gc_pid:
+                    try:
+                        os.kill(gc_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    deadline = time.monotonic() + 1.0
+                    while alive(gc_pid) and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    time.sleep(0.05)
+
+    def test_grandchild_holding_stdout_respects_cancel_event(self):
+        import threading
+        from covey.core.process import JobCancelled, stream_subprocess_lines
+
+        with tempfile.TemporaryDirectory() as root:
+            pid_file = Path(root) / "cancel_gc.pid"
+            script = (
+                "import subprocess, sys, pathlib\n"
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'])\n"
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid))\n"
+                "print('ready', flush=True)\n"
+            )
+            cancel = threading.Event()
+
+            def on_line(line: str) -> None:
+                if line == "ready":
+                    cancel.set()
+
+            t0 = time.monotonic()
+            with self.assertRaises(JobCancelled):
+                stream_subprocess_lines(
+                    [sys.executable, "-c", script],
+                    stdin_text=None,
+                    timeout=10,
+                    on_line=on_line,
+                    cancel_event=cancel,
+                )
+            self.assertLess(time.monotonic() - t0, 2.5)
+            gc_pid = int(pid_file.read_text().strip())
+            deadline = time.monotonic() + 1.0
+            while alive(gc_pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(alive(gc_pid))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@ from __future__ import annotations
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as wait_futures
 import dataclasses
 import logging
+import os
 from pathlib import Path
 import threading
 import time
@@ -19,7 +20,7 @@ from covey.core.harness import JobCancelled, RunCallbacks, RunInputs, RunRequest
 from covey.core.history_storage import append_history
 from covey.core.jobs import job_key
 from covey.core.menu_choice import harness_of
-from covey.core.process import stop_group
+from covey.core.process import process_identity, stop_group
 from covey.core.protocol import STEP_TITLES
 from covey.core.state import ensure_private_dir
 from covey.core.steer import SteerRefused, SteerUncertain
@@ -506,6 +507,24 @@ def _run_one_invited_subagent(
     def on_process(proc: Any) -> None:
         with _LOCK:
             _SUBAGENT_PROCS[sub_id] = proc
+        pid = getattr(proc, "pid", None)
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return
+        try:
+            pgid = os.getpgid(pid)
+        except OSError:
+            pgid = pid
+        ident = process_identity(pid)
+        proc_started = int(time.time())
+        proc_meta: dict[str, Any] = {"pid": pid, "pgid": pgid, "started_at": proc_started}
+        if ident is not None:
+            proc_meta["identity"] = ident
+        with state_lock:
+            record["process"] = proc_meta
+            record["pid"] = pid
+            record["pgid"] = pgid
+            record["proc_started_at"] = proc_started
+        flush(force=True)
 
     def on_event(kind: str, data: dict[str, Any], control: Any = None) -> None:
         now_ts = int(time.time())

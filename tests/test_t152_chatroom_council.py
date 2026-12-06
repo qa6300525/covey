@@ -552,9 +552,9 @@ class CheckpointCouncilAndTiebreakerTests(unittest.TestCase):
                 workspace_name="covey",
             )
 
-            # Build a 24KB evidence pack (> 5500 BRIEF_CHARS) with a distinct tail marker
+            # Build a 24KB evidence pack (> 5500 BRIEF_CHARS) inside workdir with a distinct tail marker
             tail_marker = "TAIL_EVIDENCE_MARKER_24KB"
-            ev_file = root / "evidence_pack.txt"
+            ev_file = workdir / "evidence_pack.txt"
             ev_file.write_text(("A" * 22000) + "\n" + tail_marker + "\n", encoding="utf-8")
 
             enqueued: list[dict] = []

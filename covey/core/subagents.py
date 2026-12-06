@@ -19,12 +19,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from covey.core import process as core_process
+from covey.core.locks import resource_lock
 from covey.core.model_names import model_name
 from covey.core.state import epoch_seconds
 
@@ -192,7 +195,7 @@ def save_invited_subagent(
     rec["file_mtime_ns"] = time.time_ns()
     if turns is not None:
         rec["file_size"] = len(turns)
-    with _LOCK:
+    with resource_lock("record", card_path):
         try:
             _write_json_atomic(card_path, rec)
             if turns is not None:
@@ -203,6 +206,63 @@ def save_invited_subagent(
     return rec
 
 
+def _terminate_orphan_invite_process(rec: dict[str, Any], log) -> None:
+    """Verify and terminate the orphan OS process group of an interrupted invited subagent."""
+    proc_info = rec.get("process") if isinstance(rec.get("process"), dict) else {}
+    raw_pid = proc_info.get("pid") if "pid" in proc_info else rec.get("pid")
+    if not isinstance(raw_pid, int) or isinstance(raw_pid, bool) or raw_pid <= 0:
+        return
+    raw_pgid = proc_info.get("pgid") if "pgid" in proc_info else rec.get("pgid")
+    pgid = raw_pgid if (isinstance(raw_pgid, int) and not isinstance(raw_pgid, bool) and raw_pgid > 0) else raw_pid
+    if raw_pid == os.getpid() or pgid == os.getpgrp():
+        return
+    ident = proc_info.get("identity") if isinstance(proc_info.get("identity"), dict) else None
+    if ident is not None and ident.get("pid") == raw_pid:
+        state = core_process.owned_state(ident)
+        if state is True:
+            try:
+                core_process.terminate_owned(ident, timeout=3)
+            except (OSError, RuntimeError) as exc:
+                log(f'invited subagent orphan terminate failed pid={raw_pid}: {type(exc).__name__}')
+        elif state is False:
+            try:
+                core_process.cleanup_group(ident)
+            except OSError as exc:
+                log(f'invited subagent orphan cleanup failed pid={raw_pid}: {type(exc).__name__}')
+        return
+    live_ident = core_process.process_identity(raw_pid)
+    if live_ident is None:
+        return
+    try:
+        actual_pgid = os.getpgid(raw_pid)
+    except OSError:
+        return
+    if actual_pgid != pgid or actual_pgid != raw_pid:
+        return
+    started_at = proc_info.get("started_at") or rec.get("proc_started_at") or rec.get("started_at")
+    if not os.path.isdir("/proc") and isinstance(started_at, (int, float)) and not isinstance(started_at, bool) and started_at > 0:
+        try:
+            if abs(int(live_ident["start_ticks"]) - int(started_at)) > 60:
+                return
+        except (KeyError, TypeError, ValueError):
+            return
+    try:
+        os.killpg(actual_pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except OSError as exc:
+        log(f'invited subagent orphan SIGTERM failed pgid={actual_pgid}: {type(exc).__name__}')
+        return
+    deadline = time.monotonic() + 2.0
+    while core_process.owned_state(live_ident) is not False and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if core_process.owned_state(live_ident) is not False:
+        try:
+            os.killpg(actual_pgid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
 def interrupt_orphan_invites(state_dir: Path, live: set[str], log) -> None:
     """Close the former Bridge's invitations after its successor acquires the instance lock."""
     folder = _subagents_dir(state_dir)
@@ -210,7 +270,8 @@ def interrupt_orphan_invites(state_dir: Path, live: set[str], log) -> None:
     for path in folder.glob('*.json'):
         if path.name.endswith('.turns.json') or path.stem in live or path.is_symlink():
             continue
-        with _LOCK:
+        interrupted_rec: dict[str, Any] | None = None
+        with resource_lock("record", path):
             rec = _read_json(path)
             if (not rec or rec.get('source') != 'invited' or rec.get('status') not in ACTIVE_STATUSES
                     or path.stem != _safe_id(rec.get('thread_id', ''))):
@@ -234,10 +295,13 @@ def interrupt_orphan_invites(state_dir: Path, live: set[str], log) -> None:
                 if changed:
                     _write_json_atomic(folder / (path.stem + '.turns.json'), {'turns': turns})
                 _write_json_atomic(path, rec)
+                interrupted_rec = dict(rec)
             except OSError as exc:
                 log(f'invited subagent recovery failed id={path.stem}: {type(exc).__name__}')
                 continue
-        invalidate_topic_cache(state_dir, rec.get('topic_id'))
+        if interrupted_rec is not None:
+            _terminate_orphan_invite_process(interrupted_rec, log)
+            invalidate_topic_cache(state_dir, interrupted_rec.get('topic_id'))
 
 
 def load_invited_turns(state_dir: Path | str, thread_id: str) -> list[dict[str, Any]]:
@@ -245,8 +309,12 @@ def load_invited_turns(state_dir: Path | str, thread_id: str) -> list[dict[str, 
     tid = str(thread_id or "").strip()
     if not tid:
         return []
-    turns_path = _subagents_dir(state_dir) / f"{_safe_id(tid)}.turns.json"
-    data = _read_json(turns_path)
+    sdir = _subagents_dir(state_dir)
+    safe = _safe_id(tid)
+    card_path = sdir / f"{safe}.json"
+    turns_path = sdir / f"{safe}.turns.json"
+    with resource_lock("record", card_path):
+        data = _read_json(turns_path)
     turns = data.get("turns") if isinstance(data, dict) else None
     return [t for t in turns if isinstance(t, dict)] if isinstance(turns, list) else []
 

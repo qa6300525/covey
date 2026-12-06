@@ -174,21 +174,36 @@ class QuestionDisplay:
         """The question's element on its task's card, drawn as the record says now (the task's live card, or the record's card
         when the task is gone): what a question the lead held shows once it is the owner's (app/triage.py). Raises on a card
         that cannot be written; the caller says so in the log."""
+        if not isinstance(record, dict) or not record.get("chat_id") or not record.get("token"):
+            return
         element = triage_element(record) if triage.state(record) == triage.ESCALATED and record.get("status") == "pending" else question_element(record)
         self._paint_task_element(ctx, record, element)
 
     def _paint_task_element(self, ctx, record, element):
+        if not isinstance(record, dict):
+            return
+        chat_id = record.get("chat_id")
+        token = record.get("token")
+        if not chat_id or not token:
+            return
+        raw_job_id = record.get("job_id")
+        if isinstance(raw_job_id, bool):
+            return
+        try:
+            job_id = int(raw_job_id)
+        except (TypeError, ValueError):
+            return
         with self.runtime.jobs.lock:
-            job = self.runtime.jobs.by_id.get(int(record["job_id"]))
-            if job and (job.topic_id != ctx.topic_id or job.chat_id != record["chat_id"]):
+            job = self.runtime.jobs.by_id.get(job_id)
+            if job and (job.topic_id != ctx.topic_id or job.chat_id != chat_id):
                 job = None
         if job:
             self.cards.set_task_element(ctx, job, element)
             return
         # The question may have its own published card even when quiet mode omitted the original task card.
-        original = self.harness.topic_record(ctx, record["chat_id"], record["job_id"])
+        original = self.harness.topic_record(ctx, chat_id, job_id)
         if original and original.get("card_id") and original.get("card_message_id"):
-            self.cards.update_record_panel(ctx, record["chat_id"], "answer-state-" + str(time.time_ns()),
+            self.cards.update_record_panel(ctx, chat_id, "answer-state-" + str(time.time_ns()),
                 {"message_id": original["card_message_id"]}, original, element)
 
     @staticmethod

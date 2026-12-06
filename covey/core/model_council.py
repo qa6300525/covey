@@ -503,6 +503,15 @@ def update_message(record: dict[str, Any], msg_id: str, **fields: Any) -> None:
 SYNTHESIS_END = {'done': 'done', 'continued': 'done', 'failed': 'failed', 'interrupted': 'failed', 'cancelled': 'stopped'}
 
 
+def has_done_guest(record: dict[str, Any]) -> bool:
+    """Whether at least one guest speaker has finished a turn in this council."""
+    if any(isinstance(m, dict) and m.get("role") == "guest" and m.get("status") == "done"
+           for m in (record.get("messages") or ())):
+        return True
+    return any(isinstance(e, dict) and e.get("status") == "done"
+               for e in (record.get("entries") or ()))
+
+
 def settle_synthesis(state_dir, topic_id, council_id, *, cold=False) -> bool:
     """Settle from the matching job on disk. Return True while the Bridge still needs to watch it."""
     from covey.core.jobs import find_job_record, job_file
@@ -524,6 +533,18 @@ def settle_synthesis(state_dir, topic_id, council_id, *, cold=False) -> bool:
         job = candidate if candidate and candidate.get('topic_id') == topic_id else None
         if not job and not cold:
             return True
+
+    if not job:
+        mod = record.get('moderator') if isinstance(record.get('moderator'), dict) else {}
+        if mod.get('custom') and not number and has_done_guest(record):
+            now = time.time()
+            record['status'] = 'awaiting_owner'
+            record['stage'] = 'awaiting_owner'
+            record['error'] = '服务刚重启，主持决断已中断；已完成发言均已保留，可重新点击决断'
+            record['updated_at'] = now
+            record.pop('ended_at', None)
+            save_council(state_dir, topic_id, record)
+            return False
 
     status = SYNTHESIS_END.get(job.get('status')) if job else 'failed'
     if not status:

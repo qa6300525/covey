@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import dataclasses
 import hashlib
 import json
+import logging
 from pathlib import Path
 import re
 import subprocess
@@ -22,7 +23,7 @@ from covey.app import council_shared, invited_subagents, model_probe
 from covey.backends.agy import bridge as agy_bridge, judge as agy_judge
 from covey.backends.codex import judge as codex_judge
 from covey.backends.gateway import connection as gateway_conn
-from covey.core import agy_home, butler, gateways, model_council as store_mc, model_health, turn_source
+from covey.core import agy_home, backup, butler, gateways, model_council as store_mc, model_health, turn_source
 from covey.core.checkpoint import read_checkpoint
 from covey.core.harness import AskFailed, READ, RunCallbacks, RunInputs, RunRequest, TOOL_LIMIT, normalize_run_result
 from covey.core.history_storage import append_history, history_lines
@@ -247,6 +248,11 @@ def recover_on_start(gateway, ctx) -> None:
             active = True  # A transient read failure can be retried by the outbox.
         if active:
             watch_synthesis(state, topic, council)
+        else:
+            try:
+                _council_notifier(gateway, ctx, topic, council, refresh_card=True, create_card=False)()
+            except Exception as exc:  # noqa: BLE001 - recovery must not fail on card refresh
+                gateway.runtime.log(f'council recovery card refresh failed id={council}: {type(exc).__name__}')
 
 
 _ANGLE_INSTRUCTIONS = {
@@ -279,18 +285,81 @@ def _normalize_agy_long_model(model: str, prompt_len: int) -> str:
     return raw
 
 
-def _read_context_file(raw_path: str, workdir: Path | None = None, *, limit: int = CONTEXT_FILE_CHARS) -> str:
-    """Read-only loader for an optional prebuilt plain-text evidence pack (up to ``limit`` chars)."""
+_SENSITIVE_DIR_PARTS = frozenset({".ssh", ".aws", ".gnupg", ".kube", ".docker"})
+_SENSITIVE_FILE_NAMES = frozenset({
+    "auth.json",
+    "credentials.json",
+    "secrets.json",
+    "service-account.json",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+})
+_ENV_SAFE_EXAMPLES = frozenset({".env.example", ".env.sample", ".env.template"})
+_SENSITIVE_SUFFIXES = tuple(backup.CREDENTIALS) + (".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".secret", ".secrets")
+
+
+def _is_sensitive_context_path(resolved: Path) -> bool:
+    """Reject credential/secret files and sensitive dot-directories before sending to external models."""
+    parts_low = {p.lower() for p in resolved.parts}
+    if parts_low & _SENSITIVE_DIR_PARTS:
+        return True
+    name = resolved.name.lower()
+    if name in _SENSITIVE_FILE_NAMES:
+        return True
+    if name == ".env" or (name.startswith(".env.") and name not in _ENV_SAFE_EXAMPLES):
+        return True
+    if any(name.endswith(sfx) for sfx in _SENSITIVE_SUFFIXES):
+        return True
+    return False
+
+
+def _read_context_file(
+    raw_path: str,
+    workdir: Path | None = None,
+    *,
+    allowed_roots: tuple[Path, ...] = (),
+    limit: int = CONTEXT_FILE_CHARS,
+) -> str:
+    """Read-only loader for an optional prebuilt plain-text evidence pack within ``workdir`` or ``allowed_roots``."""
     text_path = str(raw_path or "").strip()
     if not text_path:
         return ""
+    roots: list[Path] = []
+    if workdir is not None and workdir.is_dir():
+        try:
+            roots.append(workdir.resolve())
+        except OSError:
+            pass
+    for root in allowed_roots:
+        if root is not None and root.is_dir():
+            try:
+                roots.append(root.resolve())
+            except OSError:
+                pass
+    if not roots:
+        return ""
     try:
         path = Path(text_path).expanduser()
-        if not path.is_absolute() and workdir is not None and workdir.is_dir():
-            path = workdir / path
-        if not path.is_file():
+        if not path.is_absolute():
+            if workdir is not None and workdir.is_dir():
+                path = workdir / path
+            else:
+                return ""
+        resolved = path.resolve(strict=True)
+        if not resolved.is_file():
             return ""
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
+        if not any(resolved.is_relative_to(root) for root in roots):
+            logging.getLogger(__name__).warning("council context_file outside allowed roots rejected: %s", resolved)
+            return ""
+        if _is_sensitive_context_path(resolved):
+            logging.getLogger(__name__).warning("council context_file sensitive path rejected: %s", resolved.name)
+            return ""
+        with resolved.open("r", encoding="utf-8", errors="replace") as fh:
             content = fh.read(limit + 1)
     except OSError:
         return ""
@@ -1164,16 +1233,23 @@ def _enqueue_council_synthesis(
         return True
 
     synth_msg_id = f"web-council-synth-{council_id}"
-    remember_topic_message(state, topic_id, chat, synth_msg_id)
-    where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": synth_msg_id})
-    queued = app.submission.enqueue_chat_job(
-        where,
-        synth_prompt,
-        chat,
-        synth_msg_id,
-        prompt_content=synth_prompt,
-        sender_id=owner,
-    )
+    queued = None
+    enqueue_err = ""
+    try:
+        remember_topic_message(state, topic_id, chat, synth_msg_id)
+        where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": synth_msg_id})
+        queued = app.submission.enqueue_chat_job(
+            where,
+            synth_prompt,
+            chat,
+            synth_msg_id,
+            prompt_content=synth_prompt,
+            sender_id=owner,
+        )
+    except Exception as exc:  # noqa: BLE001 - never leave council stuck in orphan synthesizing
+        enqueue_err = f"{type(exc).__name__}: {str(exc)[:120]}"
+        logging.getLogger(__name__).warning("council synthesis enqueue failed id=%s: %s", council_id, enqueue_err)
+        queued = None
 
     def _record_synth_job(cur: dict[str, Any]) -> bool:
         if stop_event.is_set() or cur.get("status") != "synthesizing":
@@ -1181,12 +1257,21 @@ def _enqueue_council_synthesis(
         if queued is not None:
             cur["synth_job_id"] = str(queued.job_id)
             cur["updated_at"] = time.time()
+        elif enqueue_err and cur.get("mode") == "chatroom" and store_mc.has_done_guest(cur):
+            cur["status"] = "awaiting_owner"
+            cur["stage"] = "awaiting_owner"
+            cur["updated_at"] = time.time()
+            cur.pop("ended_at", None)
+            cur["error"] = f"主模型汇总入队异常（{enqueue_err}），已完成发言均已保留，可重新点击决断"
         else:
             cur["status"] = "failed"
             cur["stage"] = "failed"
             cur["ended_at"] = time.time()
             cur["updated_at"] = cur["ended_at"]
-            cur["error"] = "主模型汇总排队失败，可直接在上方查看各模型原始意见"
+            if enqueue_err:
+                cur["error"] = f"主模型汇总入队异常（{enqueue_err}），可直接在上方查看各模型原始意见"
+            else:
+                cur["error"] = "主模型汇总排队失败，可直接在上方查看各模型原始意见"
         return True
 
     changed_job, _ = _mutate_record(state, topic_id, council_id, record, rec_lock, _record_synth_job)
@@ -2162,7 +2247,11 @@ def _run_chatroom_council_bg(
         mod_harness = str((record.get("moderator") or {}).get("harness") or "")
 
         local_facts = council_shared.local_topic_facts(state, topic_id)
-        ext_context = _read_context_file(str(record.get("context_file") or ""), workdir=workdir)
+        ext_context = _read_context_file(
+            str(record.get("context_file") or ""),
+            workdir=workdir,
+            allowed_roots=(state / "topics" / str(topic_id),),
+        )
         has_context_file = bool(ext_context)
 
         # Step 1: Framing
@@ -2389,7 +2478,11 @@ def _run_council_bg(
 
         # Stage 0: gather deterministic topic/project facts + optional read-only main-model codebase brief
         local_facts = council_shared.local_topic_facts(state, topic_id)
-        ext_context = _read_context_file(str(record.get("context_file") or ""), workdir=workdir)
+        ext_context = _read_context_file(
+            str(record.get("context_file") or ""),
+            workdir=workdir,
+            allowed_roots=(state / "topics" / str(topic_id),),
+        )
         has_context_file = bool(ext_context)
         brief_limit = CONTEXT_FILE_CHARS if has_context_file else BRIEF_CHARS
         context_brief = ext_context if has_context_file else local_facts

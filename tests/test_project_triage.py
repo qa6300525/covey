@@ -1243,6 +1243,46 @@ class UnshownLiveQuestionTest(HeldFixture):
         self.assertEqual(self.saved()["status"], "pending")
         self.app.questions.submit_answer.assert_not_called()
 
+    def test_paint_task_card_ignores_empty_non_dict_missing_fields_and_invalid_job_id(self):
+        from covey.app.question_display import QuestionDisplay
+
+        cards = mock.Mock()
+        harness = SimpleNamespace(voice=None, topic_record=mock.Mock())
+        jobs = SimpleNamespace(lock=threading.Lock(), by_id={})
+        display = QuestionDisplay(harness, runtime=SimpleNamespace(jobs=jobs), messenger=None,
+                                  cards=cards, questions=None)
+        for bad_record in (
+            None,
+            "not-a-dict",
+            {},
+            {"token": "tok0", "job_id": 1, "status": "pending"},  # missing chat_id
+            {"chat_id": "oc_1", "job_id": 1, "status": "pending"},  # missing token
+            {"token": "tok1", "chat_id": "oc_1", "job_id": "", "status": "pending", "triage": {"state": triage.ESCALATED}},
+            {"token": "tok2", "chat_id": "oc_1", "job_id": "not-an-int", "status": "pending", "triage": {"state": triage.ESCALATED}},
+            {"token": "tok3", "chat_id": "oc_1", "job_id": True, "status": "pending", "triage": {"state": triage.ESCALATED}},
+            {"token": "tok4", "chat_id": "oc_1", "status": "pending", "triage": {"state": triage.ESCALATED}},
+        ):
+            display.paint_task_card(self.ctx_topic, bad_record)
+            display._paint_task_element(self.ctx_topic, bad_record, {"tag": "markdown", "content": "x"})
+        cards.update_record_panel.assert_not_called()
+        cards.set_task_element.assert_not_called()
+        harness.topic_record.assert_not_called()
+
+    def test_triage_show_reuses_single_snapshot_and_falls_back_to_memory_record_on_empty_read(self):
+        # Convert held record to checkpoint-based (non-native_live_question) so flow.show takes the repaint+mirror branch
+        data = self.saved()
+        data["native_live_question"] = False
+        self.path.write_text(json.dumps(data))
+        self.app.questions.deliver_checkpoint_questions = mock.Mock(return_value=True)
+        self.app.questions.display.paint_task_card = mock.Mock()
+        self.app.questions.display.mirror = mock.Mock()
+        with mock.patch("covey.app.triage.read_object", return_value={}) as read_mock:
+            ok = flow.show(self.env, data)
+        self.assertTrue(ok)
+        self.assertEqual(read_mock.call_count, 1)
+        self.assertEqual(self.app.questions.display.paint_task_card.call_args.args[1], data)
+        self.assertEqual(self.app.questions.display.mirror.call_args.args[1], data)
+
 
 if __name__ == "__main__":
     unittest.main()
