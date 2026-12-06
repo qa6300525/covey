@@ -114,6 +114,20 @@ def write_consult_hooks(home: Path) -> None:
     create(config / HOOKS_FILE, json.dumps(data, ensure_ascii=False, indent=2))
 
 
+def write_scratch_rules(home: Path, rules: str) -> None:
+    """Write a council guest turn's rules into its clean ScratchHome (``.gemini/GEMINI.md`` and ``.gemini/config/GEMINI.md``
+    when split across ``RULES_BYTES``), without inheriting any of the owner's MCP servers, plugins, hooks or global rules."""
+    first, rest = rules_parts(rules)
+    if first:
+        gemini = Path(home) / GEMINI
+        gemini.mkdir(parents=True, mode=0o700, exist_ok=True)
+        create(gemini / RULES_FILE, first.rstrip("\n") + "\n")
+    if rest:
+        config = Path(home) / GEMINI / CONFIG
+        config.mkdir(parents=True, mode=0o700, exist_ok=True)
+        create(config / RULES_FILE, rest.rstrip("\n") + "\n")
+
+
 def home_name(key, home) -> str:
     """The private home's name for ``key`` (a topic) over the real ``home``: the same at each of its turns."""
     return "agy-home-" + hashlib.sha256(f"{key}\0{home}".encode()).hexdigest()[:16]

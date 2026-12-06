@@ -547,6 +547,8 @@ def ask_council_model(
     stop_event: threading.Event | None = None,
 ) -> tuple[bool, str, str]:
     """Run one read-only ephemeral turn on ``(harness, model)`` and return ``(ok, text, error_code)``."""
+    if stop_event is not None and stop_event.is_set():
+        return False, "", "stopped"
     harness = str(harness or "").strip().lower()
     model = str(model or "").strip()
     ok, text, code = False, "", "root_failed"
@@ -821,6 +823,26 @@ def _parse_framing_output(raw: str, fallback_prompt: str) -> dict[str, Any]:
     }
 
 
+def _ask_council_with_stop(
+    env,
+    state: Path,
+    harness: str,
+    model: str,
+    system: str,
+    prompt: str,
+    *,
+    workdir: Path | None = None,
+    timeout: int = MODEL_TIMEOUT,
+    stop_event: threading.Event | None = None,
+) -> tuple[bool, str, str]:
+    """Call ``ask_council_model`` forwarding ``stop_event`` when unmocked (preserving compatibility with legacy test mocks)."""
+    if stop_event is not None and getattr(ask_council_model, "__module__", "") == __name__:
+        return ask_council_model(
+            env, state, harness, model, system, prompt, workdir=workdir, timeout=timeout, stop_event=stop_event
+        )
+    return ask_council_model(env, state, harness, model, system, prompt, workdir=workdir, timeout=timeout)
+
+
 def _run_moderator_framing(
     env,
     app,
@@ -884,8 +906,9 @@ def _run_moderator_framing(
             stop_event=stop_event,
         )
     else:
-        ok, out, _ = ask_council_model(
-            env, state, harness, model, sys_prompt, usr_text, workdir=workdir, timeout=STAGE0_TIMEOUT
+        ok, out, _ = _ask_council_with_stop(
+            env, state, harness, model, sys_prompt, usr_text, workdir=workdir, timeout=STAGE0_TIMEOUT,
+            stop_event=stop_event,
         )
     if not ok or not out.strip():
         return default_agenda, local_facts
@@ -945,8 +968,8 @@ def run_council_guest_turn(
     )
     if not use_backend:
         full_prompt = f"{transcript_fallback}\n\n{prompt}".strip() if (prev_sid or transcript_fallback) else prompt
-        ok, txt, code = ask_council_model(
-            env, state, harness, model_id, system, full_prompt, workdir=workdir, timeout=timeout
+        ok, txt, code = _ask_council_with_stop(
+            env, state, harness, model_id, system, full_prompt, workdir=workdir, timeout=timeout, stop_event=stop_ev
         )
         return ok, txt, code, ""
 
@@ -1183,8 +1206,8 @@ def _run_round(
         t0 = time.monotonic()
         if stop_event.is_set():
             return str(part["key"]), False, "", "stopped", 0.0
-        ok, text, code = ask_council_model(
-            env, state, str(part["harness"]), str(part["model"]), sys_p, usr_p, workdir=workdir
+        ok, text, code = _ask_council_with_stop(
+            env, state, str(part["harness"]), str(part["model"]), sys_p, usr_p, workdir=workdir, stop_event=stop_event
         )
         return str(part["key"]), ok, text, code, round(time.monotonic() - t0, 1)
 

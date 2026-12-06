@@ -1,6 +1,7 @@
 """Tests for T192 council agy anti-timeout hardening: council-only deny policy, effort convergence, empty cwd, and stagger."""
 from __future__ import annotations
 
+import contextlib
 import json
 import tempfile
 import threading
@@ -13,6 +14,7 @@ from unittest.mock import patch
 
 from covey.app import model_council as app_mc
 from covey.backends.agy import bridge as agy_bridge
+from covey.backends.agy import home as agy_home_mod
 from covey.core.harness import BridgeContext, CONSULT, LEAD, READ, RunResult, TOOL_LIMIT
 
 
@@ -238,6 +240,103 @@ class CouncilAgyTimeoutHardeningTests(unittest.TestCase):
             timer.cancel()
             self.assertFalse(allowed)
             self.assertLess(elapsed, 0.5)
+
+    def test_council_guest_scratch_home_writes_rules_without_owner_mcp_or_plugins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            owner_home = root / "owner_home"
+            (owner_home / ".gemini" / "config" / "plugins").mkdir(parents=True)
+            (owner_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+            (owner_home / ".gemini" / "config" / "mcp_config.json").write_text(
+                json.dumps({"mcpServers": {"owner_mcp": {"command": "echo"}}}), encoding="utf-8"
+            )
+            (owner_home / ".gemini" / "config" / "plugins" / "p.json").write_text("{}", encoding="utf-8")
+            (owner_home / ".gemini" / "GEMINI.md").write_text("OWNER_GLOBAL_RULE_SECRET\n", encoding="utf-8")
+
+            state = root / "state"
+            state.mkdir()
+            council_ctx = _agy_ctx(state, root, options={TOOL_LIMIT: READ, "council_read_only": True})
+            marker = "T192_ROLE_AND_FORMAT_MARKER"
+            turn_rules = f"{marker}\n{app_mc._COUNCIL_RO_SYSTEM_NOTE}"
+
+            homes = agy_bridge.Homes(council_ctx, rules=turn_rules, conversation="")
+            try:
+                env_out = homes.env({"HOME": str(owner_home)})
+                scratch_home = Path(env_out["HOME"])
+                self.assertIn("agy-scratch-", scratch_home.name)
+                rules_file = scratch_home / ".gemini" / "GEMINI.md"
+                self.assertTrue(rules_file.is_file())
+                written = rules_file.read_text(encoding="utf-8")
+                self.assertIn(marker, written)
+                self.assertIn("禁止执行命令与联网搜索", written)
+                self.assertNotIn("OWNER_GLOBAL_RULE_SECRET", written)
+                self.assertFalse((scratch_home / ".gemini" / "config" / "mcp_config.json").exists())
+                self.assertFalse((scratch_home / ".gemini" / "config" / "plugins").exists())
+            finally:
+                homes.close()
+
+            # Overflowing rules (> RULES_BYTES) split across .gemini/GEMINI.md and .gemini/config/GEMINI.md
+            long_rules = ("L" * 100 + "\n") * 260 + "TAIL_MARKER\n"
+            homes_long = agy_bridge.Homes(council_ctx, rules=long_rules, conversation="")
+            try:
+                env_long = homes_long.env({"HOME": str(owner_home)})
+                scratch_long = Path(env_long["HOME"])
+                main_rules = (scratch_long / ".gemini" / "GEMINI.md").read_text(encoding="utf-8")
+                cfg_rules = (scratch_long / ".gemini" / "config" / "GEMINI.md").read_text(encoding="utf-8")
+                self.assertGreater(len(main_rules.encode("utf-8")), 0)
+                self.assertLessEqual(len(main_rules.encode("utf-8")), agy_home_mod.RULES_BYTES + 2)
+                self.assertIn("TAIL_MARKER", cfg_rules)
+            finally:
+                homes_long.close()
+
+    def test_stateless_direct_stop_event_cancels_queued_agy_launch_with_zero_spawns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            state.mkdir()
+            env = SimpleNamespace(topics=SimpleNamespace(apps={}))
+            part = {"harness": "agy", "model": "gemini-4-neon", "key": "agy:gemini-4-neon"}
+
+            stop_ev = threading.Event()
+            entered = threading.Event()
+            seen_events: list[bool] = []
+            launches: list[dict] = []
+            real_wait = app_mc._wait_agy_launch_slot
+
+            def _observe_wait(event=None, *, stagger=None):
+                seen_events.append(event is stop_ev)
+                app_mc._AGY_NEXT_LAUNCH_MONO = time.monotonic() + 1.0
+                entered.set()
+                return real_wait(event, stagger=stagger)
+
+            def _forbidden_spawn(*args, **kwargs):
+                launches.append({"args": args, "kwargs": kwargs})
+                return [{"event": "result", "text": "unexpected"}]
+
+            with (
+                patch.object(app_mc, "_wait_agy_launch_slot", side_effect=_observe_wait),
+                patch.object(app_mc.agy_home, "signed_in", return_value=True),
+                patch.object(app_mc.agy_home, "ScratchHome", return_value=contextlib.nullcontext(root)),
+                patch.object(app_mc.model_probe, "_executable", return_value=("/usr/bin/agy", root)),
+                patch.object(app_mc, "run_lines", side_effect=_forbidden_spawn),
+                patch.object(app_mc.agy_judge, "answer_of", return_value="unexpected"),
+                ThreadPoolExecutor(max_workers=1) as pool,
+            ):
+                fut = pool.submit(
+                    app_mc.run_council_guest_turn,
+                    env, state, "mc-stop", 1, part, "系统提示", "背景包讨论",
+                    workdir=root, stop_event=stop_ev, stateless_direct=True,
+                )
+                self.assertTrue(entered.wait(3.0))
+                stop_ev.set()
+                ok, txt, code, sid = fut.result(timeout=5.0)
+
+            self.assertEqual(seen_events, [True])
+            self.assertEqual(launches, [])
+            self.assertFalse(ok)
+            self.assertEqual(txt, "")
+            self.assertEqual(code, "stopped")
+            self.assertEqual(sid, "")
 
 
 if __name__ == "__main__":

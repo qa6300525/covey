@@ -57,7 +57,7 @@ import time
 
 from covey.backends.agy import accounts, trajectory
 from covey.backends.agy.custom_agents import BUILTIN_SUBAGENTS, custom_subagent
-from covey.backends.agy.home import STORES, PrivateHome, write_consult_hooks
+from covey.backends.agy.home import STORES, PrivateHome, write_consult_hooks, write_scratch_rules
 from covey.core.harness import (BackendConfig, BackendRuntime, HARNESS_REGISTRY, HarnessCapabilities, HarnessSpec,
                                 CONSULT, JobCancelled, LEAD, READ, TOOL_LIMIT, UUID_RE, for_device, split_turn)
 from covey.core import env as cenv
@@ -1024,6 +1024,12 @@ class Homes:
             scratch = ScratchHome(Path(self.ctx.state_dir) / "tmp", env)
             path = scratch.__enter__()
             self.home = scratch
+            if self.rules:
+                try:
+                    write_scratch_rules(path, self.rules)
+                except OSError:
+                    self.close()
+                    raise
             return {**env, "HOME": str(path)}
         config = self.ctx.options.get("mcp_config")
         key = "" if device_of(self.ctx) else str(getattr(self.ctx, "topic_id", "") or "")
