@@ -560,6 +560,7 @@ def _open(env, request, path, record, chat, prompt, args):
             "op_id": f"butler-{request.id[:12]}",
             "message_id_override": f"cp-bt-{request.id[:12]}",
             "council_id_override": f"mc-bt-{request.id[:12]}",
+            "placeholder_message_id": "main-" + token,
             "topic_title": title,
             "payload": c_payload,
         }

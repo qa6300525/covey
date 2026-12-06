@@ -712,11 +712,13 @@ def after_runner(log, state_dir, job) -> None:
         ended = found.role == projects.MEMBER and status in RECEIPT_ENDS
         held = ended and topic_first.enabled() and record.get("auto_retry_state") in RETRY_AHEAD
         quiet = ended and not held and topic_first.enabled() and revisits.quiet_turn(state_dir, record)
-        council_live = ended and not held and not quiet and core_council.topic_council_active(state_dir, topic)
+        active_cids = core_council.active_council_ids(state_dir, topic) if (ended and not held and not quiet) else []
+        council_id = active_cids[-1] if active_cids else ""
+        council_live = bool(council_id)
         also = (
             (lambda data: hold_end(data, key, topic, time.time()))
             if held
-            else (lambda data: hold_council_end(data, key, topic, time.time()))
+            else (lambda data: hold_council_end(data, key, topic, time.time(), council_id=council_id))
             if council_live
             else None
         )
@@ -771,20 +773,35 @@ def hold_end(data, key, topic, now) -> None:
     data[RETRY_HELD] = (held + [{"key": key, "topic": topic, "at": now}])[-RETRY_HELD_KEPT:]
 
 
-def hold_council_end(data, key, topic, now) -> None:
+def hold_council_end(data, key, topic, now, *, council_id: str = "") -> None:
     held = [item for item in data.get(COUNCIL_HELD) or () if isinstance(item, dict) and item.get("key") != key]
-    data[COUNCIL_HELD] = (held + [{"key": key, "topic": topic, "at": now}])[-COUNCIL_HELD_KEPT:]
+    entry = {"key": key, "topic": topic, "at": now}
+    if council_id:
+        entry["council_id"] = str(council_id)
+    data[COUNCIL_HELD] = (held + [entry])[-COUNCIL_HELD_KEPT:]
 
 
-def _council_launched_synthesis(state: Path, topic: str, held_at: float) -> bool:
-    """Whether a council on ``topic`` from this turn's window actually enqueued a main-model synthesis job."""
+def _council_launched_synthesis(state: Path, topic: str, held_at: float, *, council_id: str = "") -> bool:
+    """Whether the bound council (or, for legacy entries without ``council_id``, a council from this turn's window)
+    actually enqueued a main-model synthesis job."""
     from covey.core import model_council as core_council
     from covey.core.jobs import topic_job_records
+
+    cid = str(council_id or "").strip()
+    if cid:
+        rec = core_council.load_council(state, topic, cid)
+        if not isinstance(rec, dict):
+            return False
+        sjid = str(rec.get("synth_job_id") or "").strip()
+        if not sjid:
+            return False
+        jobs = topic_job_records(state, topic)
+        return any(str(r.get("job_id") or "") == sjid for r in jobs)
 
     councils = core_council.list_councils(state, topic)
     if not councils:
         return False
-    jobs: list[dict] | None = None
+    jobs_cache: list[dict] | None = None
     for rec in councils:
         sjid = str(rec.get("synth_job_id") or "").strip()
         if not sjid:
@@ -792,9 +809,9 @@ def _council_launched_synthesis(state: Path, topic: str, held_at: float) -> bool
         ts = float(rec.get("updated_at") or rec.get("created_at") or 0.0)
         if held_at > 0 and ts > 0 and ts < held_at - 60.0:
             continue
-        if jobs is None:
-            jobs = topic_job_records(state, topic)
-        if any(str(r.get("job_id") or "") == sjid for r in jobs):
+        if jobs_cache is None:
+            jobs_cache = topic_job_records(state, topic)
+        if any(str(r.get("job_id") or "") == sjid for r in jobs_cache):
             return True
     return False
 
@@ -829,7 +846,13 @@ def release_council_ends(state_dir, *, topic_id: str = "", project_id: str = "",
             continue
         if tid_filter and topic != tid_filter:
             continue
-        if not core_council.topic_council_active(state, topic):
+        cid = str(item.get("council_id") or "").strip()
+        still_active = (
+            core_council.is_council_active(state, topic, cid)
+            if cid
+            else core_council.topic_council_active(state, topic)
+        )
+        if not still_active:
             ready_keys.add(key)
     if not ready_keys:
         return 0
@@ -854,10 +877,11 @@ def release_council_ends(state_dir, *, topic_id: str = "", project_id: str = "",
         key = str(item.get("key") or "")
         topic = str(item.get("topic") or "")
         held_at = float(item.get("at") or 0.0)
+        cid = str(item.get("council_id") or "").strip()
         job = find_job_record(state, key) if key else None
         if not job:
             continue
-        if _council_launched_synthesis(state, topic, held_at):
+        if _council_launched_synthesis(state, topic, held_at, council_id=cid):
             continue
         end_receipt(state, pid, topic, key, job)
         emitted += 1

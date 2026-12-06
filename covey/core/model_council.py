@@ -312,32 +312,59 @@ def active_topic_ids(state_dir: Path | str) -> set[str]:
     return active
 
 
-def topic_council_active(state_dir: Path | str, topic_id: str) -> bool:
-    """Unified single-topic gate: whether ``topic_id`` currently has an active multi-model council."""
+def _record_is_active(state: Path, topic_id: str, data: dict[str, Any], jobs_holder: list[list[dict[str, Any]] | None]) -> bool:
     from covey.core.jobs import topic_job_records
     from covey.core.statuses import RUNNING
 
+    st = data.get("status")
+    if st in ("running", "awaiting_owner"):
+        return True
+    if st == "synthesizing":
+        sjid = str(data.get("synth_job_id") or "")
+        if not sjid:
+            return True
+        if jobs_holder[0] is None:
+            jobs_holder[0] = topic_job_records(state, topic_id)
+        sjob = next((r for r in jobs_holder[0] if str(r.get("job_id") or "") == sjid), None)
+        if sjob is None or sjob.get("status") in RUNNING:
+            return True
+    return False
+
+
+def active_council_ids(state_dir: Path | str, topic_id: str) -> list[str]:
+    """Return active council IDs for ``topic_id`` in chronological order."""
     tid = str(topic_id or "").strip()
     if not tid:
-        return False
+        return []
     rows = list_councils(state_dir, tid)
     if not rows:
-        return False
-    jobs: list[dict[str, Any]] | None = None
+        return []
+    state = Path(state_dir)
+    jobs_holder: list[list[dict[str, Any]] | None] = [None]
+    out: list[str] = []
     for data in rows:
-        st = data.get("status")
-        if st in ("running", "awaiting_owner"):
-            return True
-        if st == "synthesizing":
-            sjid = str(data.get("synth_job_id") or "")
-            if not sjid:
-                return True
-            if jobs is None:
-                jobs = topic_job_records(Path(state_dir), tid)
-            sjob = next((r for r in jobs if str(r.get("job_id") or "") == sjid), None)
-            if sjob is None or sjob.get("status") in RUNNING:
-                return True
-    return False
+        cid = str(data.get("id") or "").strip()
+        if cid and _record_is_active(state, tid, data, jobs_holder):
+            out.append(cid)
+    return out
+
+
+def is_council_active(state_dir: Path | str, topic_id: str, council_id: str) -> bool:
+    """Whether one specific council ``council_id`` in ``topic_id`` is still active."""
+    tid = str(topic_id or "").strip()
+    cid = str(council_id or "").strip()
+    if not tid or not cid:
+        return False
+    data = load_council(state_dir, tid, cid)
+    if not isinstance(data, dict):
+        return False
+    jobs_holder: list[list[dict[str, Any]] | None] = [None]
+    return _record_is_active(Path(state_dir), tid, data, jobs_holder)
+
+
+def topic_council_active(state_dir: Path | str, topic_id: str) -> bool:
+    """Unified single-topic gate: whether ``topic_id`` currently has an active multi-model council."""
+    return bool(active_council_ids(state_dir, topic_id))
 
 
 def council_topic_ids(state_dir: Path | str, *, chat_id: str = "", since: float = 0.0) -> set[str]:

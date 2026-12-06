@@ -323,8 +323,24 @@ def _start_topic(app, ctx, path, record, plan, directory, branch):
                 pending_council = dict(raw_c)
                 launch_cfg.pop('council', None)
         save_record(target.history_path.parent / 'topic.json', topic)
+    placeholder_key = None
+    if pending_council is not None:
+        ph_mid = str(pending_council.get('placeholder_message_id') or '')
+        ordered_pending = sorted(pending, key=lambda r: int(r.get('job_id') or 0))
+        matched = next(
+            (j for j in ordered_pending if ph_mid and (j.get('message_id') == ph_mid or j.get('key') == ph_mid)),
+            None,
+        )
+        if matched is None:
+            matched = next(
+                (j for j in ordered_pending if str(j.get('message_id') or '').startswith('main-')),
+                None,
+            )
+        if matched is None:
+            matched = ordered_pending[0]
+        placeholder_key = matched['key']
     for job in pending:
-        if pending_council is not None:
+        if placeholder_key is not None and job['key'] == placeholder_key:
             upsert_job_record(ctx.state_dir, job['key'], backend=name, harness_id=name,
                               status='cancelled', cancel_requested_by='council_launch',
                               timings={'submitted': plan['submitted_at']},
@@ -335,6 +351,7 @@ def _start_topic(app, ctx, path, record, plan, directory, branch):
                               timings={'submitted': plan['submitted_at']},
                               binding_revision=topic['binding_revision'], model=plan['model'], effort=plan['effort'],
                               model_settings_snapshot=True, **mode)
+    has_other_pending = any(job['key'] != placeholder_key for job in pending)
 
     def bound():
         # The binding decides it: the form is done, and a click on it again only repaints the
@@ -351,7 +368,7 @@ def _start_topic(app, ctx, path, record, plan, directory, branch):
         save_record(path, record)
         after_ack(functools.partial(publish_receipt, app, ctx, path), beside=True)
     result = target_app.submission.start_workspace(target_app.models.configured_context(target), chat_id, plan['workspace'],
-                                        directory=directory, on_bound=bound, release=(pending_council is None))
+                                        directory=directory, on_bound=bound, release=(pending_council is None or has_other_pending))
     if result:
         raise ValueError(result)
     if pending_council is not None:
