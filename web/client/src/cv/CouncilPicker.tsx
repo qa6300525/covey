@@ -7,6 +7,7 @@ import { newOpId, useSendOutbox } from '@client/src/hooks/use-workbench';
 import { addPending, patchPending } from '@client/src/lib/conv-store';
 import { errorText } from '@client/src/lib/workbench-format';
 import { HealthDot } from './CustomSelect';
+import { buildCouncilPayload } from './councilPayload';
 import { type ModelFamily } from './modelSort';
 import { ThemeLayer } from './ThemeLayer';
 import './council.css';
@@ -97,6 +98,7 @@ export const CouncilLauncherModal: React.FC<{
   const send = useSendOutbox();
   const [moderatorKey, setModeratorKey] = useState<string>('');
   const [guests, setGuests] = useState<string[]>([]);
+  const [prefilledDefaultGuests, setPrefilledDefaultGuests] = useState<string[]>([]);
   const [autoGuests, setAutoGuests] = useState<boolean>(true);
   const [preset, setPreset] = useState<CouncilPreset>('debate');
   const [mode, setMode] = useState<'chatroom' | 'classic'>('chatroom');
@@ -127,9 +129,11 @@ export const CouncilLauncherModal: React.FC<{
       if (defModels.length > 0) {
         setAutoGuests(false);
         setGuests(defModels);
+        setPrefilledDefaultGuests(defModels);
       } else {
         setAutoGuests(true);
         setGuests([]);
+        setPrefilledDefaultGuests([]);
       }
     }
     const cleanSeed = initialPrompt.trim();
@@ -185,14 +189,16 @@ export const CouncilLauncherModal: React.FC<{
       return;
     }
     const id = newOpId();
-    const payload: Record<string, unknown> = {
+    const payload: Record<string, unknown> = buildCouncilPayload({
       text: cleanText,
-      models: autoGuests ? ['auto'] : guests,
-      ...(moderatorKey ? { moderator_model: moderatorKey } : {}),
+      autoGuests,
+      guests,
+      prefilledDefaultGuests,
+      moderatorKey,
       preset,
       angle,
       mode,
-    };
+    });
     addPending(topicKey, {
       id,
       text: cleanText,
