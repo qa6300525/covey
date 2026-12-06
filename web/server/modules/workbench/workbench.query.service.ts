@@ -1532,6 +1532,22 @@ export class WorkbenchQueryService {
         const model: string = str(payload.model).trim();
         if (!model || model.length > 200) throw new BadRequestException('probe_model 要 model');
       }
+    } else if (what === 'council') {
+      const preset = payload.preset === undefined ? '' : payload.preset;
+      if (typeof preset !== 'string' || !['', 'quick', 'debate', 'deep'].includes(preset.trim().toLowerCase())) {
+        throw new BadRequestException('council 的 preset 不合法');
+      }
+      const mode = payload.mode === undefined ? '' : payload.mode;
+      if (typeof mode !== 'string' || !['', 'chatroom', 'classic'].includes(mode.trim().toLowerCase())) {
+        throw new BadRequestException('council 的 mode 不合法');
+      }
+      const models = payload.models === undefined ? [] : payload.models;
+      if (!Array.isArray(models) || models.length > 4) {
+        throw new BadRequestException('council 的 models 最多 4 个模型');
+      }
+      if (!models.every((m: unknown) => typeof m === 'string' && m.trim().length > 0 && m.length <= 200)) {
+        throw new BadRequestException('council 的 models 里有不合法的模型名');
+      }
     }
   }
 
@@ -1607,11 +1623,13 @@ export class WorkbenchQueryService {
       if (!text) throw new BadRequestException('请先写清楚要讨论的问题');
       if (Array.from(text).length > 20000) throw new BadRequestException('话太长（最多 20000 字）');
       const models: unknown = payload.models;
-      if (!Array.isArray(models) || models.length > 4) {
-        throw new BadRequestException('models 要是自动选择的空数组或 1–4 个模型');
-      }
-      if (!models.every((m: unknown) => typeof m === 'string' && m.trim().length > 0 && m.length <= 200)) {
-        throw new BadRequestException('models 里有不合法的模型名');
+      if (models !== undefined) {
+        if (!Array.isArray(models) || models.length > 4) {
+          throw new BadRequestException('models 要是自动选择的空数组或 1–4 个模型');
+        }
+        if (!models.every((m: unknown) => typeof m === 'string' && m.trim().length > 0 && m.length <= 200)) {
+          throw new BadRequestException('models 里有不合法的模型名');
+        }
       }
       if (payload.rounds !== undefined && payload.rounds !== 1 && payload.rounds !== 2) {
         throw new BadRequestException('rounds 只能是 1 或 2');
