@@ -327,6 +327,23 @@ class StreamSubprocessTimeoutTest(unittest.TestCase):
                 time.sleep(0.05)
             self.assertFalse(alive(gc_pid))
 
+    def test_invalid_utf8_in_stdout_propagates_unicode_decode_error(self):
+        from covey.core.process import stream_subprocess_lines
+
+        program = (
+            "import os, time; os.write(1, b'begin\\n'); time.sleep(.1); "
+            "os.write(1, b'\\xff\\nfinished\\n')"
+        )
+        seen: list[str] = []
+        with self.assertRaises(UnicodeDecodeError):
+            stream_subprocess_lines(
+                [sys.executable, "-c", program],
+                stdin_text=None,
+                timeout=3,
+                on_line=seen.append,
+            )
+        self.assertEqual(seen, ["begin"])
+
 
 if __name__ == "__main__":
     unittest.main()
