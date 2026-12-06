@@ -338,6 +338,58 @@ class CouncilAgyTimeoutHardeningTests(unittest.TestCase):
             self.assertEqual(code, "stopped")
             self.assertEqual(sid, "")
 
+    def test_run_council_guest_turn_non_agy_keeps_original_readonly_instructions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            workdir = root / "repo"
+            state.mkdir()
+            workdir.mkdir()
+            seen: dict[str, str] = {}
+
+            class _FakeBackend:
+                def __init__(self, tag: str) -> None:
+                    self.tag = tag
+
+                def normalize_model_settings(self, _ctx, model, effort):
+                    return model, effort
+
+                def run(self, req):
+                    seen[self.tag] = str(req.instructions or "")
+                    return RunResult("ok", f"sid-{self.tag}", False)
+
+            codex_ctx = _agy_ctx(state, workdir, effort="medium")
+            agy_ctx = _agy_ctx(state, workdir, effort="high")
+            env = SimpleNamespace(
+                topics=SimpleNamespace(
+                    apps={
+                        "codex": SimpleNamespace(harness=SimpleNamespace(backend=_FakeBackend("codex"), context=codex_ctx)),
+                        "agy": SimpleNamespace(harness=SimpleNamespace(backend=_FakeBackend("agy"), context=agy_ctx)),
+                    }
+                )
+            )
+            with (
+                patch.object(app_mc.gateways, "for_model", return_value=None),
+                patch.object(app_mc, "AGY_LAUNCH_STAGGER_SECS", 0.0),
+            ):
+                ok_c, _, _, _ = app_mc.run_council_guest_turn(
+                    env, state, "mc-non-agy", 1,
+                    {"key": "codex:gpt-6-astra", "harness": "codex", "model": "gpt-6-astra"},
+                    "请核对项目实现", "请查看 README.md", workdir=workdir,
+                )
+                ok_a, _, _, _ = app_mc.run_council_guest_turn(
+                    env, state, "mc-non-agy", 2,
+                    {"key": "agy:gemini-4-neon", "harness": "agy", "model": "gemini-4-neon"},
+                    "请核对项目实现", "请查看 README.md", workdir=workdir,
+                )
+
+            self.assertTrue(ok_c)
+            self.assertTrue(ok_a)
+            self.assertNotIn("禁止执行命令与联网搜索", seen["codex"])
+            self.assertNotIn(app_mc._COUNCIL_RO_SYSTEM_NOTE, seen["codex"])
+            self.assertIn("只能只读查看代码或文件", seen["codex"])
+            self.assertIn("禁止执行命令与联网搜索", seen["agy"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -51,6 +51,9 @@ _AGY_NEXT_LAUNCH_MONO = 0.0
 _STOP_EVENTS: dict[str, threading.Event] = {}
 # Only synthesizing councils are polled. The Bridge rebuilds this set once on cold start.
 _SYNTHESIS: set[tuple[Path, str, str]] = set()
+_COUNCIL_BASE_RO_SYSTEM_NOTE = (
+    "\n\n【严格只读约束】你正处于多模型讨论聊天室发言，只能只读查看代码或文件，严禁修改任何文件、严禁执行写操作命令或调用提问弹窗。"
+)
 _COUNCIL_RO_SYSTEM_NOTE = (
     "\n\n【严格只读约束】你正处于多模型讨论聊天室发言，禁止执行命令与联网搜索，"
     "严禁修改任何文件、调用子代理或提问弹窗，请直接基于题面与背景包作答。"
@@ -1065,7 +1068,7 @@ def run_council_guest_turn(
                 if atext:
                     streamed[0] = atext[:12000]
 
-        ro_system = system + _COUNCIL_RO_SYSTEM_NOTE
+        ro_system = system + (_COUNCIL_RO_SYSTEM_NOTE if harness == "agy" else _COUNCIL_BASE_RO_SYSTEM_NOTE)
         if harness == "agy" and not _wait_agy_launch_slot(stop_ev):
             return False, "", "stopped", seen_sid[0]
         res = normalize_run_result(
