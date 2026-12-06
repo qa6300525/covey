@@ -441,6 +441,11 @@ class Collector:
             # A pinned topic stays on the page however long it has been quiet (置顶, core/topic_pins.py): not only the TOPIC_DAYS ones.
             self.pass_left = [topic for topic, records_ in jobs.items()
                               if topic in skip or topic in self.pinned or self.recent(records_, now)]
+            # Council-only topics (e.g. butler direct council with no main job records yet) must also be seen by the pass.
+            council_only = core_council.council_topic_ids(state, chat_id=chat, since=now - TOPIC_DAYS * 86400)
+            for topic in sorted(council_only):
+                if topic not in jobs and topic not in self.pass_left:
+                    self.pass_left.append(topic)
             # The topics only that pass looks at: once it ends they are forgotten as pushed, so the next pass does not delete them.
             self.backfill_extra = {("topic", topic) for topic in jobs if topic not in self.pass_left} if backfill else set()
             self.pass_left += [key for _, key in sorted(self.backfill_extra)]
@@ -792,8 +797,14 @@ class Collector:
     def topic_items(self, state, chat, topic, records, now) -> list:
         butler = topic == butler_topic_id(chat)
         project = self.leads.get(topic)  # The record of the project this topic leads (COVEY_PROJECTS=1).
-        if not records and not ((butler or project) and self.rows(state, topic)):
-            return []  # A topic with no task has nothing the page shows (and a name the page made up is not looked up).
+        raw_councils = []
+        if not butler:
+            try:
+                raw_councils = core_council.list_councils(state, topic)
+            except (OSError, ValueError):  # never block topic sync
+                raw_councils = []
+        if not records and not raw_councils and not ((butler or project) and self.rows(state, topic)):
+            return []  # A topic with no task or council has nothing the page shows (and a name the page made up is not looked up).
         asking = sorted(directory_store(state / "questions").query(chat_id=chat, topic_id=topic), key=lambda pair: pair[1].get("created_at") or 0)
         questions = [row for _, row in asking]
         latest = next((record for record in reversed(records) if not board_read.unrun(record)), None)
@@ -824,7 +835,15 @@ class Collector:
         subagents_only = (not (butler or project) and live_sub > 0
                           and not any(record.get("status") in RUNNING for record in records)
                           and not (starts or any(board_read.asks(row) for row in questions)))
-        word = self.word(records, latest, questions, starts, subagents=subagents_only)
+        council_state = ""
+        if raw_councils:
+            if any(c.get("status") == "awaiting_owner" for c in raw_councils):
+                council_state = "awaiting_owner"
+            elif any(c.get("status") in ("running", "synthesizing") for c in raw_councils):
+                council_state = "running"
+            elif not records:
+                council_state = str(raw_councils[-1].get("status") or "")
+        word = self.word(records, latest, questions, starts, subagents=subagents_only, council_state=council_state)
         self.states[topic] = word
         label, title = ("", BUTLER_TITLE) if butler else ("", LEAD_TITLE) if project else self.label_of(state, topic)
         data, stamp = self.kept_json(topic_file(state, topic))
@@ -833,6 +852,12 @@ class Collector:
         self.put_ran_with(turns, records, data)
         number = int(label[1:]) if label[1:].isdigit() else 0
         updated = max((epoch_seconds(record.get("updated_at")) or 0 for record in records), default=0)
+        if raw_councils:
+            council_updated = max(
+                (int(float(c.get("updated_at") or c.get("created_at") or 0)) for c in raw_councils),
+                default=0,
+            )
+            updated = max(updated, council_updated)
         ran = [record for record in records if not board_read.unrun(record)]
         # Waiting for 开始, it runs with what its launch card has chosen, not the binding it was given to wait with (the
         # default Harness and workspace of a reply that opened it, 2026-11-21 T622: Codex and the default workspace on the
@@ -851,6 +876,10 @@ class Collector:
             "kind": "butler" if butler else "lead" if project else "topic", "round": len(ran)}
         if ran:
             body["started_at"] = board_read.started_at(ran[0])
+        elif raw_councils:
+            first_c = int(float(raw_councils[0].get("created_at") or 0))
+            if first_c:
+                body["started_at"] = first_c
         context = next((turn["context"] for turn in reversed(turns) if turn.get("context")), None)
         if context:
             body["context"] = context
@@ -865,7 +894,8 @@ class Collector:
                                                now=now or time.time())
             if found_session:
                 body["session"] = found_session
-        body["tone"] = self.tone(records, latest, questions, body["unseen"], body.get("progress"), starts, subagents=subagents_only)
+        body["tone"] = self.tone(records, latest, questions, body["unseen"], body.get("progress"), starts,
+                                 subagents=subagents_only, council_state=council_state)
         # 终结 on the page (core/web_ended.py): 已停止 until a newer task, whatever the board's switches.
         if not (butler or project) and body["tone"] in web_ended.ENDABLE:
             newest = max(records, key=lambda r: int(r.get("job_id") or 0), default=None)
@@ -876,6 +906,7 @@ class Collector:
         if topic in self.pinned and not (butler or project):
             body["pinned_at"] = self.pinned[topic]  # v59: 置顶 on the page's sidebar, when (core/topic_pins.py).
         if not (butler or project) and topic in self.archived and not starts and live is None and not subagents_only \
+                and council_state not in ("running", "awaiting_owner") \
                 and not any(row.get("status", "pending") in OPEN_QUESTIONS for row in questions):
             newest_job = max((board_read.job_number(r) for r in records), default=0)
             if core_web_archive.holds(self.archived[topic], newest_job):
@@ -908,16 +939,15 @@ class Collector:
         if subagents_only:
             body["subagents_only"] = True
         if not butler:
-            try:
-                raw_councils = core_council.list_councils(state, topic)
-                if raw_councils:
+            if raw_councils:
+                try:
                     by_job = {str(r.get("job_id") or ""): r for r in records if r.get("job_id")}
                     body["councils"] = [
                         core_council.web_view(c, synth_job=by_job.get(str(c.get("synth_job_id") or "")))
                         for c in raw_councils
                     ]
-            except (OSError, ValueError):  # never block topic sync
-                pass
+                except (OSError, ValueError):  # never block topic sync
+                    pass
             try:
                 raw_queued = core_queued.list_items(state, topic)
                 if raw_queued:
@@ -1085,7 +1115,7 @@ class Collector:
         return invited_subagents.live_subagents(topic)
 
     @staticmethod
-    def word(records, latest, questions, starts=False, *, subagents=False) -> str:
+    def word(records, latest, questions, starts=False, *, subagents=False, council_state="") -> str:
         """The topic's state word. 等你 for 等我 (core/board_read.py waits: a question that ``asks``, or ``starts``, its
         task waiting for 开始 on a launch card); running is what RUNNING says, or ``subagents`` (only its @-model
         subagents run); a ``continued`` turn's outcome is its follow-up's, so the turn before it speaks; any other
@@ -1094,16 +1124,26 @@ class Collector:
             return "等你"
         if subagents or any(record.get("status") in RUNNING for record in records):
             return "在做"
+        if council_state == "awaiting_owner":
+            return "等你"
+        if council_state == "running":
+            return "在做"
         if latest is not None and latest.get("status") == "continued":
             latest = next((record for record in reversed(records) if record.get("status") in STATE_WORDS), None)
         if latest is not None and board_read.set_aside(latest, questions):
             latest = {**latest, "status": "done"}  # Its question set aside (不处理): a turn that ended, no 等你.
         if latest is None:
+            if council_state == "done":
+                return "做完"
+            if council_state == "stopped":
+                return "已停止"
+            if council_state == "failed":
+                return "失败"
             return "已停止" if never_started(records) else "空闲"
         return STATE_WORDS.get(latest.get("status"), "空闲")
 
     @staticmethod
-    def tone(records, latest, questions, unseen, progress, starts=False, *, subagents=False) -> str:
+    def tone(records, latest, questions, unseen, progress, starts=False, *, subagents=False, council_state="") -> str:
         """The topic's state as a core/look.py STATES key (data contract v5 ``tone``): the page colours by it, and says
         its word. As ``word`` reads the records, and more: 可能卡住 for a running turn that may be stuck, 有结果 for an
         ended one not seen (``unseen``) and 做完 once seen, 停住了 for a failed one or an abnormal stop,
@@ -1118,13 +1158,23 @@ class Collector:
             return look.record_tone(live, stuck=bool((progress or {}).get("maybe_stuck")))
         if subagents:
             return "running"
+        if council_state == "awaiting_owner":
+            return "waiting"
+        if council_state == "running":
+            return "running"
         if latest is not None and latest.get("status") == "continued":
             latest = next((record for record in reversed(records) if record.get("status") in STATE_WORDS), None)
         if latest is not None and board_read.set_aside(latest, questions):
             latest = {**latest, "status": "done"}  # As ``word``.
-        if latest is None and never_started(records):
-            return "cancelled"  # Nothing ever ran and the last task was cancelled before it started: 已停止, not 空闲.
-        if latest is None or latest.get("status") not in STATE_WORDS:
+        if latest is None:
+            if council_state == "done":
+                return "unseen" if unseen else "done"
+            if council_state == "stopped":
+                return "cancelled"
+            if council_state == "failed":
+                return "failed"
+            return "cancelled" if never_started(records) else "idle"
+        if latest.get("status") not in STATE_WORDS:
             return "idle"
         return look.record_tone(latest, seen=not unseen)
 

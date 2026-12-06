@@ -1218,7 +1218,7 @@ def _enqueue_council_synthesis(
             if not changed_m:
                 return
             if verdict:
-                synth_msg_id = f"web-council-synth-{council_id}"
+                synth_msg_id = f"council-synth-{council_id}"
                 remember_topic_message(state, topic_id, chat, synth_msg_id)
                 where_m = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": synth_msg_id})
                 append_history(
@@ -1232,7 +1232,7 @@ def _enqueue_council_synthesis(
         threading.Thread(target=_custom_mod_worker, name=f"council-mod-{council_id[:12]}", daemon=True).start()
         return True
 
-    synth_msg_id = f"web-council-synth-{council_id}"
+    synth_msg_id = f"council-synth-{council_id}"
     queued = None
     enqueue_err = ""
     try:
@@ -1245,6 +1245,11 @@ def _enqueue_council_synthesis(
             synth_msg_id,
             prompt_content=synth_prompt,
             sender_id=owner,
+            source=turn_source.make(
+                turn_source.COUNCIL_SYNTH,
+                asserted_by=turn_source.PARTY_BRIDGE,
+                origin={"topic": topic_id, "chat": chat},
+            ),
         )
     except Exception as exc:  # noqa: BLE001 - never leave council stuck in orphan synthesizing
         enqueue_err = f"{type(exc).__name__}: {str(exc)[:120]}"
@@ -2247,6 +2252,9 @@ def _run_chatroom_council_bg(
         mod_harness = str((record.get("moderator") or {}).get("harness") or "")
 
         local_facts = council_shared.local_topic_facts(state, topic_id)
+        handoff_ctx = str(record.get("handoff_context") or "").strip()
+        if handoff_ctx:
+            local_facts = f"{local_facts}\n\n{handoff_ctx}".strip() if local_facts else handoff_ctx
         ext_context = _read_context_file(
             str(record.get("context_file") or ""),
             workdir=workdir,
@@ -2478,6 +2486,9 @@ def _run_council_bg(
 
         # Stage 0: gather deterministic topic/project facts + optional read-only main-model codebase brief
         local_facts = council_shared.local_topic_facts(state, topic_id)
+        handoff_ctx = str(record.get("handoff_context") or "").strip()
+        if handoff_ctx:
+            local_facts = f"{local_facts}\n\n{handoff_ctx}".strip() if local_facts else handoff_ctx
         ext_context = _read_context_file(
             str(record.get("context_file") or ""),
             workdir=workdir,
@@ -2747,13 +2758,14 @@ def start_council(
     raw_focus = payload.get("focus_points")
     focus_points = [str(x).strip()[:200] for x in raw_focus if str(x).strip()][:5] if isinstance(raw_focus, list) else []
     context_file = str(payload.get("context_file") or "").strip()
+    handoff_context = str(payload.get("handoff_context") or "").strip()[:12000]
 
     with council_shared.claim_topic_start(topic_id):
         # Reject if this topic already has an active main job, active council, or active @model batch
         topic_jobs = env.runtime.jobs.topic_jobs(topic_id, chat)
         if any(getattr(j, "status", "") in RUNNING for j in topic_jobs):
             raise ValueError("当前话题正在执行中，等这一轮结束后再发起多模型讨论")
-        if topic_id in store_mc.active_topic_ids(state):
+        if store_mc.topic_council_active(state, topic_id):
             raise ValueError("当前话题已有一场正在进行的多模型讨论")
         if invited_subagents.holds_queue(topic_id):
             raise ValueError("当前话题还有 @模型 子 Agent 正在执行，等结束后再发起多模型讨论")
@@ -2918,6 +2930,7 @@ def start_council(
             moderator_model=mod_model,
             moderator_custom=mod_custom,
             context_file=context_file,
+            handoff_context=handoff_context,
             tiebreakers=tiebreaker_parts,
         )
         store_mc.save_council(state, topic_id, record)
@@ -3261,6 +3274,31 @@ def stop_council(
     _notify = _council_notifier(env, ctx, topic_id, council_id, on_update=on_update, refresh_card=True, create_card=False)
     _notify()
     return "已停止多模型讨论"
+
+
+def stop_topic_councils(
+    state: Path,
+    topic_id: str,
+    *,
+    env=None,
+    ctx=None,
+    on_update=None,
+) -> int:
+    """Stop every active multi-model council in ``topic_id``; returns the number of councils stopped."""
+    stopped = 0
+    for rec in store_mc.list_councils(state, topic_id):
+        if rec.get("status") not in store_mc.ACTIVE_STATUSES:
+            continue
+        cid = str(rec.get("id") or "").strip()
+        if not cid:
+            continue
+        try:
+            res = stop_council(state, topic_id, cid, env=env, ctx=ctx, on_update=on_update)
+            if "已停止" in res:
+                stopped += 1
+        except ValueError:
+            continue
+    return stopped
 
 
 def _checkpoint_council_id(spec: dict[str, Any], jkey: str) -> str:

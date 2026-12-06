@@ -639,10 +639,16 @@ class Ops:
             raise ValueError("这个话题不认识，或不在你的私聊里，或已经结束")
         if is_butler_root(topic, chat):
             raise ValueError("管家的对话不能终结")
+        from covey.core import model_council as core_council
         done = []
-        if self.runtime.jobs.topic_jobs(topic, chat):
+        if self.runtime.jobs.topic_jobs(topic, chat) or core_council.topic_council_active(state, topic):
+            has_jobs = bool(self.runtime.jobs.topic_jobs(topic, chat))
+            has_council = core_council.topic_council_active(state, topic)
             self.stop(state, chat, row, {})
-            done.append("停了在做的任务")
+            if has_jobs:
+                done.append("停了在做的任务")
+            if has_council:
+                done.append("停了多模型讨论")
         records = sorted(topic_job_records(state, topic, chat_id=chat), key=lambda r: int(r.get("job_id") or 0))
         pending = [r for r in records if auto_retry.pending(r)]
         for record in pending:
@@ -855,11 +861,12 @@ class Ops:
                 elif auto_retry.cancel(None, ctx, record, "stopped"):
                     cancelled_retries += 1
         from covey.app.launch import close_open_launches
-        from covey.app import invited_subagents
+        from covey.app import invited_subagents, model_council as app_council
         touch = (lambda: self.on_touch(topic)) if self.on_touch is not None else None
         stopped_subs = invited_subagents.stop_topic_subagents(state, topic, on_update=touch)
+        stopped_councils = app_council.stop_topic_councils(state, topic, env=self.env, ctx=ctx, on_update=touch)
         starts = bool(board_read.launch_card(state, topic, chat))
-        if job is None and not waiting and not starts and stopped_subs == 0 and cancelled_retries == 0:
+        if job is None and not waiting and not starts and stopped_subs == 0 and stopped_councils == 0 and cancelled_retries == 0:
             if lead and not was_lead_paused:
                 return "已暂停负责人自动开轮；给负责人发消息可继续"
             recent = self._latest_recent_ended(records, time.time())
@@ -876,6 +883,8 @@ class Ops:
             said.append("已取消待执行的自动重试")
         if stopped_subs > 0:
             said.append(f"已停止 {stopped_subs} 个受邀子 Agent")
+        if stopped_councils > 0:
+            said.append(f"已停止 {stopped_councils} 场多模型讨论")
         if job is not None:
             now_mono = time.monotonic()
             # Prune old entries so the dict stays tiny.
@@ -1494,7 +1503,7 @@ class Ops:
         (queued_inputs.RETRY_SECONDS); after queued_inputs.MAX_ATTEMPTS, or once the submission refused it outright,
         the topic waits for the owner."""
         import os
-        from covey.core import web_ended
+        from covey.core import model_council as core_council, web_ended
         from covey.core.history_storage import recent_history
         from covey.core.statuses import RUNNING
         drained: list[str] = []
@@ -1509,6 +1518,8 @@ class Ops:
                 continue
             if self.subagents_hold(topic):
                 continue  # Its @-model subagents run or have not handed over yet: the queue goes after their handover.
+            if core_council.topic_council_active(state, topic):
+                continue  # Hold queued inputs while a multi-model council is active in this topic.
             with resource_lock("web-ended-topic", f"{Path(state).resolve()}:{chat}:{topic}"):
                 topic_jobs = self.runtime.jobs.topic_jobs(topic, chat)
                 if any(job_stage(j) != "ended" for j in topic_jobs):

@@ -46,7 +46,7 @@ def _make_chatroom_harness(root: Path, *, topic_id: str = "t186_topic", chat_id:
         def event_context(self, _ctx, _evt):
             return SimpleNamespace(topic_id=topic_id, history_path=history_path)
 
-        def enqueue_chat_job(self, where, text, chat, msg_id, *, prompt_content="", sender_id=""):
+        def enqueue_chat_job(self, where, text, chat, msg_id, *, prompt_content="", sender_id="", source=None):
             job_id = 9800 + len(enqueued) + 1
             enqueued.append({"job_id": job_id, "topic_id": where.topic_id, "text": text, "msg_id": msg_id})
             return SimpleNamespace(job_id=job_id)
@@ -370,7 +370,7 @@ class CouncilS8EarlyDecideTests(unittest.TestCase):
                 def event_context(self, _ctx, _evt):
                     return SimpleNamespace(topic_id=topic_id, history_path=base_ctx.history_path)
 
-                def enqueue_chat_job(self, where, text, chat, msg_id, *, prompt_content="", sender_id=""):
+                def enqueue_chat_job(self, where, text, chat, msg_id, *, prompt_content="", sender_id="", source=None):
                     enqueue_entered.set()
                     release_enqueue.wait(timeout=5.0)
                     job_id = 9900 + len(enqueued) + 1

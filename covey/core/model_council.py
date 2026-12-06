@@ -312,6 +312,63 @@ def active_topic_ids(state_dir: Path | str) -> set[str]:
     return active
 
 
+def topic_council_active(state_dir: Path | str, topic_id: str) -> bool:
+    """Unified single-topic gate: whether ``topic_id`` currently has an active multi-model council."""
+    from covey.core.jobs import topic_job_records
+    from covey.core.statuses import RUNNING
+
+    tid = str(topic_id or "").strip()
+    if not tid:
+        return False
+    rows = list_councils(state_dir, tid)
+    if not rows:
+        return False
+    jobs: list[dict[str, Any]] | None = None
+    for data in rows:
+        st = data.get("status")
+        if st in ("running", "awaiting_owner"):
+            return True
+        if st == "synthesizing":
+            sjid = str(data.get("synth_job_id") or "")
+            if not sjid:
+                return True
+            if jobs is None:
+                jobs = topic_job_records(Path(state_dir), tid)
+            sjob = next((r for r in jobs if str(r.get("job_id") or "") == sjid), None)
+            if sjob is None or sjob.get("status") in RUNNING:
+                return True
+    return False
+
+
+def council_topic_ids(state_dir: Path | str, *, chat_id: str = "", since: float = 0.0) -> set[str]:
+    """Return topic IDs that have at least one council record (optionally filtered by ``chat_id`` and ``since``)."""
+    state = Path(state_dir)
+    topics_root = state / "topics"
+    out: set[str] = set()
+    try:
+        with os.scandir(topics_root) as it:
+            for entry in it:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                cdir = Path(entry.path) / FOLDER
+                if not cdir.is_dir():
+                    continue
+                tid = entry.name
+                rows = list_councils(state, tid)
+                if not rows:
+                    continue
+                if since > 0 and max((float(r.get("updated_at") or r.get("created_at") or 0.0) for r in rows), default=0.0) < since:
+                    continue
+                if chat_id:
+                    tdata = read_object(Path(entry.path) / "topic.json")
+                    if str(tdata.get("chat_id") or "") != str(chat_id):
+                        continue
+                out.add(tid)
+    except OSError:
+        return out
+    return out
+
+
 def make_council(
     *,
     council_id: str,
@@ -332,6 +389,7 @@ def make_council(
     moderator_model: str = "",
     moderator_custom: bool = False,
     context_file: str = "",
+    handoff_context: str = "",
     tiebreakers: list[dict[str, str]] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
@@ -394,6 +452,7 @@ def make_council(
         "guest_sessions": {},
         "card": {},
         "context_file": str(context_file or ""),
+        **({"handoff_context": str(handoff_context).strip()} if str(handoff_context or "").strip() else {}),
         "tiebreakers": [
             {
                 "key": str(t["key"]),

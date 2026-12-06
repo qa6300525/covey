@@ -35,12 +35,13 @@ OWNER = "owner"  # The owner's own message, stamped (no release stamps it yet: t
 ASK = "collab_ask"  # 协作咨询: one participant asks another, which answers in its own session, held to reading.
 REPLY = "collab_reply"  # 协作答复续接: the integrator's turn that goes on once the answers are in; its own delivery.
 HANDOVER = "handover"  # A butler turn for an owner's request a topic could not do (开专项, 停别的话题, 收进专项).
+COUNCIL_SYNTH = "council_synth"  # Multi-model council synthesis turn: machine-assembled prompt, not the owner's words.
 MALFORMED = "?"  # A field that is not an object, or whose kind is not a string.
-KINDS = frozenset({OWNER, ASK, REPLY, HANDOVER})
+KINDS = frozenset({OWNER, ASK, REPLY, HANDOVER, COUNCIL_SYNTH})
 # The kinds this release runs, LEGACY aside. A package that runs another adds it here: ``handover`` since 话题转交管家
 # (app/butler_asks.py) queues such a turn of the butler's; the two of 协作 since app/collab_flow.py queues them (with the
 # switch, on a Harness that declares NEEDS: its consumers ask ``behavior``).
-RUNS = frozenset({OWNER, HANDOVER, ASK, REPLY})
+RUNS = frozenset({OWNER, HANDOVER, ASK, REPLY, COUNCIL_SYNTH})
 SWITCHED = frozenset({ASK, REPLY})  # Run only with SWITCH on.
 # HarnessCapabilities fields each kind needs: an ask runs in a fork of its helper's session held to CONSULT
 # (app/collab_channel.py; with no session to fork, from the helper's record). A continuation is the integrator's own turn in
@@ -89,6 +90,8 @@ BEHAVIOR = {
                     owner_send=True),
     HANDOVER: Behavior(owner_words=True, answers_questions=False, steers=False, read_only=False, own_delivery=True,
                        owner_send=False),
+    COUNCIL_SYNTH: Behavior(owner_words=False, answers_questions=False, steers=False, read_only=False,
+                            own_delivery=True, owner_send=False),
 }
 
 

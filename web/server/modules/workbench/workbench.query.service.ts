@@ -595,11 +595,9 @@ export class WorkbenchQueryService {
     const settingsSnap = await this.snapshotData(nodeStateName('settings', node));
     const ops = arr<unknown>(settingsSnap?.ops).filter((x: unknown): x is string => typeof x === 'string');
     const supportsCoveyArchive: boolean = ops.includes('topic_archive');
-    const cur = await this.archiveState();
     const nowSec: number = Date.now() / 1000;
+    const at: string = new Date().toISOString();
     if (supportsCoveyArchive) {
-      cur.legacy.delete(k);
-      cur.overrides[k] = { archived, at: nowSec };
       const opId = `arch-${Math.random().toString(36).slice(2, 10)}-${Date.now().toString(36)}`;
       const opPayload: Record<string, unknown> = { archived, ...(cleanWhy ? { why: cleanWhy } : {}), ...(node ? { _node: node } : {}) };
       await this.db.execute(
@@ -608,17 +606,73 @@ export class WorkbenchQueryService {
           on conflict (op_id) do nothing`,
       );
       this.wake?.notifyInbox();
+      const initVal: string = JSON.stringify({ keys: [], overrides: { [k]: { archived, at: nowSec } }, at });
+      await this.db.execute(
+        sql`insert into outbox(op_id, kind, topic_key, project_key, payload, state, message)
+          values ('web-archived-topics', 'archive_state', null, null, ${initVal}::jsonb, 'done', '')
+          on conflict (op_id) do update set
+            payload = jsonb_build_object(
+              'keys',
+              (select coalesce(jsonb_agg(elem), '[]'::jsonb)
+                from jsonb_array_elements(
+                  case when jsonb_typeof(outbox.payload->'keys') = 'array' then outbox.payload->'keys' else '[]'::jsonb end
+                ) as elem
+                where elem <> to_jsonb(${k}::text)),
+              'overrides',
+              jsonb_set(
+                case when jsonb_typeof(outbox.payload->'overrides') = 'object' then outbox.payload->'overrides' else '{}'::jsonb end,
+                array[${k}::text],
+                jsonb_build_object('archived', ${archived}::boolean, 'at', ${nowSec}::double precision),
+                true
+              ),
+              'at', ${at}::text
+            ),
+            state = 'done',
+            _updated_at = now()`,
+      );
+    } else if (archived) {
+      const initVal: string = JSON.stringify({ keys: [k], overrides: {}, at });
+      await this.db.execute(
+        sql`insert into outbox(op_id, kind, topic_key, project_key, payload, state, message)
+          values ('web-archived-topics', 'archive_state', null, null, ${initVal}::jsonb, 'done', '')
+          on conflict (op_id) do update set
+            payload = jsonb_build_object(
+              'keys',
+              (select coalesce(jsonb_agg(elem), '[]'::jsonb)
+                from jsonb_array_elements(
+                  case when jsonb_typeof(outbox.payload->'keys') = 'array' then outbox.payload->'keys' else '[]'::jsonb end
+                ) as elem
+                where elem <> to_jsonb(${k}::text)) || jsonb_build_array(${k}::text),
+              'overrides',
+              (case when jsonb_typeof(outbox.payload->'overrides') = 'object' then outbox.payload->'overrides' else '{}'::jsonb end)
+                - ${k}::text,
+              'at', ${at}::text
+            ),
+            state = 'done',
+            _updated_at = now()`,
+      );
     } else {
-      if (archived) cur.legacy.add(k);
-      else cur.legacy.delete(k);
-      delete cur.overrides[k];
+      const initVal: string = JSON.stringify({ keys: [], overrides: {}, at });
+      await this.db.execute(
+        sql`insert into outbox(op_id, kind, topic_key, project_key, payload, state, message)
+          values ('web-archived-topics', 'archive_state', null, null, ${initVal}::jsonb, 'done', '')
+          on conflict (op_id) do update set
+            payload = jsonb_build_object(
+              'keys',
+              (select coalesce(jsonb_agg(elem), '[]'::jsonb)
+                from jsonb_array_elements(
+                  case when jsonb_typeof(outbox.payload->'keys') = 'array' then outbox.payload->'keys' else '[]'::jsonb end
+                ) as elem
+                where elem <> to_jsonb(${k}::text)),
+              'overrides',
+              (case when jsonb_typeof(outbox.payload->'overrides') = 'object' then outbox.payload->'overrides' else '{}'::jsonb end)
+                - ${k}::text,
+              'at', ${at}::text
+            ),
+            state = 'done',
+            _updated_at = now()`,
+      );
     }
-    const val: string = JSON.stringify({ keys: [...cur.legacy], overrides: cur.overrides, at: new Date().toISOString() });
-    await this.db.execute(
-      sql`insert into outbox(op_id, kind, topic_key, project_key, payload, state, message)
-        values ('web-archived-topics', 'archive_state', null, null, ${val}::jsonb, 'done', '')
-        on conflict (op_id) do update set payload = excluded.payload, state = 'done', _updated_at = now()`,
-    );
     return { ok: true, key: k, archived };
   }
 
@@ -1531,6 +1585,34 @@ export class WorkbenchQueryService {
       } else {
         const model: string = str(payload.model).trim();
         if (!model || model.length > 200) throw new BadRequestException('probe_model 要 model');
+      }
+    } else if (what === 'model_pricing') {
+      const action: string = payload.action === undefined ? 'set' : str(payload.action).trim().toLowerCase();
+      if (action !== 'set' && action !== 'reset') {
+        throw new BadRequestException('model_pricing 的 action 只能是 set 或 reset');
+      }
+      const modelKey: string = str(payload.model_key).trim();
+      if (!modelKey || modelKey.length > 200) {
+        throw new BadRequestException('model_pricing 要 model_key');
+      }
+      if (action === 'set') {
+        const rate = payload.rate;
+        if (!rate || typeof rate !== 'object' || Array.isArray(rate)) {
+          throw new BadRequestException('model_pricing set 要 rate 对象');
+        }
+        const rateObj = rate as Record<string, unknown>;
+        for (const field of ['input', 'output'] as const) {
+          const v = rateObj[field];
+          if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
+            throw new BadRequestException(`model_pricing 的 rate.${field} 必须是非负数字`);
+          }
+        }
+        for (const field of ['cache_read', 'cache_write'] as const) {
+          const v = rateObj[field];
+          if (v !== undefined && (typeof v !== 'number' || !Number.isFinite(v) || v < 0)) {
+            throw new BadRequestException(`model_pricing 的 rate.${field} 必须是非负数字`);
+          }
+        }
       }
     }
   }

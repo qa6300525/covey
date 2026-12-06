@@ -399,8 +399,8 @@ def after_job(gateway, app, job, ctx) -> None:
     butler_asks.collect(gateway, job, ctx)  # The turn's ask_butler: handed to the butler (off without COVEY_PROJECTS=1).
     butler_asks.answered(gateway, job, ctx)  # The butler's answer to a topic's ask: a line in that topic's thread.
     collab_after(gateway, job, ctx)  # 协作: an ask settled, a continuation's end, a turn's collab_ask (COVEY_COLLAB=1).
+    council_after(gateway, job, ctx)  # Checkpoint-requested native council handoff: start before project thread_end receipt.
     _settle_after_runner(gateway, job, ctx)  # Project settlement, revisits, and butler quote relay in original order.
-    council_after(gateway, job, ctx)  # Checkpoint-requested native council handoff.
 
 
 def end_stranded(gateway, ctx) -> None:

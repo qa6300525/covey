@@ -705,13 +705,17 @@ def after_runner(log, state_dir, job) -> None:
         status = str(record.get("status") or "")
         if status not in COUNTED or not turn_source.behavior(record).own_delivery:
             return  # Nor a 协作 ask's turn: its collaboration writes the lead's receipt (app/collab_flow.py), no thread_end.
+        from covey.core import model_council as core_council
+
         ended = found.role == projects.MEMBER and status in RECEIPT_ENDS
         held = ended and topic_first.enabled() and record.get("auto_retry_state") in RETRY_AHEAD
         quiet = ended and not held and topic_first.enabled() and revisits.quiet_turn(state_dir, record)
+        council_live = ended and not held and not quiet and core_council.topic_council_active(state_dir, topic)
         also = (lambda data: hold_end(data, key, topic, time.time())) if held else None
         first = count_tokens(state_dir, found.id, key, record_tokens(record), also=also)
-        if first and ended and (held or quiet):
-            log(f"project receipt held job=#{record.get('job_id')}: " + ("its retry is to come" if held else "a quiet look"))
+        if first and ended and (held or quiet or council_live):
+            why_hold = "its retry is to come" if held else "a quiet look" if quiet else "a multi-model council started"
+            log(f"project receipt held job=#{record.get('job_id')}: {why_hold}")
         elif first and ended:
             end_receipt(state_dir, found.id, topic, key, record)
         elif first and found.role == projects.MEMBER and status == "waiting_user" and topic_first.enabled() and not triage.enabled():

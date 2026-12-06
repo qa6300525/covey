@@ -245,7 +245,7 @@ class CouncilOptimizationTests(unittest.TestCase):
             started_calls.append({"topic_id": tid, "payload": payload})
             return "已开启讨论聊天室（受邀：GPT-6.2 Astra、Gemini 4 Neon）"
 
-        env.council_cards = SimpleNamespace(start_council=fake_start)
+        env.council_start = fake_start
         with (
             patch.object(butler_topics, "config_line", return_value="claude"),
             patch.object(butler_topics, "_place", return_value=None),
@@ -261,9 +261,12 @@ class CouncilOptimizationTests(unittest.TestCase):
         self.assertEqual(len(started_calls), 1)
         self.assertEqual(started_calls[0]["payload"]["preset"], "debate")
         received = started_calls[0]["payload"]["text"]
-        self.assertIn("讨论一下方案", received)
-        self.assertIn(owner.words, received)
-        carried = parse_attachment_block(received)
+        handoff_ctx = started_calls[0]["payload"].get("handoff_context", "")
+        self.assertEqual(received, "讨论一下方案")
+        self.assertNotIn("[Bridge 说明]", received)
+        self.assertIn(owner.words, handoff_ctx)
+        self.assertNotIn("[Bridge 说明]", handoff_ctx)
+        carried = parse_attachment_block(handoff_ctx)
         self.assertEqual(len(carried), 1)
         self.assertEqual(Path(carried[0].path).parent, state / "topics" / topic_id / "incoming_media")
         self.assertEqual(Path(carried[0].path).read_text(encoding="utf-8"), "附件里的验收条件")

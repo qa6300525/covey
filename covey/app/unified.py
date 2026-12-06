@@ -321,6 +321,7 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             self.council_cards = CouncilCards(self.runtime, self.topics, self.messenger, self.voice)
             self.council_cards.env = self.butler_env
             self.butler_env.council_cards = self.council_cards
+            self.butler_env.council_start = model_council.start_council
             self.council_after = model_council.after_runner
             self.butler_env.web_touch = self.web_sync._touch_topic
             self.topics.butler_env = self.butler_env

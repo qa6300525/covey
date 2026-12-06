@@ -16,11 +16,11 @@ from covey.app.runner_spawn import dump_job, load_job
 from covey.core import turn_source
 from covey.core.harness import HarnessCapabilities
 from covey.core.jobs import BridgeReplyJob, find_job_record, record_bridge_job_state
-from covey.core.turn_source import ASK, HANDOVER, LEGACY, MALFORMED, OWNER, REPLY
+from covey.core.turn_source import ASK, COUNCIL_SYNTH, HANDOVER, LEGACY, MALFORMED, OWNER, REPLY
 
 REPO = Path(__file__).resolve().parent.parent
 FULL = HarnessCapabilities(read_only=True, collab=True)
-ALL_KINDS = frozenset({OWNER, ASK, REPLY, HANDOVER})
+ALL_KINDS = frozenset({OWNER, ASK, REPLY, HANDOVER, COUNCIL_SYNTH})
 
 
 def asked(**extra):
@@ -99,7 +99,7 @@ class KindsTest(unittest.TestCase):
         self.assertFalse(handover.answers_questions)
         self.assertEqual(set(turn_source.BEHAVIOR), {LEGACY, *ALL_KINDS})
         self.assertEqual(turn_source.KINDS, ALL_KINDS)
-        self.assertEqual(turn_source.RUNS, {OWNER, HANDOVER, ASK, REPLY})
+        self.assertEqual(turn_source.RUNS, {OWNER, HANDOVER, ASK, REPLY, COUNCIL_SYNTH})
 
     def test_the_first_item_with_a_source_decides(self):
         job = BridgeReplyJob(job_id=1, user_text="", chat_id="c", message_id="om_1", timeout=0)

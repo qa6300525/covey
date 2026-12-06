@@ -461,6 +461,12 @@ def topic_start(env, request):
             return reply(False, plan)
         # A worktree takes minutes to check out; the launch card creates it and survives a restart. A device's workspace
         # runs in 原目录 only: with 独立 worktree in the settings the owner's click on the launch card starts it there.
+        # A read-only multi-model council does not edit the repo, so start it directly in the original directory instead
+        # of dropping the council config behind a worktree launch card.
+        if isinstance(args.get("council"), dict) and (plan["run_mode"] != "direct" or plan.get("worktree_wanted")):
+            plan["run_mode"] = "direct"
+            plan["worktree_wanted"] = False
+            plan["council_forced_direct"] = True
         plan["start"] = plan["run_mode"] == "direct" and not plan.get("worktree_wanted")
         # No read-only first turn any more (T956); a plan saved with ``read_only`` by an older release keeps it.
         record = {"request": request.id, "job_key": request.job_key, "chat_id": chat, "title": title,
@@ -484,22 +490,50 @@ def _open(env, request, path, record, chat, prompt, args):
     event = {"chat_id": chat, "message_id": root, "root_id": root}
     label = bind_topic(env, app, request, path, record, args, event, config)
     council_spec = args.get("council")
-    council_runner = getattr(env, "council_cards", None)
-    if isinstance(council_spec, dict) and plan.get("start") and callable(getattr(council_runner, "start_council", None)):
+    if isinstance(council_spec, dict):
+        if not plan.get("start"):
+            return reply(
+                False,
+                f"{label or '话题'}已开，但当前处于启动卡等待模式，无法自动拉起讨论室；请在话题内直接发起讨论。",
+                topic_id=record["topic_id"],
+                label=label,
+                root_message_id=root,
+                started=False,
+            )
+        import importlib
+
+        start_council_fn = getattr(env, "council_start", None)
+        if not callable(start_council_fn):
+            start_council_fn = importlib.import_module("covey.app.model_council").start_council
+
         c_prompt = str(council_spec.get("prompt") or council_spec.get("text") or prompt).strip()
         ctx = app.submission.event_context(app.harness.context, event)
         owner, items = handed(env, request, ctx)
+        handoff_parts: list[str] = []
+        owner_words = owner.model_words.strip() if owner is not None else ""
+        if owner_words and owner_words != c_prompt:
+            handoff_parts.append(f"【主人原话】\n{owner_words}")
+        att_lines = butler_handoff.attachment_block(items) if items else []
+        att_block = "\n".join(att_lines).strip() if isinstance(att_lines, list) else str(att_lines or "").strip()
+        if att_block:
+            handoff_parts.append(att_block)
         c_payload: dict = {
-            "text": butler_handoff.handoff_prompt(
-                butler_handoff.START, label=label, title=title, task=c_prompt, owner=owner, items=items
-            ),
+            "text": c_prompt,
             "models": council_spec.get("models") if isinstance(council_spec.get("models"), list) else [],
             "mode": str(council_spec.get("mode") or "chatroom").strip() or "chatroom",
             "angle": str(council_spec.get("angle") or "balanced").strip() or "balanced",
             "preset": str(council_spec.get("preset") or "debate").strip(),
         }
+        if handoff_parts:
+            c_payload["handoff_context"] = "\n\n".join(handoff_parts)
         if isinstance(council_spec.get("focus_points"), list):
             c_payload["focus_points"] = council_spec["focus_points"]
+        if isinstance(council_spec.get("tiebreakers"), list):
+            c_payload["tiebreakers"] = council_spec["tiebreakers"]
+        if isinstance(council_spec.get("context_file"), str) and council_spec["context_file"].strip():
+            c_payload["context_file"] = council_spec["context_file"].strip()
+        if "rounds" in council_spec:
+            c_payload["rounds"] = council_spec["rounds"]
         if isinstance(council_spec.get("decide_policy"), str) and council_spec["decide_policy"].strip():
             c_payload["decide_policy"] = council_spec["decide_policy"].strip()
         if isinstance(council_spec.get("auto_decide"), bool):
@@ -508,7 +542,7 @@ def _open(env, request, path, record, chat, prompt, args):
         touch = getattr(env, "web_touch", None)
         on_update = (lambda: touch(record["topic_id"])) if callable(touch) else None
         try:
-            receipt = council_runner.start_council(
+            receipt = start_council_fn(
                 env,
                 app,
                 env.state_dir,
@@ -528,7 +562,11 @@ def _open(env, request, path, record, chat, prompt, args):
             return reply(False, f"{label or '话题'}已开，但讨论室未能拉起：{exc}",
                          topic_id=record["topic_id"], label=label, root_message_id=root, started=False)
         named = f"{label}「{title}」" if label else f"「{title}」"
-        text = joined(f"已开 {named} 并直接拉起讨论室：{receipt}", link_back(env, request, app.harness.context, record["topic_id"], text=c_prompt, after=0))
+        direct_note = "（讨论室为只读模式，已在原目录直接拉起，未建独立 worktree）" if plan.get("council_forced_direct") else ""
+        text = joined(
+            f"已开 {named} 并直接拉起讨论室：{receipt}{direct_note}",
+            link_back(env, request, app.harness.context, record["topic_id"], text=c_prompt, after=0),
+        )
         return done(path, record, reply(True, text, topic_id=record["topic_id"], label=label, root_message_id=root, started=True))
     failed = _enqueue(env, app, request, record, chat, prompt, event, token, label)
     if failed:

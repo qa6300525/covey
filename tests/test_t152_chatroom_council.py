@@ -49,7 +49,7 @@ class ChatroomCouncilTests(unittest.TestCase):
                 def event_context(self, _ctx, _evt):
                     return SimpleNamespace(topic_id=topic_id, history_path=history_path)
 
-                def enqueue_chat_job(self, where, text, chat, msg_id, *, prompt_content="", sender_id=""):
+                def enqueue_chat_job(self, where, text, chat, msg_id, *, prompt_content="", sender_id="", source=None):
                     enqueued.append({"topic_id": where.topic_id, "text": text, "msg_id": msg_id})
                     return SimpleNamespace(job_id=9501)
 
@@ -325,7 +325,7 @@ class ChatroomCouncilTests(unittest.TestCase):
                 def event_context(self, _ctx, _evt):
                     return SimpleNamespace(topic_id=topic_id, history_path=history_path)
 
-                def enqueue_chat_job(self, where, text, chat, msg_id, *, prompt_content="", sender_id=""):
+                def enqueue_chat_job(self, where, text, chat, msg_id, *, prompt_content="", sender_id="", source=None):
                     enqueued.append({"topic_id": where.topic_id, "text": text})
                     return SimpleNamespace(job_id=9999)
 
@@ -563,7 +563,7 @@ class CheckpointCouncilAndTiebreakerTests(unittest.TestCase):
                 def event_context(self, _ctx, _evt):
                     return SimpleNamespace(topic_id=topic_id, history_path=history_path)
 
-                def enqueue_chat_job(self, where, text, chat, msg_id, *, prompt_content="", sender_id=""):
+                def enqueue_chat_job(self, where, text, chat, msg_id, *, prompt_content="", sender_id="", source=None):
                     enqueued.append({"topic_id": where.topic_id, "text": text, "msg_id": msg_id})
                     return SimpleNamespace(job_id=9701)
 
@@ -740,7 +740,7 @@ class CheckpointCouncilAndTiebreakerTests(unittest.TestCase):
                 def event_context(self, _ctx, _evt):
                     return SimpleNamespace(topic_id=topic_id, history_path=history_path)
 
-                def enqueue_chat_job(self, where, text, chat, mid, *, prompt_content="", sender_id=""):
+                def enqueue_chat_job(self, where, text, chat, mid, *, prompt_content="", sender_id="", source=None):
                     return SimpleNamespace(job_id=9801)
 
             base_ctx = BridgeContext(

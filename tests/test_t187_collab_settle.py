@@ -221,7 +221,7 @@ class TestD1SettleDecouplingTraces(UnifiedCase):
         app, ctx, job = self._job("om_d1_norm", 11)
         expected_normal = [
             "knowledge", "memory", "owner_send", "butler_asks.collect", "butler_asks.answered",
-            "collab", "project_loop", "revisits", "butler_relay", "model_council",
+            "collab", "model_council", "project_loop", "revisits", "butler_relay",
         ]
 
         # 1. Normal finish (finish_detached -> after_job)

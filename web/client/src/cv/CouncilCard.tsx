@@ -201,7 +201,9 @@ export const CouncilCard: React.FC<{
           ? '讨论室 · 各模型盲态独立立论中'
           : council.stage === 'interject_reply'
             ? '讨论室 · 受邀模型正在回应你的插话'
-            : '讨论室 · 短气泡交叉交锋中'
+            : council.stage === 'tiebreaker'
+              ? '讨论室 · 仲裁模型正在兜底裁决'
+              : '讨论室 · 短气泡交叉交锋中'
       : council.status === 'awaiting_owner'
         ? '讨论室 · 等你插话追问或请主模型决断'
         : council.status === 'synthesizing'
@@ -251,7 +253,9 @@ export const CouncilCard: React.FC<{
         ? 2
         : council.stage === 'debate'
           ? 3
-          : council.stage === 'awaiting_owner' || council.stage === 'interject_reply'
+          : council.stage === 'tiebreaker'
+            ? (council.rounds >= 2 ? 3 : 2)
+            : council.stage === 'awaiting_owner' || council.stage === 'interject_reply'
             ? 4
             : council.stage === 'synthesizing'
               ? 5
@@ -309,7 +313,9 @@ export const CouncilCard: React.FC<{
             ? '交叉交锋'
             : msg.stage === 'interject_reply'
               ? '追问回应'
-              : '';
+              : msg.stage === 'tiebreaker'
+                ? '仲裁兜底'
+                : '';
     const canReplyTo =
       !isMod && !isOwner && msg.status === 'done' && (council.status === 'awaiting_owner' || council.status === 'running');
 

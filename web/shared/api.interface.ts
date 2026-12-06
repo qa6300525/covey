@@ -667,7 +667,7 @@ export interface CouncilView {
   rounds: number;
   angle: CouncilAngle | string;
   status: 'running' | 'awaiting_owner' | 'synthesizing' | 'done' | 'stopped' | 'failed';
-  stage: 'framing' | 'opening' | 'debate' | 'interject_reply' | 'awaiting_owner' | 'briefing' | 'round_1' | 'round_2' | 'synthesizing' | 'done' | 'stopped' | 'failed' | string;
+  stage: 'framing' | 'opening' | 'debate' | 'tiebreaker' | 'interject_reply' | 'awaiting_owner' | 'briefing' | 'round_1' | 'round_2' | 'synthesizing' | 'done' | 'stopped' | 'failed' | string;
   current_round: number;
   created_at: number | null;
   updated_at: number | null;
@@ -1500,7 +1500,7 @@ export interface SettingsResponse {
 /** outbox kind=settings 的 payload（v7；terms 是 v14：{add: string[], remove: string[]}） */
 export const SETTINGS_WHATS = [
   'row', 'untrust', 'note', 'redaction', 'terms', 'group',
-  'free', 'workspace_add', 'workspace_remove', 'workspace_prune', 'node_add', 'node_remove', 'refresh', 'proxy', 'probe_model',
+  'free', 'workspace_add', 'workspace_remove', 'workspace_prune', 'node_add', 'node_remove', 'refresh', 'proxy', 'probe_model', 'model_pricing',
 ] as const;
 export type SettingsWhat = (typeof SETTINGS_WHATS)[number];
 /** v15：proxy 的 op */
