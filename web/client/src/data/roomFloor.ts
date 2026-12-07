@@ -40,21 +40,45 @@ function mergeCollabs(prev: CollabView[] | undefined, next: CollabView[] | undef
   return [...byKey.values()];
 }
 
-/** 首次拉取或增量（after）合并：首次记下首屏下界，增量沿用旧下界不被重推的更早旧行拉低 */
+/** 首次拉取或增量（after）合并：首次记下首屏下界，增量沿用旧下界不被重推的更早旧行拉低；
+ *  服务端 /api/room 增量查询始终带回仍在库中的 status='running' 及更新过的轮次，
+ *  曾缓存为 running 却未出现在本次响应中的行已被服务端按 last_seq 清理（如负责人静默唤醒被停止/结束），必须移除。 */
 export function mergeRoomResponse(prev: RoomWithFloor | undefined, res: RoomResponse): RoomWithFloor {
   if (!prev || prev.butler_key !== res.butler_key) return withFloor(res, minAt(res.turns));
-  const byKey = new Map<string, TurnView>(prev.turns.map((t: TurnView) => [t.key, t]));
+  const nextKeys = new Set<string>(res.turns.map((t: TurnView) => t.key));
+  const byKey = new Map<string, TurnView>();
+  for (const t of prev.turns) {
+    if (t.status === 'running' && !nextKeys.has(t.key)) continue;
+    byKey.set(t.key, t);
+  }
   for (const t of res.turns) byKey.set(t.key, t);
+  const turns: TurnView[] = [...byKey.values()];
   const collabs = prev.collabs || res.collabs ? mergeCollabs(prev.collabs, res.collabs) : undefined;
   const { has_more: _hm, ...rest } = {
     ...res,
-    turns: [...byKey.values()],
+    turns,
     cursor: res.cursor ?? prev.cursor,
     ...(collabs?.length ? { collabs } : {}),
   };
-  const floor: number | undefined = floorOf(prev) ?? minAt(prev.turns) ?? minAt(res.turns);
+  const floor: number | undefined = turns.length ? (floorOf(prev) ?? minAt(turns) ?? minAt(res.turns)) : undefined;
   const merged: RoomResponse = prev.has_more === undefined ? rest : { ...rest, has_more: prev.has_more };
   return withFloor(merged, floor);
+}
+
+const TURNS_INCREMENTAL_LIMIT = 500;
+
+/** 话题页 /api/topics/:key/turns 增量合并：服务端增量查询带 (seq > after or status = 'running' or _updated_at > since)，
+ *  完整响应（未触及 500 条上限）中消失的旧 running 行与 seq > after 行已被服务端按 last_seq 清理，必须移除。 */
+export function mergeTopicTurns(prevTurns: readonly TurnView[], nextTurns: readonly TurnView[], after: number): TurnView[] {
+  const nextKeys = new Set<string>(nextTurns.map((t: TurnView) => t.key));
+  const complete: boolean = nextTurns.length < TURNS_INCREMENTAL_LIMIT;
+  const byKey = new Map<string, TurnView>();
+  for (const t of prevTurns) {
+    if (complete && !nextKeys.has(t.key) && (t.status === 'running' || t.seq > after)) continue;
+    byKey.set(t.key, t);
+  }
+  for (const t of nextTurns) byKey.set(t.key, t);
+  return [...byKey.values()].sort((a: TurnView, b: TurnView) => a.seq - b.seq);
 }
 
 /** 往上翻的起点：优先取已记录的连续下界 floor，没有（旧缓存）再退回已有行最小时间 */
