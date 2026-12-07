@@ -16,6 +16,7 @@ from covey.app import (butler_projects, butler_relay, lane_routing, project_card
                        prompts, turn_images)
 from covey.app.question_display import QuestionDisplay
 from covey.app.questions import Questions
+from covey.app.turn_delivery import TurnDelivery
 from covey.app.web_ops import Ops
 from covey.app.web_settings import WebSettings
 from covey.core import butler, butler_tool_specs, lanes, projects, revisits, turn_source, web_sync
@@ -73,6 +74,10 @@ class _FakeCtx:
     workspace_name: str = "covey"
     workdir: str = "/tmp"
     options: dict = field(default_factory=dict)
+    history_path: Path = Path("/tmp/unused-history.jsonl")
+    model: str = ""
+    effort: str = ""
+    work_mode: str = ""
 
 
 class LaneConfigAndDefaultOffTest(unittest.TestCase):
@@ -461,7 +466,14 @@ class AcceptanceCriteriaRoutingTest(unittest.TestCase):
                     spec=SimpleNamespace(name="agy"),
                     voice=SimpleNamespace(safe_key=lambda s: str(s), key=lambda *a: "-".join(map(str, a))),
                 )
-                runtime = SimpleNamespace(log=lambda *a, **k: None, jobs=SimpleNamespace(by_id={}))
+                logs = []
+                runtime = SimpleNamespace(
+                    log=lambda msg, *a, **k: logs.append(str(msg)),
+                    in_runner=False,
+                    runner=None,
+                    access=SimpleNamespace(notify_chat=lambda: "", agent_groups=()),
+                    jobs=SimpleNamespace(by_id={}, find=lambda *a, **k: None, live_job=lambda *a, **k: None),
+                )
                 cards = SimpleNamespace(set_task_element=lambda *a, **k: False)
                 qs = Questions(harness, runtime=runtime, messenger=messenger, cards=cards, enqueue_chat_job=mock.Mock())
 
@@ -511,6 +523,157 @@ class AcceptanceCriteriaRoutingTest(unittest.TestCase):
                                 self.assertTrue(saved_q.get("dm_suppressed"))
                             else:
                                 self.assertFalse(saved_q.get("dm_suppressed"))
+                    finally:
+                        butler.configure_state(old_state)
+
+    def test_codex_native_paused_question_four_way_matrix_and_answer_continuation(self):
+        """Regression for T159 #4204: Codex native paused question (standalone_question / paused_question_delivery)
+        4-way matrix asserting both body & form DM top calls (0/1/1/1), history persistence, and answer continuation."""
+        cases = [
+            ("side_bg_quiet", "side", f"{projects.WAKE_PREFIX}projcdx01-1", "1", 0),
+            ("main_bg_quiet", "main", f"{projects.WAKE_PREFIX}projcdx02-1", "1", 1),
+            ("side_owner_quiet", "side", "om_owner_codex_3", "1", 1),
+            ("side_bg_quiet_off", "side", f"{projects.WAKE_PREFIX}projcdx04-1", "0", 1),
+        ]
+        for idx, (name, lane, mid, quiet_env, expected_top) in enumerate(cases, 1):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp)
+                pid = f"projcdx0{idx}"
+                _make_project(state, pid, f"Codex专项-{name}", lane=lane)
+                lead_tid = projects.lead_topic_id("oc_owner", pid)
+                _write_topic(state, lead_tid, project={"id": pid, "role": projects.LEAD}, lane=lane)
+
+                job_id = 600 + idx
+                jkey = job_key(mid, job_id)
+                history_path = state / "topics" / lead_tid / "history.jsonl"
+                cp_path = checkpoint_file(state, jkey)
+                upsert_job_record(
+                    state, mid,
+                    job_id=job_id, message_id=mid, topic_id=lead_tid, chat_id="oc_owner",
+                    sender_id="ou_owner" if mid.startswith("om_") else "",
+                    status="running", model="gpt-5.4", effort="high", model_settings_snapshot=True,
+                )
+
+                body_top_calls = []
+                form_top_calls = []
+                continued_jobs = []
+
+                def fake_send_text(target_ctx, chat_id, text, key, **kwargs):
+                    if not str(getattr(target_ctx, "reply_to_message_id", "") or ""):
+                        body_top_calls.append((chat_id, key, text))
+                    return f"om_body_{idx}"
+
+                def fake_publish_card(target_ctx, chat_id, key, card, on_sent=None, voice=None, about=None):
+                    if not str(getattr(target_ctx, "reply_to_message_id", "") or ""):
+                        form_top_calls.append((chat_id, key))
+                    return f"om_cdx_card_{idx}"
+
+                def fake_record_job_state(c, j, status, status_message, **fields):
+                    upsert_job_record(c.state_dir, j.message_id, status=status, status_message=status_message, **fields)
+
+                def fake_enqueue(target_ctx, prompt, chat_id, msg_id, **kwargs):
+                    cont = SimpleNamespace(job_id=900 + idx, message_id=msg_id, prompt=prompt, kwargs=kwargs)
+                    continued_jobs.append(cont)
+                    return cont
+
+                messenger = mock.Mock()
+                messenger.publish_card.side_effect = fake_publish_card
+                harness = SimpleNamespace(
+                    spec=SimpleNamespace(name="codex", idempotency_prefix="codex", native_default_model=""),
+                    voice=SimpleNamespace(safe_key=lambda s: str(s), key=lambda *a: "-".join(map(str, a))),
+                    topic_record=lambda *a, **k: {"model": "gpt-5.4", "effort": "high", "model_settings_snapshot": True},
+                    backend=SimpleNamespace(),
+                )
+                logs = []
+                runtime = SimpleNamespace(
+                    log=lambda msg, *a, **k: logs.append(str(msg)),
+                    in_runner=False,
+                    runner=None,
+                    access=SimpleNamespace(notify_chat=lambda: "", agent_groups=()),
+                    jobs=SimpleNamespace(by_id={}, find=lambda *a, **k: None, live_job=lambda *a, **k: None),
+                )
+                cards = SimpleNamespace(
+                    render_stream_final=lambda j, text, status="": {"text": text, "status": status},
+                    exceeds_stream_card_limit=lambda card: False,
+                    set_task_element=lambda *a, **k: False,
+                    stream=SimpleNamespace(element_id="el_stream"),
+                )
+                artifacts = SimpleNamespace(
+                    send_result_file=lambda *a, **k: False,
+                    note_delivery=lambda *a, **k: None,
+                )
+                steering = SimpleNamespace(
+                    close_task_controls=lambda *a, **k: None,
+                    drain_pending_supplements=lambda *a, **k: None,
+                )
+                qs = Questions(harness, runtime=runtime, messenger=messenger, cards=cards, enqueue_chat_job=fake_enqueue)
+
+                ctx = _FakeCtx(
+                    state_dir=state, profile=mock.Mock(), reply_to_message_id="",
+                    topic_id=lead_tid, chat_id="oc_owner", history_path=history_path,
+                )
+                job = SimpleNamespace(
+                    job_id=job_id, key=jkey, message_id=mid, topic_id=lead_tid, chat_id="oc_owner",
+                    sender_id="ou_owner" if mid.startswith("om_") else "",
+                    checkpoint_path=str(cp_path), checkpoint_question_deferred=False,
+                    checkpoint_question_error="", checkpoint_question_registration_pending=False,
+                    checkpoint_question_stopped=False, trace_lock=threading.RLock(),
+                    progress=None, cancel_event=threading.Event(),
+                    paused_question_delivery={"request_id": f"req-cdx-{idx}", "run_id": f"run-cdx-{idx}",
+                                              "generation": 1, "version": 1},
+                    timings={}, answer_finalized=False, supplements=[], turn_source="",
+                    reaction_message="", retry_of="", card_message_id="", harness_id="codex",
+                )
+                turn = SimpleNamespace(
+                    status="waiting_user",
+                    status_message="等待你回答问题",
+                    final_text="请确认是否采用方案 A？",
+                    allow_resume=True,
+                    verified_delivery=None,
+                    verified_outcome=None,
+                    outcome=None,
+                )
+
+                env_vars = {"COVEY_PROJECTS": "1", "COVEY_BUTLER": "1", "COVEY_SIDE_QUIET": quiet_env}
+                with mock.patch.dict(os.environ, env_vars, clear=False):
+                    old_state = butler._state
+                    butler.configure_state(state)
+                    try:
+                        with mock.patch("covey.core.lanes.in_quiet_window", return_value=(quiet_env == "1")):
+                            qs.defer_checkpoint_question(
+                                ctx, job,
+                                [{"id": "q_0", "header": "方案", "question": "采用方案 A 还是 B？",
+                                  "options": [{"label": "方案 A", "description": "推荐"}, {"label": "方案 B", "description": "备选"}]}],
+                            )
+                            td = TurnDelivery(
+                                job, ctx, turn, prefix="codex", cards=cards, runtime=runtime,
+                                artifacts=artifacts, questions=qs, steering=steering,
+                                record_job_state=fake_record_job_state, send_text=fake_send_text,
+                            )
+                            td.deliver(None)
+
+                            self.assertEqual(len(body_top_calls), expected_top, f"logs={logs}")
+                            self.assertEqual(len(form_top_calls), expected_top, f"logs={logs}")
+                            self.assertEqual(turn.status, "waiting_user")
+                            # History always preserves the paused question body for web & topic view
+                            self.assertTrue(history_path.exists())
+                            self.assertIn("请确认是否采用方案 A", history_path.read_text(encoding="utf-8"))
+
+                            rows = directory_store(state / "questions").query(job_id=job_id, topic_id=lead_tid)
+                            self.assertEqual(len(rows), 1)
+                            saved_q = rows[0][1]
+                            self.assertEqual(saved_q["status"], "pending")
+                            self.assertFalse(saved_q["display_pending"])
+                            self.assertTrue(saved_q["body_delivery_confirmed"])
+
+                            # For side-lane suppressed case, verify answering transitions state & queues continuation
+                            if expected_top == 0:
+                                self.assertTrue(saved_q.get("dm_suppressed"))
+                                qs.submit_answer(ctx, "oc_owner", saved_q["token"], {"answer_0": "方案 A"}, f"ev-cdx-{idx}")
+                                updated_q = directory_store(state / "questions").query(job_id=job_id, topic_id=lead_tid)[0][1]
+                                self.assertEqual(updated_q["status"], "answered")
+                                self.assertEqual(len(continued_jobs), 1)
+                                self.assertIn("方案 A", continued_jobs[0].prompt)
                     finally:
                         butler.configure_state(old_state)
 

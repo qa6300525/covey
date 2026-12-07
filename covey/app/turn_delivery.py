@@ -137,6 +137,10 @@ class TurnDelivery(AnswerParts, QuietDelivery):
             self.in_place = butler_reply.handed_quietly(self)
         self.quiet_revisit = standalone_verified and not self.in_place and revisits.silent(self)
         self.silent = self.quiet_revisit or standalone_verified and not self.in_place and project_loop.silent(self)
+        if not self.silent and standalone_question and (self.bare() or not str(getattr(ctx, "reply_to_message_id", "") or "")):
+            from covey.app import lane_routing
+            if lane_routing.should_suppress_dm(ctx.state_dir, job):
+                self.silent = True
         if not turn_source.behavior(job).own_delivery:
             # A 协作 ask's turn (app/collab_flow.py): whatever its end, nothing is sent; its saved reply counts as delivered
             # (rule 5: its record keeps it), and its collaboration record settles it once its runner is gone.
@@ -319,9 +323,16 @@ class TurnDelivery(AnswerParts, QuietDelivery):
     def _question_apart(self, sent):
         """A turn paused on a question: its words as a message (a file when long), the key of its paused question."""
         job, ctx, turn, prefix = self.job, self.ctx, self.turn, self.prefix
+        target_ctx = self.top_ctx() if self.bare() else ctx
+        if not str(getattr(target_ctx, "reply_to_message_id", "") or ""):
+            from covey.app import lane_routing
+            if lane_routing.should_suppress_dm(ctx.state_dir, job):
+                self.runtime.log(f"side-lane quiet suppressed paused question body job=#{job.job_id}")
+                sent.delivered = True
+                return
         # As each redelivery sends them (app/redelivery.py redeliver_paused_question).
         sent.delivered = saved_send.send_paused(
-            ctx, self.top_ctx() if self.bare() else ctx, job, turn.final_text,
+            ctx, target_ctx, job, turn.final_text,
             paused_question_delivery_key(prefix, job_key(job.message_id, job.job_id), job.paused_question_delivery),
             send=self.send_text, artifacts=self.artifacts)
 
@@ -331,6 +342,11 @@ class TurnDelivery(AnswerParts, QuietDelivery):
         if self.bare():
             self._quiet_fallback(sent, final_card, display_text, delivery_text)
             return
+        if not str(getattr(ctx, "reply_to_message_id", "") or ""):
+            from covey.app import lane_routing
+            if lane_routing.should_suppress_dm(ctx.state_dir, job):
+                sent.delivered = True
+                return
         sent.delivered = (artifacts.send_result_file(ctx, job, delivery_text) if self.cards.exceeds_stream_card_limit(final_card) else False) or self.send_text(ctx, job.chat_id, display_text, f"{prefix}-result-{job.message_id}")
         if not sent.delivered:
             sent.delivered = artifacts.send_result_file(ctx, job, delivery_text)

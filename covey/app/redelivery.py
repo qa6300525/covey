@@ -153,11 +153,16 @@ class Redelivery:
                     # only for a quiet butler turn that sent no card, a long one as a file where it replies.
                     replying = dataclasses.replace(ctx, reply_to_message_id=saved_job.reply_to_message_id)
                     bare = not current.get("card_message_id") and placement.quiet(ctx.state_dir, current)
-                    sent = saved_send.send_paused(
-                        replying, dataclasses.replace(ctx, reply_to_message_id="") if bare else replying, saved_job,
-                        text, paused_question_delivery_key(self.harness.spec.idempotency_prefix, current["key"],
-                                                           current["paused_question_delivery"]),
-                        send=self.send_message, artifacts=self.artifacts)
+                    target = dataclasses.replace(ctx, reply_to_message_id="") if bare else replying
+                    from covey.app import lane_routing
+                    if not str(getattr(target, "reply_to_message_id", "") or "") and lane_routing.should_suppress_dm(ctx.state_dir, current):
+                        sent = True
+                    else:
+                        sent = saved_send.send_paused(
+                            replying, target, saved_job,
+                            text, paused_question_delivery_key(self.harness.spec.idempotency_prefix, current["key"],
+                                                               current["paused_question_delivery"]),
+                            send=self.send_message, artifacts=self.artifacts)
                     if not sent:
                         record_attempt(ctx.state_dir, current['key'], last_failure())
                         return "问题正文仍未送达，请稍后重试；不会执行任务。"
