@@ -1,7 +1,7 @@
 // 历史向上翻页防漏段：增量重推更早旧轮次时，不拉低连续翻页下界 floor（参考上游 601f240d）
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeOlderRoom, mergeRoomResponse, olderRoomBefore } from '../client/src/data/roomFloor.ts';
+import { mergeOlderRoom, mergeRoomResponse, mergeTopicTurns, olderRoomBefore } from '../client/src/data/roomFloor.ts';
 
 const turn = (key, at, body = '') => ({
   key,
@@ -79,4 +79,163 @@ test('旧缓存没有 floor 字段时兜底按已有最小时间计算，切换 
     has_more: false,
   });
   assert.equal(olderRoomBefore(switched), 3010);
+});
+
+test('服务端按 last_seq 删除已停止的负责人唤醒 running 轮次后，增量合并必须移除幽灵 running 行（T228）', () => {
+  // 复现现场：负责人首轮唤醒在跑时缓存了 lead:1 (status=running)
+  const runningTurn = {
+    ...turn('lead:1', 1796624774, '定位正式版代码'),
+    topic_key: 'lead',
+    seq: 1,
+    status: 'running',
+    ended_at: 0,
+  };
+  const first = mergeRoomResponse(undefined, {
+    butler_key: 'b1',
+    turns: [runningTurn],
+    outbox: [],
+    cursor: '2026-12-07T06:29:00.000Z',
+    has_more: false,
+  });
+  assert.equal(first.turns.length, 1);
+  assert.equal(first.turns[0].status, 'running');
+
+  // 任务停止后 Bridge 推 last_seq=0，服务端删除 lead:1；增量 /api/room 返回空 turns
+  const afterStop = mergeRoomResponse(first, {
+    butler_key: 'b1',
+    turns: [],
+    outbox: [],
+    cursor: '2026-12-07T06:29:30.000Z',
+    has_more: false,
+  });
+  assert.equal(afterStop.turns.length, 0, '已被服务端清理的 running 轮次不得残留在房间缓存中');
+  assert.equal(olderRoomBefore(afterStop), null);
+});
+
+test('仍在运行中的 running 轮次与已结束的 done 轮次在增量合并中正常保留/更新（T228）', () => {
+  const doneTurn = { ...turn('lead:1', 1000, '旧答复'), topic_key: 'lead', seq: 1, status: 'done' };
+  const liveTurn = { ...turn('lead:2', 2000, '思考中'), topic_key: 'lead', seq: 2, status: 'running', ended_at: 0 };
+  const ghostTurn = { ...turn('lead:3', 2010, '将被清理'), topic_key: 'lead', seq: 3, status: 'running', ended_at: 0 };
+  const first = mergeRoomResponse(undefined, {
+    butler_key: 'b1',
+    turns: [doneTurn, liveTurn, ghostTurn],
+    outbox: [],
+    cursor: 'c1',
+    has_more: false,
+  });
+
+  // 增量返回：lead:2 仍在跑（进度更新），lead:3 已从服务端删除
+  const next = mergeRoomResponse(first, {
+    butler_key: 'b1',
+    turns: [{ ...liveTurn, body: '执行命令中' }],
+    outbox: [],
+    cursor: 'c2',
+    has_more: false,
+  });
+  assert.deepEqual(next.turns.map((t) => [t.key, t.status, t.body]), [
+    ['lead:1', 'done', '旧答复'],
+    ['lead:2', 'running', '执行命令中'],
+  ]);
+});
+
+test('话题页增量合并 mergeTopicTurns 清理已从服务端消失的幽灵 running 与 seq > after 轮次（T228）', () => {
+  const prev = [
+    { ...turn('t1:1', 1000, '提问'), seq: 1, status: 'done' },
+    { ...turn('t1:2', 1010, '正在执行'), seq: 2, status: 'running', ended_at: 0 },
+  ];
+  // after=1 增量返回为空（seq=2 已被服务端按 last_seq=1 清理）
+  const pruned = mergeTopicTurns(prev, [], 1);
+  assert.deepEqual(pruned.map((t) => [t.key, t.status]), [['t1:1', 'done']]);
+
+  // seq=2 仍存在并转为 done 时正常覆盖
+  const updated = mergeTopicTurns(prev, [{ ...turn('t1:2', 1010, '最终答复'), seq: 2, status: 'done' }], 1);
+  assert.deepEqual(updated.map((t) => [t.key, t.status, t.body]), [
+    ['t1:1', 'done', '提问'],
+    ['t1:2', 'done', '最终答复'],
+  ]);
+});
+
+test('房间增量响应触及 ROOM_LEAD=60 上限截断时，不误删仍在库中的旧回复，未触及上限时仍清理已删行（T228/T159）', () => {
+  const firstTurn = {
+    ...turn('lead/1', 1, 'earlier reply'),
+    topic_key: 'lead',
+    seq: 1,
+    status: 'running',
+    ended_at: 0,
+  };
+  const first = mergeRoomResponse(undefined, {
+    butler_key: 'butler',
+    turns: [firstTurn],
+    outbox: [],
+    cursor: 'previous',
+    has_more: false,
+  });
+
+  // 离开期间 lead/1 正常完成，随后又新增 60 条记录；增量查询按 ROOM_LEAD=60 上限仅返回最新 60 条（不含 lead/1）
+  const newer60 = Array.from({ length: 60 }, (_, idx) => {
+    const seq = idx + 2;
+    return {
+      ...turn(`lead/${seq}`, seq, 'later'),
+      topic_key: 'lead',
+      seq,
+      role: seq % 2 === 0 ? 'owner' : 'agent',
+      status: 'done',
+    };
+  });
+  const truncated = mergeRoomResponse(first, {
+    butler_key: 'butler',
+    turns: newer60,
+    outbox: [],
+    cursor: 'updated',
+    has_more: false,
+  });
+  assert.equal(truncated.turns.some((t) => t.key === 'lead/1'), true, '触及 60 条上限截断时不得误删 lead/1');
+  assert.equal(truncated.turns.length, 61);
+  assert.equal(truncated.has_more, false);
+
+  // 紧接着连续两次空轮询（0 条返回）：被满页保护保留下来的 lead/1 不得被误删
+  const emptyPoll1 = mergeRoomResponse(truncated, {
+    butler_key: 'butler',
+    turns: [],
+    outbox: [],
+    cursor: 'next-1',
+    has_more: false,
+  });
+  assert.equal(emptyPoll1.turns.some((t) => t.key === 'lead/1'), true, '满页截断后的第 1 次空轮询不得误删 lead/1');
+  assert.equal(emptyPoll1.turns.length, 61);
+  assert.equal(emptyPoll1.has_more, false);
+
+  const emptyPoll2 = mergeRoomResponse(emptyPoll1, {
+    butler_key: 'butler',
+    turns: [],
+    outbox: [],
+    cursor: 'next-2',
+    has_more: false,
+  });
+  assert.equal(emptyPoll2.turns.some((t) => t.key === 'lead/1'), true, '满页截断后的第 2 次空轮询仍不得误删 lead/1');
+  assert.equal(emptyPoll2.turns.length, 61);
+
+  // 若后续响应再次返回 lead/1（已转为 done），正常覆盖并解除 truncatedKeys 保护
+  const refreshed = mergeRoomResponse(emptyPoll2, {
+    butler_key: 'butler',
+    turns: [{ ...firstTurn, status: 'done', body: 'final reply', ended_at: 3 }],
+    outbox: [],
+    cursor: 'next-3',
+    has_more: false,
+  });
+  const lead1 = refreshed.turns.find((t) => t.key === 'lead/1');
+  assert.equal(lead1.status, 'done');
+  assert.equal(lead1.body, 'final reply');
+  assert.equal(refreshed.truncatedKeys, undefined);
+
+  // 对照：未触及上限（增量返回 0 条）时，已被服务端删除的 lead/1 仍能被准确清理
+  const deleted = mergeRoomResponse(first, {
+    butler_key: 'butler',
+    turns: [],
+    outbox: [],
+    cursor: 'updated',
+    has_more: false,
+  });
+  assert.equal(deleted.turns.some((t) => t.key === 'lead/1'), false);
+  assert.equal(deleted.turns.length, 0);
 });

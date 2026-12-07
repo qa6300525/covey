@@ -25,7 +25,7 @@ import { mergeCollabs } from '@client/src/cv/collab';
 import { ASIDE_TURNS_MS, subagentPollMs, type TurnsUse } from '@client/src/cv/pollPlan';
 import { applyPendingJoins } from '@client/src/cv/joinPlan';
 import { askCounts, asks } from '@client/src/cv/projectData';
-import { mergeOlderRoom, mergeRoomResponse, olderRoomBefore, type RoomWithFloor } from '@client/src/data/roomFloor';
+import { mergeOlderRoom, mergeRoomResponse, mergeTopicTurns, olderRoomBefore, type RoomWithFloor } from '@client/src/data/roomFloor';
 import { trackOp, waitOutbox } from '@client/src/cv/sendOp';
 
 /** 空闲时默认轮询间隔；运行中或刚发完指令 15s 内自动切换到高频丝滑轮询 */
@@ -127,9 +127,7 @@ export async function fetchMerged(qc: QueryClient, key: string): Promise<TurnsRe
   if (res.topic.round < prev.topic.round) {
     return fetchTurns(key, null);
   }
-  const byKey = new Map<string, TurnView>(prev.turns.map((t: TurnView) => [t.key, t]));
-  for (const t of res.turns) byKey.set(t.key, t);
-  const turns: TurnView[] = [...byKey.values()].sort((a: TurnView, b: TurnView) => a.seq - b.seq);
+  const turns: TurnView[] = mergeTopicTurns(prev.turns, res.turns, after);
   // v31：协作增量只带还开着的和最近动过的：按 key 合并进上一份
   const collabs = prev.collabs || res.collabs ? mergeCollabs(prev.collabs, res.collabs) : undefined;
   return { ...res, turns, ...(collabs?.length ? { collabs } : {}) };
