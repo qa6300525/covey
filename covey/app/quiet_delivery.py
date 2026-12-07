@@ -106,6 +106,9 @@ class QuietDelivery:
         when its record offers one (app/outbox.py retry_label), the button. Never raises."""
         job, ctx = self.job, self.ctx
         try:
+            from covey.app import lane_routing
+            if lane_routing.should_suppress_dm(ctx.state_dir, job):
+                return
             refused = self.turn.status_message == AUDIT_REFUSED_NOTE
             record = find_job_record(ctx.state_dir, job.message_id) or {}
             label = retry_label(record) if record else ""
