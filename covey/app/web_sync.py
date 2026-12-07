@@ -1131,7 +1131,7 @@ class WebSync:
                     self.settings_due = True  # Preselect refresh runs asynchronously so launch ack is not blocked.
                 if kind_name == "tidy_decide":
                     self.tidy_stamps, wanted = None, True  # Pushed below, before the ack, as the settings are.
-                if kind_name == "project_pin" and state == "done" and row.get("project_key"):
+                if kind_name in ("project_pin", "project_lane") and state == "done" and row.get("project_key"):
                     self.collector.mark("projects")
                     self.patch_project(str(row["project_key"]))
                 if kind_name in PATCHES and state == "done" and row.get("topic_key"):

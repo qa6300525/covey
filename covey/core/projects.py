@@ -25,7 +25,7 @@ import uuid
 from collections import namedtuple
 from pathlib import Path
 
-from covey.core import env as cenv
+from covey.core import env as cenv, lanes
 from covey.core.locks import resource_lock
 from covey.core import state as cstate
 from covey.core.state import keyed_json_path, read_object, write_json
@@ -99,7 +99,7 @@ def record_path(state_dir, project_id) -> Path:
     return keyed_json_path(state_dir, FOLDER, project_id)
 
 
-def new_record(*, chat_id, name, goal="", project_id=None, origin=None, now=None) -> dict:
+def new_record(*, chat_id, name, goal="", project_id=None, origin=None, now=None, lane="") -> dict:
     """A fresh active record of a project in ``chat_id``. ``origin`` says how it began (a mapping, e.g. the dispatch card
     it grew from); ``steps`` is for the upgrade to tick off what it has done (idempotence), ``card`` for the project's
     card (sequence continues across writes, core/card_sequence.py)."""
@@ -107,7 +107,7 @@ def new_record(*, chat_id, name, goal="", project_id=None, origin=None, now=None
     if not valid_id(project_id):
         raise ValueError(f"project id {project_id!r} is not 6 to 32 of 0-9a-z")
     stamp = time.time() if now is None else now
-    return {
+    record = {
         "schema_version": SCHEMA, "id": project_id, "chat_id": str(chat_id or ""),
         "name": " ".join(str(name or "").split())[:NAME_CHARS], "goal": str(goal or "")[:GOAL_CHARS],
         "state": ACTIVE, "state_reason": "", "lead_topic_id": lead_topic_id(chat_id, project_id), "threads": [],
@@ -118,6 +118,10 @@ def new_record(*, chat_id, name, goal="", project_id=None, origin=None, now=None
         "leader": {"kind": "temp", "profile": None}, "claims": [], "agreements": [],
         "place": {"chat_id": str(chat_id or "")},
     }
+    norm_lane = lanes.normalize(lane)
+    if norm_lane:
+        record["lane"] = norm_lane
+    return record
 
 
 def state_of(record) -> str:
@@ -596,3 +600,43 @@ def set_pin(state_dir, project_id, pinned, at=None, now=None) -> tuple:
 
     saved = update(state_dir, project_id, change)
     return saved, bool(changed)
+
+
+def lane_of(record) -> str:
+    """The persisted lane of ``record`` (``'main'`` or ``'side'``), or ``''`` when unset (legacy records)."""
+    return lanes.normalize(record.get("lane")) if isinstance(record, dict) else ""
+
+
+def effective_lane(record) -> str:
+    """The effective lane of ``record``: its persisted lane, defaulting to ``'side'`` for unset/legacy records."""
+    return lane_of(record) or lanes.SIDE
+
+
+def set_lane(state_dir, project_id, lane) -> tuple:
+    """Persist ``lane`` (``'main'`` / ``'side'``) on ``project_id``; returns ``(record, changed)``."""
+    wanted = lanes.normalize(lane)
+    if not wanted:
+        raise ValueError(f"invalid project lane {lane!r}: expected 'main' or 'side'")
+    changed = []
+
+    def change(record):
+        if lane_of(record) != wanted:
+            record["lane"] = wanted
+            changed.append(True)
+
+    saved = update(state_dir, project_id, change)
+    return saved, bool(changed)
+
+
+def lane_counts(state_dir, chat_id=None) -> dict:
+    """Count active projects by effective lane (``{'main': int, 'side': int, 'total': int}``)."""
+    main_count = 0
+    side_count = 0
+    for record in records(state_dir, chat_id):
+        if state_of(record) != ACTIVE:
+            continue
+        if effective_lane(record) == lanes.MAIN:
+            main_count += 1
+        else:
+            side_count += 1
+    return {lanes.MAIN: main_count, lanes.SIDE: side_count, "total": main_count + side_count}

@@ -209,3 +209,43 @@ export const ProjectPinButton: React.FC<{ p: SnapshotProject; className?: string
     </button>
   );
 };
+
+/** 后端是否支持切换专项主线/副线（project_lane） */
+export function useCanSwitchProjectLane(): boolean {
+  const localOps: readonly string[] | undefined = useSettings().data?.data?.ops;
+  return canDo(localOps, 'project_lane');
+}
+
+/** 极简主线/副线切换按钮：展示当前赛道，点击一键切换 main / side */
+export const ProjectLaneButton: React.FC<{ p: SnapshotProject; className?: string }> = ({ p, className }) => {
+  const qc: QueryClient = useQueryClient();
+  const canSwitch: boolean = useCanSwitchProjectLane();
+  const [busy, setBusy] = React.useState(false);
+  const current: 'main' | 'side' = p.lane === 'main' ? 'main' : 'side';
+  const isMain: boolean = current === 'main';
+  const next: 'main' | 'side' = isMain ? 'side' : 'main';
+  return (
+    <button
+      type="button"
+      className={`${className ?? ''}${isMain ? ' on' : ''}`}
+      disabled={!canSwitch || busy}
+      aria-pressed={isMain}
+      aria-label={`切换专项 ${p.title} 为${isMain ? '副线' : '主线'}`}
+      title={isMain ? '当前主线（工作日白天照常提醒），点击切换为副线' : '当前副线（工作日白天静默免打扰），点击切换为主线'}
+      onClick={(e: React.MouseEvent) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!canSwitch || busy) return;
+        setBusy(true);
+        void sendOp({ op_id: newOpId(), kind: 'project_lane', project_key: p.key, payload: { lane: next } }, qc, undefined, undefined, INTENT_MS).then((r) => {
+          setBusy(false);
+          if (r.phase === 'done') return;
+          if (r.phase === 'timeout') toast.message('主线/副线切换还在发件箱里，Covey 收到后会改');
+          else toast.error(r.message || '主线/副线切换失败');
+        });
+      }}
+    >
+      <span>{isMain ? '主线' : '副线'}</span>
+    </button>
+  );
+};

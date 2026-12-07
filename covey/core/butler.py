@@ -267,7 +267,8 @@ def mcp_config(release: Path, state_dir: Path, job_key: str, python: str, lead: 
               "COVEY_PROJECTS": cenv.get("COVEY_PROJECTS", "").strip(),  # PROJECTS_ENV: the butler's project tools
               "COVEY_PROJECT_TRIAGE": cenv.get("COVEY_PROJECT_TRIAGE", "").strip(),  # TRIAGE_ENV: the lead's question tools
               "COVEY_TOPIC_FIRST": cenv.get("COVEY_TOPIC_FIRST", "").strip() if topic_first.enabled() else "",
-              "COVEY_PROJECT_TIDY": cenv.get("COVEY_PROJECT_TIDY", "").strip()}  # TIDY_ENV: the butler's projects_tidy
+              "COVEY_PROJECT_TIDY": cenv.get("COVEY_PROJECT_TIDY", "").strip(),  # TIDY_ENV: the butler's projects_tidy
+              "COVEY_SIDE_QUIET": cenv.get("COVEY_SIDE_QUIET", "").strip()}  # core/lanes.py: main/side lane tools
     if lead:
         handed["COVEY_COLLAB"] = cenv.get("COVEY_COLLAB", "").strip()  # COLLAB_ENV: the lead's project_checklist, evidence
         # AUTOWAKE_ENV: whether project_topic_start may say a topic's end wakes the lead (core/butler_tool_specs.py lead_tools).

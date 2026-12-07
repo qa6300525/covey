@@ -527,12 +527,25 @@ class Runs:
             # A 协作 ask: no checkpoint file, no context or repository note; its limit's words last.
             prompt += collab_channel.record_note(ctx) + tool_limits.note(ctx)
         else:
-            prompt += self._checkpoint_note(ctx, job) + self._context_note(ctx, job, session_id) + self._repo_note(ctx, job) + self._subagents_note(ctx, job) + tool_limits.note(ctx)
+            prompt += self._checkpoint_note(ctx, job) + self._lane_note(ctx, job) + self._context_note(ctx, job, session_id) + self._repo_note(ctx, job) + self._subagents_note(ctx, job) + tool_limits.note(ctx)
         attachments = self._image_attachments(ctx, prompt)
         if ctx.device:
             prompt, attachments, live.ctx = self._stage_attachments(ctx, job, prompt, attachments)
         prompt, attachments = self._fit_images(live.ctx, job, caps, prompt, attachments)
         return prompt, rules, live.rules_session, attachments
+
+    def _lane_note(self, ctx: BridgeContext, job: ReplyJob) -> str:
+        """Inject the topic's main/side lane into every turn prompt when COVEY_SIDE_QUIET is enabled."""
+        if self.slim(ctx, job) or proxy_topic(ctx):
+            return ""
+        topic_id = str(getattr(job, "topic_id", "") or ctx.topic_id or "")
+        if not topic_id:
+            return ""
+        from covey.app import lane_routing
+        try:
+            return lane_routing.turn_lane_note(ctx.state_dir, topic_id, chat_id=str(job.chat_id or ""))
+        except (OSError, ValueError):
+            return ""
 
     def _subagents_note(self, ctx: BridgeContext, job: ReplyJob) -> str:
         """R6: Attach independently tracked active/newly-completed subagents to every ordinary topic turn."""

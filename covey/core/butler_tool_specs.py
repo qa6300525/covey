@@ -8,7 +8,7 @@ Every handler answers {"ok": bool, "text": what the model reads, "data": {...}};
 """
 from __future__ import annotations
 
-from covey.core import env as cenv
+from covey.core import env as cenv, lanes
 from covey.core import topic_first
 from covey.core.text import ZI_RULE
 
@@ -531,26 +531,35 @@ TIDY_TOOL = {
                    "正在整理时它只回现在读到第几个，不会再开一次。用了以后告诉主人已经开始、结果会发到私聊，不要自己列建议。",
     "input_schema": {"type": "object", "properties": {
         "scope": {"type": "string", "description": "只整理和这个有关的：一个词（如“Covey”）或专项 id；空就是全部"}}}}
-BUTLER_PROJECT_NAMES = tuple(tool["name"] for tool in BUTLER_PROJECT_TOOLS) + (TIDY_TOOL["name"],)
+START_LANE = {"type": "string", "enum": ["main", "side"],
+              "description": "可选：指定主线（main）或副线（side）。工作日白天静默窗口仅主线主动打扰，副线静默等待；不填默认副线（或继承所属专项）。"}
+LANE_TOOL = {
+    "name": "project_lane",
+    "description": "切换某专项的主线（main）/ 副线（side）属性。工作日白天（默认 09:30–18:30）仅主线可主动提醒和发问题卡，副线仅在话题内落盘静默等待。"
+                   "主人用一句话要求把某专项设为主线或副线时立即调用；负责人调用时可省略 pid 默认切换当前专项。",
+    "input_schema": {"type": "object", "required": ["lane"], "properties": {
+        "pid": {"type": "string", "description": "专项的 id（projects_list 里的）或专项名称关键字；负责人调用时可省略"},
+        "lane": {"type": "string", "enum": ["main", "side"], "description": "目标赛道：main（主线）或 side（副线）"}}}}
+BUTLER_PROJECT_NAMES = tuple(tool["name"] for tool in BUTLER_PROJECT_TOOLS) + (TIDY_TOOL["name"], LANE_TOOL["name"])
 
 
 def tidy_listed(environ) -> bool:
     return str(cenv.get(TIDY_ENV, "", environ)).strip().lower() in ("suggest", "auto")
 
 
-def project_butler_tools(tools, tidy=False, first=False) -> tuple:
+def project_butler_tools(tools, tidy=False, first=False, lane_on=False) -> tuple:
     """``tools`` with ``project`` on topic_start (and ``topics``, the existing topics a project takes in) and topic_send, and
     the projects_list and project_send tools last (and projects_tidy, ``tidy``). ``first``: 话题优先 on."""
     changed = []
     start, send = (START_PROJECT_FIRST, SEND_PROJECT_FIRST) if first else (START_PROJECT, SEND_PROJECT)
     for tool in tools:
-        extra = {"topic_start": {"project": start, "topics": START_TOPICS},
+        extra = {"topic_start": {"project": start, "topics": START_TOPICS, **({"lane": START_LANE} if lane_on else {})},
                  "topic_send": {"project": send}}.get(tool["name"])
         if extra is not None:
             schema = tool["input_schema"]
             tool = {**tool, "input_schema": {**schema, "properties": {**schema["properties"], **extra}}}
         changed.append(tool)
-    return tuple(changed) + BUTLER_PROJECT_TOOLS + ((TIDY_TOOL,) if tidy else ())
+    return tuple(changed) + BUTLER_PROJECT_TOOLS + ((TIDY_TOOL,) if tidy else ()) + ((LANE_TOOL,) if lane_on else ())
 
 
 AUTOWAKE_ENV = "COVEY_PROJECT_AUTOWAKE"
@@ -572,8 +581,9 @@ def lead_tools(environ=None) -> tuple:
     if environ is not None and str(cenv.get(AUTOWAKE_ENV, "", environ)).strip() != "1":
         tools = tuple({**tool, "description": tool["description"].replace(WOKEN, NOT_WOKEN)}
                       if tool["name"] == "project_topic_start" else tool for tool in tools)
+    lane_on = environ is not None and lanes.enabled(environ)
     return (tuple(tool for tool in TOOLS if tool["name"] in LEAD_READ) + tools + (CHECKLIST_TOOLS if collab else ())
-            + (asked if triage else ()) + (TOPIC_FIRST_TOOLS if first else ()))
+            + (asked if triage else ()) + (TOPIC_FIRST_TOOLS if first else ()) + ((LANE_TOOL,) if lane_on else ()))
 
 
 def listed(environ) -> tuple:
@@ -589,4 +599,4 @@ def listed(environ) -> tuple:
     tools = butler_tools(tools) if str(cenv.get(BUTLER_RULES_ENV, "", environ)).strip() == "1" else tools
     if str(cenv.get(PROJECTS_ENV, "", environ)).strip() != "1":
         return tools
-    return project_butler_tools(tools, tidy_listed(environ), topic_first.enabled(environ))
+    return project_butler_tools(tools, tidy_listed(environ), topic_first.enabled(environ), lanes.enabled(environ))

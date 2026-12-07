@@ -97,6 +97,11 @@ def join_topic(state, pid, topic, *, why="", by="tidy", log=None) -> dict:
             raise ValueError("这个话题已经在别的专项里")
         if found is None:
             set_topic_project(state, topic, pid, projects.MEMBER)
+        proj_lane = projects.lane_of(record)
+        if proj_lane:
+            from covey.core.topics import set_topic_lane, topic_lane
+            if not topic_lane(state, topic):
+                set_topic_lane(state, topic, proj_lane)
         if topic not in (record.get("threads") or ()):
             projects.add_member(state, pid, topic)
             record = projects.log_join(state, pid, topic, by, why)

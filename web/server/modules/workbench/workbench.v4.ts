@@ -338,6 +338,15 @@ export function projectPinShape(payload: Record<string, unknown>, topicKey: stri
   return { pinned: payload.pinned, at: payload.at };
 }
 
+/** 切换专项主线/副线：要 project_key、不带 topic_key，payload 是 lane（'main' 或 'side'） */
+export function projectLaneShape(payload: Record<string, unknown>, topicKey: string, projectKey: string): { lane: 'main' | 'side' } | { error: string } {
+  if (!projectKey || topicKey) return { error: 'project_lane 要 project_key、不带 topic_key' };
+  const extra = Object.keys(payload).filter((k: string) => k !== 'lane');
+  if (extra.length) return { error: `project_lane 不认识 ${extra[0]}` };
+  if (payload.lane !== 'main' && payload.lane !== 'side') return { error: 'project_lane 的 lane 要是 main 或 side' };
+  return { lane: payload.lane };
+}
+
 /** v60：网页侧栏话题归档、取消归档（记保留偏好）或一键扫描/撤销批次 */
 export function topicArchiveShape(
   payload: Record<string, unknown>,

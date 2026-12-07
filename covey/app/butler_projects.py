@@ -14,9 +14,9 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from covey.app import project_facts
+from covey.app import lane_routing, project_facts
 from covey.app.butler_env import arg_text, reply
-from covey.core import butler_opened, project_proposals, projects
+from covey.core import butler_opened, lanes, project_proposals, projects
 from covey.core.butler_opened import done
 from covey.core.jobs import find_job_record
 from covey.core.state import read_object
@@ -66,16 +66,25 @@ def projects_list(env, request):
     if not live and not ended:
         return reply(True, "还没有专项" + (pending or "。"), count=0, waiting=len(waiting))
     rows = []
+    show_lane = lanes.enabled()
     for record in [*live, *ended]:
         threads = "、".join(topic_label(state, topic) or topic[:6] for topic in record.get("threads") or ()) or "还没有话题"
         note = project_facts.lead_note(record)
+        rec_lane = projects.effective_lane(record) if (show_lane or projects.lane_of(record)) else ""
+        lane_part = f" · {lanes.label(rec_lane)}" if rec_lane else ""
         rows.append(f"{record['id']} · {cut(record.get('name'), 30)} · {FOLDED_WORDS if projects.folded(record) else STATE_WORDS.get(projects.state_of(record), projects.state_of(record))}"
-                    f" · 话题 {threads}" + (f" · 最近：{cut(note, 40)}" if note else ""))
+                    f"{lane_part} · 话题 {threads}" + (f" · 最近：{cut(note, 40)}" if note else ""))
     if unlisted:
         rows.append(f"另有 {unlisted} 个更早停住或收起的专项没列出：project_send 的 pid 写它名字里的几个字也能交给它")
+    listed_projects = []
+    for record in [*live, *ended]:
+        item = {"id": record["id"], "name": record.get("name"), "state": projects.state_of(record)}
+        rec_lane = projects.effective_lane(record) if (show_lane or projects.lane_of(record)) else ""
+        if rec_lane:
+            item["lane"] = rec_lane
+        listed_projects.append(item)
     return reply(True, "\n".join(rows) + (f"\n{pending.lstrip('；')}" if pending else ""), count=len(found), waiting=len(waiting),
-                 projects=[{"id": record["id"], "name": record.get("name"), "state": projects.state_of(record)}
-                           for record in [*live, *ended]])
+                 projects=listed_projects)
 
 
 def find_project(state, chat, ref):
@@ -250,4 +259,42 @@ def projects_tidy(env, request):
     return reply(words == project_proposals.STARTED_WORDS or words.startswith(project_proposals.BUSY_PREFIX), words, scope=scope)
 
 
-TOOLS = {"projects_list": projects_list, "project_send": project_send, "projects_tidy": projects_tidy}
+def project_lane(env, request):
+    """Switch a project's lane between main (主线) and side (副线); callable by both butler and project lead."""
+    from covey.app import butler_topics
+
+    if not projects.enabled():
+        return reply(False, OFF_WORDS)
+    state, chat = Path(env.state_dir), env.chat()
+    wanted = lanes.normalize(request.args.get("lane"))
+    if not wanted:
+        return reply(False, "lane 只能是 main（主线）或 side（副线）。")
+    lead = butler_topics.lead_of(env, request)
+    ref = arg_text(request.args.get("pid") or request.args.get("project"), 80)
+    if lead is not None:
+        if ref and ref != lead[0]:
+            return reply(False, "负责人只能切换自己当前专项的主线/副线。")
+        record = projects.read_record(state, lead[0])
+        if not record:
+            return reply(False, "没有找到当前专项。")
+    else:
+        if not chat:
+            return reply(False, NO_CHAT)
+        record = find_project(state, chat, ref)
+        if isinstance(record, str):
+            return reply(False, record)
+    saved, changed = projects.set_lane(state, record["id"], wanted)
+    if not saved:
+        return reply(False, "没有找到对应专项。")
+    synced = lane_routing.sync_project_topics_lane(state, saved, wanted)
+    counts = projects.lane_counts(state, saved.get("chat_id") or chat)
+    name = cut(saved.get("name") or saved["id"], 30)
+    verb = "已将" if changed else "本来就是"
+    text = (f"{verb}专项「{name}」（{saved['id']}）设为「{lanes.label(wanted)}」"
+            f"（当前活跃专项：主线 {counts[lanes.MAIN]} 个、副线 {counts[lanes.SIDE]} 个）。")
+    return reply(True, text, project_id=saved["id"], lane=wanted, changed=changed,
+                 synced_topics=synced, lane_counts=counts)
+
+
+TOOLS = {"projects_list": projects_list, "project_send": project_send, "projects_tidy": projects_tidy,
+         "project_lane": project_lane}

@@ -11,7 +11,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from covey.core import collab, devices, butler, projects, web_sync
+from covey.core import collab, devices, butler, lanes, projects, web_sync
 from covey.core.history_storage import history_lines
 from covey.core.jobs import topic_job_records
 from covey.core.locks import LOCK, resource_lock
@@ -151,6 +151,30 @@ def clear_topic_project(state_dir, topic_id) -> bool:
         if "project" not in data:
             return False
         del data["project"]
+        write_private_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    return True
+
+
+def topic_lane(state_dir, topic_id) -> str:
+    """The persisted ``lane`` field (``'main'`` / ``'side'``) in ``topic_id``'s topic.json, or ``''`` when unset."""
+    data = load_topic(state_dir, topic_id)
+    return lanes.normalize(data.get("lane")) if isinstance(data, dict) else ""
+
+
+def set_topic_lane(state_dir, topic_id, lane) -> bool:
+    """Persist ``lane`` (``'main'`` / ``'side'``) into ``topic_id``'s topic.json; returns whether it changed.
+    Returns False when topic.json does not exist."""
+    wanted = lanes.normalize(lane)
+    if not wanted:
+        raise ValueError(f"invalid topic lane {lane!r}: expected 'main' or 'side'")
+    path = topic_file(Path(state_dir), topic_id)
+    if not path.exists():
+        return False
+    with LOCK, _LOCK:
+        data = read_json(path)
+        if lanes.normalize(data.get("lane")) == wanted:
+            return False
+        data["lane"] = wanted
         write_private_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
     return True
 

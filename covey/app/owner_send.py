@@ -255,6 +255,13 @@ class OwnerSend:
         """A line at the chat's top level: a draft waits in the topic for the owner (M500: what the owner decides is not a
         sentence inside a thread). Never raises."""
         try:
+            from covey.app import lane_routing
+            from covey.core.jobs import find_job_record
+            jkey = str(record.get("job_key") or "")
+            mid = jkey.split("#", 1)[0] if jkey else ""
+            job = find_job_record(ctx.state_dir, mid) if mid else None
+            if lane_routing.should_suppress_dm(ctx.state_dir, job, topic_id=str(record.get("topic_id") or "")):
+                return
             line = " · ".join(p for p in (record.get("topic_label"), f"有一条以你的身份发给{record.get('to_label') or '别人'}的草稿等你确认") if p)
             from covey.app.topic_links import topic_thread_link
 

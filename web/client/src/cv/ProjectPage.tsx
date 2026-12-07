@@ -15,7 +15,7 @@ import { Head } from './Head';
 import { setProjectRail, useUi } from './store';
 import { DurValue, Pill, Tile, useTick } from './ui';
 import { haltWords, isHalted, isPinnedProject, leadOf, metrics, ownTopics, projectNote, projectPill, toneCounts, withProjectPinIntents, type ProjectMetrics } from './projectData';
-import { ProjectPinButton, useCanPinProject, useProjectPinIntents } from './PinBits';
+import { ProjectLaneButton, ProjectPinButton, useCanPinProject, useCanSwitchProjectLane, useProjectPinIntents } from './PinBits';
 import { TopicBadge } from './RoleAvatar';
 import { ProjectOps } from './V34Bits';
 import { useOutboxOp } from './sendOp';
@@ -139,6 +139,7 @@ const ProjectPage: React.FC = () => {
   const { data: rep } = useReport(key);
   const projectIntents = useProjectPinIntents();
   const canPinProject: boolean = useCanPinProject();
+  const canSwitchLane: boolean = useCanSwitchProjectLane();
   const rawP: SnapshotProject | undefined = snap?.projects.find((x: SnapshotProject) => x.key === key);
   const p: SnapshotProject | undefined = rawP ? withProjectPinIntents([rawP], projectIntents, Date.now())[0] : undefined;
   if (!snap) return null;
@@ -171,6 +172,7 @@ const ProjectPage: React.FC = () => {
   const started: string = m.startedAt ? `${new Date(m.startedAt * 1000).toDateString() === new Date().toDateString() ? '今天' : shortTime(m.startedAt).split(' ')[0]} ${hhmm(m.startedAt)} 起` : '';
   const selTopic: string | undefined = rest.startsWith('/t/') ? decodeURIComponent(rest.slice(3)) : undefined;
   const pinBtn = canPinProject || isPinnedProject(p) ? <ProjectPinButton p={p} className="btn sm a-hpin" label /> : null;
+  const laneBtn = canSwitchLane || p.lane ? <ProjectLaneButton p={p} className="btn sm a-hpin" /> : null;
   return (
     <>
       <Head
@@ -183,6 +185,7 @@ const ProjectPage: React.FC = () => {
         right={
           desktop ? (
             <>
+              {laneBtn}
               {pinBtn}
               {!isHalted(p) ? <ProjectOps key={p.key} p={p} /> : null}
               {started ? <span className="tag t">{started}</span> : null}

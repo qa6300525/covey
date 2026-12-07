@@ -265,11 +265,21 @@ class QuestionDisplay:
         it is a message of its own with a "你问" block (``job``: the turn that asks), quoting no card. Each try is one
         log line ``main relay state=… outcome=question``, as a relay's (app/relay_send.py send_once). A copy that could
         not be shown gets one line in its place, saying why and where to answer (``answer_where``), unless ``quiet``."""
+        from covey.app import lane_routing
         from covey.app.relay_targets import area_target, ask_for
 
         chat, token = record.get("chat_id") or "", record.get("token") or ""
         place = placement.plan(ctx.state_dir, {"topic_id": record.get("topic_id"), "chat_id": chat})
         if (not place.row.question_copy or record.get("status") != "pending" or record.get("display_pending")):
+            return ""
+        resolved_job = job
+        if resolved_job is None:
+            jkey = str(record.get("job_key") or "")
+            mid = jkey.split("#", 1)[0] if jkey else ""
+            if mid:
+                resolved_job = find_job_record(ctx.state_dir, mid)
+        if lane_routing.should_suppress_dm(ctx.state_dir, resolved_job, topic_id=str(record.get("topic_id") or "")):
+            self.runtime.log(f"side-lane quiet suppressed question mirror token={token[:8]}")
             return ""
         target = (area_target(ctx.state_dir, record["topic_id"], chat) if place.traits.relays
                   else {"chat_id": chat, "reply_to": "", "label": "", "kind": "main"})

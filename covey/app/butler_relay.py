@@ -226,6 +226,10 @@ def question_asked(ctx, job, question, *, messenger, voice, log):
     try:
         if not butler.enabled() or not butler.traits_of(job).relays:
             return None
+        from covey.app import lane_routing
+        if lane_routing.should_suppress_dm(ctx.state_dir, job):
+            log(f"side-lane quiet suppressed question relay job=#{job_field(job, 'job_id')}")
+            return None
         return relay_question(ctx.state_dir, job, question, send=messenger_send(messenger, ctx.profile, voice),
                               profile=ctx.profile, log=log)
     except Exception as exc:  # noqa: BLE001 - the question is shown all the same
@@ -291,6 +295,11 @@ def after_turn(delivery, delivered, execution_status, *, messenger, profile, voi
             return None  # Nothing of this turn goes to the top level in this layout (core/placement.py).
         outcome = outcome_of(turn, delivered, execution_status, delivery.retry)
         if outcome is None:
+            return None
+        from covey.app import lane_routing
+        if lane_routing.should_suppress_dm(state_dir, job):
+            if log is not None:
+                log(f"side-lane quiet suppressed top relay job=#{job_field(job, 'job_id')} outcome={outcome}")
             return None
         if outcome == WAITING and row.question_copy and mirror_questions(delivery, quiet=bool(row.conclusion or row.stop)):
             return "mirrored"  # Its questions are at the top level as cards, the output above them.

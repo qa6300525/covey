@@ -36,7 +36,7 @@ from covey.app.butler_env import arg_text, reply
 from covey.cards.project_card import merged_card
 from covey.core import dispatch_records as drecords
 from covey.core import env as cenv
-from covey.core import butler, butler_opened, butler_settings, devices, placement, project_proposals, projects
+from covey.core import butler, butler_opened, butler_settings, devices, lanes, placement, project_proposals, projects
 from covey.core.card_sequence import file_card, reserve
 from covey.core.jobs import topic_job_records
 from covey.core.locks import LOCK, resource_lock, topic_lock
@@ -728,8 +728,9 @@ class Projects:
             joins, refused = wanted_topics(env, chat, args.get("topics"))
             title, prompt = arg_text(args.get("title"), 40), arg_text(args.get("prompt"))
             words = butler_handoff.asked(state, request.job_key).words
+            requested_lane = lanes.normalize(args.get("lane")) or (lanes.SIDE if lanes.enabled() else "")
             made = projects.new_record(
-                chat_id=chat, name=title, goal=prompt, project_id=pid,
+                chat_id=chat, name=title, goal=prompt, project_id=pid, lane=requested_lane,
                 origin={"kind": "direct", "request": request.id, "job_key": request.job_key, "workspace": plan["workspace"],
                         "workdir": plan["workdir"], "why": arg_text(args.get("why"), 200), "text": words or prompt,
                         **({"topics": joins} if joins else {}), **({"refused": refused} if refused else {}),
@@ -760,6 +761,14 @@ class Projects:
                 topic_label(state, topic) or topic[:6] for topic in waiting) + "。"
         if refused:
             text += "没挂上：" + "；".join(f"{item['ref']}，{item['why']}" for item in refused) + "。把这些告诉主人。"
+        extra = {}
+        if lanes.enabled():
+            eff_lane = projects.effective_lane(record)
+            counts = projects.lane_counts(state, chat)
+            text += (f" 当前活跃专项：主线 {counts[lanes.MAIN]} 个、副线 {counts[lanes.SIDE]} 个"
+                     f"（本专项为「{lanes.label(eff_lane)}」，仅口头提醒不拦截）。")
+            extra["lane"] = eff_lane
+            extra["lane_counts"] = counts
         return butler_opened.done(path, note, reply(True, text, project_id=pid, lead_topic_id=record.get("lead_topic_id"),
                                                   card=sent, finished=done, joined=joined,
-                                                  refused=[item["ref"] for item in refused] + waiting))
+                                                  refused=[item["ref"] for item in refused] + waiting, **extra))
