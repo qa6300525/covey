@@ -786,6 +786,130 @@ class AgyCacheAndSummaryTests(unittest.TestCase):
         rows = SimpleNamespace(invalid=False, sid="conv-123", result={"status": "ERROR", "error": ""})
         self.assertEqual(outcome(rows, 1, stderr, None), ("failed", "region_blocked"))
 
+    def test_auto_compact_override_env_priority_scope_and_capabilities(self):
+        from covey.backends.agy import bridge as agy_bridge
+        from covey.core.harness import BridgeContext, CONSULT, TOOL_LIMIT
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir()
+            state = root / "state"
+            state.mkdir()
+
+            def mk_ctx(*, topic_id="", device="", remote_workdir="", options=None):
+                return BridgeContext(
+                    profile=None, workspace_name="ws", default_workdir=root, workdir=root,
+                    state_dir=state, history_path=state / "history.jsonl", session_path=state / "session_id",
+                    sessions_dir=state / "sessions", model="", effort="", timeout=30,
+                    backend_cmd=["agy"], skip_permissions=True, options=dict(options or {}),
+                    topic_id=topic_id, device=device, remote_workdir=remote_workdir,
+                )
+
+            ctx = mk_ctx(topic_id="t-compact")
+            dev_ctx = mk_ctx(device="mac-mini", remote_workdir="/tmp/work")
+            consult_ctx = mk_ctx(options={TOOL_LIMIT: CONSULT})
+            guest_ctx = mk_ctx(options={"council_read_only": True})
+            backend = agy_bridge.AntigravityBackend()
+
+            saved = {k: os.environ.get(k) for k in (agy_bridge.AUTO_COMPACT_ENV, agy_bridge.AGY_AUTO_COMPACT_ENV)}
+            try:
+                os.environ.pop(agy_bridge.AUTO_COMPACT_ENV, None)
+                os.environ.pop(agy_bridge.AGY_AUTO_COMPACT_ENV, None)
+
+                # Default: 400000 injected on local PrivateHome, device passthrough, and account switch;
+                # never injected on one-shot consult / council_guest / handoff / judge paths.
+                self.assertTrue(backend.capabilities(ctx).auto_compaction)
+                self.assertTrue(backend.capabilities(dev_ctx).auto_compaction)
+
+                homes = agy_bridge.Homes(ctx, rules="", conversation="")
+                try:
+                    local_env = homes.env({"HOME": str(home), "PATH": "/usr/bin"})
+                    self.assertEqual(local_env.get(agy_bridge.AGY_AUTO_COMPACT_ENV), "400000")
+                    switched_env, note = homes.switched(({"HOME": str(home)}, "switched"))
+                    self.assertEqual(note, "switched")
+                    self.assertEqual(switched_env.get(agy_bridge.AGY_AUTO_COMPACT_ENV), "400000")
+                finally:
+                    homes.close()
+
+                dev_homes = agy_bridge.Homes(dev_ctx, rules="", conversation="")
+                try:
+                    dev_env = dev_homes.env({"PWD": "/tmp/work"})
+                    self.assertEqual(dev_env.get(agy_bridge.AGY_AUTO_COMPACT_ENV), "400000")
+                finally:
+                    dev_homes.close()
+
+                # One-shot consult / council guest / backend.environment() do not get auto-compact injection.
+                self.assertNotIn(agy_bridge.AGY_AUTO_COMPACT_ENV, backend.environment(ctx))
+                consult_homes = agy_bridge.Homes(consult_ctx, rules="", conversation="")
+                try:
+                    self.assertNotIn(agy_bridge.AGY_AUTO_COMPACT_ENV, consult_homes.env({"HOME": str(home)}))
+                finally:
+                    consult_homes.close()
+                guest_homes = agy_bridge.Homes(guest_ctx, rules="", conversation="")
+                try:
+                    self.assertNotIn(agy_bridge.AGY_AUTO_COMPACT_ENV, guest_homes.env({"HOME": str(home)}))
+                finally:
+                    guest_homes.close()
+
+                # Explicit AGY_CLI_AUTO_COMPACT_OVERRIDE in target env takes precedence over COVEY_AGY_AUTO_COMPACT_TOKENS.
+                explicit_env = agy_bridge.with_auto_compact_env({"HOME": str(home), agy_bridge.AGY_AUTO_COMPACT_ENV: "80%"})
+                self.assertEqual(explicit_env[agy_bridge.AGY_AUTO_COMPACT_ENV], "80%")
+
+                # COVEY_AGY_AUTO_COMPACT_TOKENS=0 disables injection and turns off auto_compaction capability.
+                os.environ[agy_bridge.AUTO_COMPACT_ENV] = "0"
+                self.assertFalse(backend.capabilities(ctx).auto_compaction)
+                self.assertNotIn(agy_bridge.AGY_AUTO_COMPACT_ENV, agy_bridge.with_auto_compact_env({"HOME": str(home)}))
+
+                # Even when COVEY_AGY_AUTO_COMPACT_TOKENS=0, an explicit AGY_CLI_AUTO_COMPACT_OVERRIDE stays active.
+                os.environ[agy_bridge.AGY_AUTO_COMPACT_ENV] = "500K"
+                self.assertTrue(backend.capabilities(ctx).auto_compaction)
+                self.assertEqual(
+                    agy_bridge.with_auto_compact_env({"HOME": str(home), agy_bridge.AGY_AUTO_COMPACT_ENV: "500K"})[
+                        agy_bridge.AGY_AUTO_COMPACT_ENV
+                    ],
+                    "500K",
+                )
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_checkpoint_step_renders_context_compaction_without_overwriting_context_tokens(self):
+        from covey.backends.agy.bridge import AntigravityEventAdapter
+
+        events = []
+        adapter = AntigravityEventAdapter(lambda kind, payload: events.append((kind, payload)),
+                                          model="gemini-4-hydrogen-low")
+        adapter.accept({"event": "step_update", "step_update": {
+            "step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": "ACK1",
+            "usage": {"input_tokens": 71_184, "output_tokens": 35, "cache_read_tokens": 0},
+        }}, 1.0)
+        self.assertEqual(adapter.context_extra.get("context_tokens"), 71_219)
+
+        adapter.accept({"event": "step_update", "step_update": {
+            "step_index": 3, "state": "ACTIVE", "step_type": "checkpoint",
+        }}, 2.0)
+        self.assertEqual(adapter.tools["step-3"]["name"], "context_compaction")
+        self.assertEqual(adapter.tools["step-3"]["status"], "running")
+
+        adapter.accept({"event": "step_update", "step_update": {
+            "step_index": 3, "state": "DONE", "step_type": "checkpoint", "duration_seconds": 4.2,
+            "usage": {"input_tokens": 69_063, "output_tokens": 624, "cache_read_tokens": 71_185},
+        }}, 6.2)
+        self.assertEqual(adapter.tools["step-3"]["status"], "done")
+        self.assertIn("624", adapter.tools["step-3"]["detail"])
+        # Compaction's own request usage counts toward turn totals but does not clobber context_tokens.
+        self.assertEqual(adapter.context_extra.get("context_tokens"), 71_219)
+
+        adapter.accept({"event": "step_update", "step_update": {
+            "step_index": 4, "state": "DONE", "step_type": "agent_response", "text_delta": "ACK2",
+            "usage": {"input_tokens": 43_443, "output_tokens": 23, "cache_read_tokens": 0},
+        }}, 8.0)
+        self.assertEqual(adapter.context_extra.get("context_tokens"), 43_466)
+
 
 if __name__ == "__main__":
     unittest.main()

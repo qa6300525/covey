@@ -686,6 +686,48 @@ class TopicRolloverThresholdTests(unittest.TestCase):
         self.assertEqual(sid_off, SID_1)
         self.assertFalse((tdir_off / "handoff" / session_recovery.ROLLOVER_FILE).exists())
 
+    def test_auto_compaction_harness_skips_300k_rollover_and_keeps_82_percent_net(self):
+        from covey.app.compaction import Compaction
+        from covey.backends.agy import bridge as agy_bridge
+
+        saved = {k: os.environ.get(k) for k in (agy_bridge.AUTO_COMPACT_ENV, agy_bridge.AGY_AUTO_COMPACT_ENV)}
+        try:
+            os.environ.pop(agy_bridge.AUTO_COMPACT_ENV, None)
+            os.environ.pop(agy_bridge.AGY_AUTO_COMPACT_ENV, None)
+            agy_harness = SimpleNamespace(backend=agy_bridge.AntigravityBackend())
+            agy_compaction = Compaction(agy_harness, runtime=self.app.runtime)
+
+            # 300k-400k range: native auto-compaction is enabled (default 400k), so Covey does NOT roll over early.
+            tid_mid = "f1" * 16
+            ctx_mid, tdir_mid = self.topic(tid_mid, tokens=360_000, window=1_000_000)
+            _, sid_mid = self.settle(ctx_mid, tid_mid, compaction=agy_compaction)
+            self.assertEqual(sid_mid, SID_1)
+            self.assertFalse((tdir_mid / "handoff" / session_recovery.ROLLOVER_FILE).exists())
+
+            # 82% window net still triggers rollover as the last-resort safety net.
+            tid_high = "f2" * 16
+            ctx_high, tdir_high = self.topic(tid_high, tokens=820_000, window=1_000_000)
+            _, sid_high = self.settle(ctx_high, tid_high, compaction=agy_compaction)
+            self.assertIsNone(sid_high)
+            marker = read_object(tdir_high / "handoff" / session_recovery.ROLLOVER_FILE)
+            self.assertEqual((marker["session_id"], marker["context_tokens"], marker["context_window"]),
+                             (SID_1, 820_000, 1_000_000))
+
+            # Turning off COVEY_AGY_AUTO_COMPACT_TOKENS=0 restores the 300k large-window rollover fallback.
+            os.environ[agy_bridge.AUTO_COMPACT_ENV] = "0"
+            tid_back = "f3" * 16
+            ctx_back, tdir_back = self.topic(tid_back, tokens=320_000, window=1_000_000)
+            _, sid_back = self.settle(ctx_back, tid_back, compaction=agy_compaction)
+            self.assertIsNone(sid_back)
+            marker_back = read_object(tdir_back / "handoff" / session_recovery.ROLLOVER_FILE)
+            self.assertEqual(marker_back["context_tokens"], 320_000)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
     def test_the_net_reads_only_the_turn_that_left_this_session(self):
         # The previous turn's record is of another session (a switch back, a session replaced meanwhile): not this one's size.
         tid = "c1" * 16

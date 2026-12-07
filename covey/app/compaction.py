@@ -49,6 +49,9 @@ class Compaction:
     def supported(self, ctx):
         return backend_capabilities(self.harness.backend, ctx).compaction
 
+    def auto_supported(self, ctx):
+        return backend_capabilities(self.harness.backend, ctx).auto_compaction
+
     @staticmethod
     def path(ctx):
         return ctx.history_path.parent / FLAG

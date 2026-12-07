@@ -13,9 +13,12 @@ Handles three gaps in native session continuity:
    ``ROLLOVER_SHARE`` of the model's window means the Harness did not compact, so the next turn compacts the
    session first where the Harness can (a compaction request, app/compaction.py: the session stays) and rolls
    over where it cannot. At ``net_compact_tokens`` (COVEY_TOPIC_COMPACT_TOKENS, default 300K): where the
-   Harness can compact natively, native compaction always takes priority over rollover; where it cannot and the
-   model has a large window (``ROLLOVER_SHARE * window > line``, e.g. 1M), a completed turn (``done``) rolls
-   over at that line so the session does not drift to 820K.
+   Harness can compact natively, native compaction always takes priority over rollover; where it cannot
+   (and does not handle native ``auto_compaction`` on its own) and the model has a large window
+   (``ROLLOVER_SHARE * window > line``, e.g. 1M), a completed turn (``done``) rolls over at that line so
+   the session does not drift to 820K. Where the Harness enables native ``auto_compaction`` (e.g.
+   Antigravity with ``AGY_CLI_AUTO_COMPACT_OVERRIDE``), ordinary topics skip the 300K rollover line and
+   keep only the ``ROLLOVER_SHARE`` (82%) window net.
 2. Mid-topic session reset recovery (``recover_turn``): when ``session_id`` was cleared after a stop
    or failure on a topic with more history than ``recent_history`` keeps (12 rows / 6 rounds), write
    the full ``transcript-r<revision>.md`` and attach a structured checkpoint + ``topic_gist`` digest
@@ -182,6 +185,7 @@ def settle_session(
         return revision, session_id
     is_main = butler.is_butler_topic(topic_id, chat_id)
     can_compact = compaction is not None and compaction.supported(ctx)
+    has_auto_compact = compaction is not None and bool(getattr(compaction, "auto_supported", lambda _ctx: False)(ctx))
     if is_main and can_compact:
         return revision, session_id
     last = _previous_done_turn(ctx.state_dir, topic_id, int(getattr(job, "job_id", 0) or 0))
@@ -207,10 +211,12 @@ def settle_session(
     threshold = rollover_threshold(ctx.state_dir, is_butler=is_main)
     over, tokens, window = _over_water(last, threshold) if last.get("status") in ROLLOVER_STATUSES else (False, 0, 0)
     if not over and not is_main and not can_compact and (last.get("status") in NET_STATUSES or kept) and same_session:
-        # The net under an ordinary topic without native compaction:
+        # The net under an ordinary topic without Bridge-triggered native compaction:
         # - near_window (82% of window): rolls over after done/continued/waiting_user to prevent overflow.
         # - large-window line (net_compact_tokens when ROLLOVER_SHARE * window > line): rolls over after a
-        #   completed turn (done) so 1M-window backends (e.g. Antigravity Gemini) do not drift to 820K.
+        #   completed turn (done) when the Harness also lacks native auto_compaction; when auto_compaction is
+        #   enabled (e.g. Antigravity AGY_CLI_AUTO_COMPACT_OVERRIDE), let native auto-compaction handle it and
+        #   keep only the 82% window net.
         # - a stopped/rate-limited turn with session_kept never rolls over.
         if kept:
             return revision, session_id
@@ -218,7 +224,7 @@ def settle_session(
         line = net_compact_tokens()
         if near:
             over, threshold = True, int(ROLLOVER_SHARE * window)
-        elif (last.get("status") in ROLLOVER_STATUSES and line and window > 0
+        elif (not has_auto_compact and last.get("status") in ROLLOVER_STATUSES and line and window > 0
               and ROLLOVER_SHARE * window > line and tokens >= line):
             over, threshold = True, line
     if not over:

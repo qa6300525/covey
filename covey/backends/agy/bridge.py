@@ -137,6 +137,46 @@ HELD = (LEAD, READ, CONSULT)
 OUTSIDE = {"allowNonWorkspaceAccess": True}
 # A session with the rules at system level gets the turn's context in this file of its topic (core/harness.py split_turn).
 CONTEXT_FILE = "agy-turn.md"
+AUTO_COMPACT_ENV = "COVEY_AGY_AUTO_COMPACT_TOKENS"
+AGY_AUTO_COMPACT_ENV = "AGY_CLI_AUTO_COMPACT_OVERRIDE"
+DEFAULT_AUTO_COMPACT_TOKENS = 400_000
+
+
+def auto_compact_tokens(environ=None) -> int:
+    """COVEY_AGY_AUTO_COMPACT_TOKENS: token threshold passed to agy as AGY_CLI_AUTO_COMPACT_OVERRIDE.
+    DEFAULT_AUTO_COMPACT_TOKENS (400000) when unset or not a whole number; <=0 disables injection."""
+    raw = str(cenv.get(AUTO_COMPACT_ENV, "", environ) or "").strip()
+    if not raw:
+        return DEFAULT_AUTO_COMPACT_TOKENS
+    try:
+        tokens = int(raw)
+    except ValueError:
+        return DEFAULT_AUTO_COMPACT_TOKENS
+    return max(0, tokens)
+
+
+def with_auto_compact_env(env: dict[str, str], environ=None) -> dict[str, str]:
+    """Attach AGY_CLI_AUTO_COMPACT_OVERRIDE for an agy conversation process unless already set in ``env``
+    or disabled by COVEY_AGY_AUTO_COMPACT_TOKENS=0."""
+    if str(env.get(AGY_AUTO_COMPACT_ENV) or "").strip():
+        return env
+    tokens = auto_compact_tokens(environ)
+    if tokens <= 0:
+        return env
+    return {**env, AGY_AUTO_COMPACT_ENV: str(tokens)}
+
+
+def auto_compact_enabled(ctx=None, environ=None) -> bool:
+    """Whether agy native auto-compaction is active for ``ctx`` (via COVEY_AGY_AUTO_COMPACT_TOKENS or
+    an explicit AGY_CLI_AUTO_COMPACT_OVERRIDE in the target execution environment)."""
+    if auto_compact_tokens(environ) > 0:
+        return True
+    if ctx is not None and device_of(ctx):
+        dev = process_device(ctx)
+        dev_env = (dev.get("env") if isinstance(dev, dict) else None) or {}
+        return bool(str(dev_env.get(AGY_AUTO_COMPACT_ENV) or "").strip())
+    source = os.environ if environ is None else environ
+    return bool(str(source.get(AGY_AUTO_COMPACT_ENV) or "").strip())
 
 AGY_SPEC = HarnessSpec(
     name="agy", title="Antigravity", prompt_agent_name="Antigravity", idempotency_prefix="agy-lark",
@@ -645,6 +685,19 @@ class AntigravityEventAdapter:
                 if msg_info and msg_info.get("conversation_id"):
                     self._upsert_subagent(msg_info["conversation_id"], now, status="completed",
                                           summary=msg_info.get("message") or "", ended_at=now)
+        elif kind == "checkpoint":
+            if key not in self.steps:
+                self.notes.to_notes(now)
+                self.steps.start(key, "context_compaction", "Antigravity 自动压缩", now)
+            state = step.get("state")
+            if ended(state):
+                usage = step.get("usage")
+                seconds = step.get("duration_seconds")
+                self.add_usage(usage, seconds if isinstance(seconds, (int, float)) else None, single_request=False)
+                out = usage.get("output_tokens") if isinstance(usage, dict) else None
+                detail = (f"Antigravity 自动压缩 · 摘要约 {out:,} token"
+                          if isinstance(out, int) and out > 0 else "Antigravity 自动压缩")
+                self.steps.finish(key, state == "DONE", now, detail=detail)
         elif kind in ("tool", "subagent"):
             info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
             native = str(step.get("tool_name") or info.get("name") or "tool")
@@ -800,7 +853,8 @@ class AntigravityBackend(BackendRuntime):
         return for_device(HarnessCapabilities(steering=here, steer_reads=here, command_stop=here, bridge_tools=True,
                                               collab=here, read_only=here,
                                               rate_limit_retry=True, fault_retry=True, ask_once=True,
-                                              system_instructions=here), ctx)
+                                              system_instructions=here,
+                                              auto_compaction=auto_compact_enabled(ctx)), ctx)
 
     def ask_once(self, ctx, system, data, *, heavy=False, limit, cwd=None):
         """One question to agy and nothing else (backends/agy/judge.py): the answer's text, or AskFailed."""
@@ -817,7 +871,7 @@ class AntigravityBackend(BackendRuntime):
 
     def handoff_summary(self, ctx, session_id, prompt, *, redact, cancel=None, run_id=""):
         """(text, outcome) of a handoff summary on an isolated SQLite copy of ``session_id``
-        (backends/agy/handoff.py), for 🔁 换配置 (app/switch_handoff.py) and 300k auto-rollover
+        (backends/agy/handoff.py), for 🔁 换配置 (app/switch_handoff.py) and session rollover
         (app/session_recovery.py). Never writes to the original conversation or real HOME."""
         from covey.backends.agy.handoff import NOT_REDACTED, summarize
         if redact:
@@ -1059,7 +1113,7 @@ class Homes:
         config = self.ctx.options.get("mcp_config")
         key = "" if device_of(self.ctx) else str(getattr(self.ctx, "topic_id", "") or "")
         if not config and not self.rules and not key:
-            return env
+            return with_auto_compact_env(env)
         # The same name at each turn of the topic (even across AccountHome switches), so agy's prompt prefix stays cached.
         home = PrivateHome(self.ctx.state_dir, env.get("HOME") or Path.home(), config, env, key=key,
                            rules=self.rules, name_home=Path.home(), conversation=self.conversation)
@@ -1067,7 +1121,7 @@ class Homes:
         self.home = home
         if home.note:
             logging.getLogger(__name__).warning("agy private home: %s", home.note)
-        return {**env, "HOME": str(path)}
+        return {**with_auto_compact_env(env), "HOME": str(path)}
 
     def consult_env(self, env):
         """A 协作 ask's turn (CONSULT): a scratch home over ``env``'s HOME with ``consult_hook.py`` as its one hook."""

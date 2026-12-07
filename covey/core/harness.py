@@ -111,6 +111,10 @@ class HarnessCapabilities:
     # (app/steer_interrupt.py)
     command_stop: bool = False
     compaction: bool = False  # compacts a resumed session before the turn on ``compact_first`` (the butler's threshold)
+    # The Harness compacts its own context automatically inside the turn at a configured threshold (e.g. agy via
+    # AGY_CLI_AUTO_COMPACT_OVERRIDE): ordinary topics let it handle mid-session compaction instead of rolling over
+    # early at COVEY_TOPIC_COMPACT_TOKENS, keeping only the ROLLOVER_SHARE window net.
+    auto_compaction: bool = False
     turn_export: bool = False  # export_turn(ctx, session_id, since, until): the turn's model requests (下载请求与结果)
     redaction: bool = False  # runs a topic that chose redaction through the term relay (core/redaction.py)
     # rewind_point/rewind_files(ctx, session_id, prompt_uuid), ``resume_at`` and the prompt_read event: drops a
