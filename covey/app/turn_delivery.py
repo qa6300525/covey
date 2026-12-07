@@ -463,7 +463,11 @@ class TurnDelivery(AnswerParts, QuietDelivery):
                 if refused or placement.quiet(ctx.state_dir, job):
                     # The card is in the owner's message's thread: a failure or a refusal is said at the top level too
                     # (D1); the card lists the supplements a refusal took (butler_reply.show_dropped).
-                    notified = self.top_notice(worded(self.notice_words(), job), f"{prefix}-terminal-{job.message_id}")
+                    from covey.app import lane_routing
+                    if lane_routing.should_suppress_dm(ctx.state_dir, job):
+                        notified = False
+                    else:
+                        notified = self.top_notice(worded(self.notice_words(), job), f"{prefix}-terminal-{job.message_id}")
                 else:
                     notified = send_text(ctx, job.chat_id, worded(notice_text, job),
                                          f"{prefix}-terminal-{job.message_id}")

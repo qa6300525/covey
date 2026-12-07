@@ -91,6 +91,10 @@ class QuietDelivery:
         else:
             words = worded(self.notice_words(), job)
             words = words + "\n\n" + dropped if dropped else words
+        from covey.app import lane_routing
+        if lane_routing.should_suppress_dm(self.ctx.state_dir, job):
+            sent.delivered = True
+            return
         sent.delivered = self.top_notice(words, f"{self.prefix}-result-{job.message_id}")
         self.listed = bool(dropped) and bool(sent.delivered)
         if stopped:

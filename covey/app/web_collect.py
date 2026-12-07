@@ -1633,6 +1633,9 @@ class Collector:
             pat = projects.pinned_at(record)
             if pat is not None:
                 body["pinned_at"] = pat
+            proj_lane = projects.lane_of(record)
+            if proj_lane:
+                body["lane"] = proj_lane
             item = web_sync.item("project", pid, body)
             with self.shared.lock:
                 self.shared.project_rows[pid] = (basis, item)

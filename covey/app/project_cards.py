@@ -242,7 +242,11 @@ class ProjectCards:
             self.close_ask(ctx, record, ask, card, seen, now)
 
     def send_ask(self, ctx, record, ask, card, seen, now) -> None:
+        from covey.app import lane_routing
+
         pid, state = str(record["id"]), ctx.state_dir
+        if lane_routing.should_suppress_project_dm(state, record, now=now):
+            return
         built = ask_card(record.get("name"), str(ask.get("why") or ""), project_id=pid,
                          lead_topic=str(record.get("lead_topic_id") or ""), note=ask_note(ask))
         key = self.voice.key("project-ask", f"{pid}-{int(float(ask.get('at') or 0) * 1000)}")

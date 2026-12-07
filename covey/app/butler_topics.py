@@ -685,6 +685,16 @@ def bind_topic(env, app, request, path, record, args, event, config, kind="main"
                 data["project"] = projects.project_field(lead[0], projects.MEMBER)
             elif sched_pid:
                 data["project"] = projects.project_field(sched_pid, projects.MEMBER)
+            from covey.core import lanes as core_lanes
+            explicit_lane = core_lanes.normalize(args.get("lane"))
+            if explicit_lane:
+                data["lane"] = explicit_lane
+            elif lead is not None or sched_pid:
+                parent_pid = lead[0] if lead is not None else sched_pid
+                parent_rec = projects.read_record(Path(env.state_dir), parent_pid)
+                inherited_lane = projects.lane_of(parent_rec) or (core_lanes.SIDE if core_lanes.enabled() else "")
+                if inherited_lane:
+                    data["lane"] = inherited_lane
             if plan["start"]:
                 data.update(model=plan["model"], effort=plan["effort"], model_settings_snapshot=True,
                             workspace_name=plan["workspace"], workdir=plan["workdir"],

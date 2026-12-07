@@ -60,7 +60,7 @@ import { WAKE_FALLBACK_MS } from './workbench.wake.logic';
 import { collabOf, turnCollabOf } from '@shared/collab';
 import { arr, asRows, missingTable, nodeName, nodeStateName, num, obj, oneLine, str, unescapeHtml } from './workbench.util';
 import {
-  answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectOpShape, projectPinShape, recoverShape, revisitCancelShape, revisitOf, sessionOf, topicArchiveShape, topicPinShape,
+  answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectLaneShape, projectOpShape, projectPinShape, recoverShape, revisitCancelShape, revisitOf, sessionOf, topicArchiveShape, topicPinShape,
 } from './workbench.v4';
 
 interface ProjectRow {
@@ -774,6 +774,7 @@ export class WorkbenchQueryService {
         library: arr<LibraryItem>(d.library),
         updated_at: num(p.updated_at),
         ...(typeof d.pinned_at === 'number' && Number.isFinite(d.pinned_at) && d.pinned_at > 0 ? { pinned_at: d.pinned_at } : {}),
+        ...(d.lane === 'main' || d.lane === 'side' ? { lane: d.lane } : {}),
         counts: {
           topics: own.length,
           waiting: own.filter((t: SnapshotTopic) => t.state === '等你').length,
@@ -1774,6 +1775,11 @@ export class WorkbenchQueryService {
     }
     if (kind === 'project_pin') {
       const shape = projectPinShape(payload, str(req.topic_key), str(req.project_key));
+      if ('error' in shape) throw new BadRequestException(shape.error);
+      return;
+    }
+    if (kind === 'project_lane') {
+      const shape = projectLaneShape(payload, str(req.topic_key), str(req.project_key));
       if ('error' in shape) throw new BadRequestException(shape.error);
       return;
     }

@@ -159,7 +159,10 @@ class TurnImages:
                 thread = self.messenger.send_image(ctx.profile, chat, path, f"{base}-thread", voice=voice,
                                                    reply_to_message_id=ctx.reply_to_message_id)
             top = ""
-            if main or urgent or not thread:
+            from covey.app import lane_routing
+            suppress_top = (not main and bool(thread)
+                            and lane_routing.should_suppress_dm(ctx.state_dir, job, topic_id=topic))
+            if not suppress_top and (main or urgent or not thread):
                 label = topic_label(Path(ctx.state_dir), topic) if not main else ""
                 url = self.thread_link(topic) if label else ""
                 line = " · ".join(part for part in (label, note or "图片") if part)

@@ -1,0 +1,383 @@
+"""Regression tests for main/side lane metadata, weekday quiet-window DM gating, context injection,
+butler project_lane switching, new-project lane count reminder, and web contract."""
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from dataclasses import dataclass
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from covey.app import butler_projects, butler_relay, lane_routing, project_cards, project_loop, prompts, turn_images
+from covey.app.question_display import QuestionDisplay
+from covey.app.web_ops import Ops
+from covey.core import butler, butler_tool_specs, lanes, projects, revisits, turn_source, web_sync
+from covey.core.state import write_json
+from covey.core.topics import set_topic_lane, topic_file, topic_lane
+
+CST = timezone(timedelta(hours=8))
+# 2026-12-07 is Monday
+MON_QUIET = datetime(2026, 12, 7, 10, 30, tzinfo=CST)
+MON_BEFORE = datetime(2026, 12, 7, 9, 29, tzinfo=CST)
+MON_START = datetime(2026, 12, 7, 9, 30, tzinfo=CST)
+MON_END = datetime(2026, 12, 7, 18, 30, tzinfo=CST)
+SAT_DAYTIME = datetime(2026, 12, 12, 14, 0, tzinfo=CST)
+
+
+def _write_topic(state: Path, topic_id: str, chat_id: str = "oc_owner", *, project: dict | None = None, lane: str = ""):
+    path = topic_file(state, topic_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "topic_id": topic_id,
+        "chat_id": chat_id,
+        "root_id": f"om_root_{topic_id}",
+        "thread_id": f"omt_{topic_id}",
+        "workspace_name": "covey",
+        "workdir": "/tmp",
+        "topic_number": 101,
+    }
+    if project is not None:
+        data["project"] = project
+    if lane:
+        data["lane"] = lane
+    write_json(path, data, ensure_ascii=False, indent=2)
+    return path
+
+
+def _make_project(state: Path, pid: str, name: str, *, chat_id: str = "oc_owner", lane: str = "", threads=()):
+    rec = projects.new_record(chat_id=chat_id, name=name, goal="test goal", project_id=pid, lane=lane)
+    rec["threads"] = list(threads)
+    projects.create(state, rec)
+    return projects.read_record(state, pid)
+
+
+@dataclass
+class _FakeCtx:
+    state_dir: Path
+    profile: object
+    reply_to_message_id: str = ""
+
+
+class LaneConfigAndDefaultOffTest(unittest.TestCase):
+    """Default-off zero-behaviour-change guarantees and quiet-window parsing."""
+
+    def test_disabled_by_default_zero_change(self):
+        env = {"COVEY_PROJECTS": "1"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertFalse(lanes.enabled())
+            self.assertFalse(lanes.in_quiet_window(MON_QUIET))
+            with tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp)
+                _write_topic(state, "t_side", lane="side")
+                job = {"topic_id": "t_side", "chat_id": "oc_owner", "message_id": f"{revisits.PREFIX}t_side-1-1"}
+                self.assertFalse(lane_routing.should_suppress_dm(state, job, now=MON_QUIET))
+                self.assertEqual(lane_routing.turn_lane_note(state, "t_side"), "")
+            tool_names = [t["name"] for t in butler_tool_specs.listed(env)]
+            self.assertNotIn("project_lane", tool_names)
+            self.assertFalse(any("project_lane" in r for r in prompts.project_rules()))
+
+    def test_quiet_window_boundaries_and_custom_config(self):
+        env = {"COVEY_SIDE_QUIET": "1"}
+        self.assertTrue(lanes.in_quiet_window(MON_START, env))
+        self.assertTrue(lanes.in_quiet_window(MON_QUIET, env))
+        self.assertFalse(lanes.in_quiet_window(MON_BEFORE, env))
+        self.assertFalse(lanes.in_quiet_window(MON_END, env))
+        self.assertFalse(lanes.in_quiet_window(SAT_DAYTIME, env))
+
+        custom = {"COVEY_SIDE_QUIET": "1", "COVEY_SIDE_QUIET_HOURS": "10:00–12:00", "COVEY_SIDE_QUIET_DAYS": "sat"}
+        self.assertFalse(lanes.in_quiet_window(MON_QUIET, custom))
+        self.assertTrue(lanes.in_quiet_window(datetime(2026, 12, 12, 11, 0, tzinfo=CST), custom))
+
+
+class LaneMetadataAndSwitchingTest(unittest.TestCase):
+    """Project/topic lane persistence, legacy compatibility, inheritance, and switching."""
+
+    def test_legacy_record_compat_and_inheritance_and_sync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            # Legacy project without lane field
+            legacy = _make_project(state, "projlegacy1", "旧专项", lane="", threads=["t_member"])
+            self.assertEqual(projects.lane_of(legacy), "")
+            self.assertEqual(projects.effective_lane(legacy), lanes.SIDE)
+
+            _write_topic(state, "t_member", project={"id": "projlegacy1", "role": projects.MEMBER})
+            self.assertEqual(lane_routing.effective_topic_lane(state, "t_member"), lanes.SIDE)
+
+            # Switch project to main -> member topic resolves to main and syncs topic.json
+            saved, changed = projects.set_lane(state, "projlegacy1", "主线")
+            self.assertTrue(changed)
+            self.assertEqual(projects.lane_of(saved), lanes.MAIN)
+            self.assertEqual(lane_routing.effective_topic_lane(state, "t_member"), lanes.MAIN)
+            synced = lane_routing.sync_project_topics_lane(state, saved, lanes.MAIN)
+            self.assertEqual(synced, 1)
+            self.assertEqual(topic_lane(state, "t_member"), lanes.MAIN)
+
+            # Standalone topic with explicit lane
+            _write_topic(state, "t_plain")
+            self.assertEqual(lane_routing.effective_topic_lane(state, "t_plain"), lanes.SIDE)
+            self.assertTrue(set_topic_lane(state, "t_plain", "main"))
+            self.assertEqual(lane_routing.effective_topic_lane(state, "t_plain"), lanes.MAIN)
+
+    def test_butler_and_lead_project_lane_tool(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            _make_project(state, "projmain01", "AV效果提升", lane="main", threads=["t_m1"])
+            _make_project(state, "projside01", "Covey协作体验改造", lane="side", threads=["t_s1"])
+            _write_topic(state, "t_s1", project={"id": "projside01", "role": projects.MEMBER}, lane="side")
+
+            env = SimpleNamespace(state_dir=str(state), chat=lambda: "oc_owner")
+            req = SimpleNamespace(id="req1", job_key="om_1#1", args={"pid": "Covey协作", "lane": "主线"})
+            with mock.patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_SIDE_QUIET": "1"}, clear=False):
+                with mock.patch("covey.app.butler_topics.lead_of", return_value=None):
+                    res = butler_projects.project_lane(env, req)
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["data"]["lane"], lanes.MAIN)
+                self.assertEqual(res["data"]["lane_counts"][lanes.MAIN], 2)
+                self.assertEqual(res["data"]["lane_counts"][lanes.SIDE], 0)
+                self.assertEqual(topic_lane(state, "t_s1"), lanes.MAIN)
+
+                # Lead can switch its own project without pid, and cannot switch another project
+                lead_req = SimpleNamespace(id="req2", job_key="om_2#2", args={"lane": "side"})
+                with mock.patch("covey.app.butler_topics.lead_of", return_value=("projside01", {})):
+                    res2 = butler_projects.project_lane(env, lead_req)
+                self.assertTrue(res2["ok"])
+                self.assertEqual(res2["data"]["lane"], lanes.SIDE)
+
+                other_req = SimpleNamespace(id="req3", job_key="om_3#3", args={"pid": "projmain01", "lane": "side"})
+                with mock.patch("covey.app.butler_topics.lead_of", return_value=("projside01", {})):
+                    res3 = butler_projects.project_lane(env, other_req)
+                self.assertFalse(res3["ok"])
+
+                # Tool spec & rules exposed when COVEY_SIDE_QUIET=1
+                listed = [t["name"] for t in butler_tool_specs.listed({"COVEY_PROJECTS": "1", "COVEY_SIDE_QUIET": "1"})]
+                self.assertIn("project_lane", listed)
+                self.assertTrue(any("project_lane" in r for r in prompts.project_rules()))
+
+
+class AcceptanceCriteriaRoutingTest(unittest.TestCase):
+    """Covers all 3 acceptance criteria from covey_main_side_lane_spec.md."""
+
+    def test_ac1_side_lane_background_suppressed_in_quiet_window(self):
+        """AC1: Weekday 09:30-18:30, side-lane background completion/question/urgent stays in topic, no DM push."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            _make_project(state, "projside99", "副线专项", lane="side", threads=["t_side_bg"])
+            _write_topic(state, "t_side_bg", project={"id": "projside99", "role": projects.MEMBER}, lane="side")
+
+            bg_job = SimpleNamespace(
+                job_id=7,
+                topic_id="t_side_bg",
+                chat_id="oc_owner",
+                message_id=f"{revisits.PREFIX}t_side_bg-1000-1",
+                sender_id="",
+                turn_source="",
+                status="waiting_user",
+            )
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1", "COVEY_BUTLER": "1"}):
+                with mock.patch("covey.core.lanes.in_quiet_window", return_value=True):
+                    # 1) Core predicate suppresses DM
+                    self.assertTrue(lane_routing.should_suppress_dm(state, bg_job))
+
+                    # 2) butler_relay.after_turn does not call mirror_questions or relay
+                    delivery = SimpleNamespace(
+                        job=bg_job,
+                        turn=SimpleNamespace(status="waiting_user", verified_delivery=None),
+                        ctx=SimpleNamespace(state_dir=state),
+                        retry=None,
+                        runtime=SimpleNamespace(log=lambda *a, **k: None),
+                    )
+                    with mock.patch("covey.app.butler_relay.mirror_questions") as m_mirror, \
+                         mock.patch("covey.app.butler_relay.relay") as m_relay:
+                        res = butler_relay.after_turn(delivery, True, "waiting_user",
+                                                      messenger=mock.Mock(), profile=mock.Mock(), voice=mock.Mock())
+                    self.assertIsNone(res)
+                    m_mirror.assert_not_called()
+                    m_relay.assert_not_called()
+
+                    # 3) QuestionDisplay.mirror does not publish top-level question copy
+                    q_display = QuestionDisplay(
+                        harness=mock.Mock(),
+                        runtime=SimpleNamespace(log=lambda *a, **k: None),
+                        messenger=mock.Mock(),
+                        cards=mock.Mock(),
+                        questions=mock.Mock(),
+                    )
+                    q_ctx = _FakeCtx(state_dir=state, profile=mock.Mock(), reply_to_message_id="om_root_t_side_bg")
+                    q_rec = {"chat_id": "oc_owner", "topic_id": "t_side_bg", "token": "tok1", "status": "pending"}
+                    self.assertEqual(q_display.mirror(q_ctx, q_rec, "需要确认", job=bg_job), "")
+                    q_display.messenger.publish_card.assert_not_called()
+
+                    # 4) TurnImages.send(urgent=True) sends in thread only, no top-level push
+                    img = state / "demo.png"
+                    img.write_bytes(b"png")
+                    messenger = mock.Mock()
+                    messenger.send_image.return_value = "om_img_thread"
+                    ti = turn_images.TurnImages(
+                        ctx=_FakeCtx(state_dir=state, profile=mock.Mock(), reply_to_message_id="om_root_t_side_bg"),
+                        job=bg_job,
+                        messenger=messenger,
+                        voice=mock.Mock(),
+                        log=lambda *a, **k: None,
+                    )
+                    ti.send(img, "截图", urgent=True, mark="m1")
+                    # Thread note + thread image sent; no top-level message/image (reply_to_message_id="")
+                    self.assertEqual(messenger.send_image.call_count, 1)
+                    self.assertEqual(messenger.send_image.call_args.kwargs["reply_to_message_id"], "om_root_t_side_bg")
+
+                    # 5) ProjectLoop.silent suppresses side-lane lead wake-up DM
+                    lead_tid = projects.lead_topic_id("oc_owner", "projside99")
+                    _write_topic(state, lead_tid, project={"id": "projside99", "role": projects.LEAD}, lane="side")
+                    lead_job = SimpleNamespace(
+                        job_id=8,
+                        topic_id=lead_tid,
+                        chat_id="oc_owner",
+                        message_id=f"{projects.WAKE_PREFIX}projside99-1",
+                        paused_question_delivery=None,
+                    )
+                    lead_delivery = SimpleNamespace(
+                        job=lead_job,
+                        turn=SimpleNamespace(status="done", verified_delivery=object(),
+                                             verified_outcome=SimpleNamespace(status="completed")),
+                        ctx=SimpleNamespace(state_dir=state),
+                        runtime=SimpleNamespace(log=lambda *a, **k: None),
+                    )
+                    self.assertTrue(project_loop.silent(lead_delivery))
+
+                    # 6) ProjectCards.send_ask suppresses side-lane pause ask card
+                    pc = project_cards.ProjectCards(
+                        runtime=SimpleNamespace(log=lambda *a, **k: None),
+                        messenger=mock.Mock(),
+                        voice=mock.Mock(),
+                    )
+                    rec = projects.read_record(state, "projside99")
+                    pc.send_ask(SimpleNamespace(state_dir=state, profile=mock.Mock()), rec,
+                                {"reason": "stall", "why": "卡住", "at": 1.0}, {}, {"failures": 0, "next": 0.0},
+                                MON_QUIET.timestamp())
+                    pc.messenger.create_and_send_card.assert_not_called()
+
+    def test_ac2_main_lane_delivers_normally_in_quiet_window(self):
+        """AC2: Same weekday quiet window, main-lane notifications and question mirrors deliver normally."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            _make_project(state, "projmain99", "主线专项", lane="main", threads=["t_main_bg"])
+            _write_topic(state, "t_main_bg", project={"id": "projmain99", "role": projects.MEMBER}, lane="main")
+
+            bg_job = SimpleNamespace(
+                job_id=9,
+                topic_id="t_main_bg",
+                chat_id="oc_owner",
+                message_id=f"{revisits.PREFIX}t_main_bg-1000-1",
+                sender_id="",
+                turn_source="",
+            )
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1"}):
+                self.assertFalse(lane_routing.should_suppress_dm(state, bg_job, now=MON_QUIET))
+                rec = projects.read_record(state, "projmain99")
+                self.assertFalse(lane_routing.should_suppress_project_dm(state, rec, now=MON_QUIET))
+
+                # Urgent image pushes to both thread and top-level for main lane
+                img = state / "main.png"
+                img.write_bytes(b"png")
+                messenger = mock.Mock()
+                messenger.send_image.return_value = "om_img"
+                ti = turn_images.TurnImages(
+                    ctx=_FakeCtx(state_dir=state, profile=mock.Mock(), reply_to_message_id="om_root_t_main_bg"),
+                    job=bg_job,
+                    messenger=messenger,
+                    voice=mock.Mock(),
+                    log=lambda *a, **k: None,
+                    link=lambda *a, **k: "",
+                )
+                with mock.patch("covey.core.lanes.in_quiet_window", return_value=True):
+                    ti.send(img, "主线图", urgent=True, mark="m2")
+                self.assertEqual(messenger.send_image.call_count, 2)
+
+    def test_ac3_owner_initiated_side_turn_allowed_then_returns_to_quiet(self):
+        """AC3: Owner actively messaging a side-lane topic in daytime is allowed; next background turn is quiet."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            _make_project(state, "projside88", "副线测试", lane="side", threads=["t_side_owner"])
+            _write_topic(state, "t_side_owner", project={"id": "projside88", "role": projects.MEMBER}, lane="side")
+
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1"}):
+                # 1) Owner Feishu direct message -> allowed
+                owner_dm = {"topic_id": "t_side_owner", "chat_id": "oc_owner", "message_id": "om_owner_msg_1", "sender_id": "ou_owner"}
+                self.assertTrue(lane_routing.owner_initiated_turn(state, owner_dm))
+                self.assertFalse(lane_routing.should_suppress_dm(state, owner_dm, now=MON_QUIET))
+
+                # 2) Owner web message -> allowed
+                web_msg = {"topic_id": "t_side_owner", "chat_id": "oc_owner", "message_id": f"{web_sync.PREFIX}op123"}
+                self.assertTrue(lane_routing.owner_initiated_turn(state, web_msg))
+                self.assertFalse(lane_routing.should_suppress_dm(state, web_msg, now=MON_QUIET))
+
+                # 3) Owner answered question card -> allowed; triage-answered by lead -> suppressed
+                q_dir = state / "questions"
+                q_dir.mkdir(parents=True, exist_ok=True)
+                write_json(q_dir / "q_owner.json", {"token": "q_owner", "triage": {"state": "shown"}})
+                write_json(q_dir / "q_lead.json", {"token": "q_lead", "triage": {"state": "answered"}})
+                ans_owner = {"topic_id": "t_side_owner", "chat_id": "oc_owner", "message_id": "answer-q_owner"}
+                ans_lead = {"topic_id": "t_side_owner", "chat_id": "oc_owner", "message_id": "answer-q_lead"}
+                self.assertFalse(lane_routing.should_suppress_dm(state, ans_owner, now=MON_QUIET))
+                self.assertTrue(lane_routing.should_suppress_dm(state, ans_lead, now=MON_QUIET))
+
+                # 4) Subsequent background revisit / collab turn -> quiet again
+                bg_next = {"topic_id": "t_side_owner", "chat_id": "oc_owner", "message_id": f"{revisits.PREFIX}t_side_owner-2-1"}
+                self.assertTrue(lane_routing.should_suppress_dm(state, bg_next, now=MON_QUIET))
+                collab_turn = {"topic_id": "t_side_owner", "chat_id": "oc_owner", "message_id": "om_x",
+                               "turn_source": {"kind": turn_source.ASK}}
+                self.assertTrue(lane_routing.should_suppress_dm(state, collab_turn, now=MON_QUIET))
+
+
+class ContextInjectionAndWebContractTest(unittest.TestCase):
+    """Per-turn lane prompt injection and web project_lane op contract."""
+
+    def test_turn_lane_note_and_butler_root_exemption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            _make_project(state, "projm1", "主线", lane="main", threads=["t_m"])
+            _make_project(state, "projs1", "副线", lane="side", threads=["t_s"])
+            _write_topic(state, "t_m", project={"id": "projm1", "role": projects.MEMBER}, lane="main")
+            _write_topic(state, "t_s", project={"id": "projs1", "role": projects.MEMBER}, lane="side")
+
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1"}):
+                note_m = lane_routing.turn_lane_note(state, "t_m", chat_id="oc_owner")
+                note_s = lane_routing.turn_lane_note(state, "t_s", chat_id="oc_owner")
+                self.assertIn("主线（main）", note_m)
+                self.assertIn("副线（side）", note_s)
+                self.assertIn("单步收尾", note_s)
+                # Butler root topic gets no lane note
+                butler_tid = butler.butler_topic_id("oc_owner")
+                self.assertEqual(lane_routing.turn_lane_note(state, butler_tid, chat_id="oc_owner"), "")
+
+    def test_web_ops_project_lane_and_kinds(self):
+        self.assertIn("project_lane", web_sync.KINDS)
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            _make_project(state, "projweb1", "网页专项", lane="side", threads=["t_w1"])
+            _write_topic(state, "t_w1", project={"id": "projweb1", "role": projects.MEMBER}, lane="side")
+
+            env = SimpleNamespace(
+                state_dir=str(state),
+                runtime=SimpleNamespace(
+                    owner_open_id="ou_owner",
+                    access=SimpleNamespace(owner_chat=lambda: "oc_owner", is_owner=lambda uid: uid == "ou_owner"),
+                    log=lambda *a: None,
+                ),
+            )
+            ops = Ops(env=env)
+            with mock.patch.dict(os.environ, {"COVEY_PROJECTS": "1"}):
+                status, msg = ops.run({"kind": "project_lane", "project_key": "projweb1", "payload": {"lane": "main"}})
+                self.assertEqual(status, "done")
+                self.assertIn("主线", msg)
+                self.assertEqual(projects.lane_of(projects.read_record(state, "projweb1")), lanes.MAIN)
+                self.assertEqual(topic_lane(state, "t_w1"), lanes.MAIN)
+
+                status_bad, _ = ops.run({"kind": "project_lane", "project_key": "projweb1", "payload": {"lane": "invalid"}})
+                self.assertEqual(status_bad, "failed")
+
+
+if __name__ == "__main__":
+    unittest.main()

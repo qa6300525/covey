@@ -625,15 +625,23 @@ ASKED_LOOK = ("话题请你另开一个话题、换一家模型做或审的，�
               "主人点名了哪家才填 harness。结论怎么回到那个话题由 Bridge 管（工具的回复会说），你不用转述。")
 
 
+LANE_RULE = (
+    "- 专项分主线（main）与副线（side）：工作日白天静默窗口仅主线可主动打扰，副线仅在话题内落盘静默等待。"
+    "主人用一句话要求把某专项设为或切换为主线/副线时，立即调用 project_lane 切换。"
+    "开新专项时（topic_start 带 project），若工具返回了当前活跃主线/副线数量，在回复中顺口口头提示主人当前主线/副线数量，不要拦截开新专项。")
+
+
 def project_rules() -> tuple[str, ...]:
     """The butler's rules for putting a new matter into a project that already exists and for what a topic hands it
     (COVEY_PROJECTS=1); none without it, so the rules are then what they were. With 话题优先 on (COVEY_TOPIC_FIRST=1) first
     when a project is opened at all (OPEN_RULE), and a topic on another model a topic may ask for (ASKED_LOOK)."""
     if not projects.enabled():
         return ()
+    from covey.core import lanes
+    extra = (LANE_RULE,) if lanes.enabled() else ()
     if topic_first.enabled():
-        return OPEN_RULE, PROJECT_RULE, ASKED_RULE + ASKED_LOOK
-    return PROJECT_RULE, ASKED_RULE
+        return (OPEN_RULE, PROJECT_RULE, ASKED_RULE + ASKED_LOOK) + extra
+    return (PROJECT_RULE, ASKED_RULE) + extra
 
 
 # The owner asking how to use Covey itself: the butler reads the running release's own one-page guide first (a release

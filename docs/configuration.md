@@ -571,6 +571,10 @@ python3 -B bin/covey_service.py set --state-dir "$STATE_DIR" \
 | `COVEY_OWNER_SEND` | `app/owner_send.py`（`enabled`） | 开（有代答发送器时）：话题以主人身份发消息走代发草稿卡；`0` 关，见[代发](proxy.md#代发) | 否 |
 | `COVEY_APP_CHECK` | `app/app_setup.py` | 开：检查飞书应用、缺了发卡；`0` 关 | 否 |
 | `COVEY_FEISHU_QUIET` | `core/placement.py`（`feishu_quiet`） | 关；`1` 开：飞书私聊话题中度精简模式（省去话题内每轮流式任务卡、最终结论复制卡和网页换配置/停止的私聊回执，仅保留提问与失败/停止顶层提醒，执行过程与结论在网页工作台查看；新建专项时不发专项卡，这一步直接算完成，成员和负责人的开工回执照常） | 否 |
+| `COVEY_SIDE_QUIET` | `core/lanes.py`（`enabled`）、`core/butler.py`（`mcp_config`） | 空或 `0`：关（默认关闭，不改已有行为）；`1` 开：启用主线/副线工作日白天免打扰。静默时段内副线（`side`）后台完成、提问或 urgent 通知仅在话题内落盘不外推私聊；主线（`main`）照常送达；主人白天主动发消息放行本轮；并在每轮上下文注入当前话题赛道，开启管家/负责人 `project_lane` 切换与新开专项数量口头提醒 | 否 |
+| `COVEY_SIDE_QUIET_HOURS` | `core/lanes.py`（`quiet_hours`） | `09:30-18:30`：副线静默时段（`HH:MM-HH:MM`，兼容 `09:30–18:30`），仅在 `COVEY_SIDE_QUIET=1` 时生效 | 否 |
+| `COVEY_SIDE_QUIET_TZ` | `core/lanes.py`（`quiet_tz`） | `Asia/Shanghai`：副线静默窗口判断使用的时区（IANA 时区名），仅在 `COVEY_SIDE_QUIET=1` 时生效 | 否 |
+| `COVEY_SIDE_QUIET_DAYS` | `core/lanes.py`（`quiet_days`） | `mon-fri`：副线静默生效的星期范围（支持 `mon-fri`、`1-5` 或逗号分隔），仅在 `COVEY_SIDE_QUIET=1` 时生效 | 否 |
 | `COVEY_ARTIFACT_UPLOAD` | `core/app_manifest.py`（`artifact_upload`；`app/artifacts.py`、`app/web_turns.py` 都经它） | 开：话题一轮有产物时后台上传到机器人的飞书云空间并在飞书卡片挂链接；`0`（或 `off`、`false`、`no`）关：不上传云空间、飞书卡片不画云空间产物栏，应用自检也不要求云空间权限（网页工作台照常展示产物并支持本机预览） | 否 |
 | `COVEY_AVATARS` | `feishu/avatars.py`（`image_key`） | 开：私聊卡片的头像行放管家和负责人的头像（第一次用时上传到飞书，`image_key` 记在状态目录的 `avatars.json`）；`0` 关：不上传、卡上只有名字（测试套件默认关）。话题的头像是它的 T 号（卡片里画的，不是图片），不受这个开关影响 | 否 |
 | `COVEY_WELCOME` | `app/welcome.py`（`enabled`：`settle` 据此写 `welcome.json`，`threads()` 据此起 `welcome` 后台线程） | 开：新部署第一次启动后在主人私聊发一张欢迎卡，每个部署只发一次（之前已有任务、话题或私聊记录的部署不发）；`0` 关：不写记录、不起线程、不发，和原来一样 | 否 |

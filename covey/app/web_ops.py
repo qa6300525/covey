@@ -159,7 +159,7 @@ class Ops:
                        "council": self.council, "council_say": self.council_say, "council_decide": self.council_decide, "council_stop": self.council_stop,
                        "queue_edit": self.queue_edit, "queue_remove": self.queue_remove, "queue_steer": self.queue_steer,
                        "quota_refresh": self.quota_refresh, "quota_config": self.quota_config, "project_join": self.project_join,
-                       "project_pin": self.project_pin, "topic_pin": self.topic_pin, "topic_archive": self.topic_archive}.get(kind)
+                       "project_pin": self.project_pin, "project_lane": self.project_lane, "topic_pin": self.topic_pin, "topic_archive": self.topic_archive}.get(kind)
             if handler is None:
                 raise ValueError(f"不认识的操作：{kind[:20]}")
             chat = self.runtime.access.owner_chat()
@@ -719,6 +719,23 @@ class Ops:
         if pinned:
             return "已置顶专项" if changed else "这个专项已经置顶了"
         return "已取消置顶专项" if changed else "这个专项本来就没置顶"
+
+    # -- project_lane ------------------------------------------------------------------------------------------------------
+
+    def project_lane(self, state, chat, row, payload) -> str:
+        """切换专项主线/副线 on the page: ``payload.lane`` sets ``'main'`` or ``'side'`` and syncs member topics."""
+        from covey.app import lane_routing
+        from covey.core import lanes
+
+        record = self.owned_project(state, chat, row, "切换主线/副线")
+        wanted = lanes.normalize(payload.get("lane"))
+        if not wanted:
+            raise ValueError("主线还是副线没说清（仅支持 main 或 side）")
+        pid = str(record["id"])
+        saved, changed = projects.set_lane(state, pid, wanted)
+        lane_routing.sync_project_topics_lane(state, saved, wanted)
+        label = lanes.label(wanted)
+        return f"已切换为{label}" if changed else f"这个专项本来就是{label}"
 
     # -- topic_archive -----------------------------------------------------------------------------------------------------
 
