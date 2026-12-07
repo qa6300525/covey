@@ -483,7 +483,7 @@ class TopicRolloverThresholdTests(unittest.TestCase):
         )
         write_topic(ctx, {"topic_id": tid, "topic_number": 7, "harness_id": "codex", "model": "gpt-6-astra"})
         upsert_job_record(
-            ctx.state_dir, "u1-1", job_id=1, topic_id=tid, chat_id=chat, status=status,
+            ctx.state_dir, f"u1-{tid[:4]}", job_id=1, topic_id=tid, chat_id=chat, status=status,
             session_id=SID_1, context_tokens=tokens, context_window=window, **fields,
         )
         write_session_id(ctx.session_path, SID_1)
@@ -498,9 +498,9 @@ class TopicRolloverThresholdTests(unittest.TestCase):
             compaction=self.app.compaction if compaction is None else compaction, harness_name="codex",
         )
 
-    def test_ordinary_topic_past_300k_keeps_its_session_by_default(self):
+    def test_ordinary_topic_under_300k_keeps_its_session_by_default(self):
         tid = "a1" * 16
-        ctx, tdir = self.topic(tid)
+        ctx, tdir = self.topic(tid, tokens=290_000, window=1_000_000)
         _, sid = self.settle(ctx, tid)
         self.assertEqual(sid, SID_1)
         self.assertFalse((tdir / "handoff" / session_recovery.ROLLOVER_FILE).exists())
@@ -508,7 +508,7 @@ class TopicRolloverThresholdTests(unittest.TestCase):
 
     def test_ordinary_topic_ignores_the_butler_compact_tokens(self):
         tid = "a2" * 16
-        ctx, tdir = self.topic(tid)
+        ctx, tdir = self.topic(tid, tokens=200_000, window=1_000_000)
         write_json(ctx.state_dir / butler.SETTINGS_FILE, {"mode": "agent", "compact_tokens": 100_000})
         _, sid = self.settle(ctx, tid)
         self.assertEqual(sid, SID_1)
@@ -545,8 +545,8 @@ class TopicRolloverThresholdTests(unittest.TestCase):
                          (SID_1, 330_000, 380_000))
 
     def test_the_net_leaves_a_topic_under_the_share_under_the_floor_or_with_no_window_alone(self):
-        # 79% of the window; 86% of a small one but under MIN_SHARE_TOKENS; a window the backend did not report.
-        for n, (tokens, window) in enumerate(((300_000, 380_000), (110_000, 128_000), (900_000, 0))):
+        # 76% of a 380k window (under 300k line); 86% of a small one but under MIN_SHARE_TOKENS; unknown window.
+        for n, (tokens, window) in enumerate(((290_000, 380_000), (110_000, 128_000), (900_000, 0))):
             tid = f"b{2 + n}" * 16
             ctx, tdir = self.topic(tid, tokens=tokens, window=window)
             _, sid = self.settle(ctx, tid)
@@ -628,7 +628,7 @@ class TopicRolloverThresholdTests(unittest.TestCase):
         self.assertEqual(sid, SID_1)
         self.assertFalse((tdir / "handoff" / session_recovery.ROLLOVER_FILE).exists())
 
-    def test_the_300k_line_follows_its_variable_and_never_rolls_a_session_over(self):
+    def test_the_300k_line_follows_its_variable_and_rolls_over_large_window_without_compaction(self):
         asked = []
         compaction = SimpleNamespace(supported=lambda ctx: True,
                                      set_requested=lambda ctx, job_id=0, **sizes: asked.append((job_id, sizes)))
@@ -642,18 +642,55 @@ class TopicRolloverThresholdTests(unittest.TestCase):
             self.assertEqual(sid, SID_1, raw)
             self.assertEqual([sizes["threshold"] for _, sizes in asked], want, raw)
         os.environ.pop(session_recovery.NET_COMPACT_ENV)
-        # A Harness that cannot compact keeps its session under 82% of the window: the line is only for compaction.
-        tid = "e9" * 16
-        ctx, tdir = self.topic(tid, tokens=700_000, window=1_000_000)
-        _, sid = self.settle(ctx, tid, compaction=SimpleNamespace(supported=lambda ctx: False))
-        self.assertEqual(sid, SID_1)
-        self.assertFalse((tdir / "handoff" / session_recovery.ROLLOVER_FILE).exists())
+
+        # Native compaction (Claude Code) always wins at 300k even when COVEY_TOPIC_ROLLOVER_TOKENS is also set.
+        asked.clear()
+        os.environ[session_recovery.TOPIC_ROLLOVER_ENV] = "300000"
+        tid_claude = "e7" * 16
+        ctx_claude, tdir_claude = self.topic(tid_claude, tokens=320_000, window=1_000_000)
+        _, sid_claude = self.settle(ctx_claude, tid_claude, compaction=compaction)
+        self.assertEqual(sid_claude, SID_1)
+        self.assertFalse((tdir_claude / "handoff" / session_recovery.ROLLOVER_FILE).exists())
+        self.assertEqual([sizes["threshold"] for _, sizes in asked], [300_000])
+        os.environ.pop(session_recovery.TOPIC_ROLLOVER_ENV)
+
+        # Large-window Harness without native compaction (e.g. Antigravity Gemini 1M): rolls over at 300k after done.
+        no_compact = SimpleNamespace(supported=lambda ctx: False)
+        tid_agy = "e8" * 16
+        ctx_agy, tdir_agy = self.topic(tid_agy, tokens=300_000, window=1_000_000)
+        rev_before = self.app.sessions.capture_session(ctx_agy)[0]
+        job_agy = BridgeReplyJob(job_id=2, user_text="继续", chat_id="oc_t", message_id="u2", topic_id=tid_agy, timeout=0)
+        rev_after, sid_agy = session_recovery.settle_session(
+            ctx_agy, job_agy, self.app.sessions, self.app.runtime, rev_before, SID_1,
+            compaction=no_compact, harness_name="agy",
+        )
+        self.assertIsNone(sid_agy)
+        self.assertGreater(rev_after, rev_before)
+        marker = read_object(tdir_agy / "handoff" / session_recovery.ROLLOVER_FILE)
+        self.assertEqual((marker["session_id"], marker["harness_id"], marker["context_tokens"], marker["context_window"]),
+                         (SID_1, "agy", 300_000, 1_000_000))
+
+        # A waiting_user / continued turn at 350k on 1M window does not roll over (still far from 820k overflow).
+        for idx, status in enumerate(("waiting_user", "continued")):
+            tid_q = f"e{10 + idx:x}"[:2] * 16
+            ctx_q, tdir_q = self.topic(tid_q, status=status, tokens=350_000, window=1_000_000)
+            _, sid_q = self.settle(ctx_q, tid_q, compaction=no_compact)
+            self.assertEqual(sid_q, SID_1, status)
+            self.assertFalse((tdir_q / "handoff" / session_recovery.ROLLOVER_FILE).exists(), status)
+
+        # Setting COVEY_TOPIC_COMPACT_TOKENS=0 disables the 300k line for large-window rollover too (only 82% remains).
+        os.environ[session_recovery.NET_COMPACT_ENV] = "0"
+        tid_off = "e9" * 16
+        ctx_off, tdir_off = self.topic(tid_off, tokens=700_000, window=1_000_000)
+        _, sid_off = self.settle(ctx_off, tid_off, compaction=no_compact)
+        self.assertEqual(sid_off, SID_1)
+        self.assertFalse((tdir_off / "handoff" / session_recovery.ROLLOVER_FILE).exists())
 
     def test_the_net_reads_only_the_turn_that_left_this_session(self):
         # The previous turn's record is of another session (a switch back, a session replaced meanwhile): not this one's size.
         tid = "c1" * 16
         ctx, tdir = self.topic(tid, tokens=330_000, window=380_000)
-        upsert_job_record(ctx.state_dir, "u1-1", session_id="019e0000-0000-7000-8000-00000000ffff")
+        upsert_job_record(ctx.state_dir, f"u1-{tid[:4]}", session_id="019e0000-0000-7000-8000-00000000ffff")
         _, sid = self.settle(ctx, tid)
         self.assertEqual(sid, SID_1)
         self.assertFalse((tdir / "handoff" / session_recovery.ROLLOVER_FILE).exists())
@@ -730,6 +767,116 @@ class TopicRolloverThresholdTests(unittest.TestCase):
         _, sid = self.settle(ctx, btid, chat=chat, compaction=no_compact)
         self.assertEqual(sid, SID_1)
         self.assertFalse((tdir / "handoff" / session_recovery.ROLLOVER_FILE).exists())
+
+
+class AntigravityHandoffSummaryTests(unittest.TestCase):
+    """AntigravityBackend.handoff_summary: isolated SQLite snapshot in HandoffHome, read-only, never mutates source."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("FAKE_AGY")}
+        self.record_path = self.root / "record.json"
+        self.env = mock.patch.dict(
+            os.environ,
+            {**clean, "HOME": str(self.root), "FAKE_AGY_RECORD": str(self.record_path)},
+            clear=True,
+        )
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def _seed_db(self, sid: str) -> Path:
+        import sqlite3
+        db = self.root / ".gemini" / "antigravity-cli" / "conversations" / f"{sid}.db"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(db))
+        try:
+            con.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)")
+            con.execute("INSERT INTO steps VALUES (0, 14, ?)", (b"hello",))
+            con.commit()
+        finally:
+            con.close()
+        return db
+
+    def _ctx(self):
+        ctx = make_context(self.root)
+        ctx.state_dir.mkdir(parents=True, exist_ok=True)
+        ctx.history_path.parent.mkdir(parents=True, exist_ok=True)
+        return dataclasses.replace(
+            ctx,
+            backend_cmd=[sys.executable, "-I", str(FAKE_AGY)],
+            model="gemini-4-neon",
+            effort="medium",
+            session_path=ctx.history_path.parent / "agy_session_id",
+        )
+
+    def test_handoff_summary_snapshots_db_into_scratch_home_and_leaves_source_untouched(self):
+        from covey.backends.agy.bridge import READ_ONLY_SETTINGS
+        ctx = self._ctx()
+        db = self._seed_db(SID_1)
+        before_bytes = db.read_bytes()
+        os.environ["FAKE_AGY_SCENARIO"] = "ok"
+
+        text, outcome = AntigravityBackend().handoff_summary(ctx, SID_1, "写一份交接摘要", redact=False)
+        self.assertEqual(outcome, "写好了")
+        self.assertTrue(text.strip())
+        self.assertEqual(db.read_bytes(), before_bytes)
+        self.assertEqual(list((ctx.state_dir / "tmp").glob("agy-handoff-*")), [])
+
+        recorded = read_object(self.record_path)
+        argv = recorded.get("argv") or []
+        self.assertIn("--conversation", argv)
+        self.assertEqual(argv[argv.index("--conversation") + 1], SID_1)
+        self.assertIn("--disable-slash-commands", argv)
+        self.assertNotIn("--dangerously-skip-permissions", argv)
+        self.assertIn("--settings", argv)
+        self.assertEqual(json.loads(argv[argv.index("--settings") + 1]), READ_ONLY_SETTINGS)
+
+    def test_handoff_summary_guards_and_fallback_to_local_digest_on_failure(self):
+        from covey.backends.agy.handoff import NOT_REDACTED
+        ctx = self._ctx()
+        backend = AntigravityBackend()
+
+        # Redaction, device, invalid id, missing db, cancelled all fail closed without touching source.
+        self.assertEqual(backend.handoff_summary(ctx, SID_1, "p", redact=True), ("", NOT_REDACTED))
+        self.assertEqual(
+            backend.handoff_summary(dataclasses.replace(ctx, device="dev1"), SID_1, "p", redact=False),
+            ("", "原会话在设备上"),
+        )
+        self.assertEqual(backend.handoff_summary(ctx, "not-a-uuid", "p", redact=False), ("", "原会话标识不对"))
+        self.assertEqual(backend.handoff_summary(ctx, SID_1, "p", redact=False), ("", "找不到原会话文件"))
+
+        self._seed_db(SID_1)
+        stop = threading.Event()
+        stop.set()
+        self.assertEqual(backend.handoff_summary(ctx, SID_1, "p", redact=False, cancel=stop), ("", "已停止"))
+
+        # CLI failure returns empty text with reason; recover_turn gracefully falls back to local digest + transcript.
+        os.environ["FAKE_AGY_SCENARIO"] = "error"
+        text, outcome = backend.handoff_summary(ctx, SID_1, "p", redact=False)
+        self.assertEqual(text, "")
+        self.assertTrue(outcome)
+
+        tid = "af" * 16
+        tdir = ctx.state_dir / "topics" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        ctx_t = dataclasses.replace(ctx, topic_id=tid, history_path=tdir / "history.jsonl", session_path=tdir / "agy_session_id")
+        write_topic(ctx_t, {"topic_id": tid, "topic_number": 99, "harness_id": "agy", "model": "gemini-4-neon"})
+        topic_gist.save(ctx_t.state_dir, tid, {"essence": "验证失败回退本地摘要", "goal": "不阻塞新会话"})
+        append_history(ctx_t.history_path, "user", "上一轮问题", {"message_id": "u1"})
+        append_history(ctx_t.history_path, "assistant", "上一轮回答", {"message_id": "a1"})
+        write_json(tdir / "handoff" / session_recovery.ROLLOVER_FILE, {
+            "version": 1, "session_id": SID_1, "harness_id": "agy", "model": "gemini-4-neon",
+            "workdir": str(ctx_t.workdir), "context_tokens": 310_000, "context_window": 1_000_000, "at": time.time(),
+        })
+        app = harness_app(AGY_SPEC, backend, AntigravitySessionStore())
+        job = BridgeReplyJob(job_id=3, user_text="继续", chat_id="oc_t", message_id="u3", topic_id=tid, timeout=0)
+        _, note = session_recovery.recover_turn(ctx_t, job, [], harness=app.harness)
+        self.assertIn("[上下文滚动精简]", note)
+        self.assertIn("验证失败回退本地摘要", note)
+        self.assertIn("transcript-r1.md", note)
+        self.assertNotIn("前序会话交接摘要", note)
 
 
 class ManagerTransientPsTimeoutTests(unittest.TestCase):

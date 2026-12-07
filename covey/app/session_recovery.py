@@ -12,8 +12,10 @@ Handles three gaps in native session continuity:
    The net under an ordinary topic left to its Harness (``near_window``): a turn that ended past
    ``ROLLOVER_SHARE`` of the model's window means the Harness did not compact, so the next turn compacts the
    session first where the Harness can (a compaction request, app/compaction.py: the session stays) and rolls
-   over where it cannot. Where it can, a turn that ended at ``net_compact_tokens`` (COVEY_TOPIC_COMPACT_TOKENS)
-   has the next one compact first too, whatever the window.
+   over where it cannot. At ``net_compact_tokens`` (COVEY_TOPIC_COMPACT_TOKENS, default 300K): where the
+   Harness can compact natively, native compaction always takes priority over rollover; where it cannot and the
+   model has a large window (``ROLLOVER_SHARE * window > line``, e.g. 1M), a completed turn (``done``) rolls
+   over at that line so the session does not drift to 820K.
 2. Mid-topic session reset recovery (``recover_turn``): when ``session_id`` was cleared after a stop
    or failure on a topic with more history than ``recent_history`` keeps (12 rows / 6 rounds), write
    the full ``transcript-r<revision>.md`` and attach a structured checkpoint + ``topic_gist`` digest
@@ -179,36 +181,46 @@ def settle_session(
     if butler.is_lead(topic_id, chat_id) or butler_tracks.track_of(topic_id, chat_id):
         return revision, session_id
     is_main = butler.is_butler_topic(topic_id, chat_id)
-    if is_main and compaction is not None and compaction.supported(ctx):
+    can_compact = compaction is not None and compaction.supported(ctx)
+    if is_main and can_compact:
         return revision, session_id
     last = _previous_done_turn(ctx.state_dir, topic_id, int(getattr(job, "job_id", 0) or 0))
     if last is None:
         return revision, session_id
+    kept = last.get("status") in KEPT_STATUSES and last.get("session_kept") is True
+    same_session = str(last.get("session_id") or "") == session_id
+    if not is_main and can_compact and (last.get("status") in NET_STATUSES or kept) and same_session:
+        # Native compaction always takes priority over rollover once a compaction line is reached,
+        # so an explicit COVEY_TOPIC_ROLLOVER_TOKENS never steals a Claude Code session from /compact.
+        near, tokens, window = near_window(last)
+        line = net_compact_tokens()
+        if near or (line and tokens >= line):
+            threshold, why = (int(ROLLOVER_SHARE * window), NET_WHY) if near else (line, net_tokens_why(line))
+            try:
+                compaction.set_requested(ctx, int(getattr(job, "job_id", 0) or 0), tokens=tokens,
+                                         threshold=threshold, why=why)
+                runtime.log(f"session context net: compaction requested job=#{job.job_id} "
+                            f"topic={topic_id[:12]} tokens={tokens} window={window or '-'} threshold={threshold}")
+            except (OSError, ValueError) as exc:
+                runtime.log(f"session context net: compaction not requested job=#{job.job_id}: {type(exc).__name__}")
+            return revision, session_id
     threshold = rollover_threshold(ctx.state_dir, is_butler=is_main)
     over, tokens, window = _over_water(last, threshold) if last.get("status") in ROLLOVER_STATUSES else (False, 0, 0)
-    kept = last.get("status") in KEPT_STATUSES and last.get("session_kept") is True
-    if (not over and not is_main and (last.get("status") in NET_STATUSES or kept)
-            and str(last.get("session_id") or "") == session_id):
-        # The net under an ordinary topic: its previous turn left this session near the model's window, so the
-        # Harness did not compact it. Native compaction keeps the session; without it the session rolls over.
-        # Native compaction also comes at net_compact_tokens, whatever the window; a rollover only near the window.
-        # A turn stopped or ended by a rate limit with its session kept counts for native compaction, never a rollover.
-        near, tokens, window = near_window(last)
-        if compaction is not None and compaction.supported(ctx):
-            line = net_compact_tokens()
-            if near or (line and tokens >= line):
-                threshold, why = (int(ROLLOVER_SHARE * window), NET_WHY) if near else (line, net_tokens_why(line))
-                try:
-                    compaction.set_requested(ctx, int(getattr(job, "job_id", 0) or 0), tokens=tokens,
-                                             threshold=threshold, why=why)
-                    runtime.log(f"session context net: compaction requested job=#{job.job_id} "
-                                f"topic={topic_id[:12]} tokens={tokens} window={window or '-'} threshold={threshold}")
-                except (OSError, ValueError) as exc:
-                    runtime.log(f"session context net: compaction not requested job=#{job.job_id}: {type(exc).__name__}")
-            return revision, session_id
+    if not over and not is_main and not can_compact and (last.get("status") in NET_STATUSES or kept) and same_session:
+        # The net under an ordinary topic without native compaction:
+        # - near_window (82% of window): rolls over after done/continued/waiting_user to prevent overflow.
+        # - large-window line (net_compact_tokens when ROLLOVER_SHARE * window > line): rolls over after a
+        #   completed turn (done) so 1M-window backends (e.g. Antigravity Gemini) do not drift to 820K.
+        # - a stopped/rate-limited turn with session_kept never rolls over.
         if kept:
             return revision, session_id
-        over, threshold = near, int(ROLLOVER_SHARE * window)
+        near, tokens, window = near_window(last)
+        line = net_compact_tokens()
+        if near:
+            over, threshold = True, int(ROLLOVER_SHARE * window)
+        elif (last.get("status") in ROLLOVER_STATUSES and line and window > 0
+              and ROLLOVER_SHARE * window > line and tokens >= line):
+            over, threshold = True, line
     if not over:
         return revision, session_id
     with runtime.session_lock:

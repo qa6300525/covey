@@ -815,6 +815,31 @@ class AntigravityBackend(BackendRuntime):
         path = AntigravitySessionStore().transcript(ctx.workdir, session_id)
         return trajectory.digest(path, limit) if path is not None else ""
 
+    def handoff_summary(self, ctx, session_id, prompt, *, redact, cancel=None, run_id=""):
+        """(text, outcome) of a handoff summary on an isolated SQLite copy of ``session_id``
+        (backends/agy/handoff.py), for 🔁 换配置 (app/switch_handoff.py) and 300k auto-rollover
+        (app/session_recovery.py). Never writes to the original conversation or real HOME."""
+        from covey.backends.agy.handoff import NOT_REDACTED, summarize
+        if redact:
+            return "", NOT_REDACTED
+        if device_of(ctx):
+            return "", "原会话在设备上"
+        if not isinstance(session_id, str) or not UUID_RE.fullmatch(session_id):
+            return "", "原会话标识不对"
+        source = AntigravitySessionStore().transcript(ctx.workdir, session_id)
+        if source is None:
+            return "", "找不到原会话文件"
+        try:
+            self.normalize_model_settings(ctx, ctx.model, ctx.effort)
+        except ValueError as exc:
+            return "", "出错（" + str(exc).split("；")[0].split("。")[0][:60] + "）"
+        env = self.environment(ctx)
+        try:
+            with extension_turn(ctx, env, run_id=run_id) as (turn_env, _):
+                return summarize(self, ctx, source, session_id, prompt, turn_env, READ_ONLY_SETTINGS, cancel=cancel)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return "", f"出错（{type(exc).__name__}）"
+
     def environment(self, ctx):
         return child_process_env(ctx.workdir, device=process_device(ctx))
 

@@ -1212,14 +1212,14 @@ class HarnessSwitchTests(UnifiedCase):
         self.assertEqual(list((self.ctx.state_dir / 'tmp').glob('codex-handoff-*')), [])
 
     def test_no_summary_from_a_harness_that_cannot_fork_or_without_a_redaction_record(self):
-        # Antigravity and dsh have no handoff_summary: their CLIs only resume a session, never fork one, and a resumed
-        # session would keep the summary's turn.
+        # dsh has no handoff_summary; Antigravity has no native_fork (its handoff_summary snapshots SQLite into a scratch home).
+        self.assertFalse(hasattr(self.app.apps['dsh'].backend, 'handoff_summary'))
+        self.assertTrue(hasattr(self.app.apps['agy'].backend, 'handoff_summary'))
         for name in ('agy', 'dsh'):
-            self.assertFalse(hasattr(self.app.apps[name].backend, 'handoff_summary'), name)
             self.assertFalse(backend_capabilities(self.app.apps[name].backend, self.ctx).native_fork, name)
         self.switch_to()
         app, ctx = self.route('src')
-        with mock.patch.object(self.app.apps['codex'].harness, 'backend', self.app.apps['agy'].backend):
+        with mock.patch.object(self.app.apps['codex'].harness, 'backend', self.app.apps['dsh'].backend):
             rows, note = app.switch.switch_handoff(ctx, [])
         self.assertNotIn('交接摘要', note)
         self.assertEqual(sum(r['role'] == 'assistant' for r in rows), 3)
