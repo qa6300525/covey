@@ -172,7 +172,7 @@ const ProjectPage: React.FC = () => {
   const started: string = m.startedAt ? `${new Date(m.startedAt * 1000).toDateString() === new Date().toDateString() ? '今天' : shortTime(m.startedAt).split(' ')[0]} ${hhmm(m.startedAt)} 起` : '';
   const selTopic: string | undefined = rest.startsWith('/t/') ? decodeURIComponent(rest.slice(3)) : undefined;
   const pinBtn = canPinProject || isPinnedProject(p) ? <ProjectPinButton p={p} className="btn sm a-hpin" label /> : null;
-  const laneBtn = canSwitchLane || p.lane ? <ProjectLaneButton p={p} className="btn sm a-hpin" /> : null;
+  const laneBtn = canSwitchLane ? <ProjectLaneButton p={p} className="btn sm a-hpin" /> : null;
   return (
     <>
       <Head
@@ -204,7 +204,12 @@ const ProjectPage: React.FC = () => {
                 </button>
               ) : null}
             </>
-          ) : pinBtn ?? undefined
+          ) : laneBtn || pinBtn ? (
+            <>
+              {laneBtn}
+              {pinBtn}
+            </>
+          ) : undefined
         }
       />
       {isHalted(p) ? <HaltBar key={p.key} p={p} /> : !desktop ? <ProjectOps key={p.key} p={p} wrap /> : null}

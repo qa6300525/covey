@@ -14,6 +14,7 @@ from unittest import mock
 from covey.app import butler_projects, butler_relay, lane_routing, project_cards, project_loop, prompts, turn_images
 from covey.app.question_display import QuestionDisplay
 from covey.app.web_ops import Ops
+from covey.app.web_settings import WebSettings
 from covey.core import butler, butler_tool_specs, lanes, projects, revisits, turn_source, web_sync
 from covey.core.state import write_json
 from covey.core.topics import set_topic_lane, topic_file, topic_lane
@@ -330,6 +331,82 @@ class AcceptanceCriteriaRoutingTest(unittest.TestCase):
                                "turn_source": {"kind": turn_source.ASK}}
                 self.assertTrue(lane_routing.should_suppress_dm(state, collab_turn, now=MON_QUIET))
 
+    def test_side_lead_background_image_suppressed_from_dm_top(self):
+        """Regression for blocker 1: side-lane lead wake-up images (urgent=False) must NOT leak to DM top level."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            _make_project(state, "projslead1", "副线负责人专项", lane="side")
+            _make_project(state, "projmlead1", "主线负责人专项", lane="main")
+            side_lead = projects.lead_topic_id("oc_owner", "projslead1")
+            main_lead = projects.lead_topic_id("oc_owner", "projmlead1")
+            _write_topic(state, side_lead, project={"id": "projslead1", "role": projects.LEAD}, lane="side")
+            _write_topic(state, main_lead, project={"id": "projmlead1", "role": projects.LEAD}, lane="main")
+            img = state / "lead.png"
+            img.write_bytes(b"png")
+
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1", "COVEY_BUTLER": "1"}):
+                old_state = butler._state
+                butler.configure_state(state)
+                try:
+                    with mock.patch("covey.core.lanes.in_quiet_window", return_value=True):
+                        self.assertTrue(butler.is_butler_topic(side_lead, "oc_owner"))
+                        # 1) Side lead background wake-up with no reply_to: suppressed completely (no DM top leak)
+                        bg_side_job = SimpleNamespace(
+                            job_id=21, topic_id=side_lead, chat_id="oc_owner",
+                            message_id=f"{projects.WAKE_PREFIX}projslead1-1", sender_id="", turn_source="",
+                        )
+                        m1 = mock.Mock()
+                        m1.send_image.return_value = "om_img"
+                        ti1 = turn_images.TurnImages(
+                            ctx=_FakeCtx(state_dir=state, profile=mock.Mock(), reply_to_message_id=""),
+                            job=bg_side_job, messenger=m1, voice=mock.Mock(), log=lambda *a, **k: None,
+                        )
+                        ti1.send(img, "后台截图", urgent=False, mark="l1")
+                        m1.send_image.assert_not_called()
+                        m1.send_message.assert_not_called()
+
+                        # 2) Side lead background wake-up with a thread reply_to: stays in thread only, no top push
+                        m2 = mock.Mock()
+                        m2.send_image.return_value = "om_img_thread"
+                        ti2 = turn_images.TurnImages(
+                            ctx=_FakeCtx(state_dir=state, profile=mock.Mock(), reply_to_message_id="om_lead_thread"),
+                            job=bg_side_job, messenger=m2, voice=mock.Mock(), log=lambda *a, **k: None,
+                        )
+                        ti2.send(img, "后台截图", urgent=False, mark="l2")
+                        self.assertEqual(m2.send_image.call_count, 1)
+                        self.assertEqual(m2.send_image.call_args.kwargs["reply_to_message_id"], "om_lead_thread")
+
+                        # 3) Main lead background wake-up: delivers to DM top level normally
+                        bg_main_job = SimpleNamespace(
+                            job_id=22, topic_id=main_lead, chat_id="oc_owner",
+                            message_id=f"{projects.WAKE_PREFIX}projmlead1-1", sender_id="", turn_source="",
+                        )
+                        m3 = mock.Mock()
+                        m3.send_image.return_value = "om_img_top"
+                        ti3 = turn_images.TurnImages(
+                            ctx=_FakeCtx(state_dir=state, profile=mock.Mock(), reply_to_message_id=""),
+                            job=bg_main_job, messenger=m3, voice=mock.Mock(), log=lambda *a, **k: None,
+                        )
+                        ti3.send(img, "主线负责人截图", urgent=False, mark="l3")
+                        self.assertEqual(m3.send_image.call_count, 1)
+                        self.assertNotIn("reply_to_message_id", m3.send_image.call_args.kwargs)
+
+                        # 4) Side lead owner-initiated daytime turn: delivers normally
+                        owner_side_job = SimpleNamespace(
+                            job_id=23, topic_id=side_lead, chat_id="oc_owner",
+                            message_id="om_owner_to_lead", sender_id="ou_owner", turn_source="",
+                        )
+                        m4 = mock.Mock()
+                        m4.send_image.return_value = "om_img_top"
+                        ti4 = turn_images.TurnImages(
+                            ctx=_FakeCtx(state_dir=state, profile=mock.Mock(), reply_to_message_id=""),
+                            job=owner_side_job, messenger=m4, voice=mock.Mock(), log=lambda *a, **k: None,
+                        )
+                        ti4.send(img, "主人触发截图", urgent=False, mark="l4")
+                        self.assertEqual(m4.send_image.call_count, 1)
+                finally:
+                    butler.configure_state(old_state)
+
 
 class ContextInjectionAndWebContractTest(unittest.TestCase):
     """Per-turn lane prompt injection and web project_lane op contract."""
@@ -368,7 +445,7 @@ class ContextInjectionAndWebContractTest(unittest.TestCase):
                 ),
             )
             ops = Ops(env=env)
-            with mock.patch.dict(os.environ, {"COVEY_PROJECTS": "1"}):
+            with mock.patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_SIDE_QUIET": "1"}):
                 status, msg = ops.run({"kind": "project_lane", "project_key": "projweb1", "payload": {"lane": "main"}})
                 self.assertEqual(status, "done")
                 self.assertIn("主线", msg)
@@ -377,6 +454,64 @@ class ContextInjectionAndWebContractTest(unittest.TestCase):
 
                 status_bad, _ = ops.run({"kind": "project_lane", "project_key": "projweb1", "payload": {"lane": "invalid"}})
                 self.assertEqual(status_bad, "failed")
+
+    def test_disabled_hides_web_ops_and_rejects_lane_writes(self):
+        """Regression for blocker 2: when COVEY_SIDE_QUIET is off, WebSettings omits project_lane and writes fail."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            _make_project(state, "projoff1", "关闭开关专项", lane="side", threads=["t_off1"])
+            _write_topic(state, "t_off1", project={"id": "projoff1", "role": projects.MEMBER}, lane="side")
+
+            env = SimpleNamespace(
+                state_dir=str(state),
+                chat=lambda: "oc_owner",
+                topics=SimpleNamespace(apps=lambda: {}),
+                runtime=SimpleNamespace(
+                    owner_open_id="ou_owner",
+                    access=SimpleNamespace(owner_chat=lambda: "oc_owner", is_owner=lambda uid: uid == "ou_owner", app_id=""),
+                    log=lambda *a: None,
+                ),
+            )
+            ops = Ops(env=env)
+            ws = WebSettings(env)
+
+            with mock.patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_SIDE_QUIET": "0"}, clear=False):
+                with mock.patch.object(ws, "context", return_value=_FakeCtx(state_dir=state, profile=mock.Mock())), \
+                     mock.patch.object(ws, "apps", return_value={}), \
+                     mock.patch.object(ws, "choices", return_value=[]), \
+                     mock.patch.object(ws, "proxy_panel", return_value=None), \
+                     mock.patch("covey.app.web_settings.web_tabs", return_value=()), \
+                     mock.patch("covey.app.web_settings.butler_harness.drawn", return_value=SimpleNamespace()), \
+                     mock.patch("covey.app.web_settings.butler_settings.load", return_value=SimpleNamespace()), \
+                     mock.patch("covey.app.web_settings.web_launch.catalog", return_value={}):
+                    snap_off = ws.snapshot("oc_owner")
+                self.assertNotIn("project_lane", snap_off["ops"])
+
+                # Web op write rejected & disk unchanged
+                st, _ = ops.run({"kind": "project_lane", "project_key": "projoff1", "payload": {"lane": "main"}})
+                self.assertEqual(st, "failed")
+                self.assertEqual(projects.lane_of(projects.read_record(state, "projoff1")), lanes.SIDE)
+                self.assertEqual(topic_lane(state, "t_off1"), lanes.SIDE)
+
+                # Butler/lead tool write rejected consistently & disk unchanged
+                req = SimpleNamespace(id="r_off", job_key="om_off#1", args={"pid": "projoff1", "lane": "main"})
+                with mock.patch("covey.app.butler_topics.lead_of", return_value=None):
+                    res = butler_projects.project_lane(env, req)
+                self.assertFalse(res["ok"])
+                self.assertEqual(projects.lane_of(projects.read_record(state, "projoff1")), lanes.SIDE)
+
+            # When COVEY_SIDE_QUIET=1, WebSettings advertises project_lane
+            with mock.patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_SIDE_QUIET": "1"}, clear=False):
+                with mock.patch.object(ws, "context", return_value=_FakeCtx(state_dir=state, profile=mock.Mock())), \
+                     mock.patch.object(ws, "apps", return_value={}), \
+                     mock.patch.object(ws, "choices", return_value=[]), \
+                     mock.patch.object(ws, "proxy_panel", return_value=None), \
+                     mock.patch("covey.app.web_settings.web_tabs", return_value=()), \
+                     mock.patch("covey.app.web_settings.butler_harness.drawn", return_value=SimpleNamespace()), \
+                     mock.patch("covey.app.web_settings.butler_settings.load", return_value=SimpleNamespace()), \
+                     mock.patch("covey.app.web_settings.web_launch.catalog", return_value={}):
+                    snap_on = ws.snapshot("oc_owner")
+                self.assertIn("project_lane", snap_on["ops"])
 
 
 if __name__ == "__main__":

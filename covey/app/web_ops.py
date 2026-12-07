@@ -727,6 +727,8 @@ class Ops:
         from covey.app import lane_routing
         from covey.core import lanes
 
+        if not lanes.enabled():
+            raise ValueError("主线/副线白天免打扰未开启（COVEY_SIDE_QUIET）")
         record = self.owned_project(state, chat, row, "切换主线/副线")
         wanted = lanes.normalize(payload.get("lane"))
         if not wanted:

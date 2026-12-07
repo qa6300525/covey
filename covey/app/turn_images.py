@@ -152,17 +152,17 @@ class TurnImages:
         try:
             if isinstance(path, device_files.RemoteImage):  # The hub's copy of the device's file is what is sent.
                 path = Path(path.fetch(ctx.state_dir, self.key))
+            from covey.app import lane_routing
+            suppress_dm = lane_routing.should_suppress_dm(ctx.state_dir, job, topic_id=topic)
             thread = ""
-            if not main:
+            send_in_thread = bool(ctx.reply_to_message_id) if suppress_dm else (not main)
+            if send_in_thread:
                 self.messenger.send_message(ctx.profile, chat, note or "图片", f"{base}-note", voice=voice,
                                             reply_to_message_id=ctx.reply_to_message_id)
                 thread = self.messenger.send_image(ctx.profile, chat, path, f"{base}-thread", voice=voice,
                                                    reply_to_message_id=ctx.reply_to_message_id)
             top = ""
-            from covey.app import lane_routing
-            suppress_top = (not main and bool(thread)
-                            and lane_routing.should_suppress_dm(ctx.state_dir, job, topic_id=topic))
-            if not suppress_top and (main or urgent or not thread):
+            if not suppress_dm and (main or urgent or not thread):
                 label = topic_label(Path(ctx.state_dir), topic) if not main else ""
                 url = self.thread_link(topic) if label else ""
                 line = " · ".join(part for part in (label, note or "图片") if part)
