@@ -4,19 +4,25 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
 import unittest
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from covey.app import butler_projects, butler_relay, lane_routing, project_cards, project_loop, prompts, turn_images
+from covey.app import (butler_projects, butler_relay, lane_routing, project_cards, project_loop, project_tools,
+                       prompts, turn_images)
 from covey.app.question_display import QuestionDisplay
+from covey.app.questions import Questions
 from covey.app.web_ops import Ops
 from covey.app.web_settings import WebSettings
 from covey.core import butler, butler_tool_specs, lanes, projects, revisits, turn_source, web_sync
+from covey.core.checkpoint import read_checkpoint
+from covey.core.jobs import checkpoint_file, job_key, upsert_job_record
 from covey.core.state import write_json
+from covey.core.store import directory_store
 from covey.core.topics import set_topic_lane, topic_file, topic_lane
 
 CST = timezone(timedelta(hours=8))
@@ -60,6 +66,13 @@ class _FakeCtx:
     state_dir: Path
     profile: object
     reply_to_message_id: str = ""
+    topic_id: str = ""
+    chat_id: str = "oc_owner"
+    root_message_id: str = ""
+    thread_id: str = ""
+    workspace_name: str = "covey"
+    workdir: str = "/tmp"
+    options: dict = field(default_factory=dict)
 
 
 class LaneConfigAndDefaultOffTest(unittest.TestCase):
@@ -406,6 +419,100 @@ class AcceptanceCriteriaRoutingTest(unittest.TestCase):
                         self.assertEqual(m4.send_image.call_count, 1)
                 finally:
                     butler.configure_state(old_state)
+
+    def test_project_ask_four_way_quiet_control_matrix(self):
+        """Regression for T159 #4188: real project_ask -> defer_checkpoint_question -> deliver_checkpoint_questions
+        4-way matrix (side-bg quiet, main-bg quiet, side-owner quiet, side-bg quiet-off)."""
+        cases = [
+            # (case_name, lane, message_id, side_quiet_env, expected_top_calls)
+            ("side_bg_quiet", "side", f"{projects.WAKE_PREFIX}projask01-1", "1", 0),
+            ("main_bg_quiet", "main", f"{projects.WAKE_PREFIX}projask02-1", "1", 1),
+            ("side_owner_quiet", "side", "om_owner_proj_ask_3", "1", 1),
+            ("side_bg_quiet_off", "side", f"{projects.WAKE_PREFIX}projask04-1", "0", 1),
+        ]
+        for idx, (name, lane, mid, quiet_env, expected_top) in enumerate(cases, 1):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp)
+                pid = f"projask0{idx}"
+                _make_project(state, pid, f"专项-{name}", lane=lane)
+                lead_tid = projects.lead_topic_id("oc_owner", pid)
+                _write_topic(state, lead_tid, project={"id": pid, "role": projects.LEAD}, lane=lane)
+
+                job_id = 500 + idx
+                jkey = job_key(mid, job_id)
+                cp_path = checkpoint_file(state, jkey)
+                upsert_job_record(
+                    state, mid,
+                    job_id=job_id, message_id=mid, topic_id=lead_tid, chat_id="oc_owner",
+                    sender_id="ou_owner" if mid.startswith("om_") else "",
+                    status="waiting_user", execution_status="waiting_user", delivery_ok=True,
+                )
+
+                top_calls = []
+
+                def fake_publish_card(ctx, chat_id, key, card, on_sent=None, voice=None, about=None):
+                    if not str(getattr(ctx, "reply_to_message_id", "") or ""):
+                        top_calls.append((chat_id, key))
+                    return "om_q_card_" + str(idx)
+
+                messenger = mock.Mock()
+                messenger.publish_card.side_effect = fake_publish_card
+                harness = SimpleNamespace(
+                    spec=SimpleNamespace(name="agy"),
+                    voice=SimpleNamespace(safe_key=lambda s: str(s), key=lambda *a: "-".join(map(str, a))),
+                )
+                runtime = SimpleNamespace(log=lambda *a, **k: None, jobs=SimpleNamespace(by_id={}))
+                cards = SimpleNamespace(set_task_element=lambda *a, **k: False)
+                qs = Questions(harness, runtime=runtime, messenger=messenger, cards=cards, enqueue_chat_job=mock.Mock())
+
+                ctx = _FakeCtx(
+                    state_dir=state, profile=mock.Mock(), reply_to_message_id="",
+                    topic_id=lead_tid, chat_id="oc_owner",
+                )
+                job = SimpleNamespace(
+                    job_id=job_id, key=jkey, message_id=mid, topic_id=lead_tid, chat_id="oc_owner",
+                    sender_id="ou_owner" if mid.startswith("om_") else "",
+                    checkpoint_path=str(cp_path), checkpoint_question_deferred=False,
+                    checkpoint_question_error="", trace_lock=threading.RLock(),
+                    progress=None, cancel_event=threading.Event(),
+                )
+                env = SimpleNamespace(state_dir=str(state), chat=lambda: "oc_owner")
+                req = SimpleNamespace(
+                    id=f"req-ask-{idx}", job_key=jkey,
+                    args={"summary": "需要确认方案", "questions": [{"id": "q1", "header": "方案", "question": "选 A 还是 B？"}]},
+                )
+
+                env_vars = {"COVEY_PROJECTS": "1", "COVEY_BUTLER": "1", "COVEY_SIDE_QUIET": quiet_env}
+                with mock.patch.dict(os.environ, env_vars, clear=False):
+                    old_state = butler._state
+                    butler.configure_state(state)
+                    try:
+                        with mock.patch("covey.core.lanes.in_quiet_window", return_value=(quiet_env == "1")), \
+                             mock.patch("covey.app.butler_topics.lead_of", return_value=(pid, projects.read_record(state, pid))):
+                            ask_res = project_tools.project_ask(env, req)
+                            self.assertTrue(ask_res["ok"])
+                            cp = read_checkpoint(cp_path)
+                            self.assertEqual(cp.get("origin"), "project_ask")
+                            qs.defer_checkpoint_question(ctx, job, cp["questions"], origin="project_ask")
+                            delivered_ok = qs.deliver_checkpoint_questions(ctx, job, use_result_card=False)
+                            self.assertTrue(delivered_ok)
+                            self.assertEqual(len(top_calls), expected_top)
+
+                            rows = directory_store(state / "questions").query(job_id=job_id, topic_id=lead_tid)
+                            self.assertEqual(len(rows), 1)
+                            saved_q = rows[0][1]
+                            self.assertEqual(saved_q["status"], "pending")
+                            self.assertFalse(saved_q["display_pending"])
+                            self.assertTrue(saved_q["body_delivery_confirmed"])
+                            pending = qs.pending_questions(ctx, "oc_owner")
+                            self.assertEqual(len(pending), 1)
+                            self.assertEqual(pending[0]["token"], saved_q["token"])
+                            if expected_top == 0:
+                                self.assertTrue(saved_q.get("dm_suppressed"))
+                            else:
+                                self.assertFalse(saved_q.get("dm_suppressed"))
+                    finally:
+                        butler.configure_state(old_state)
 
 
 class ContextInjectionAndWebContractTest(unittest.TestCase):

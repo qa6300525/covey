@@ -490,9 +490,34 @@ class QuestionDisplay:
         except (OSError, ValueError):  # the card without it
             return {}
 
+    def _suppressed_top_publish(self, ctx, record, will_be_top: bool) -> bool:
+        """Whether publishing this standalone question card would push to DM top level during side-lane quiet hours."""
+        if not will_be_top:
+            return False
+        from covey.app import lane_routing
+
+        jkey = str(record.get("job_key") or "")
+        job = find_job_record(ctx.state_dir, jkey) if jkey else None
+        if job is None and "#" in jkey:
+            job = find_job_record(ctx.state_dir, jkey.split("#", 1)[0])
+        return lane_routing.should_suppress_dm(ctx.state_dir, job, topic_id=str(record.get("topic_id") or ""))
+
     # The standalone question card: its address survives task completion and restart.
     def publish(self, ctx, record, *, visible=None):
         top = None if record.get("at_top") else self.ask_block_for(ctx, record, self.runtime.log)
+        will_be_top = bool(record.get("at_top") or top is not None or not str(getattr(ctx, "reply_to_message_id", "") or ""))
+        if self._suppressed_top_publish(ctx, record, will_be_top):
+            token = str(record.get("token") or "")
+            path = ctx.state_dir / "questions" / (token + ".json")
+            suppressed = {"dm_suppressed": True, "mirror_state": "suppressed"}
+            record.update(suppressed)
+            with resource_lock("question", path):
+                if path.exists():
+                    update_question(path, lambda current: {**current, **suppressed})
+                else:
+                    write_private_text(path, json.dumps(record, ensure_ascii=False))
+            self.runtime.log(f"side-lane quiet suppressed standalone question card token={token[:8]}")
+            return True
         moved = {}
         if top is not None:
             moved = {"at_top": True, "mirror_state": "at_top", **({"mirror_ask": top} if top else {})}

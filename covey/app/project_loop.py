@@ -351,11 +351,11 @@ def silent(delivery) -> bool:
         if turn.status not in QUIET_ENDS or getattr(turn, "verified_delivery", None) is None \
                 or getattr(turn.verified_outcome, "status", "") != "completed":
             return False
-        if turn.status == "waiting_user" and getattr(job, "paused_question_delivery", None) is not None:
-            return False
         from covey.app import lane_routing
         if lane_routing.should_suppress_dm(delivery.ctx.state_dir, job):
             return True
+        if turn.status == "waiting_user" and getattr(job, "paused_question_delivery", None) is not None:
+            return False
         return not reported(delivery.ctx.state_dir, job.topic_id, job_key(job.message_id, job.job_id))
     except Exception as exc:  # noqa: BLE001 - the reply goes out as an owner's turn's does
         delivery.runtime.log(f"wake-up reply not held back job=#{job_field(job, 'job_id')}: {type(exc).__name__}")
