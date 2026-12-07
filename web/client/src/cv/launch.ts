@@ -171,14 +171,19 @@ export function useLaunchBox(): LaunchBox | null {
   );
   const resolvePeerForWs = (ws: string | null | undefined): PeerInfo | null => peerForWorkspace(ws, safePeers);
   const localWsNames = new Set((localLaunch?.workspaces ?? []).map((w) => w.name));
-  const peerWsNames = new Set(peerEntries.flatMap((e) => e.normalized.workspaces.map((w) => w.name)));
 
-  // 优先按显式绑定的 targetPeerUrl 锁定目标节点；未显式绑定时从已选工作区反查全量 safePeers
-  const boundPeerUrl: string | null =
+  // 优先按显式绑定的 targetPeerUrl 锁定目标节点；未显式绑定（undefined）时从已选工作区反查全量 safePeers：
+  // 仅当明确匹配到某个副节点或本机工作区时才确定归属，未发现节点前保持 undefined（绝不误锁死为本机）
+  const touchedPeer = st.touched ? resolvePeerForWs(st.touched.workspace) : null;
+  const touchedIsLocal: boolean = !!st.touched && localWsNames.has(st.touched.workspace);
+  const touchedPeerUrl: string | null | undefined = st.touched
+    ? (touchedPeer ? touchedPeer.url : touchedIsLocal ? null : undefined)
+    : undefined;
+  const boundPeerUrl: string | null | undefined =
     st.targetPeerUrl !== undefined
       ? st.targetPeerUrl
       : st.touched
-        ? (resolvePeerForWs(st.touched.workspace)?.url ?? null)
+        ? touchedPeerUrl
         : localLaunch
           ? null
           : (firstPeerEntry?.peer.url ?? null);
@@ -188,12 +193,8 @@ export function useLaunchBox(): LaunchBox | null {
   // 已绑定到某个副节点但该节点设置刷新失败/不可用时，绝不静默改投到其他副节点或主节点
   const targetUnavailable: boolean = !!boundPeerUrl && !activeEntry;
   const targetLocalUnavailable: boolean = boundPeerUrl === null && !localLaunch;
-  // 若已选工作区既不在主节点也不在任何健康副节点工作区目录（例如绕过下拉框传入冲突裸名），同样阻止静默错投
-  const ambiguousWorkspace: boolean =
-    !!st.touched &&
-    !boundPeerUrl &&
-    !localWsNames.has(st.touched.workspace) &&
-    !peerWsNames.has(st.touched.workspace);
+  // 若已选工作区既不在主节点也不属于任何已发现的副节点（如冷启动 /api/me 未完成、或传入冲突裸名），同样阻止静默错投
+  const ambiguousWorkspace: boolean = !!st.touched && boundPeerUrl === undefined;
 
   const activeBase: LaunchData = activeEntry
     ? activeEntry.normalized
@@ -202,9 +203,9 @@ export function useLaunchBox(): LaunchBox | null {
   const kept: Sel | null = st.touched && modelOf(data, st.touched.model) ? st.touched : null;
   const sel: Sel =
     kept ??
-    (st.touched && (resolvePeerForWs(st.touched.workspace)?.url ?? null) === boundPeerUrl
+    (st.touched && touchedPeerUrl === boundPeerUrl
       ? { ...data.preselect, workspace: st.touched.workspace }
-      : targetUnavailable && st.touched
+      : (targetUnavailable || ambiguousWorkspace) && st.touched
         ? st.touched
         : data.preselect);
   const peerUrl: string | undefined = boundPeerUrl ?? undefined;
@@ -212,10 +213,12 @@ export function useLaunchBox(): LaunchBox | null {
   const edit = (f: (d: LaunchData, s: Sel) => Sel): void => {
     const rawNext: Sel = f(data, sel);
     const nextPeer = resolvePeerForWs(rawNext.workspace);
-    const nextPeerUrl: string | null = nextPeer ? nextPeer.url : null;
+    const nextIsLocal: boolean = localWsNames.has(rawNext.workspace);
+    // 只有明确匹配到副节点或本机工作区时才锁定 targetPeerUrl；冷启动节点尚未发现时置为 undefined 待恢复后自动重绑
+    const nextPeerUrl: string | null | undefined = nextPeer ? nextPeer.url : nextIsLocal ? null : undefined;
     if (nextPeerUrl !== boundPeerUrl) {
       const nextEntry = nextPeerUrl ? (entryByUrl.get(nextPeerUrl) ?? null) : null;
-      const nextBase: LaunchData | undefined = nextPeerUrl ? nextEntry?.normalized : localLaunch;
+      const nextBase: LaunchData | undefined = nextPeerUrl ? nextEntry?.normalized : nextPeerUrl === null ? localLaunch : undefined;
       if (nextBase) {
         const nextData: LaunchData = { ...nextBase, workspaces: allWorkspaces };
         const switched: Sel = pickWorkspace(nextData, { ...nextBase.preselect, workspace: rawNext.workspace }, rawNext.workspace);

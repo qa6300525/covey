@@ -560,3 +560,103 @@ test('NewTopic 侧栏首次开题回归：URL 指定目标副节点设置不可�
     assert.deepEqual(calls, [{ target: 'node:win-pc', workspace: 'workspace' }]);
   }
 });
+
+test('NewTopic 冷启动回归：/api/me 首次失败前不锁死为本机，发现与设置恢复后正确路由到目标副节点', () => {
+  const webRoot = path.resolve(import.meta.dirname, '..');
+  const ts = createRequire(path.join(webRoot, 'package.json'))('typescript');
+  const load = (rel, deps) => {
+    const src = fs.readFileSync(path.join(webRoot, 'client/src', rel), 'utf8');
+    const js = ts.transpileModule(src, {
+      fileName: rel,
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+    }).outputText;
+    const mod = {};
+    new Function('require', 'exports', js)((k) => deps[k], mod);
+    return mod;
+  };
+  const peerMod = {
+    disambiguatePeers,
+    mergeLaunchWorkspacesMulti,
+    normalizePeerLaunchData,
+    peerForWorkspace,
+    peerUrlForTopic,
+    rawPeerWorkspace,
+  };
+  const mkSettings = () => ({
+    data: {
+      launch: {
+        models: [{ key: 'm', title: 'm', harness: 'h', work_modes: [], budgets: [] }],
+        preselect: { workspace: 'workspace', model: 'm', effort: '', work_mode: '', redaction: 'off', run_mode: 'direct' },
+        workspaces: [{ name: 'workspace', harnesses: ['h'] }],
+        run_modes: [],
+      },
+    },
+  });
+
+  const allNodes = [
+    { url: 'node:rubrics', label: '数据机 rubrics' },
+    { url: 'node:win-pc', label: '数据机 win-pc' },
+  ];
+  let discoveredPeers = [];
+  let peerSettings = {};
+  const calls = [];
+  const getSettings = () => ({ data: mkSettings() });
+  const hook = load('cv/launch.ts', {
+    react: { useState: (v) => [v, () => {}], useEffect: () => {}, useRef: (v) => ({ current: v }), useSyncExternalStore: (_, get) => get() },
+    '@client/src/hooks/use-workbench': {
+      usePeers: () => discoveredPeers,
+      useSettings: getSettings,
+      useAllPeerSettings: () => ({ data: peerSettings }),
+      newOpId: () => 'op-cold',
+    },
+    'react-router-dom': { useNavigate: () => () => {} },
+    '@tanstack/react-query': { useQueryClient: () => ({}) },
+    '@client/src/api/peer': peerMod,
+    './lib': { pref: (_, v) => v },
+    './opWords': {},
+    './sendOp': {
+      sendOp: (body, _a, _b, _c, url) => {
+        calls.push({ target: url ?? 'main', workspace: body.payload.workspace });
+        return new Promise(() => {});
+      },
+    },
+  });
+  const ComposerSym = Symbol('Composer');
+  const appliedRef = { current: '' };
+  let box;
+  const jsx = (type, props) => {
+    if (type === ComposerSym) box = props.launch;
+    return { type, props };
+  };
+  const reactMock = { useRef: () => appliedRef, useEffect: (fn) => fn() };
+  const query = new URLSearchParams({ workspace: '数据机 win-pc' });
+  const NewTopicPage = load('cv/NewTopic.tsx', {
+    'react/jsx-runtime': { jsx, jsxs: jsx },
+    react: { ...reactMock, default: reactMock },
+    'react-router-dom': { useSearchParams: () => [query] },
+    '@client/src/hooks/use-workbench': { useSettings: getSettings },
+    '@client/src/lib/workbench-format': {},
+    './Head': {},
+    './launch': hook,
+    './Composer': { Composer: ComposerSym },
+    './LaunchPanel': {},
+    './composerText': {},
+  }).default;
+
+  // 冷启动阶段：/api/me 失败导致 peers=[]，即使发件也必须发 0 操作（绝不锁死为 main）
+  NewTopicPage();
+  NewTopicPage();
+  assert.equal(box.sel.workspace, '数据机 win-pc');
+  box.send('before-discover', () => {});
+  assert.equal(calls.length, 0);
+
+  // /api/me 重试成功、两台副节点设置恢复后：自动重绑到 node:win-pc 且 workspace 还原为 workspace
+  discoveredPeers = allNodes;
+  peerSettings = { 'node:rubrics': mkSettings(), 'node:win-pc': mkSettings() };
+  NewTopicPage();
+  NewTopicPage();
+  assert.equal(box.sel.workspace, '数据机 win-pc');
+  assert.equal(box.peerUrl, 'node:win-pc');
+  box.send('after-discover', () => {});
+  assert.deepEqual(calls, [{ target: 'node:win-pc', workspace: 'workspace' }]);
+});
