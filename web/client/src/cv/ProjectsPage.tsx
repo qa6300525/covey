@@ -167,7 +167,7 @@ const ProjectsPage: React.FC = () => {
           {live.length && canSwitchLane ? (
             <>
               <section className="pl-lane-sec" data-testid="projects-lane-main">
-                <div className="pl-lane-head main">
+                <div className="pl-lane-head is-main">
                   <span>主线专项</span>
                   <em>{live.filter((x: View) => isMainLaneProject(x.p)).length}</em>
                   <span className="pl-lane-sub">静默时段照常提醒</span>
@@ -181,7 +181,7 @@ const ProjectsPage: React.FC = () => {
                 )}
               </section>
               <section className="pl-lane-sec" data-testid="projects-lane-side">
-                <div className="pl-lane-head side">
+                <div className="pl-lane-head is-side">
                   <span>副线专项</span>
                   <em>{live.filter((x: View) => !isMainLaneProject(x.p)).length}</em>
                   <span className="pl-lane-sub">静默时段仅话题内落盘，不外推私聊</span>

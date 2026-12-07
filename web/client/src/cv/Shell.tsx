@@ -878,7 +878,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
               ) : null}
               {live.length && canSwitchProjectLane ? (
                 <>
-                  <div className="a-lane-head main" data-testid="side-lane-main">
+                  <div className="a-lane-head is-main" data-testid="side-lane-main">
                     <span>主线</span>
                     <em>{live.filter((x: SideProject) => isMainLaneProject(x.p)).length}</em>
                   </div>
@@ -889,7 +889,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
                   ) : (
                     <div className="a-lane-empty">暂无主线专项</div>
                   )}
-                  <div className="a-lane-head side" data-testid="side-lane-side">
+                  <div className="a-lane-head is-side" data-testid="side-lane-side">
                     <span>副线</span>
                     <em>{live.filter((x: SideProject) => !isMainLaneProject(x.p)).length}</em>
                   </div>
