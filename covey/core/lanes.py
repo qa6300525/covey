@@ -314,13 +314,18 @@ def in_quiet_window(now=None, environ=None, state_dir=None) -> bool:
         current = now.astimezone(tz) if now.tzinfo is not None else now.replace(tzinfo=tz)
     else:
         current = datetime.now(tz)
-    if current.isoweekday() not in cfg["days"]:
-        return False
     minute = current.hour * 60 + current.minute
     start = _parse_hhmm(cfg["start"])
     end = _parse_hhmm(cfg["end"])
     if start is None or end is None:
         return False
+    days = cfg["days"]
     if start < end:
-        return start <= minute < end
-    return minute >= start or minute < end
+        return current.isoweekday() in days and start <= minute < end
+    # Cross-midnight window (start > end): evening belongs to current day,
+    # post-midnight belongs to previous day (handles Sun 7 <-> Mon 1 boundary).
+    if minute >= start:
+        return current.isoweekday() in days
+    if minute < end:
+        return (current - timedelta(days=1)).isoweekday() in days
+    return False
