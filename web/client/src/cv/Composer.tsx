@@ -245,11 +245,11 @@ export const Composer: React.FC<{
   const box: LaunchBox | null = launch && !onSubmit ? launch : null;
   const fresh: boolean = !!box && (launchOnly || box.mode === 'new');
   const uploadPeerUrl: string | undefined = fresh ? box?.peerUrl : peerUrlForTopic(topicKey);
-  const attConv: string = fresh && box?.peerUrl ? `${topicKey}::peer` : topicKey;
+  const attConv: string = fresh && box?.peerUrl ? `${topicKey}::${box.peerUrl}` : topicKey;
   const say = useSay(topicKey);
   const att = useAttachments(attConv, uploadPeerUrl);
   const topicSettingsQ = useSettingsForTopic(topicKey);
-  const peerSettingsQ = usePeerSettings(false);
+  const peerSettingsQ = usePeerSettings(false, box?.peerUrl);
   const settingsQ = fresh && box?.peerUrl ? peerSettingsQ : topicSettingsQ;
   const [slashTrig, setSlashTrig] = useState<SlashTrigger | null>(null);
   const [slashIdx, setSlashIdx] = useState<number>(0);

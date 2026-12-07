@@ -23,10 +23,13 @@ import type {
   UsageResponse,
 } from '@shared/api.interface';
 import {
+  getPeerByUrl,
   getPeerInfo,
-  mergeSearchHits,
-  mergeSnapshots,
-  mergeStats,
+  getPeerInfos,
+  mergeSearchHitsMulti,
+  mergeSnapshotsMulti,
+  mergeStatsMulti,
+  peersOfMe,
   peerUrlForImage,
   peerUrlForOp,
   peerUrlForSubagent,
@@ -38,7 +41,7 @@ import {
   registerPeerTopic,
   registerPeerTurns,
   registerPeerUpload,
-  setPeerInfo,
+  setPeerInfos,
   type PeerInfo,
 } from './peer';
 import { buildHeader, noteServed } from '@client/src/cv/webBuild';
@@ -46,11 +49,12 @@ import { buildHeader, noteServed } from '@client/src/cv/webBuild';
 export interface WorkbenchMe {
   name: string | null;
   peer?: PeerInfo;
+  peers?: PeerInfo[];
 }
 
 let meLoaded = false;
 let meInflight: Promise<WorkbenchMe> | null = null;
-let lastPeerSnap: SnapshotResponse | null = null;
+const lastPeerSnaps = new Map<string, SnapshotResponse>();
 
 export async function fetchMe(): Promise<WorkbenchMe> {
   if (meInflight) return meInflight;
@@ -58,7 +62,7 @@ export async function fetchMe(): Promise<WorkbenchMe> {
     .then((res) => {
       const data = res.data as WorkbenchMe;
       meLoaded = true;
-      setPeerInfo(data.peer ?? null);
+      setPeerInfos(peersOfMe(data));
       return data;
     })
     .finally(() => {
@@ -67,14 +71,19 @@ export async function fetchMe(): Promise<WorkbenchMe> {
   return meInflight;
 }
 
-export async function ensurePeer(): Promise<PeerInfo | null> {
-  if (meLoaded) return getPeerInfo();
+export async function ensurePeers(): Promise<PeerInfo[]> {
+  if (meLoaded) return getPeerInfos();
   try {
     const me = await fetchMe();
-    return me.peer ?? null;
+    return peersOfMe(me);
   } catch {
-    return getPeerInfo();
+    return getPeerInfos();
   }
+}
+
+export async function ensurePeer(): Promise<PeerInfo | null> {
+  const peers = await ensurePeers();
+  return peers[0] ?? getPeerInfo();
 }
 
 /** 别的机器和主节点共用一个后端（docs/web.md 多台机器）：peer 写成 node:<机器名>，读它的数据时带 x-covey-node 请求头 */
@@ -101,20 +110,27 @@ export async function fetchSnapshot(
   countPeerAsks?: (s: Pick<SnapshotResponse, 'topics' | 'projects' | 'questions'>) => SettingsAsks,
 ): Promise<SnapshotResponse> {
   const localPromise = fetchRawSnapshot();
-  const peer = await ensurePeer();
-  if (!peer) return localPromise;
-  const [localSnap, peerResult] = await Promise.all([
+  const peers = await ensurePeers();
+  if (!peers.length) return localPromise;
+  const [localSnap, peerResults] = await Promise.all([
     localPromise,
-    fetchRawSnapshot(peer.url).then(
-      (snap) => ({ ok: true as const, snap }),
-      () => ({ ok: false as const, snap: null }),
+    Promise.all(
+      peers.map((peer) =>
+        fetchRawSnapshot(peer.url).then(
+          (snap) => ({ peer, ok: true as const, snap }),
+          () => ({ peer, ok: false as const, snap: null }),
+        ),
+      ),
     ),
   ]);
-  if (peerResult.ok && peerResult.snap) {
-    registerPeerSnapshot(peerResult.snap, peer);
-    lastPeerSnap = peerResult.snap;
-  }
-  return mergeSnapshots(localSnap, peerResult.ok ? peerResult.snap : lastPeerSnap, peer, countPeerAsks);
+  const entries = peerResults.map(({ peer, ok, snap }) => {
+    if (ok && snap) {
+      registerPeerSnapshot(snap, peer);
+      lastPeerSnaps.set(peer.url, snap);
+    }
+    return { peer, snap: ok ? snap : (lastPeerSnaps.get(peer.url) ?? null) };
+  });
+  return mergeSnapshotsMulti(localSnap, entries, countPeerAsks);
 }
 
 async function fetchRawTurns(key: string, after: number | null, since: string | null = null, peer?: string): Promise<TurnsResponse> {
@@ -132,14 +148,16 @@ async function fetchRawTurns(key: string, after: number | null, since: string | 
 export async function fetchTurns(key: string, after: number | null, since: string | null = null): Promise<TurnsResponse> {
   const knownPeerUrl = peerUrlForTopic(key);
   if (knownPeerUrl) {
-    const peer = getPeerInfo() ?? { label: '数据机', url: knownPeerUrl };
+    const peer = getPeerByUrl(knownPeerUrl) ?? { label: '数据机', url: knownPeerUrl };
     return registerPeerTurns(await fetchRawTurns(key, after, since, knownPeerUrl), peer);
   }
   // 同一个后端：主节点的请求也读得到别的机器的话题，服务端在 topic.node 上标明归属，照它登记，之后的操作带上机器名
   const res: TurnsResponse = await fetchRawTurns(key, after, since);
   if (res.topic?.node) {
-    const peer = await ensurePeer();
-    if (peer && peer.url === `node:${res.topic.node}`) return registerPeerTurns(res, peer);
+    const targetUrl = `node:${res.topic.node}`;
+    const peers = await ensurePeers();
+    const peer = peers.find((p) => p.url === targetUrl) ?? { label: `数据机 ${res.topic.node}`, url: targetUrl };
+    return registerPeerTurns(res, peer);
   }
   return res;
 }
@@ -159,8 +177,10 @@ export async function fetchSubagent(threadId: string): Promise<SubagentDetailRes
   try {
     const res = await fetchRawSubagent(threadId);
     if (res.parent?.node) {
-      const peer = await ensurePeer();
-      if (peer && peer.url === `node:${res.parent.node}`) {
+      const targetUrl = `node:${res.parent.node}`;
+      const peers = await ensurePeers();
+      const peer = peers.find((p) => p.url === targetUrl);
+      if (peer) {
         registerPeerSubagent(threadId, peer.url);
         registerPeerTopic(res.parent.key, peer.url);
       }
@@ -168,12 +188,18 @@ export async function fetchSubagent(threadId: string): Promise<SubagentDetailRes
     return res;
   } catch (err) {
     if (!isNotFound(err)) throw err;
-    const peer = await ensurePeer();
-    if (!peer) throw err;
-    const res = await fetchRawSubagent(threadId, peer.url);
-    registerPeerSubagent(threadId, peer.url);
-    if (res.parent?.key) registerPeerTopic(res.parent.key, peer.url);
-    return res;
+    const peers = await ensurePeers();
+    for (const peer of peers) {
+      try {
+        const res = await fetchRawSubagent(threadId, peer.url);
+        registerPeerSubagent(threadId, peer.url);
+        if (res.parent?.key) registerPeerTopic(res.parent.key, peer.url);
+        return res;
+      } catch (e) {
+        if (!isNotFound(e)) throw e;
+      }
+    }
+    throw err;
   }
 }
 
@@ -214,16 +240,20 @@ async function fetchRawSearch(q: string, peer?: string): Promise<SearchHit[]> {
 
 export async function fetchSearch(q: string): Promise<SearchHit[]> {
   const localPromise = fetchRawSearch(q);
-  const peer = await ensurePeer();
-  if (!peer) return localPromise;
-  const [localHits, peerHits] = await Promise.all([
+  const peers = await ensurePeers();
+  if (!peers.length) return localPromise;
+  const [localHits, peerHitLists] = await Promise.all([
     localPromise,
-    fetchRawSearch(q, peer.url).catch(() => [] as SearchHit[]),
+    Promise.all(
+      peers.map(async (peer) => {
+        const hits = await fetchRawSearch(q, peer.url).catch(() => [] as SearchHit[]);
+        const topicHits = hits.filter((h) => h.kind === 'topic');
+        for (const h of topicHits) registerPeerTopic(h.topic_key, peer.url);
+        return topicHits;
+      }),
+    ),
   ]);
-  for (const h of peerHits) {
-    if (h.kind === 'topic') registerPeerTopic(h.topic_key, peer.url);
-  }
-  return mergeSearchHits(localHits, peerHits.filter((h) => h.kind === 'topic'));
+  return mergeSearchHitsMulti(localHits, peerHitLists);
 }
 
 let lastUserActionAt = 0;
@@ -280,14 +310,19 @@ async function fetchRawStats(peer?: string): Promise<StatsResponse> {
 
 export async function fetchStats(): Promise<StatsResponse> {
   const localPromise = fetchRawStats();
-  const peer = await ensurePeer();
-  if (!peer) return localPromise;
-  const [localStats, peerStats] = await Promise.all([
+  const peers = await ensurePeers();
+  if (!peers.length) return localPromise;
+  const [localStats, peerStatsList] = await Promise.all([
     localPromise,
-    fetchRawStats(peer.url).catch(() => null),
+    Promise.all(
+      peers.map(async (peer) => {
+        const stats = await fetchRawStats(peer.url).catch(() => null);
+        for (const f of stats?.feed ?? []) registerPeerTopic(f.topic_key, peer.url);
+        return stats;
+      }),
+    ),
   ]);
-  for (const f of peerStats?.feed ?? []) registerPeerTopic(f.topic_key, peer.url);
-  return mergeStats(localStats, peerStats);
+  return mergeStatsMulti(localStats, peerStatsList);
 }
 
 /** v26：用量页的按天用量；Covey 还没推按天的是 null */
@@ -331,11 +366,26 @@ export async function readSettings(peer?: string): Promise<SettingsResponse | nu
   return d && typeof d === 'object' && d.data ? d : null;
 }
 
-export async function fetchPeerSettings(): Promise<SettingsResponse | null> {
-  const peer = await ensurePeer();
-  if (!peer) return null;
+export async function fetchAllPeerSettings(): Promise<Record<string, SettingsResponse | null>> {
+  const peers = await ensurePeers();
+  if (!peers.length) return {};
+  const entries = await Promise.all(
+    peers.map(async (peer): Promise<[string, SettingsResponse | null]> => {
+      try {
+        return [peer.url, await readSettings(peer.url)];
+      } catch {
+        return [peer.url, null];
+      }
+    }),
+  );
+  return Object.fromEntries(entries);
+}
+
+export async function fetchPeerSettings(peerUrl?: string): Promise<SettingsResponse | null> {
+  const targetUrl = peerUrl ?? (await ensurePeer())?.url;
+  if (!targetUrl) return null;
   try {
-    return await readSettings(peer.url);
+    return await readSettings(targetUrl);
   } catch {
     return null;
   }

@@ -3,13 +3,14 @@ import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import type { LaunchData, LaunchModel, LaunchPayload, LaunchWorkspace, SayFile, SettingsOption, SnapshotResponse } from '@shared/api.interface';
 import {
-  isPeerTopic,
-  isPeerWorkspace,
-  mergeLaunchWorkspaces,
+  mergeLaunchWorkspacesMulti,
   normalizePeerLaunchData,
+  peerForWorkspace,
+  peerUrlForTopic,
   rawPeerWorkspace,
+  type PeerInfo,
 } from '@client/src/api/peer';
-import { newOpId, SNAPSHOT_KEY, useMe, usePeerSettings, useSettings } from '@client/src/hooks/use-workbench';
+import { newOpId, SNAPSHOT_KEY, useAllPeerSettings, usePeers, useSettings } from '@client/src/hooks/use-workbench';
 import { pref, setPref } from './lib';
 import { opWords } from './opWords';
 import { sendOp, type OpResult } from './sendOp';
@@ -135,8 +136,8 @@ const sleep = (ms: number): Promise<void> => new Promise<void>((r) => window.set
 /** 页面用的开新话题：没有 launch 块（旧 Covey）是 null；配置了数据机时把数据机工作区一并纳入工作区下拉 */
 export function useLaunchBox(): LaunchBox | null {
   const { data: settings } = useSettings();
-  const { data: peerSettings } = usePeerSettings();
-  const { data: me } = useMe();
+  const { data: peerSettingsMap } = useAllPeerSettings();
+  const peers = usePeers();
   const st: Store = useStore();
   const qc = useQueryClient();
   const nav = useNavigate();
@@ -150,28 +151,39 @@ export function useLaunchBox(): LaunchBox | null {
     };
   }, []);
   const localLaunch: LaunchData | undefined = settings?.data?.launch;
-  const peer = me?.peer ?? null;
-  const peerLaunchRaw: LaunchData | undefined = peer ? peerSettings?.data?.launch : undefined;
-  const peerLaunch: LaunchData | undefined = peer && peerLaunchRaw ? normalizePeerLaunchData(peerLaunchRaw, peer) : undefined;
-  if (!localLaunch && !peerLaunch) return null;
+  const peerEntries: Array<{ peer: PeerInfo; raw: LaunchData; normalized: LaunchData }> = [];
+  for (const peer of peers) {
+    const raw: LaunchData | undefined = peerSettingsMap?.[peer.url]?.data?.launch;
+    if (raw) peerEntries.push({ peer, raw, normalized: normalizePeerLaunchData(raw, peer) });
+  }
+  const firstPeerEntry = peerEntries[0] ?? null;
+  if (!localLaunch && !firstPeerEntry) return null;
 
-  const allWorkspaces: LaunchWorkspace[] = mergeLaunchWorkspaces(localLaunch, peerLaunchRaw, peer);
-  const targetPeer: boolean = !!peerLaunch && (!localLaunch || (!!st.touched && isPeerWorkspace(st.touched.workspace, peer)));
-  const activeBase: LaunchData = targetPeer ? peerLaunch! : localLaunch!;
+  const allWorkspaces: LaunchWorkspace[] = mergeLaunchWorkspacesMulti(
+    localLaunch,
+    peerEntries.map((e) => ({ peer: e.peer, launch: e.raw })),
+  );
+  const peerEntryForWs = (ws: string | null | undefined) => {
+    const matched = peerForWorkspace(ws, peerEntries.map((e) => e.peer));
+    return matched ? (peerEntries.find((e) => e.peer.url === matched.url) ?? null) : null;
+  };
+  const touchedEntry = st.touched ? peerEntryForWs(st.touched.workspace) : null;
+  const activeEntry = localLaunch ? touchedEntry : (touchedEntry ?? firstPeerEntry);
+  const activeBase: LaunchData = activeEntry ? activeEntry.normalized : localLaunch!;
   const data: LaunchData = { ...activeBase, workspaces: allWorkspaces };
   const kept: Sel | null = st.touched && modelOf(data, st.touched.model) ? st.touched : null;
   const sel: Sel =
     kept ??
-    (st.touched && isPeerWorkspace(st.touched.workspace, peer) === targetPeer
+    (st.touched && (touchedEntry?.peer.url ?? null) === (activeEntry?.peer.url ?? null)
       ? { ...data.preselect, workspace: st.touched.workspace }
       : data.preselect);
-  const peerUrl: string | undefined = targetPeer && peer ? peer.url : undefined;
+  const peerUrl: string | undefined = activeEntry?.peer.url;
 
   const edit = (f: (d: LaunchData, s: Sel) => Sel): void => {
     const rawNext: Sel = f(data, sel);
-    const nextIsPeer: boolean = !!peerLaunch && isPeerWorkspace(rawNext.workspace, peer);
-    if (nextIsPeer !== targetPeer) {
-      const nextBase: LaunchData | undefined = nextIsPeer ? peerLaunch : localLaunch;
+    const nextEntry = peerEntryForWs(rawNext.workspace);
+    if ((nextEntry?.peer.url ?? null) !== (activeEntry?.peer.url ?? null)) {
+      const nextBase: LaunchData | undefined = nextEntry ? nextEntry.normalized : localLaunch;
       if (nextBase) {
         const nextData: LaunchData = { ...nextBase, workspaces: allWorkspaces };
         const switched: Sel = pickWorkspace(nextData, { ...nextBase.preselect, workspace: rawNext.workspace }, rawNext.workspace);
@@ -185,8 +197,8 @@ export function useLaunchBox(): LaunchBox | null {
   const send = (text: string, onDone: () => void, files: SayFile[] = []): void => {
     const value: string = text.trim();
     if (!value || phase === 'sending') return;
-    const rawWs: string = targetPeer
-      ? rawPeerWorkspace(sel.workspace, peer, peerLaunchRaw?.preselect.workspace || 'workspace')
+    const rawWs: string = activeEntry
+      ? rawPeerWorkspace(sel.workspace, activeEntry.peer, activeEntry.raw.preselect.workspace || 'workspace')
       : sel.workspace;
     const payload: LaunchPayload = {
       ...sel,
@@ -218,13 +230,13 @@ export function useLaunchBox(): LaunchBox | null {
       if (alive.current) onDone();
       show('done', r.message);
       const num: number = Number(/T(\d+)/.exec(r.message)?.[1] ?? 0);
-      // 等新话题推上来再跳：按目标机器匹配 T 号，防止本机与数据机同号跳错
+      // 等新话题推上来再跳：按目标机器匹配 T 号，防止本机与多台数据机同号跳错
       for (let k = 0; num && k < 90 && alive.current; k += 1) {
         if (k > 0) await sleep(k < 12 ? 350 : 1000);
         if (!alive.current) return;
         await qc.refetchQueries({ queryKey: SNAPSHOT_KEY, type: 'active' });
         const t = qc.getQueryData<SnapshotResponse>(SNAPSHOT_KEY)?.topics.find(
-          (x) => x.number === num && x.kind === 'topic' && isPeerTopic(x.key) === targetPeer,
+          (x) => x.number === num && x.kind === 'topic' && (peerUrlForTopic(x.key) ?? undefined) === peerUrl,
         );
         if (t) {
           nav(`/topics/${encodeURIComponent(t.key)}`);

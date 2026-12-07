@@ -2,14 +2,22 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  getPeerByUrl,
+  getPeerInfos,
   isPeerTopic,
   isPeerWorkspace,
   mergeLaunchWorkspaces,
+  mergeLaunchWorkspacesMulti,
   mergeSearchHits,
+  mergeSearchHitsMulti,
   mergeSnapshots,
+  mergeSnapshotsMulti,
   mergeStats,
+  mergeStatsMulti,
   normalizePeerLaunchData,
   normalizePeerTopic,
+  peerForWorkspace,
+  peersOfMe,
   peerUrlForImage,
   peerUrlForSubagent,
   peerUrlForTopic,
@@ -20,6 +28,7 @@ import {
   registerPeerTopic,
   registerPeerTurns,
   resetPeerRegistry,
+  setPeerInfos,
 } from '../client/src/api/peer.ts';
 import { joinBlock, joinable } from '../client/src/cv/joinPlan.ts';
 
@@ -175,5 +184,99 @@ test('registerPeerSubagent / registerPeerTopic（M2）：深链直接打开子 A
   assert.equal(peerUrlForSubagent('sa-deep-1'), 'node:rubrics');
   assert.equal(peerUrlForTopic('peer-parent-1'), 'node:rubrics');
   assert.equal(isPeerTopic('peer-parent-1'), true);
+  resetPeerRegistry();
+});
+
+test('多副节点：peersOfMe / peerForWorkspace / mergeSnapshotsMulti / mergeLaunchWorkspacesMulti / mergeStatsMulti / mergeSearchHitsMulti', () => {
+  resetPeerRegistry();
+  const rubrics = { label: '数据机 rubrics', url: 'node:rubrics' };
+  const winPc = { label: '数据机 win-pc', url: 'node:win-pc' };
+
+  assert.deepEqual(peersOfMe({ peer: winPc, peers: [winPc, rubrics, winPc] }), [winPc, rubrics]);
+  assert.deepEqual(peersOfMe({ peer: rubrics }), [rubrics]);
+
+  setPeerInfos([winPc, rubrics]);
+  assert.deepEqual(getPeerInfos(), [winPc, rubrics]);
+  assert.deepEqual(getPeerByUrl('node:rubrics'), rubrics);
+  assert.deepEqual(getPeerByUrl('node:win-pc'), winPc);
+  assert.equal(getPeerByUrl('node:unknown'), null);
+
+  assert.deepEqual(peerForWorkspace('数据机 rubrics', [winPc, rubrics]), rubrics);
+  assert.deepEqual(peerForWorkspace('数据机 win-pc / repo', [winPc, rubrics]), winPc);
+  assert.equal(peerForWorkspace('covey', [winPc, rubrics]), null);
+
+  const localSnap = {
+    projects: [],
+    topics: [{ key: 'mac-t1', kind: 'topic', number: 1, title: 'Mac T1', workspace: 'covey', state: '做完', updated_at: 100 }],
+    questions: [],
+    butler_key: null,
+    synced_at: '2026-12-07T09:00:00.000Z',
+    asks: { waiting: 1, stopped: 0, stuck: 0 },
+  };
+  const rubricsSnap = {
+    projects: [],
+    topics: [{ key: 'r-t1', kind: 'topic', number: 1, title: 'Rubrics T1', workspace: 'workspace', state: '等你', updated_at: 150 }],
+    questions: [{ token: 'q-r', topic_key: 'r-t1', turn_key: null, questions: [], state: 'open', answer: null }],
+    butler_key: null,
+    synced_at: '2026-12-07T10:00:00.000Z',
+  };
+  const winSnap = {
+    projects: [],
+    topics: [{ key: 'w-t1', kind: 'topic', number: 1, title: 'Win T1', workspace: 'app', state: '等你', updated_at: 200 }],
+    questions: [{ token: 'q-w', topic_key: 'w-t1', turn_key: null, questions: [], state: 'open', answer: null }],
+    butler_key: null,
+    synced_at: '2026-12-07T11:00:00.000Z',
+  };
+  registerPeerSnapshot(rubricsSnap, rubrics);
+  registerPeerSnapshot(winSnap, winPc);
+  assert.equal(peerUrlForTopic('r-t1'), 'node:rubrics');
+  assert.equal(peerUrlForTopic('w-t1'), 'node:win-pc');
+
+  const merged = mergeSnapshotsMulti(
+    localSnap,
+    [
+      { peer: winPc, snap: winSnap },
+      { peer: rubrics, snap: rubricsSnap },
+    ],
+    (s) => ({ waiting: s.questions.length, stopped: 0, stuck: 0 }),
+  );
+  assert.deepEqual(
+    merged.topics.map((t) => [t.key, t.workspace]),
+    [
+      ['mac-t1', 'covey'],
+      ['w-t1', '数据机 win-pc / app'],
+      ['r-t1', '数据机 rubrics'],
+    ],
+  );
+  assert.deepEqual(merged.questions.map((q) => q.token), ['q-w', 'q-r']);
+  assert.equal(merged.synced_at, '2026-12-07T11:00:00.000Z');
+  assert.deepEqual(merged.asks, { waiting: 3, stopped: 0, stuck: 0 });
+
+  const allWs = mergeLaunchWorkspacesMulti(
+    { models: [], workspaces: [{ name: 'covey', harnesses: [] }], run_modes: [], preselect: { model: 'm', effort: '', work_mode: '', redaction: 'off', workspace: 'covey', run_mode: 'direct' } },
+    [
+      { peer: winPc, launch: { models: [], workspaces: [{ name: 'workspace', harnesses: [] }, { name: 'app', harnesses: [] }], run_modes: [], preselect: { model: 'm', effort: '', work_mode: '', redaction: 'off', workspace: 'workspace', run_mode: 'direct' } } },
+      { peer: rubrics, launch: { models: [], workspaces: [{ name: 'workspace', harnesses: [] }], run_modes: [], preselect: { model: 'm', effort: '', work_mode: '', redaction: 'off', workspace: 'workspace', run_mode: 'direct' } } },
+    ],
+  );
+  assert.deepEqual(allWs.map((w) => w.name), ['covey', '数据机 win-pc', '数据机 win-pc / app', '数据机 rubrics']);
+
+  const stats = mergeStatsMulti(
+    { activity: [{ topic_key: 'mac-t1', at: 10 }], feed: [{ topic_key: 'mac-t1', number: 1, title: 'M', done: 1, failed: 0, asked: 0, at: 10 }] },
+    [
+      { activity: [{ topic_key: 'r-t1', at: 20 }], feed: [{ topic_key: 'r-t1', number: 1, title: 'R', done: 1, failed: 0, asked: 0, at: 20 }] },
+      { activity: [{ topic_key: 'w-t1', at: 30 }], feed: [{ topic_key: 'w-t1', number: 1, title: 'W', done: 1, failed: 0, asked: 0, at: 30 }] },
+    ],
+  );
+  assert.deepEqual(stats.feed.map((f) => f.topic_key), ['w-t1', 'r-t1', 'mac-t1']);
+
+  const hits = mergeSearchHitsMulti(
+    [{ topic_key: 'mac-t1', kind: 'topic', seq: null, number: 1, title: 'M', snippet: '', role: 'agent', at: 10 }],
+    [
+      [{ topic_key: 'r-t1', kind: 'topic', seq: null, number: 1, title: 'R', snippet: '', role: 'agent', at: 20 }],
+      [{ topic_key: 'w-t1', kind: 'topic', seq: null, number: 1, title: 'W', snippet: '', role: 'agent', at: 30 }],
+    ],
+  );
+  assert.deepEqual(hits.map((h) => h.topic_key), ['w-t1', 'r-t1', 'mac-t1']);
   resetPeerRegistry();
 });
