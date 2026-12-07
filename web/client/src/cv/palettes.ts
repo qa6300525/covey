@@ -76,3 +76,52 @@ export const isBadgeStyle = (v: string): v is BadgeStyle =>
 
 export const paletteMeta = (key: PaletteKey): PaletteMeta =>
   PALETTES.find((p: PaletteMeta) => p.key === key) ?? PALETTES[0];
+
+export interface ThemePopAnchor {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+export interface ThemePopViewport {
+  width: number;
+  height: number;
+}
+
+export interface ThemePopLayout {
+  left: number;
+  width: number;
+  top?: number;
+  bottom?: number;
+  maxHeight: number;
+}
+
+export const THEME_POP_WIDTH = 248;
+export const THEME_POP_GAP = 8;
+export const THEME_POP_MARGIN = 10;
+const THEME_POP_MIN_FLIP_SPACE = 180;
+
+/** 计算侧栏快捷配色浮层的 fixed 坐标：挂顶层 Portal 避免被侧栏 overflow 裁切，并在视口边界内防溢出夹紧 */
+export function computeThemePopLayout(
+  anchor: ThemePopAnchor,
+  viewport: ThemePopViewport,
+  opts?: { preferredWidth?: number; gap?: number; margin?: number },
+): ThemePopLayout {
+  const margin: number = opts?.margin ?? THEME_POP_MARGIN;
+  const gap: number = opts?.gap ?? THEME_POP_GAP;
+  const preferred: number = opts?.preferredWidth ?? THEME_POP_WIDTH;
+  const vw: number = Math.max(1, viewport.width);
+  const vh: number = Math.max(1, viewport.height);
+  const width: number = Math.max(160, Math.min(preferred, vw - margin * 2));
+  const maxLeft: number = Math.max(margin, vw - margin - width);
+  const left: number = Math.round(Math.max(margin, Math.min(anchor.left, maxLeft)));
+  const spaceAbove: number = Math.max(0, anchor.top - gap - margin);
+  const spaceBelow: number = Math.max(0, vh - anchor.bottom - gap - margin);
+  if (spaceAbove >= THEME_POP_MIN_FLIP_SPACE || spaceAbove >= spaceBelow) {
+    const bottom: number = Math.round(Math.max(margin, vh - anchor.top + gap));
+    return { left, width: Math.round(width), bottom, maxHeight: Math.round(Math.max(120, spaceAbove)) };
+  }
+  const top: number = Math.round(Math.max(margin, anchor.bottom + gap));
+  return { left, width: Math.round(width), top, maxHeight: Math.round(Math.max(120, spaceBelow)) };
+}
