@@ -7,7 +7,7 @@ import { Pin } from 'lucide-react';
 import { toast } from 'sonner';
 import type { SnapshotProject, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
 import { peerUrlForTopic } from '@client/src/api/peer';
-import { SNAPSHOT_KEY, newOpId, usePeerSettings, useSettings, useSettingsForTopic } from '@client/src/hooks/use-workbench';
+import { SNAPSHOT_KEY, newOpId, useAllPeerSettings, useSettings, useSettingsForTopic } from '@client/src/hooks/use-workbench';
 import { sendOp } from './sendOp';
 import { holdStill } from './flip';
 import { canDo } from './v34';
@@ -54,13 +54,14 @@ export const usePinIntents = (): ReadonlyMap<string, PinIntent> =>
     () => intents,
   );
 
-/** 这个话题所属的机器能不能置顶（Bridge 认 topic_pin，v59）；不传 topicKey 时只要本机或数据机有一台支持即为真 */
+/** 这个话题所属的机器能不能置顶（Bridge 认 topic_pin，v59）；不传 topicKey 时只要本机或任一数据机支持即为真 */
 export function useCanPin(topicKey?: string | null): boolean {
   const targeted = useSettingsForTopic(topicKey);
   const localOps: readonly string[] | undefined = useSettings().data?.data?.ops;
-  const peerOps: readonly string[] | undefined = usePeerSettings().data?.data?.ops;
+  const allPeerSettings = useAllPeerSettings().data;
   if (topicKey) return canDo(targeted.data?.data?.ops, 'topic_pin');
-  return canDo(localOps, 'topic_pin') || canDo(peerOps, 'topic_pin');
+  if (canDo(localOps, 'topic_pin')) return true;
+  return Object.values(allPeerSettings ?? {}).some((s) => canDo(s?.data?.ops, 'topic_pin'));
 }
 
 /** 话题现在算不算置顶：先看还作数的点击，再看快照 */

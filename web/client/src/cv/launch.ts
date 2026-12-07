@@ -3,13 +3,15 @@ import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import type { LaunchData, LaunchModel, LaunchPayload, LaunchWorkspace, SayFile, SettingsOption, SnapshotResponse } from '@shared/api.interface';
 import {
-  isPeerTopic,
-  isPeerWorkspace,
-  mergeLaunchWorkspaces,
+  disambiguatePeers,
+  mergeLaunchWorkspacesMulti,
   normalizePeerLaunchData,
+  peerForWorkspace,
+  peerUrlForTopic,
   rawPeerWorkspace,
+  type PeerInfo,
 } from '@client/src/api/peer';
-import { newOpId, SNAPSHOT_KEY, useMe, usePeerSettings, useSettings } from '@client/src/hooks/use-workbench';
+import { newOpId, SNAPSHOT_KEY, useAllPeerSettings, usePeers, useSettings } from '@client/src/hooks/use-workbench';
 import { pref, setPref } from './lib';
 import { opWords } from './opWords';
 import { sendOp, type OpResult } from './sendOp';
@@ -93,10 +95,12 @@ export function summaryTags(d: LaunchData, sel: Sel): string[] {
 /* ---------- 选择的状态：没动过就跟着快照的 preselect，动过就保留到发出；A、B 两处共用 ---------- */
 interface Store {
   touched: Sel | null;
+  /** 用户明确选中的目标节点唯一标识：undefined 未主动选择，null 明确选了主节点，string 明确选了该 peer.url */
+  targetPeerUrl?: string | null;
   mode: 'butler' | 'new';
   open: boolean;
 }
-let store: Store = { touched: null, mode: pref('launch_mode', 'butler') === 'new' ? 'new' : 'butler', open: false };
+let store: Store = { touched: null, targetPeerUrl: undefined, mode: pref('launch_mode', 'butler') === 'new' ? 'new' : 'butler', open: false };
 const listeners = new Set<() => void>();
 const put = (p: Partial<Store>): void => {
   store = { ...store, ...p };
@@ -135,8 +139,8 @@ const sleep = (ms: number): Promise<void> => new Promise<void>((r) => window.set
 /** 页面用的开新话题：没有 launch 块（旧 Covey）是 null；配置了数据机时把数据机工作区一并纳入工作区下拉 */
 export function useLaunchBox(): LaunchBox | null {
   const { data: settings } = useSettings();
-  const { data: peerSettings } = usePeerSettings();
-  const { data: me } = useMe();
+  const { data: peerSettingsMap } = useAllPeerSettings();
+  const peers = usePeers();
   const st: Store = useStore();
   const qc = useQueryClient();
   const nav = useNavigate();
@@ -150,43 +154,100 @@ export function useLaunchBox(): LaunchBox | null {
     };
   }, []);
   const localLaunch: LaunchData | undefined = settings?.data?.launch;
-  const peer = me?.peer ?? null;
-  const peerLaunchRaw: LaunchData | undefined = peer ? peerSettings?.data?.launch : undefined;
-  const peerLaunch: LaunchData | undefined = peer && peerLaunchRaw ? normalizePeerLaunchData(peerLaunchRaw, peer) : undefined;
-  if (!localLaunch && !peerLaunch) return null;
+  const safePeers: PeerInfo[] = disambiguatePeers(peers);
+  const peerByUrl = new Map<string, PeerInfo>(safePeers.map((p) => [p.url, p]));
+  const peerEntries: Array<{ peer: PeerInfo; raw: LaunchData; normalized: LaunchData }> = [];
+  for (const peer of safePeers) {
+    const raw: LaunchData | undefined = peerSettingsMap?.[peer.url]?.data?.launch;
+    if (raw) peerEntries.push({ peer, raw, normalized: normalizePeerLaunchData(raw, peer) });
+  }
+  const entryByUrl = new Map(peerEntries.map((e) => [e.peer.url, e]));
+  const firstPeerEntry = peerEntries[0] ?? null;
+  if (!localLaunch && !firstPeerEntry) return null;
 
-  const allWorkspaces: LaunchWorkspace[] = mergeLaunchWorkspaces(localLaunch, peerLaunchRaw, peer);
-  const targetPeer: boolean = !!peerLaunch && (!localLaunch || (!!st.touched && isPeerWorkspace(st.touched.workspace, peer)));
-  const activeBase: LaunchData = targetPeer ? peerLaunch! : localLaunch!;
+  const allWorkspaces: LaunchWorkspace[] = mergeLaunchWorkspacesMulti(
+    localLaunch,
+    peerEntries.map((e) => ({ peer: e.peer, launch: e.raw })),
+  );
+  const resolvePeerForWs = (ws: string | null | undefined): PeerInfo | null => peerForWorkspace(ws, safePeers);
+  const localWsNames = new Set((localLaunch?.workspaces ?? []).map((w) => w.name));
+  const peerWsNames = new Set(peerEntries.flatMap((e) => e.normalized.workspaces.map((w) => w.name)));
+
+  // 优先按显式绑定的 targetPeerUrl 锁定目标节点；未显式绑定时从已选工作区反查全量 safePeers
+  const boundPeerUrl: string | null =
+    st.targetPeerUrl !== undefined
+      ? st.targetPeerUrl
+      : st.touched
+        ? (resolvePeerForWs(st.touched.workspace)?.url ?? null)
+        : localLaunch
+          ? null
+          : (firstPeerEntry?.peer.url ?? null);
+
+  const boundPeer: PeerInfo | null = boundPeerUrl ? (peerByUrl.get(boundPeerUrl) ?? { label: boundPeerUrl, url: boundPeerUrl }) : null;
+  const activeEntry = boundPeerUrl ? (entryByUrl.get(boundPeerUrl) ?? null) : null;
+  // 已绑定到某个副节点但该节点设置刷新失败/不可用时，绝不静默改投到其他副节点或主节点
+  const targetUnavailable: boolean = !!boundPeerUrl && !activeEntry;
+  const targetLocalUnavailable: boolean = boundPeerUrl === null && !localLaunch;
+  // 若已选工作区既不在主节点也不在任何健康副节点工作区目录（例如绕过下拉框传入冲突裸名），同样阻止静默错投
+  const ambiguousWorkspace: boolean =
+    !!st.touched &&
+    !boundPeerUrl &&
+    !localWsNames.has(st.touched.workspace) &&
+    !peerWsNames.has(st.touched.workspace);
+
+  const activeBase: LaunchData = activeEntry
+    ? activeEntry.normalized
+    : (localLaunch ?? firstPeerEntry!.normalized);
   const data: LaunchData = { ...activeBase, workspaces: allWorkspaces };
   const kept: Sel | null = st.touched && modelOf(data, st.touched.model) ? st.touched : null;
   const sel: Sel =
     kept ??
-    (st.touched && isPeerWorkspace(st.touched.workspace, peer) === targetPeer
+    (st.touched && (resolvePeerForWs(st.touched.workspace)?.url ?? null) === boundPeerUrl
       ? { ...data.preselect, workspace: st.touched.workspace }
-      : data.preselect);
-  const peerUrl: string | undefined = targetPeer && peer ? peer.url : undefined;
+      : targetUnavailable && st.touched
+        ? st.touched
+        : data.preselect);
+  const peerUrl: string | undefined = boundPeerUrl ?? undefined;
 
   const edit = (f: (d: LaunchData, s: Sel) => Sel): void => {
     const rawNext: Sel = f(data, sel);
-    const nextIsPeer: boolean = !!peerLaunch && isPeerWorkspace(rawNext.workspace, peer);
-    if (nextIsPeer !== targetPeer) {
-      const nextBase: LaunchData | undefined = nextIsPeer ? peerLaunch : localLaunch;
+    const nextPeer = resolvePeerForWs(rawNext.workspace);
+    const nextPeerUrl: string | null = nextPeer ? nextPeer.url : null;
+    if (nextPeerUrl !== boundPeerUrl) {
+      const nextEntry = nextPeerUrl ? (entryByUrl.get(nextPeerUrl) ?? null) : null;
+      const nextBase: LaunchData | undefined = nextPeerUrl ? nextEntry?.normalized : localLaunch;
       if (nextBase) {
         const nextData: LaunchData = { ...nextBase, workspaces: allWorkspaces };
         const switched: Sel = pickWorkspace(nextData, { ...nextBase.preselect, workspace: rawNext.workspace }, rawNext.workspace);
-        put({ touched: switched });
+        put({ touched: switched, targetPeerUrl: nextPeerUrl });
         return;
       }
+      put({ touched: rawNext, targetPeerUrl: nextPeerUrl });
+      return;
     }
-    put({ touched: rawNext });
+    put({ touched: rawNext, targetPeerUrl: nextPeerUrl });
   };
 
   const send = (text: string, onDone: () => void, files: SayFile[] = []): void => {
     const value: string = text.trim();
     if (!value || phase === 'sending') return;
-    const rawWs: string = targetPeer
-      ? rawPeerWorkspace(sel.workspace, peer, peerLaunchRaw?.preselect.workspace || 'workspace')
+    if (targetUnavailable) {
+      setPhase('failed');
+      setMessage(`${boundPeer?.label ?? boundPeerUrl} 当前不可用（设置刷新失败），已阻止发送，请稍后重试或切换工作区`);
+      return;
+    }
+    if (targetLocalUnavailable) {
+      setPhase('failed');
+      setMessage('本机开题配置当前不可用，已阻止发送，请稍后重试或切换工作区');
+      return;
+    }
+    if (ambiguousWorkspace) {
+      setPhase('failed');
+      setMessage(`工作区「${sel.workspace}」归属不明确，请从下拉列表重新选择目标节点工作区`);
+      return;
+    }
+    const rawWs: string = activeEntry
+      ? rawPeerWorkspace(sel.workspace, activeEntry.peer, activeEntry.raw.preselect.workspace || 'workspace')
       : sel.workspace;
     const payload: LaunchPayload = {
       ...sel,
@@ -214,17 +275,17 @@ export function useLaunchBox(): LaunchBox | null {
         show('late', opWords('timeout'));
         return;
       }
-      put({ touched: null });
+      put({ touched: null, targetPeerUrl: undefined });
       if (alive.current) onDone();
       show('done', r.message);
       const num: number = Number(/T(\d+)/.exec(r.message)?.[1] ?? 0);
-      // 等新话题推上来再跳：按目标机器匹配 T 号，防止本机与数据机同号跳错
+      // 等新话题推上来再跳：按目标机器匹配 T 号，防止本机与多台数据机同号跳错
       for (let k = 0; num && k < 90 && alive.current; k += 1) {
         if (k > 0) await sleep(k < 12 ? 350 : 1000);
         if (!alive.current) return;
         await qc.refetchQueries({ queryKey: SNAPSHOT_KEY, type: 'active' });
         const t = qc.getQueryData<SnapshotResponse>(SNAPSHOT_KEY)?.topics.find(
-          (x) => x.number === num && x.kind === 'topic' && isPeerTopic(x.key) === targetPeer,
+          (x) => x.number === num && x.kind === 'topic' && (peerUrlForTopic(x.key) ?? undefined) === peerUrl,
         );
         if (t) {
           nav(`/topics/${encodeURIComponent(t.key)}`);

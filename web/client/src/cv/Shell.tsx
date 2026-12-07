@@ -7,9 +7,9 @@ import { toast } from 'sonner';
 import { Skeleton } from '@/components/ui/skeleton';
 import type { SnapshotProject, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { newOpId, prefetchRoom, prefetchTurns, useArchiveTopic, useMe, usePeerSettings, useRenameTopic, useSettings, useSnapshot, useWarmup } from '@client/src/hooks/use-workbench';
+import { newOpId, prefetchRoom, prefetchTurns, useAllPeerSettings, useArchiveTopic, usePeers, useRenameTopic, useSettings, useSnapshot, useWarmup } from '@client/src/hooks/use-workbench';
 import { sendOp } from './sendOp';
-import { mergeLaunchWorkspaces } from '@client/src/api/peer';
+import { mergeLaunchWorkspacesMulti, peerUrlForTopic } from '@client/src/api/peer';
 import { errorText } from '@client/src/lib/workbench-format';
 import { byRecent, hhmm, isRunning, isWaiting, pref, setPref, staleWords, toneOf, toneWord, type ToneKey } from './lib';
 import { Avatar, Dot, useTick } from './ui';
@@ -578,11 +578,18 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
   };
   const qc = useQueryClient();
   const settingsQuery = useSettings();
-  const peerSettingsQuery = usePeerSettings();
-  const meQuery = useMe();
+  const allPeerSettingsQuery = useAllPeerSettings();
+  const peers = usePeers();
   const localOps: readonly string[] | undefined = settingsQuery.data?.data?.ops;
-  const peerOps: readonly string[] | undefined = peerSettingsQuery.data?.data?.ops;
-  const canPinFor = useCallback((t: SnapshotTopic): boolean => canPinTopic(t, localOps, peerOps), [localOps, peerOps]);
+  const peerSettingsMap = allPeerSettingsQuery.data;
+  const canPinFor = useCallback(
+    (t: SnapshotTopic): boolean => {
+      const peerUrl = peerUrlForTopic(t.key) ?? (t.node ? `node:${t.node}` : undefined);
+      const ops = peerUrl ? peerSettingsMap?.[peerUrl]?.data?.ops : undefined;
+      return canPinTopic(t, localOps, ops);
+    },
+    [localOps, peerSettingsMap],
+  );
   const canPinProject: boolean = canDo(localOps, 'project_pin');
   const canSwitchProjectLane: boolean = canDo(localOps, 'project_lane');
   const canAutoArchive: boolean = canDo(localOps, 'topic_archive');
@@ -590,8 +597,11 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
   // 桌面上展开的侧栏里，普通话题能拖到专项上（v38，Covey 认 project_join 才开）；手机抽屉不开，不和滑动、侧栏手势抢
   const dragOn: boolean = !mini && !drawer && canDo(settingsQuery.data?.data?.ops, 'project_join');
   const launchData = settingsQuery.data?.data?.launch;
-  const peerLaunchData = peerSettingsQuery.data?.data?.launch;
-  const launchOn: boolean = !!launchData || !!peerLaunchData;
+  const peerLaunchEntries = useMemo(
+    () => peers.map((peer) => ({ peer, launch: peerSettingsMap?.[peer.url]?.data?.launch })),
+    [peers, peerSettingsMap],
+  );
+  const launchOn: boolean = !!launchData || peerLaunchEntries.some((e) => !!e.launch);
   const [unOpen, setUnOpen] = useState<boolean>(false);
   const [oldOpen, setOldOpen] = useState<boolean>(() => pref('grp.old', '0') === '1');
   const [oldWas, setOldWas] = useState<string>('');
@@ -769,7 +779,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
     const ry: number = y.waiting || y.stopped ? 0 : y.running ? 1 : 2;
     return rx - ry || y.last - x.last || x.name.localeCompare(y.name);
   });
-  const configuredWs: string[] = mergeLaunchWorkspaces(launchData, peerLaunchData, meQuery.data?.peer)
+  const configuredWs: string[] = mergeLaunchWorkspacesMulti(launchData, peerLaunchEntries)
     .map((w) => w.name)
     .filter((name: string) => !!name && !wsMap.has(name));
   // 手机抽屉：点了链接才收起（换页本来也会收）；展开收起专项、点“还有 N 个”、点搜索框都不收

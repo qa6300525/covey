@@ -44,7 +44,7 @@ function bestHealth(models: LaunchModel[]): ModelHealthBadge | undefined {
 export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: React.ReactNode }> = ({ box, className, foot }) => {
   // 面板开着（挂着）时设置每 10 秒取一次：模型可用的小绿点、测一下的结果在里面
   useSettings(true);
-  usePeerSettings(!!box.peerUrl);
+  usePeerSettings(!!box.peerUrl, box.peerUrl);
   const { data, sel } = box;
   const qc = useQueryClient();
   const [probing, setProbing] = useState<string>('');

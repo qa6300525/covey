@@ -353,6 +353,31 @@ test('多台机器：数据机推的话题、问题、设置记在它名下，�
 
   const me = await (await api('/api/me', { cookie })).json();
   assert.deepEqual(me.peer, { label: '数据机 rubrics', url: 'node:rubrics' });
+  assert.deepEqual(me.peers, [{ label: '数据机 rubrics', url: 'node:rubrics' }]);
+
+  // 接入第二台副节点 win-pc 后，/api/me 的 peers 同时返回两台（按最近同步降序），且快照/设置彼此隔离
+  const winHeaders = { 'x-covey-node': 'win-pc' };
+  const winUp = await openNode('win-pc', 'upsert', {
+    method: 'POST',
+    body: {
+      items: [
+        { type: 'topic', key: 'w1', rev: 'w1', data: { title: 'Win 话题', state: '做完', number: 1, updated_at: Math.floor(Date.now() / 1000) } },
+        { type: 'settings', key: 'settings', rev: 'w1', data: { marker: 'win-pc' } },
+      ],
+    },
+  });
+  assert.equal(winUp.status < 300, true, await winUp.clone().text());
+  const me2 = await (await api('/api/me', { cookie })).json();
+  assert.deepEqual(me2.peers, [
+    { label: '数据机 win-pc', url: 'node:win-pc' },
+    { label: '数据机 rubrics', url: 'node:rubrics' },
+  ]);
+  assert.deepEqual(me2.peer, { label: '数据机 win-pc', url: 'node:win-pc' });
+  const winSnap = await (await api('/api/snapshot', { cookie, headers: winHeaders })).json();
+  assert.deepEqual(winSnap.topics.map((t) => t.key), ['w1']);
+  assert.equal((await (await api('/api/settings', { cookie, headers: winHeaders })).json()).data.marker, 'win-pc');
+  const rubricsSnapAgain = await (await api('/api/snapshot', { cookie, headers: RUBRICS })).json();
+  assert.ok(rubricsSnapAgain.topics.some((t) => t.key === 'r1') && !rubricsSnapAgain.topics.some((t) => t.key === 'w1'));
 
   assert.deepEqual((await (await api('/api/search?q=hello-rubrics', { cookie })).json()).map((h) => h.topic_key), []);
   assert.deepEqual((await (await api('/api/search?q=hello-rubrics', { cookie, headers: RUBRICS })).json()).map((h) => h.topic_key), ['r1']);

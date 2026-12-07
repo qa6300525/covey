@@ -15,6 +15,38 @@ export interface PeerInfo {
   url: string;
 }
 
+/** 从 peer.url 提取节点唯一短标识（node:win-pc -> win-pc） */
+export function peerNodeId(url: string): string {
+  const m = /^node:(.+)$/u.exec(url.trim());
+  return m ? m[1] : url.trim();
+}
+
+/** 为多个副节点按 url 去重并在展示名冲突时追加唯一节点标识（幂等），避免同名吞节点与错投 */
+export function disambiguatePeers(peers: readonly PeerInfo[]): PeerInfo[] {
+  const uniq: PeerInfo[] = [];
+  const seen = new Set<string>();
+  for (const p of peers) {
+    if (!p?.url || seen.has(p.url)) continue;
+    seen.add(p.url);
+    uniq.push({ ...p, label: p.label.trim() || '数据机' });
+  }
+  const counts = new Map<string, number>();
+  for (const p of uniq) counts.set(p.label, (counts.get(p.label) ?? 0) + 1);
+  return uniq.map((p) => {
+    if ((counts.get(p.label) ?? 0) <= 1) return p;
+    const id = peerNodeId(p.url);
+    return p.label.endsWith(`(${id})`) ? p : { ...p, label: `${p.label} (${id})` };
+  });
+}
+
+/** 从 /api/me 响应中提取并去重所有副节点（兼容旧后端只返回单 peer 的情况，同名自动消歧） */
+export function peersOfMe(me?: { peer?: PeerInfo | null; peers?: readonly PeerInfo[] | null } | null): PeerInfo[] {
+  const raw: PeerInfo[] = [];
+  for (const p of me?.peers ?? []) if (p?.url) raw.push(p);
+  if (me?.peer?.url) raw.push(me.peer);
+  return disambiguatePeers(raw);
+}
+
 const WS_SEP = ' / ';
 
 /** 数据机工作区在统一工作台里的展示名：默认工作区（workspace）直接用机器名，其余拼成「机器名 / 工作区」 */
@@ -32,6 +64,25 @@ export function isPeerWorkspace(displayWorkspace: string | null | undefined, pee
   const label: string = peer.label.trim() || '数据机';
   const ws: string = displayWorkspace.trim();
   return ws === label || ws.startsWith(`${label}${WS_SEP}`);
+}
+
+/** 根据展示工作区名找出归属的副节点（按最长 label 优先匹配，避免前缀冲突） */
+export function peerForWorkspace(
+  displayWorkspace: string | null | undefined,
+  peers: readonly PeerInfo[],
+): PeerInfo | null {
+  if (!displayWorkspace || !peers.length) return null;
+  let best: PeerInfo | null = null;
+  let bestLen = -1;
+  for (const p of peers) {
+    if (!isPeerWorkspace(displayWorkspace, p)) continue;
+    const len = (p.label.trim() || '数据机').length;
+    if (len > bestLen) {
+      best = p;
+      bestLen = len;
+    }
+  }
+  return best;
 }
 
 /** 把展示工作区名还原为数据机自己的工作区名（发 launch / switch 前用） */
@@ -73,27 +124,43 @@ export function normalizePeerLaunchData(launch: LaunchData, peer: PeerInfo): Lau
   };
 }
 
+/** 合并本机与多个数据机的工作区列表（按机器唯一标识 + 工作区名去重，同名副节点先消歧） */
+export function mergeLaunchWorkspacesMulti(
+  local: LaunchData | undefined,
+  peerEntries: ReadonlyArray<{ peer: PeerInfo; launch?: LaunchData | null }>,
+): LaunchWorkspace[] {
+  const out: LaunchWorkspace[] = [];
+  const seen = new Set<string>();
+  for (const w of local?.workspaces ?? []) {
+    if (!w.name) continue;
+    const key = `local::${w.name}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(w);
+  }
+  const safePeers = disambiguatePeers(peerEntries.map((e) => e.peer));
+  const peerByUrl = new Map<string, PeerInfo>(safePeers.map((p) => [p.url, p]));
+  for (const entry of peerEntries) {
+    if (!entry.launch) continue;
+    const peer = peerByUrl.get(entry.peer.url) ?? entry.peer;
+    for (const w of normalizePeerLaunchData(entry.launch, peer).workspaces) {
+      if (!w.name) continue;
+      const key = `${peer.url}::${w.name}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(w);
+    }
+  }
+  return out;
+}
+
 /** 合并本机与数据机的工作区列表（按名称去重） */
 export function mergeLaunchWorkspaces(
   local: LaunchData | undefined,
   peerLaunch: LaunchData | undefined,
   peer: PeerInfo | null | undefined,
 ): LaunchWorkspace[] {
-  const out: LaunchWorkspace[] = [];
-  const seen = new Set<string>();
-  for (const w of local?.workspaces ?? []) {
-    if (!w.name || seen.has(w.name)) continue;
-    seen.add(w.name);
-    out.push(w);
-  }
-  if (peer && peerLaunch) {
-    for (const w of normalizePeerLaunchData(peerLaunch, peer).workspaces) {
-      if (!w.name || seen.has(w.name)) continue;
-      seen.add(w.name);
-      out.push(w);
-    }
-  }
-  return out;
+  return mergeLaunchWorkspacesMulti(local, peer && peerLaunch ? [{ peer, launch: peerLaunch }] : []);
 }
 
 function newerIso(a: string | null | undefined, b: string | null | undefined): string | null {
@@ -178,19 +245,69 @@ export function mergeSearchHits(local: SearchHit[], peerHits: SearchHit[]): Sear
   return out.sort((a, b) => b.at - a.at);
 }
 
+/** 把多个数据机的普通话题、待答问题依次合进本机快照（同名副节点先消歧） */
+export function mergeSnapshotsMulti(
+  local: SnapshotResponse,
+  entries: ReadonlyArray<{ peer: PeerInfo; snap?: SnapshotResponse | null }>,
+  countPeerAsks?: (s: Pick<SnapshotResponse, 'topics' | 'projects' | 'questions'>) => SettingsAsks,
+): SnapshotResponse {
+  const safePeers = disambiguatePeers(entries.map((e) => e.peer));
+  const peerByUrl = new Map<string, PeerInfo>(safePeers.map((p) => [p.url, p]));
+  let acc: SnapshotResponse = local;
+  for (const entry of entries) {
+    if (!entry.snap) continue;
+    acc = mergeSnapshots(acc, entry.snap, peerByUrl.get(entry.peer.url) ?? entry.peer, countPeerAsks);
+  }
+  return acc;
+}
+
+/** 合并多台机器的最近动态（只合 feed / activity，周用量保留本机口径） */
+export function mergeStatsMulti(
+  local: StatsResponse,
+  peerStatsList: ReadonlyArray<StatsResponse | null | undefined>,
+): StatsResponse {
+  let acc: StatsResponse = local;
+  for (const ps of peerStatsList) {
+    if (ps) acc = mergeStats(acc, ps);
+  }
+  return acc;
+}
+
+/** 合并多台机器的搜索结果（按时间倒序去重） */
+export function mergeSearchHitsMulti(
+  local: SearchHit[],
+  peerHitsList: ReadonlyArray<SearchHit[]>,
+): SearchHit[] {
+  let acc: SearchHit[] = local;
+  for (const hits of peerHitsList) {
+    if (hits.length) acc = mergeSearchHits(acc, hits);
+  }
+  return acc;
+}
+
 /* ---------- 运行时归属登记表（按 key 自动把请求路由到对应机器） ---------- */
-let currentPeer: PeerInfo | null = null;
+let currentPeers: PeerInfo[] = [];
 const peerTopics = new Map<string, string>();
 const peerOps = new Map<string, string>();
 const peerUploads = new Map<string, string>();
 const peerImages = new Map<string, string>();
 const peerSubagents = new Map<string, string>();
 
+export function setPeerInfos(peers: readonly PeerInfo[]): void {
+  currentPeers = peersOfMe({ peers });
+}
+export function getPeerInfos(): PeerInfo[] {
+  return currentPeers;
+}
+export function getPeerByUrl(url: string | null | undefined): PeerInfo | null {
+  if (!url) return null;
+  return currentPeers.find((p) => p.url === url) ?? null;
+}
 export function setPeerInfo(peer: PeerInfo | null): void {
-  currentPeer = peer;
+  currentPeers = peer ? [peer] : [];
 }
 export function getPeerInfo(): PeerInfo | null {
-  return currentPeer;
+  return currentPeers[0] ?? null;
 }
 
 export function registerPeerTopic(key: string | null | undefined, peerUrl: string): void {
@@ -257,7 +374,7 @@ export function registerPeerTurns(res: TurnsResponse, peer: PeerInfo): TurnsResp
 
 /** 单测重置用 */
 export function resetPeerRegistry(): void {
-  currentPeer = null;
+  currentPeers = [];
   peerTopics.clear();
   peerOps.clear();
   peerUploads.clear();

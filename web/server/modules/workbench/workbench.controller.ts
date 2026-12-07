@@ -67,14 +67,17 @@ export class WorkbenchController {
   ) {}
 
   /** 当前登录的人：页面左下角头像用。没有名字就是 null，页面画中性图标。
-   * peer：推过数据的另一台机器（最近同步的那台；页面目前只并一台），url 写成 node:<机器名>，页面读它时带 x-covey-node */
+   * peers：所有推过数据的副节点（按最近同步时间降序），url 写成 node:<机器名>，页面读它时带 x-covey-node；
+   * peer：保留首台（向后兼容旧前端） */
   @Get('me')
-  async me(@Req() req: Request): Promise<{ name: string | null; peer?: { label: string; url: string } }> {
+  async me(
+    @Req() req: Request,
+  ): Promise<{ name: string | null; peer?: { label: string; url: string }; peers?: { label: string; url: string }[] }> {
     mustBeOwner(req);
     const name: string = String(req.userContext?.userName ?? '').trim();
     const nodes = await this.svc.nodes();
-    const first = nodes[0];
-    return first ? { name: name || null, peer: { label: first.label, url: `node:${first.node}` } } : { name: name || null };
+    const peers = nodes.map((n) => ({ label: n.label, url: `node:${n.node}` }));
+    return peers.length ? { name: name || null, peer: peers[0], peers } : { name: name || null };
   }
 
   /** v7：设置页的快照；Covey 还没推过就是 null */

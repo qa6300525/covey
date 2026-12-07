@@ -34,7 +34,7 @@ const MachineTopicRedirect: React.FC = () => {
 
 const MachineNewRedirect: React.FC = () => {
   const { data } = useMe();
-  const ws: string = data?.peer?.label ?? '';
+  const ws: string = data?.peers?.[0]?.label ?? data?.peer?.label ?? '';
   return <Navigate to={ws ? `/new?workspace=${encodeURIComponent(ws)}` : '/new'} replace />;
 };
 

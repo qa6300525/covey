@@ -4,8 +4,8 @@ import { ChevronDown, ChevronUp } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import type { LaunchData, LaunchModel, SnapshotTopic, SwitchPayload } from '@shared/api.interface';
-import { normalizePeerLaunchData, peerUrlForTopic, rawPeerWorkspace } from '@client/src/api/peer';
-import { newOpId, SNAPSHOT_KEY, turnsKey, useMe, useSettingsForTopic } from '@client/src/hooks/use-workbench';
+import { getPeerByUrl, normalizePeerLaunchData, peerUrlForTopic, rawPeerWorkspace } from '@client/src/api/peer';
+import { newOpId, SNAPSHOT_KEY, turnsKey, usePeers, useSettingsForTopic } from '@client/src/hooks/use-workbench';
 import { LaunchPanel, type PanelBox } from './LaunchPanel';
 import { HealthDot } from './CustomSelect';
 import { engineText } from './lib';
@@ -35,9 +35,9 @@ export const ConfigBar: React.FC<{
   onStop?: () => void;
   stopping?: boolean;
 }> = ({ topic, workspace, busy, onStop, stopping = false }) => {
-  const { data: me } = useMe();
-  const peer = me?.peer ?? null;
+  const peers = usePeers();
   const peerUrl: string | undefined = topic ? peerUrlForTopic(topic.key) : undefined;
+  const peer = peerUrl ? (peers.find((p) => p.url === peerUrl) ?? getPeerByUrl(peerUrl)) : null;
   const { data: settings } = useSettingsForTopic(topic?.key);
   const rawLaunch: LaunchData | undefined = settings?.data?.launch;
   const all: LaunchData | undefined = useMemo(
@@ -87,14 +87,12 @@ export const ConfigBar: React.FC<{
   useEffect(() => {
     if (!live || !topic) return undefined;
     return onOpenSwitch(topic.key, show);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [live, topic?.key]);
   useEffect(() => {
     if (live && asked && topic && opened !== `${loc.key}:${topic.key}`) {
       setOpened(`${loc.key}:${topic.key}`);
       show();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [live, asked, topic?.key, loc.key]);
   // 点面板外面、按 Esc 收起（pointerdown 兼顾移动端触屏点击收起）
   useEffect(() => {

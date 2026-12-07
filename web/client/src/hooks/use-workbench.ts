@@ -19,8 +19,8 @@ import type {
   TurnView,
   TurnsResponse,
 } from '@shared/api.interface';
-import { fetchMe, fetchPeerSettings, fetchReport, fetchRoom, fetchSearch, fetchSettings, fetchStats, fetchSubagent, fetchTidy, fetchSnapshot, fetchTurns, fetchUsage, isActionBurstWindow, postOutbox, postTopicArchive, postTopicTitle, ROOM_FIRST } from '@client/src/api/workbench';
-import { isPeerTopic } from '@client/src/api/peer';
+import { fetchAllPeerSettings, fetchMe, fetchReport, fetchRoom, fetchSearch, fetchSettings, fetchStats, fetchSubagent, fetchTidy, fetchSnapshot, fetchTurns, fetchUsage, isActionBurstWindow, postOutbox, postTopicArchive, postTopicTitle, ROOM_FIRST } from '@client/src/api/workbench';
+import { isPeerTopic, peersOfMe, peerUrlForTopic, type PeerInfo } from '@client/src/api/peer';
 import { mergeCollabs } from '@client/src/cv/collab';
 import { ASIDE_TURNS_MS, subagentPollMs, type TurnsUse } from '@client/src/cv/pollPlan';
 import { applyPendingJoins } from '@client/src/cv/joinPlan';
@@ -269,7 +269,7 @@ export function useWarmup(): void {
       if (typeof document !== 'undefined' && document.hidden) return;
       if (butlerKey) prefetchRoom(qc);
       void qc.prefetchQuery({ queryKey: SETTINGS_KEY, queryFn: fetchSettings, staleTime: 30000, gcTime: KEEP_MS });
-      void qc.prefetchQuery({ queryKey: PEER_SETTINGS_KEY, queryFn: fetchPeerSettings, staleTime: 30000, gcTime: KEEP_MS });
+      void qc.prefetchQuery({ queryKey: PEER_SETTINGS_KEY, queryFn: fetchAllPeerSettings, staleTime: 30000, gcTime: KEEP_MS });
     }, 300);
     return () => {
       window.clearTimeout(t1);
@@ -487,14 +487,20 @@ export function useSettings(live = false) {
   return q;
 }
 
-/** 数据机的设置快照（只用于开新话题/换配置的工作区和模型目录，不混入本机设置页） */
-export function usePeerSettings(live = false) {
-  const qc: QueryClient = useQueryClient();
+/** 所有副节点（按最近同步降序，兼容旧后端仅返回单 peer） */
+export function usePeers(): PeerInfo[] {
   const { data: me } = useMe();
-  const enabled: boolean = !!me?.peer;
-  const q = useQuery<SettingsResponse | null>({
+  return useMemo(() => peersOfMe(me), [me]);
+}
+
+/** 全部数据机的设置快照映射（url -> SettingsResponse | null；只用于开新话题/换配置的工作区和模型目录，不混入本机设置页） */
+export function useAllPeerSettings(live = false) {
+  const qc: QueryClient = useQueryClient();
+  const peers = usePeers();
+  const enabled: boolean = peers.length > 0;
+  const q = useQuery<Record<string, SettingsResponse | null>>({
     queryKey: PEER_SETTINGS_KEY,
-    queryFn: fetchPeerSettings,
+    queryFn: fetchAllPeerSettings,
     enabled,
     refetchInterval: enabled && live ? SETTINGS_LIVE_MS : false,
     staleTime: live ? SETTINGS_LIVE_MS : SETTINGS_STALE_MS,
@@ -502,16 +508,26 @@ export function usePeerSettings(live = false) {
     placeholderData: keepPreviousData,
   });
   useEffect(() => {
-    if (enabled && live) void qc.prefetchQuery({ queryKey: PEER_SETTINGS_KEY, queryFn: fetchPeerSettings, staleTime: SETTINGS_LIVE_MS, gcTime: KEEP_MS });
+    if (enabled && live) void qc.prefetchQuery({ queryKey: PEER_SETTINGS_KEY, queryFn: fetchAllPeerSettings, staleTime: SETTINGS_LIVE_MS, gcTime: KEEP_MS });
   }, [enabled, live, qc]);
   return q;
 }
 
+/** 指定数据机的设置快照（不传 peerUrl 时取首台，兼容旧调用） */
+export function usePeerSettings(live = false, peerUrl?: string) {
+  const peers = usePeers();
+  const allQ = useAllPeerSettings(live);
+  const targetUrl: string | undefined = peerUrl ?? peers[0]?.url;
+  const data: SettingsResponse | null | undefined = targetUrl ? (allQ.data?.[targetUrl] ?? null) : null;
+  return { ...allQ, data };
+}
+
 /** 按话题归属取对应机器的设置（换配置、斜杠命令、@模型用） */
 export function useSettingsForTopic(topicKey?: string | null, live = false) {
-  const peer: boolean = isPeerTopic(topicKey);
+  const peerUrl: string | undefined = peerUrlForTopic(topicKey);
+  const peer: boolean = !!peerUrl;
   const localQ = useSettings(live && !peer);
-  const peerQ = usePeerSettings(live && peer);
+  const peerQ = usePeerSettings(live && peer, peerUrl);
   return peer ? peerQ : localQ;
 }
 
