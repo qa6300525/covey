@@ -848,6 +848,34 @@ class LaneQuietConfigTest(unittest.TestCase):
             with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "0"}, clear=False):
                 self.assertFalse(lanes.in_quiet_window(mon_1030, state_dir=state))
 
+    def test_cross_midnight_quiet_window_weekday_attribution(self) -> None:
+        """Regression for T159 #4232: cross-midnight window (start > end) must check current day for >= start
+        and previous day for < end, including Sun(7) <-> Mon(1) week boundary."""
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo("Asia/Shanghai")
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1"}, clear=False):
+                # Only Monday 22:00-02:00 (2026-06-01 is Monday, 2026-06-02 is Tuesday)
+                lanes.save_config(state, enabled=True, start="22:00", end="02:00", days=[1], tz="Asia/Shanghai")
+                self.assertFalse(lanes.in_quiet_window(datetime(2026, 6, 1, 1, 0, tzinfo=tz), state_dir=state))
+                self.assertFalse(lanes.in_quiet_window(datetime(2026, 6, 1, 21, 59, tzinfo=tz), state_dir=state))
+                self.assertTrue(lanes.in_quiet_window(datetime(2026, 6, 1, 22, 0, tzinfo=tz), state_dir=state))
+                self.assertTrue(lanes.in_quiet_window(datetime(2026, 6, 1, 23, 59, tzinfo=tz), state_dir=state))
+                self.assertTrue(lanes.in_quiet_window(datetime(2026, 6, 2, 0, 0, tzinfo=tz), state_dir=state))
+                self.assertTrue(lanes.in_quiet_window(datetime(2026, 6, 2, 1, 59, tzinfo=tz), state_dir=state))
+                self.assertFalse(lanes.in_quiet_window(datetime(2026, 6, 2, 2, 0, tzinfo=tz), state_dir=state))
+
+                # Sun(7) <-> Mon(1) week boundary: only Sunday 22:00-02:00 (2026-06-07 is Sunday, 2026-06-08 is Monday)
+                lanes.save_config(state, enabled=True, start="22:00", end="02:00", days=[7], tz="Asia/Shanghai")
+                self.assertFalse(lanes.in_quiet_window(datetime(2026, 6, 7, 1, 0, tzinfo=tz), state_dir=state))
+                self.assertTrue(lanes.in_quiet_window(datetime(2026, 6, 7, 22, 0, tzinfo=tz), state_dir=state))
+                self.assertTrue(lanes.in_quiet_window(datetime(2026, 6, 8, 0, 0, tzinfo=tz), state_dir=state))
+                self.assertTrue(lanes.in_quiet_window(datetime(2026, 6, 8, 1, 59, tzinfo=tz), state_dir=state))
+                self.assertFalse(lanes.in_quiet_window(datetime(2026, 6, 8, 2, 0, tzinfo=tz), state_dir=state))
+                self.assertFalse(lanes.in_quiet_window(datetime(2026, 6, 8, 22, 0, tzinfo=tz), state_dir=state))
+
     def test_web_settings_lane_quiet_config_and_change(self) -> None:
         from covey.app.web_settings import WebSettings
 
