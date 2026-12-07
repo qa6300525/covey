@@ -1631,6 +1631,31 @@ export class WorkbenchQueryService {
       if (!models.every((m: unknown) => typeof m === 'string' && m.trim().length > 0 && m.length <= 200)) {
         throw new BadRequestException('council 的 models 里有不合法的模型名');
       }
+    } else if (what === 'lane_quiet') {
+      if (typeof payload.enabled !== 'boolean') {
+        throw new BadRequestException('lane_quiet 的 enabled 必须是布尔值');
+      }
+      const start = str(payload.start).trim();
+      const end = str(payload.end).trim();
+      const hhmm = /^([01]\d|2[0-3]):[0-5]\d$/;
+      if (!hhmm.test(start) || !hhmm.test(end)) {
+        throw new BadRequestException('lane_quiet 的 start/end 格式必须是 HH:MM');
+      }
+      if (start === end) {
+        throw new BadRequestException('lane_quiet 的开始时间和结束时间不能相同');
+      }
+      const days = payload.days;
+      if (
+        !Array.isArray(days) ||
+        !days.length ||
+        days.length > 7 ||
+        !days.every((d: unknown) => typeof d === 'number' && Number.isInteger(d) && d >= 1 && d <= 7)
+      ) {
+        throw new BadRequestException('lane_quiet 的 days 必须是 1–7 的非空整数列表');
+      }
+      if (payload.tz !== undefined && (typeof payload.tz !== 'string' || payload.tz.trim().length > 80)) {
+        throw new BadRequestException('lane_quiet 的 tz 格式不合法');
+      }
     }
   }
 

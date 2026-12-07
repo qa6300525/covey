@@ -8,8 +8,8 @@ import { Dot, Pill, useTick } from './ui';
 import { STATES, TONE_KEYS } from './look.gen';
 import { byRecent, fmtDur, isRunningTone, isWaiting, pref, setPref, shortWhen, toneOf, TONE_RANK, type ToneKey } from './lib';
 import { isStopped, listTone } from './topicText';
-import { byProjectStart, isHalted, isPinnedProject, leadOf, projectNote, projectPill, toneCounts, withProjectPinIntents } from './projectData';
-import { ProjectPinButton, useCanPinProject, useProjectPinIntents } from './PinBits';
+import { byProjectStart, isHalted, isMainLaneProject, isPinnedProject, leadOf, projectNote, projectPill, toneCounts, withProjectLaneIntents, withProjectPinIntents } from './projectData';
+import { ProjectLaneButton, ProjectPinButton, useCanPinProject, useCanSwitchProjectLane, useProjectLaneIntents, useProjectPinIntents } from './PinBits';
 import { TopicBadge } from './RoleAvatar';
 import './projects.css';
 
@@ -45,7 +45,7 @@ interface View {
   rank: number;
 }
 
-const ProjectCard: React.FC<{ x: View; now: number; canPin: boolean }> = ({ x, now, canPin }) => {
+const ProjectCard: React.FC<{ x: View; now: number; canPin: boolean; canSwitchLane: boolean }> = ({ x, now, canPin, canSwitchLane }) => {
   const { p, lead } = x;
   const base: string = `/projects/${encodeURIComponent(p.key)}`;
   const tones: ToneKey[] = x.topics.map((t: SnapshotTopic) => x.tones.get(t.key) ?? listTone(t));
@@ -61,6 +61,7 @@ const ProjectCard: React.FC<{ x: View; now: number; canPin: boolean }> = ({ x, n
       <Link to={base} className="pl-head">
         <div className="pl-l1">
           <b className="pl-name">{p.title}</b>
+          {canSwitchLane ? <ProjectLaneButton p={p} className="pl-laneb" /> : null}
           {canPin || pinned ? <ProjectPinButton p={p} className="pl-pinb" /> : null}
           <Pill tone={pill.tone} text={pill.text} />
         </div>
@@ -110,11 +111,18 @@ const ProjectsPage: React.FC = () => {
   const { data: snap } = useSnapshot();
   const tidyOn: boolean = !!useTidy().data;
   const projectIntents = useProjectPinIntents();
+  const projectLaneIntents = useProjectLaneIntents();
   const canPinProject: boolean = useCanPinProject();
+  const canSwitchLane: boolean = useCanSwitchProjectLane();
   const now: number = useTick(30000);
   const [oldOpen, setOldOpen] = useState<boolean>(() => pref('grp.old', '0') === '1');
   if (!snap) return null;
-  const projects: SnapshotProject[] = withProjectPinIntents(snap.projects, projectIntents, Date.now());
+  const nowMs: number = Date.now();
+  const projects: SnapshotProject[] = withProjectLaneIntents(
+    withProjectPinIntents(snap.projects, projectIntents, nowMs),
+    projectLaneIntents,
+    nowMs,
+  );
   const topics: SnapshotTopic[] = snap.topics.filter((t: SnapshotTopic) => t.kind === 'topic');
   const qKeys = new Set<string>(snap.questions.map((q) => q.topic_key));
   // 和侧栏一样读一个话题的状态：有题在等是等你；停住了跟看板走（点过“不管了”的不算）；其余按列表的颜色
@@ -156,7 +164,40 @@ const ProjectsPage: React.FC = () => {
           {!views.length ? (
             <p className="pl-empty">{tidyOn ? '还没有专项。对管家说一件要做很久的事，它会开成专项；或在看板上点「整理」，Covey 会看看哪些话题该归到一起。' : '还没有专项。对管家说一件要做很久的事，它会开成专项。'}</p>
           ) : null}
-          {live.map((x: View) => <ProjectCard key={x.p.key} x={x} now={now} canPin={canPinProject} />)}
+          {live.length && canSwitchLane ? (
+            <>
+              <section className="pl-lane-sec" data-testid="projects-lane-main">
+                <div className="pl-lane-head main">
+                  <span>主线专项</span>
+                  <em>{live.filter((x: View) => isMainLaneProject(x.p)).length}</em>
+                  <span className="pl-lane-sub">静默时段照常提醒</span>
+                </div>
+                {live.filter((x: View) => isMainLaneProject(x.p)).length ? (
+                  live.filter((x: View) => isMainLaneProject(x.p)).map((x: View) => (
+                    <ProjectCard key={x.p.key} x={x} now={now} canPin={canPinProject} canSwitchLane={canSwitchLane} />
+                  ))
+                ) : (
+                  <p className="pl-lane-empty">暂无主线专项，可点下方任意副线专项上的「副线」按钮切为主线。</p>
+                )}
+              </section>
+              <section className="pl-lane-sec" data-testid="projects-lane-side">
+                <div className="pl-lane-head side">
+                  <span>副线专项</span>
+                  <em>{live.filter((x: View) => !isMainLaneProject(x.p)).length}</em>
+                  <span className="pl-lane-sub">静默时段仅话题内落盘，不外推私聊</span>
+                </div>
+                {live.filter((x: View) => !isMainLaneProject(x.p)).length ? (
+                  live.filter((x: View) => !isMainLaneProject(x.p)).map((x: View) => (
+                    <ProjectCard key={x.p.key} x={x} now={now} canPin={canPinProject} canSwitchLane={canSwitchLane} />
+                  ))
+                ) : (
+                  <p className="pl-lane-empty">暂无副线专项。</p>
+                )}
+              </section>
+            </>
+          ) : (
+            live.map((x: View) => <ProjectCard key={x.p.key} x={x} now={now} canPin={canPinProject} canSwitchLane={canSwitchLane} />)
+          )}
           {old.length ? (
             <section className={`pl-old${oldOpen ? ' open' : ''}`}>
               <button type="button" className="pl-oldh" onClick={toggleOld} aria-expanded={oldOpen}>
@@ -171,6 +212,7 @@ const ProjectsPage: React.FC = () => {
                         <span className="pl-tt">{x.p.title}</span>
                         <span className="pl-om">{x.topics.length} 个话题 · {x.p.status || '安静'} · {shortWhen(x.last, now)}</span>
                       </span>
+                      {canSwitchLane ? <ProjectLaneButton p={x.p} className="pl-laneb" /> : null}
                       {canPinProject ? <ProjectPinButton p={x.p} className="pl-pinb" /> : null}
                     </Link>
                   ))

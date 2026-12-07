@@ -1252,6 +1252,14 @@ export interface SettingsConfigCouncil {
   presets?: SettingsConfigCouncilOption[];
   modes?: SettingsConfigCouncilOption[];
 }
+export interface SettingsLaneQuiet {
+  enabled: boolean;
+  start: string;
+  end: string;
+  days: number[];
+  tz: string;
+  summary: string;
+}
 export interface SettingsConfigPage {
   summary: string;
   topic: SettingsConfigTopic;
@@ -1262,6 +1270,8 @@ export interface SettingsConfigPage {
   lead?: SettingsConfigSection;
   /** 多模型讨论室默认配置（main-thread.json council）：默认讨论形式、模式与默认加入模型列表 */
   council?: SettingsConfigCouncil;
+  /** 主副线静默免打扰配置（开了 COVEY_SIDE_QUIET 才有）：静默开关、开始/结束时间、生效星期与时区 */
+  lane_quiet?: SettingsLaneQuiet;
   more: SettingsRow[];
   more_note: string;
   locked: string;
@@ -1518,7 +1528,7 @@ export interface SettingsResponse {
 /** outbox kind=settings 的 payload（v7；terms 是 v14：{add: string[], remove: string[]}） */
 export const SETTINGS_WHATS = [
   'row', 'untrust', 'note', 'redaction', 'terms', 'group',
-  'free', 'workspace_add', 'workspace_remove', 'workspace_prune', 'node_add', 'node_remove', 'refresh', 'proxy', 'probe_model', 'model_pricing', 'council',
+  'free', 'workspace_add', 'workspace_remove', 'workspace_prune', 'node_add', 'node_remove', 'refresh', 'proxy', 'probe_model', 'model_pricing', 'council', 'lane_quiet',
 ] as const;
 export type SettingsWhat = (typeof SETTINGS_WHATS)[number];
 /** v15：proxy 的 op */

@@ -49,6 +49,34 @@ export function withProjectPinIntents<T extends Pick<SnapshotProject, 'key' | 'p
   return changed ? out : (projects as T[]);
 }
 
+/** 专项是否属于主线（默认副线 side，仅显式 'main' 为主线）。 */
+export const isMainLaneProject = (p: Pick<SnapshotProject, 'lane'>): boolean => p.lane === 'main';
+
+/** 刚点过主线/副线切换的乐观状态（等待快照同步期间生效）。 */
+export interface ProjectLaneIntent {
+  lane: 'main' | 'side';
+  t: number;
+}
+export const PROJECT_LANE_INTENT_MS = 15000;
+
+export function withProjectLaneIntents<T extends Pick<SnapshotProject, 'key' | 'lane'>>(
+  projects: readonly T[],
+  intents: ReadonlyMap<string, ProjectLaneIntent>,
+  nowMs: number,
+): T[] {
+  if (!intents.size) return projects as T[];
+  let changed = false;
+  const out = projects.map((p: T): T => {
+    const i: ProjectLaneIntent | undefined = intents.get(p.key);
+    if (!i || nowMs - i.t > PROJECT_LANE_INTENT_MS) return p;
+    const cur: 'main' | 'side' = p.lane === 'main' ? 'main' : 'side';
+    if (i.lane === cur) return p;
+    changed = true;
+    return { ...p, lane: i.lane };
+  });
+  return changed ? out : (projects as T[]);
+}
+
 /** 专项的固定顺序，侧栏、专项页、看板共用：置顶的排在最前（先置顶的在前、新置顶的在后，已有的不挪）；
  * 未置顶的按开的时间固定排、新开的在前（started_at 是 Covey 记的开专项时间），同秒按 key；旧数据没有 started_at 的排最后。
  * 不看话题的动静和专项状态：话题有进展、有题等你时专项不挪位置，那些靠角标和色条看；专项里的话题照旧按动静排 */

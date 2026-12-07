@@ -12,7 +12,7 @@ import { sendOp } from './sendOp';
 import { holdStill } from './flip';
 import { canDo } from './v34';
 import { INTENT_MS, PIN_LIMIT, canPinTopic, isPinned, pinnedTopics, withPinIntents, type PinIntent } from '@client/src/data/topicPins';
-import { isPinnedProject, withProjectPinIntents, type ProjectPinIntent } from './projectData';
+import { isPinnedProject, withProjectLaneIntents, withProjectPinIntents, type ProjectLaneIntent, type ProjectPinIntent } from './projectData';
 export { canPinTopic };
 
 const UNDO_MS = 5000;
@@ -210,18 +210,46 @@ export const ProjectPinButton: React.FC<{ p: SnapshotProject; className?: string
   );
 };
 
+/* ---- 专项主线/副线（project_lane）：支持乐观切换，点击后立即可在主线/副线分组间移动 ---- */
+
+let projectLaneIntents: ReadonlyMap<string, ProjectLaneIntent> = new Map();
+const projectLaneListeners = new Set<() => void>();
+function putProjectLaneIntent(key: string, v: ProjectLaneIntent | null): void {
+  const next = new Map(projectLaneIntents);
+  if (v) next.set(key, v);
+  else next.delete(key);
+  projectLaneIntents = next;
+  projectLaneListeners.forEach((l: () => void) => l());
+}
+
+/** 还作数的主线/副线切换点击（侧栏、专项一览、专项页叠到快照上画） */
+export const useProjectLaneIntents = (): ReadonlyMap<string, ProjectLaneIntent> =>
+  useSyncExternalStore(
+    (cb: () => void) => {
+      projectLaneListeners.add(cb);
+      return () => projectLaneListeners.delete(cb);
+    },
+    () => projectLaneIntents,
+  );
+
+/** 专项当前赛道：先看还作数的点击，再看快照 */
+export function projectLaneNow(p: SnapshotProject, now: ReadonlyMap<string, ProjectLaneIntent> = projectLaneIntents): 'main' | 'side' {
+  return withProjectLaneIntents([p], now, Date.now())[0].lane === 'main' ? 'main' : 'side';
+}
+
 /** 后端是否支持切换专项主线/副线（project_lane） */
 export function useCanSwitchProjectLane(): boolean {
   const localOps: readonly string[] | undefined = useSettings().data?.data?.ops;
   return canDo(localOps, 'project_lane');
 }
 
-/** 极简主线/副线切换按钮：展示当前赛道，点击一键切换 main / side */
-export const ProjectLaneButton: React.FC<{ p: SnapshotProject; className?: string }> = ({ p, className }) => {
+/** 主线/副线切换按钮：展示当前赛道，点击一键切换 main / side（compact 时在侧栏显示“主”/“副”） */
+export const ProjectLaneButton: React.FC<{ p: SnapshotProject; className?: string; compact?: boolean }> = ({ p, className, compact }) => {
+  useProjectLaneIntents();
   const qc: QueryClient = useQueryClient();
   const canSwitch: boolean = useCanSwitchProjectLane();
   const [busy, setBusy] = React.useState(false);
-  const current: 'main' | 'side' = p.lane === 'main' ? 'main' : 'side';
+  const current: 'main' | 'side' = projectLaneNow(p);
   const isMain: boolean = current === 'main';
   const next: 'main' | 'side' = isMain ? 'side' : 'main';
   return (
@@ -231,21 +259,26 @@ export const ProjectLaneButton: React.FC<{ p: SnapshotProject; className?: strin
       disabled={!canSwitch || busy}
       aria-pressed={isMain}
       aria-label={`切换专项 ${p.title} 为${isMain ? '副线' : '主线'}`}
-      title={isMain ? '当前主线（工作日白天照常提醒），点击切换为副线' : '当前副线（工作日白天静默免打扰），点击切换为主线'}
+      title={isMain ? '当前主线（静默时段照常提醒），点击切换为副线' : '当前副线（静默时段免打扰），点击切换为主线'}
       onClick={(e: React.MouseEvent) => {
         e.preventDefault();
         e.stopPropagation();
         if (!canSwitch || busy) return;
+        const mark: ProjectLaneIntent = { lane: next, t: Date.now() };
+        holdStill(STILL_MS);
+        putProjectLaneIntent(p.key, mark);
         setBusy(true);
+        toast.success(next === 'main' ? `已设为主线：${p.title}` : `已设为副线：${p.title}`, { duration: PINNED_MS });
         void sendOp({ op_id: newOpId(), kind: 'project_lane', project_key: p.key, payload: { lane: next } }, qc, undefined, undefined, INTENT_MS).then((r) => {
           setBusy(false);
           if (r.phase === 'done') return;
+          if (projectLaneIntents.get(p.key) === mark) putProjectLaneIntent(p.key, null);
           if (r.phase === 'timeout') toast.message('主线/副线切换还在发件箱里，Covey 收到后会改');
           else toast.error(r.message || '主线/副线切换失败');
         });
       }}
     >
-      <span>{isMain ? '主线' : '副线'}</span>
+      <span>{compact ? (isMain ? '主' : '副') : (isMain ? '主线' : '副线')}</span>
     </button>
   );
 };

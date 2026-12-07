@@ -1,13 +1,18 @@
-"""Main / side lane definitions and weekday daytime quiet-window rules for side-lane DND.
+"""Main / side lane definitions, weekday quiet-window rules, and optional per-state runtime quiet-window config.
 
-Standard library only (safe for isolated extension interpreters and task processes).
+Standard library and core only (safe for isolated extension interpreters and task processes).
 Default off (``COVEY_SIDE_QUIET`` unset): when off, quiet-window checks always return False and existing
 behaviour is unchanged.
 """
+from __future__ import annotations
+
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from covey.core import env as cenv
+from covey.core.locks import resource_lock
+from covey.core.state import read_object, write_json
 
 MAIN = "main"
 SIDE = "side"
@@ -18,6 +23,9 @@ ENABLED_ENV = "COVEY_SIDE_QUIET"
 HOURS_ENV = "COVEY_SIDE_QUIET_HOURS"
 TZ_ENV = "COVEY_SIDE_QUIET_TZ"
 DAYS_ENV = "COVEY_SIDE_QUIET_DAYS"
+
+CONFIG_FILE = "lane-quiet.json"
+SCHEMA_VERSION = 1
 
 DEFAULT_HOURS = "09:30-18:30"
 DEFAULT_TZ = "Asia/Shanghai"
@@ -32,8 +40,30 @@ _DAY_NAMES = {
     "6": 6, "sat": 6, "saturday": 6, "周六": 6,
     "7": 7, "sun": 7, "sunday": 7, "周日": 7,
 }
+_DAY_LABELS = {1: "周一", 2: "周二", 3: "周三", 4: "周四", 5: "周五", 6: "周六", 7: "周日"}
 _TRUTHY = frozenset(("1", "true", "yes", "on"))
 _FALLBACK_TZ = timezone(timedelta(hours=8))
+_state: Path | None = None
+_cache: dict[str, tuple[tuple[int, int, int], dict]] = {}
+
+
+def configure_state(state_dir) -> None:
+    """Remember the process's state directory so ``in_quiet_window()`` can read ``lane-quiet.json``."""
+    global _state
+    _state = Path(state_dir) if state_dir is not None else None
+
+
+def config_path(state_dir) -> Path:
+    """Path to the runtime side-lane quiet-window config under ``state_dir``."""
+    return Path(state_dir) / CONFIG_FILE
+
+
+def stamp(state_dir) -> int:
+    """mtime_ns of ``lane-quiet.json`` (0 when absent), for ``WebSettings.stamps``."""
+    try:
+        return config_path(state_dir).stat().st_mtime_ns
+    except OSError:
+        return 0
 
 
 def normalize(value) -> str:
@@ -52,12 +82,12 @@ def label(lane) -> str:
 
 
 def enabled(environ=None) -> bool:
-    """Whether side-lane daytime DND is enabled (default False when unset)."""
+    """Whether side-lane daytime DND feature is enabled by deployment env (default False when unset)."""
     return str(cenv.get(ENABLED_ENV, "", environ)).strip().lower() in _TRUTHY
 
 
 def _parse_hhmm(raw: str) -> int | None:
-    parts = raw.strip().split(":")
+    parts = str(raw or "").strip().split(":")
     if len(parts) != 2:
         return None
     try:
@@ -69,41 +99,42 @@ def _parse_hhmm(raw: str) -> int | None:
     return hour * 60 + minute
 
 
-def quiet_hours(environ=None) -> tuple[int, int]:
-    """Parsed quiet window ``(start_minute, end_minute)`` from ``COVEY_SIDE_QUIET_HOURS``; default 09:30-18:30."""
-    raw = str(cenv.get(HOURS_ENV, "", environ) or "").strip()
-    if raw:
-        normalized = raw.replace("–", "-").replace("—", "-").replace("~", "-")
-        if "-" in normalized:
-            left, right = normalized.split("-", 1)
-            start, end = _parse_hhmm(left), _parse_hhmm(right)
-            if start is not None and end is not None and start != end:
-                return start, end
-    return 9 * 60 + 30, 18 * 60 + 30
+def _fmt_hhmm(minute: int) -> str:
+    return f"{minute // 60:02d}:{minute % 60:02d}"
 
 
-def quiet_hours_text(environ=None) -> str:
-    """Human-readable quiet window string, e.g. ``'09:30–18:30'``."""
-    start, end = quiet_hours(environ)
-    return f"{start // 60:02d}:{start % 60:02d}–{end // 60:02d}:{end % 60:02d}"
+def _parse_hours(raw: str) -> tuple[int, int] | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    normalized = text.replace("–", "-").replace("—", "-").replace("~", "-")
+    if "-" not in normalized:
+        return None
+    left, right = normalized.split("-", 1)
+    start, end = _parse_hhmm(left), _parse_hhmm(right)
+    if start is not None and end is not None and start != end:
+        return start, end
+    return None
 
 
-def quiet_tz(environ=None):
-    """Timezone for quiet-window evaluation (default ``Asia/Shanghai``)."""
-    name = str(cenv.get(TZ_ENV, "", environ) or "").strip() or DEFAULT_TZ
-    try:
-        return ZoneInfo(name)
-    except (ZoneInfoNotFoundError, ValueError, KeyError):
-        return _FALLBACK_TZ
-
-
-def quiet_days(environ=None) -> frozenset[int]:
-    """ISO weekday set (1=Mon .. 7=Sun) for quiet window; default Monday..Friday."""
-    raw = str(cenv.get(DAYS_ENV, "", environ) or "").strip().lower()
-    if not raw:
-        return DEFAULT_DAYS
+def _parse_days(raw) -> frozenset[int] | None:
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        days = set()
+        for item in raw:
+            if isinstance(item, bool):
+                continue
+            if isinstance(item, int) and 1 <= item <= 7:
+                days.add(item)
+            elif isinstance(item, str):
+                day = _DAY_NAMES.get(item.strip().lower())
+                if day is not None:
+                    days.add(day)
+        return frozenset(days) if days else None
+    text = str(raw or "").strip().lower()
+    if not text:
+        return None
     days = set()
-    for token in raw.replace("，", ",").split(","):
+    for token in text.replace("，", ",").split(","):
         part = token.strip()
         if not part:
             continue
@@ -121,14 +152,160 @@ def quiet_days(environ=None) -> frozenset[int]:
             day = _DAY_NAMES.get(norm)
             if day is not None:
                 days.add(day)
-    return frozenset(days) if days else DEFAULT_DAYS
+    return frozenset(days) if days else None
 
 
-def in_quiet_window(now=None, environ=None) -> bool:
+def quiet_hours(environ=None) -> tuple[int, int]:
+    """Parsed quiet window ``(start_minute, end_minute)`` from ``COVEY_SIDE_QUIET_HOURS``; default 09:30-18:30."""
+    parsed = _parse_hours(str(cenv.get(HOURS_ENV, "", environ) or ""))
+    return parsed if parsed is not None else (9 * 60 + 30, 18 * 60 + 30)
+
+
+def quiet_tz_name(environ=None) -> str:
+    """Configured timezone name (default ``Asia/Shanghai``)."""
+    return str(cenv.get(TZ_ENV, "", environ) or "").strip() or DEFAULT_TZ
+
+
+def _tz_obj(name: str):
+    try:
+        return ZoneInfo(name or DEFAULT_TZ)
+    except (ZoneInfoNotFoundError, ValueError, KeyError):
+        return _FALLBACK_TZ
+
+
+def quiet_tz(environ=None):
+    """Timezone for quiet-window evaluation (default ``Asia/Shanghai``)."""
+    return _tz_obj(quiet_tz_name(environ))
+
+
+def quiet_days(environ=None) -> frozenset[int]:
+    """ISO weekday set (1=Mon .. 7=Sun) for quiet window; default Monday..Friday."""
+    parsed = _parse_days(str(cenv.get(DAYS_ENV, "", environ) or ""))
+    return parsed if parsed is not None else DEFAULT_DAYS
+
+
+def _read_override(state_dir) -> dict:
+    if state_dir is None:
+        return {}
+    path = config_path(state_dir)
+    key = str(path)
+    try:
+        st = path.stat()
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        _cache.pop(key, None)
+        return {}
+    cached = _cache.get(key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    data = read_object(path)
+    result = data if isinstance(data, dict) else {}
+    _cache[key] = (sig, result)
+    return result
+
+
+def format_days(days) -> str:
+    """Chinese readable label for ISO weekday collection."""
+    ordered = sorted({int(d) for d in days if isinstance(d, int) and 1 <= d <= 7})
+    if ordered == [1, 2, 3, 4, 5]:
+        return "周一至周五"
+    if ordered == [1, 2, 3, 4, 5, 6, 7]:
+        return "每天"
+    if ordered == [6, 7]:
+        return "周末"
+    return "、".join(_DAY_LABELS[d] for d in ordered) if ordered else "未选日期"
+
+
+def config_summary(cfg: dict) -> str:
+    """Human-readable Chinese summary of when side-lane is quiet vs when it notifies."""
+    if not cfg.get("enabled"):
+        return "已暂停副线静默：主线与副线全天均照常提醒"
+    days_text = format_days(cfg.get("days") or ())
+    start = str(cfg.get("start") or "09:30")
+    end = str(cfg.get("end") or "18:30")
+    return f"{days_text} {start}–{end} 副线静默，其余时段照常提醒"
+
+
+def load_config(state_dir=None, environ=None) -> dict:
+    """Effective runtime quiet-window config (file override on top of env defaults)."""
+    env_start, env_end = quiet_hours(environ)
+    env_days = quiet_days(environ)
+    env_tz = quiet_tz_name(environ)
+    override = _read_override(state_dir if state_dir is not None else _state)
+
+    on = override["enabled"] if isinstance(override.get("enabled"), bool) else True
+    start_m, end_m = env_start, env_end
+    if isinstance(override.get("start"), str) and isinstance(override.get("end"), str):
+        s_m, e_m = _parse_hhmm(override["start"]), _parse_hhmm(override["end"])
+        if s_m is not None and e_m is not None and s_m != e_m:
+            start_m, end_m = s_m, e_m
+    elif isinstance(override.get("hours"), str):
+        parsed = _parse_hours(override["hours"])
+        if parsed is not None:
+            start_m, end_m = parsed
+    days = _parse_days(override.get("days")) if "days" in override else None
+    eff_days = sorted(days if days is not None else env_days)
+    tz = str(override.get("tz") or "").strip() or env_tz
+    cfg = {
+        "enabled": on,
+        "start": _fmt_hhmm(start_m),
+        "end": _fmt_hhmm(end_m),
+        "days": eff_days,
+        "tz": tz,
+    }
+    cfg["summary"] = config_summary(cfg)
+    return cfg
+
+
+def save_config(state_dir, *, enabled: bool, start: str, end: str, days, tz: str | None = None) -> dict:
+    """Validate and atomically persist ``lane-quiet.json`` under ``state_dir``."""
+    if not isinstance(enabled, bool):
+        raise ValueError("静默开关必须是布尔值")
+    s_m = _parse_hhmm(start)
+    e_m = _parse_hhmm(end)
+    if s_m is None or e_m is None:
+        raise ValueError("静默时间格式不对，请填写 HH:MM（如 09:30 和 18:30）")
+    if s_m == e_m:
+        raise ValueError("静默开始时间和结束时间不能相同")
+    parsed_days = _parse_days(days)
+    if not parsed_days:
+        raise ValueError("请至少选择一天生效星期")
+    tz_name = str(tz or "").strip() or quiet_tz_name()
+    try:
+        ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
+        raise ValueError(f"不认识的时区：{tz_name}") from exc
+
+    path = config_path(state_dir)
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "enabled": enabled,
+        "start": _fmt_hhmm(s_m),
+        "end": _fmt_hhmm(e_m),
+        "hours": f"{_fmt_hhmm(s_m)}-{_fmt_hhmm(e_m)}",
+        "days": sorted(parsed_days),
+        "tz": tz_name,
+    }
+    with resource_lock("lane-quiet", path):
+        write_json(path, payload, ensure_ascii=False, indent=2)
+    _cache.pop(str(path), None)
+    return load_config(state_dir)
+
+
+def quiet_hours_text(environ=None, state_dir=None) -> str:
+    """Human-readable quiet window string, e.g. ``'09:30–18:30'``."""
+    cfg = load_config(state_dir if state_dir is not None else _state, environ)
+    return f"{cfg['start']}–{cfg['end']}"
+
+
+def in_quiet_window(now=None, environ=None, state_dir=None) -> bool:
     """Whether ``now`` falls inside the configured side-lane quiet window. Always False when disabled."""
     if not enabled(environ):
         return False
-    tz = quiet_tz(environ)
+    cfg = load_config(state_dir if state_dir is not None else _state, environ)
+    if not cfg["enabled"]:
+        return False
+    tz = _tz_obj(cfg["tz"])
     if now is None:
         current = datetime.now(tz)
     elif isinstance(now, (int, float)):
@@ -137,10 +314,13 @@ def in_quiet_window(now=None, environ=None) -> bool:
         current = now.astimezone(tz) if now.tzinfo is not None else now.replace(tzinfo=tz)
     else:
         current = datetime.now(tz)
-    if current.isoweekday() not in quiet_days(environ):
+    if current.isoweekday() not in cfg["days"]:
         return False
     minute = current.hour * 60 + current.minute
-    start, end = quiet_hours(environ)
+    start = _parse_hhmm(cfg["start"])
+    end = _parse_hhmm(cfg["end"])
+    if start is None or end is None:
+        return False
     if start < end:
         return start <= minute < end
     return minute >= start or minute < end

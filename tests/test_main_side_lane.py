@@ -784,5 +784,121 @@ class ContextInjectionAndWebContractTest(unittest.TestCase):
                 self.assertIn("project_lane", snap_on["ops"])
 
 
+class LaneQuietConfigTest(unittest.TestCase):
+    def test_save_and_load_runtime_override_affects_quiet_window_and_dm_gating(self) -> None:
+        from zoneinfo import ZoneInfo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            mon_1030 = datetime(2026, 6, 1, 10, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
+            mon_1400 = datetime(2026, 6, 1, 14, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+            sat_1100 = datetime(2026, 6, 6, 11, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1"}, clear=False):
+                # Default before saving override: weekday 09:30-18:30
+                cfg0 = lanes.load_config(state)
+                self.assertTrue(cfg0["enabled"])
+                self.assertEqual(cfg0["start"], "09:30")
+                self.assertEqual(cfg0["end"], "18:30")
+                self.assertEqual(cfg0["days"], [1, 2, 3, 4, 5])
+                self.assertTrue(lanes.in_quiet_window(mon_1400, state_dir=state))
+                self.assertFalse(lanes.in_quiet_window(sat_1100, state_dir=state))
+
+                # Save custom window: 10:00-12:00 on Mon & Sat
+                saved = lanes.save_config(
+                    state,
+                    enabled=True,
+                    start="10:00",
+                    end="12:00",
+                    days=[1, 6],
+                    tz="Asia/Shanghai",
+                )
+                self.assertEqual(saved["start"], "10:00")
+                self.assertEqual(saved["end"], "12:00")
+                self.assertEqual(saved["days"], [1, 6])
+                self.assertIn("10:00–12:00", saved["summary"])
+                self.assertTrue(lanes.in_quiet_window(mon_1030, state_dir=state))
+                self.assertFalse(lanes.in_quiet_window(mon_1400, state_dir=state))
+                self.assertTrue(lanes.in_quiet_window(sat_1100, state_dir=state))
+                self.assertEqual(lanes.quiet_hours_text(state_dir=state), "10:00–12:00")
+
+                # Pause quiet via enabled=False -> always notifies
+                paused = lanes.save_config(
+                    state,
+                    enabled=False,
+                    start="10:00",
+                    end="12:00",
+                    days=[1, 6],
+                    tz="Asia/Shanghai",
+                )
+                self.assertFalse(paused["enabled"])
+                self.assertFalse(lanes.in_quiet_window(mon_1030, state_dir=state))
+                self.assertFalse(lanes.in_quiet_window(sat_1100, state_dir=state))
+
+                # Validation errors
+                with self.assertRaises(ValueError):
+                    lanes.save_config(state, enabled=True, start="10:00", end="10:00", days=[1])
+                with self.assertRaises(ValueError):
+                    lanes.save_config(state, enabled=True, start="bad", end="18:00", days=[1])
+                with self.assertRaises(ValueError):
+                    lanes.save_config(state, enabled=True, start="09:00", end="18:00", days=[])
+
+            # Master env switch off still disables quiet window even if file has enabled=True
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1"}, clear=False):
+                lanes.save_config(state, enabled=True, start="09:00", end="18:00", days=[1, 2, 3, 4, 5])
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "0"}, clear=False):
+                self.assertFalse(lanes.in_quiet_window(mon_1030, state_dir=state))
+
+    def test_web_settings_lane_quiet_config_and_change(self) -> None:
+        from covey.app.web_settings import WebSettings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            env_stub = SimpleNamespace(
+                state_dir=state,
+                default_workdir=str(state),
+                runtime=SimpleNamespace(access=SimpleNamespace(app_id="cli_test"), log=lambda *_a, **_kw: None),
+                topics=SimpleNamespace(harnesses={}),
+            )
+            ws = WebSettings(env_stub)
+            ctx = SimpleNamespace(state_dir=state, default_workdir=str(state))
+
+            # Disabled: config() omits lane_quiet and change_lane_quiet rejects
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "0", "COVEY_REVIEW": "0"}, clear=False):
+                with mock.patch.object(ws, "topic", return_value={"rows": [], "note": ""}), \
+                     mock.patch.object(ws, "council", return_value={"title": "多模型讨论室"}), \
+                     mock.patch("covey.app.web_settings.butler.available", return_value=False), \
+                     mock.patch("covey.app.web_settings.projects.enabled", return_value=False), \
+                     mock.patch("covey.app.web_settings.cards.config_subtitle", return_value="ok"), \
+                     mock.patch("covey.app.web_settings.cards.subagent_setting", return_value=SimpleNamespace(key="sub", kind="sub", label="子", current="", text="", editable=False, options=())), \
+                     mock.patch("covey.app.web_settings.rows_of", return_value=[]):
+                    cfg_off = ws.config(ctx, SimpleNamespace(enabled=False), [], "oc_owner")
+                self.assertNotIn("lane_quiet", cfg_off)
+                with self.assertRaises(ValueError):
+                    ws.change_lane_quiet(
+                        ctx,
+                        {"what": "lane_quiet", "enabled": True, "start": "09:00", "end": "18:00", "days": [1, 2, 3, 4, 5]},
+                    )
+
+            # Enabled: config() includes lane_quiet and change_lane_quiet persists
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_REVIEW": "0"}, clear=False):
+                msg = ws.change_lane_quiet(
+                    ctx,
+                    {"what": "lane_quiet", "enabled": True, "start": "10:00", "end": "17:30", "days": [1, 2, 3, 4, 5, 6]},
+                )
+                self.assertIn("10:00–17:30", msg)
+                with mock.patch.object(ws, "topic", return_value={"rows": [], "note": ""}), \
+                     mock.patch.object(ws, "council", return_value={"title": "多模型讨论室"}), \
+                     mock.patch("covey.app.web_settings.butler.available", return_value=False), \
+                     mock.patch("covey.app.web_settings.projects.enabled", return_value=False), \
+                     mock.patch("covey.app.web_settings.cards.config_subtitle", return_value="ok"), \
+                     mock.patch("covey.app.web_settings.cards.subagent_setting", return_value=SimpleNamespace(key="sub", kind="sub", label="子", current="", text="", editable=False, options=())), \
+                     mock.patch("covey.app.web_settings.rows_of", return_value=[]):
+                    cfg_on = ws.config(ctx, SimpleNamespace(enabled=False), [], "oc_owner")
+                self.assertIn("lane_quiet", cfg_on)
+                self.assertEqual(cfg_on["lane_quiet"]["start"], "10:00")
+                self.assertEqual(cfg_on["lane_quiet"]["end"], "17:30")
+                self.assertEqual(cfg_on["lane_quiet"]["days"], [1, 2, 3, 4, 5, 6])
+
+
 if __name__ == "__main__":
     unittest.main()

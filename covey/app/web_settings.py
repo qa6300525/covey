@@ -56,7 +56,7 @@ EDITABLE = frozenset({cards.TOPIC_HARNESS, cards.TOPIC_PROVIDER, cards.TOPIC_MOD
 BUTLER_KINDS = frozenset({cards.HARNESS, cards.PROVIDER, cards.MODEL, cards.EFFORT, cards.COMPACT, cards.REDACTION,
                           cards.SPACE})
 CHANGES = ("row", "untrust", "note", "redaction", "terms", "group", "free", "workspace_add", "workspace_remove", "workspace_prune",
-           "node_add", "node_remove", "refresh", "proxy", "probe_model", "model_pricing", "council")  # payload["what"].
+           "node_add", "node_remove", "refresh", "proxy", "probe_model", "model_pricing", "council", "lane_quiet")  # payload["what"].
 PROXY_TAB, PROXY_LABEL = "proxy", "代答"  # The bot menu's own 代答 card, a tab of the page's 设置 (not of the card's).
 FREE_ON_PAGE = ("", "owner")  # 免@ the page may set: only ever tighter; 你和选中的人 and 群里所有人 stay on the card.
 MODE_TOPICS = "topics"  # cards/butler_panel.py MODE_CHOICES: 每条直接开一个话题, saved only with ``confirm`` (the card's 确定改).
@@ -145,9 +145,10 @@ class WebSettings:
             health_stamp = 0
         out.append(health_stamp)
         from covey.app import web_quota
-        from covey.core import model_pricing
+        from covey.core import lanes, model_pricing
         out.append(web_quota.stamp())
         out.append(model_pricing.stamp(state))
+        out.append(lanes.stamp(state))
         return tuple(out)
 
     # -- the snapshot ------------------------------------------------------------------------------------------------------------
@@ -236,6 +237,9 @@ class WebSettings:
             found["lead"] = {"title": cards.SECTIONS[cards.LEAD_PART], "note": cards.LEAD_NOTE,
                              "rows": rows_of(cards.lead_setting_list(settings, choices, LIMIT))}
         found["council"] = self.council(settings)
+        from covey.core import lanes
+        if lanes.enabled():
+            found["lane_quiet"] = lanes.load_config(ctx.state_dir)
         return {**found, "more": rows_of([cards.subagent_setting(settings)]), "more_note": cards.SUBAGENT_NOTE,
                 "locked": cards.LOCKED if on else ""}
 
@@ -618,3 +622,31 @@ class WebSettings:
         mode_words = {"": "默认（主持讨论室）", "chatroom": "主持讨论室", "classic": "经典互评"}
         model_word = f"默认模型 {len(models)} 个" if models else "自动按健康状态选模"
         return f"已保存讨论室默认配置：{preset_words[preset]} · {mode_words[mode]} · {model_word}"
+
+    def change_lane_quiet(self, ctx, payload) -> str:
+        """Save side-lane quiet/notify schedule into ``lane-quiet.json`` (only when COVEY_SIDE_QUIET is enabled)."""
+        from covey.core import lanes
+        if not lanes.enabled():
+            raise ValueError("未开启主线/副线静默免打扰功能（COVEY_SIDE_QUIET）")
+        enabled = payload.get("enabled")
+        if not isinstance(enabled, bool):
+            raise ValueError("静默开关必须是布尔值")
+        start = payload.get("start")
+        end = payload.get("end")
+        if not isinstance(start, str) or not isinstance(end, str):
+            raise ValueError("静默时间格式不对，请填写 HH:MM")
+        days = payload.get("days")
+        if not isinstance(days, list) or not days:
+            raise ValueError("请至少选择一天生效星期")
+        tz = payload.get("tz")
+        if tz is not None and not isinstance(tz, str):
+            raise ValueError("时区格式不正确")
+        saved = lanes.save_config(
+            ctx.state_dir,
+            enabled=enabled,
+            start=start,
+            end=end,
+            days=days,
+            tz=tz,
+        )
+        return f"已保存主副线静默配置：{saved['summary']}"

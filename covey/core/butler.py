@@ -207,6 +207,8 @@ def configure_state(state_dir):
     previous, _state = _state, (Path(state_dir) if state_dir else None)
     if _state != previous:
         forget_mode()
+    from covey.core import lanes
+    lanes.configure_state(state_dir)
     return previous
 
 

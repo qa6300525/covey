@@ -12,6 +12,7 @@ import type {
   SettingsError,
   SettingsGroupItem,
   SettingsGroupsPage,
+  SettingsLaneQuiet,
   SettingsNodesPage,
   SettingsProxyContact,
   SettingsProxyPage,
@@ -564,6 +565,171 @@ const CouncilDefaultsSection: React.FC<{
   );
 };
 
+const WEEKDAY_OPTS: readonly { day: number; label: string }[] = [
+  { day: 1, label: '周一' },
+  { day: 2, label: '周二' },
+  { day: 3, label: '周三' },
+  { day: 4, label: '周四' },
+  { day: 5, label: '周五' },
+  { day: 6, label: '周六' },
+  { day: 7, label: '周日' },
+];
+
+const LaneQuietSection: React.FC<{ cfg: SettingsLaneQuiet; ops: Ops }> = ({ cfg, ops }) => {
+  const [enabled, setEnabled] = useState<boolean>(cfg.enabled);
+  const [start, setStart] = useState<string>(cfg.start || '09:30');
+  const [end, setEnd] = useState<string>(cfg.end || '18:30');
+  const [days, setDays] = useState<number[]>(() => [...(cfg.days ?? [1, 2, 3, 4, 5])].sort((a, b) => a - b));
+  const id = 'lane_quiet';
+  const s: Phase | undefined = ops.st[id];
+  const busy: boolean = s?.phase === 'saving';
+
+  useEffect(() => {
+    setEnabled(cfg.enabled);
+    setStart(cfg.start || '09:30');
+    setEnd(cfg.end || '18:30');
+    setDays([...(cfg.days ?? [1, 2, 3, 4, 5])].sort((a, b) => a - b));
+  }, [cfg.enabled, cfg.start, cfg.end, cfg.days]);
+
+  const toggleDay = (d: number): void => {
+    setDays((prev: number[]) => (prev.includes(d) ? prev.filter((x: number) => x !== d) : [...prev, d].sort((a, b) => a - b)));
+  };
+
+  const origDays: number[] = [...(cfg.days ?? [])].sort((a, b) => a - b);
+  const dirty: boolean =
+    enabled !== cfg.enabled
+    || start !== cfg.start
+    || end !== cfg.end
+    || days.length !== origDays.length
+    || days.some((d: number, idx: number) => d !== origDays[idx]);
+
+  const timeInvalid: boolean = !/^([01]\d|2[0-3]):[0-5]\d$/.test(start) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(end) || start === end;
+  const daysInvalid: boolean = days.length === 0;
+  const invalidMsg: string = timeInvalid
+    ? (start === end ? '静默开始时间和结束时间不能相同' : '请填写有效的开始和结束时间')
+    : daysInvalid
+      ? '请至少选择一天生效星期'
+      : '';
+
+  const previewText: string = !enabled
+    ? '已暂停副线静默：主线与副线全天均照常提醒'
+    : `${days.join(',') === '1,2,3,4,5' ? '周一至周五' : days.length === 7 ? '每天' : days.map((d) => WEEKDAY_OPTS[d - 1]?.label ?? '').join('、')} ${start}–${end} 副线静默，其余时段照常提醒`;
+
+  const save = (): void => {
+    if (invalidMsg) return;
+    void ops.run(id, { what: 'lane_quiet', enabled, start, end, days, tz: cfg.tz }, true);
+  };
+
+  return (
+    <section className="st-sec" data-testid="settings-lane-quiet-section">
+      <h3 className="st-h">主副线静默免打扰</h3>
+      <div className="mc-opts-row" style={{ alignItems: 'center', justifyContent: 'space-between' }}>
+        <span className="mc-opts-label">启用副线静默</span>
+        <Switch
+          on={enabled}
+          busy={busy}
+          label="启用副线静默"
+          onClick={() => setEnabled((v: boolean) => !v)}
+        />
+      </div>
+      <div className="mc-opts-row" style={{ marginTop: 10, alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+        <span className="mc-opts-label">静默时段</span>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <input
+            type="time"
+            aria-label="静默开始时间"
+            data-testid="lane-quiet-start"
+            value={start}
+            disabled={busy || !enabled}
+            onChange={(e: React.ChangeEvent<HTMLInputElement>) => setStart(e.target.value)}
+            style={{
+              height: 30,
+              padding: '0 8px',
+              borderRadius: 7,
+              border: '1px solid var(--line)',
+              background: 'var(--s1)',
+              color: 'var(--t1)',
+              fontSize: 13,
+              fontFamily: 'var(--mono)',
+            }}
+          />
+          <span style={{ color: 'var(--t3)', fontSize: 12.5 }}>至</span>
+          <input
+            type="time"
+            aria-label="静默结束时间"
+            data-testid="lane-quiet-end"
+            value={end}
+            disabled={busy || !enabled}
+            onChange={(e: React.ChangeEvent<HTMLInputElement>) => setEnd(e.target.value)}
+            style={{
+              height: 30,
+              padding: '0 8px',
+              borderRadius: 7,
+              border: '1px solid var(--line)',
+              background: 'var(--s1)',
+              color: 'var(--t1)',
+              fontSize: 13,
+              fontFamily: 'var(--mono)',
+            }}
+          />
+          <span style={{ color: 'var(--t3)', fontSize: 12 }}>（{cfg.tz || 'Asia/Shanghai'}）</span>
+        </div>
+      </div>
+      <div className="mc-opts-row" style={{ marginTop: 10, alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+        <span className="mc-opts-label">生效星期</span>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+          <div className="mc-seg" role="group" aria-label="生效星期">
+            {WEEKDAY_OPTS.map((opt) => (
+              <button
+                type="button"
+                key={opt.day}
+                className={days.includes(opt.day) ? 'on' : undefined}
+                disabled={busy || !enabled}
+                aria-pressed={days.includes(opt.day)}
+                onClick={() => toggleDay(opt.day)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="mc-preset-btn ghost"
+            disabled={busy || !enabled}
+            onClick={() => setDays([1, 2, 3, 4, 5])}
+          >
+            工作日
+          </button>
+          <button
+            type="button"
+            className="mc-preset-btn ghost"
+            disabled={busy || !enabled}
+            onClick={() => setDays([1, 2, 3, 4, 5, 6, 7])}
+          >
+            每天
+          </button>
+        </div>
+      </div>
+      <div style={{ marginTop: 8, fontSize: 12.5, color: invalidMsg ? 'var(--c-stop, #d9534f)' : 'var(--t2)' }}>
+        {invalidMsg || `当前规则：${previewText}`}
+      </div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 10 }}>
+        <button
+          type="button"
+          className="btn sm pri"
+          disabled={busy || !dirty || !!invalidMsg}
+          onClick={save}
+          data-testid="settings-lane-quiet-save"
+        >
+          {busy ? '保存中…' : '保存静默时段配置'}
+        </button>
+        <Receipt s={s} />
+      </div>
+      <Note text="主线专项全天照常提醒；副线专项在静默时段内仅在话题内落盘，非主人主动发起时不外推私聊；静默时段外（及关闭静默开关时）均照常提醒。" />
+    </section>
+  );
+};
+
 /** 配置（v22）：和飞书设置卡的「配置」同一页同几段；卡片一次只展开一段（放不下），网页没有这个限制，各段都展开 */
 const ConfigTab: React.FC<{ p: SettingsConfigPage; ops: Ops; feishu: string; launchModels: LaunchModel[] }> = ({
   p,
@@ -603,6 +769,7 @@ const ConfigTab: React.FC<{ p: SettingsConfigPage; ops: Ops; feishu: string; lau
       </section>
     ) : null}
     {p.council ? <CouncilDefaultsSection cfg={p.council} launchModels={launchModels} ops={ops} /> : null}
+    {p.lane_quiet ? <LaneQuietSection cfg={p.lane_quiet} ops={ops} /> : null}
     {p.more.length ? (
       <section className="st-sec">
         <h3 className="st-h">更多</h3>

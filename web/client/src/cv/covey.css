@@ -1142,4 +1142,11 @@ a.rtl-nm:hover span:last-child{color:var(--accent-t)}
 .cv .a-side .a-tpw.pinned .a-pinb,.cv .a-side .a-grph.pinned .a-pinb{width:22px;margin-right:2px;opacity:1;pointer-events:auto;color:var(--a1)}
 @media (hover:hover){.cv .a-side .a-tpw.pinned .a-pinb:hover,.cv .a-side .a-grph.pinned .a-pinb:hover{background:var(--hover);color:var(--a1)}}
 .cv .a-side .a-pinb .pin-on{fill:currentColor}
-.cv .a-side :is(.a-nav,.a-tp,.a-gname,.a-chev,.a-more,.a-archive-toggle,.sidelink,.ss-h,.ss-more,.a-pinb):focus-visible{outline:2px solid var(--a1);outline-offset:-2px;border-radius:6px}
+.cv .a-side .a-lane-head{display:flex;align-items:center;gap:5px;padding:6px 10px 3px 12px;font-size:11px;font-weight:600;color:var(--t3);letter-spacing:.02em}
+.cv .a-side .a-lane-head.main{color:var(--a1)}
+.cv .a-side .a-lane-head em{font:10.5px var(--mono);font-style:normal;opacity:.8}
+.cv .a-side .a-lane-empty{padding:2px 12px 6px 22px;font-size:11.5px;color:var(--t4)}
+.cv .a-side .a-laneb{flex:none;display:inline-flex;align-items:center;justify-content:center;height:18px;padding:0 5px;margin-right:2px;border:1px solid var(--line);border-radius:4px;background:transparent;color:var(--t3);font-size:10.5px;line-height:1;cursor:pointer;transition:background .12s,color .12s,border-color .12s}
+.cv .a-side .a-laneb.on{color:var(--a1);border-color:color-mix(in srgb,var(--a1) 42%,transparent);background:color-mix(in srgb,var(--a1) 10%,transparent);font-weight:600}
+@media (hover:hover){.cv .a-side .a-laneb:hover{background:var(--hover);color:var(--t1)}.cv .a-side .a-laneb.on:hover{background:color-mix(in srgb,var(--a1) 16%,transparent);color:var(--a1)}}
+.cv .a-side :is(.a-nav,.a-tp,.a-gname,.a-chev,.a-more,.a-archive-toggle,.sidelink,.ss-h,.ss-more,.a-pinb,.a-laneb):focus-visible{outline:2px solid var(--a1);outline-offset:-2px;border-radius:6px}

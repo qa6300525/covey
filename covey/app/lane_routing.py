@@ -143,7 +143,7 @@ def should_suppress_dm(state_dir, job=None, *, topic_id: str = "", access=None, 
     2. the target topic is not the butler root topic and its effective lane is ``'side'``;
     3. the turn was NOT actively initiated by the owner in this turn.
     """
-    if not lanes.in_quiet_window(now):
+    if not lanes.in_quiet_window(now, state_dir=state_dir):
         return False
     tid = str(topic_id or (job_field(job, "topic_id") if job is not None else "") or "")
     if not tid:
@@ -160,7 +160,7 @@ def should_suppress_dm(state_dir, job=None, *, topic_id: str = "", access=None, 
 
 def should_suppress_project_dm(state_dir, record: dict | None, *, now=None) -> bool:
     """Whether project-level proactive DM notifications (e.g. pause ask cards) should be suppressed."""
-    if not lanes.in_quiet_window(now):
+    if not lanes.in_quiet_window(now, state_dir=state_dir):
         return False
     return projects.effective_lane(record) == lanes.SIDE
 
@@ -176,7 +176,7 @@ def turn_lane_note(state_dir, topic_id: str, *, chat_id: str = "") -> str:
     if not tid or butler.is_butler_root(tid, str(chat_id or "")):
         return ""
     lane = effective_topic_lane(state_dir, tid)
-    window = lanes.quiet_hours_text()
+    window = lanes.quiet_hours_text(state_dir=state_dir)
     if lane == lanes.MAIN:
         return (
             f"\n\n当前话题赛道：主线（{lanes.MAIN}）。"
