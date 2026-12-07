@@ -1492,9 +1492,16 @@ export class WorkbenchQueryService {
       const i: number = part.indexOf('=');
       if (i > 0) names.set(part.slice(0, i).trim(), part.slice(i + 1).trim());
     }
-    return asRows<{ node: string; at: string | null }>(res)
+    const list = asRows<{ node: string; at: string | null }>(res)
       .filter((r) => nodeName(r.node))
       .map((r) => ({ node: r.node, label: names.get(r.node) || `数据机 ${r.node}`, at: str(r.at) }));
+    const counts = new Map<string, number>();
+    for (const item of list) counts.set(item.label, (counts.get(item.label) ?? 0) + 1);
+    return list.map((item) =>
+      (counts.get(item.label) ?? 0) > 1 && !item.label.endsWith(`(${item.node})`)
+        ? { ...item, label: `${item.label} (${item.node})` }
+        : item,
+    );
   }
 
   /** v7：设置快照；没收到过是 null */

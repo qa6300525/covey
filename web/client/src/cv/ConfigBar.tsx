@@ -87,14 +87,12 @@ export const ConfigBar: React.FC<{
   useEffect(() => {
     if (!live || !topic) return undefined;
     return onOpenSwitch(topic.key, show);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [live, topic?.key]);
   useEffect(() => {
     if (live && asked && topic && opened !== `${loc.key}:${topic.key}`) {
       setOpened(`${loc.key}:${topic.key}`);
       show();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [live, asked, topic?.key, loc.key]);
   // 点面板外面、按 Esc 收起（pointerdown 兼顾移动端触屏点击收起）
   useEffect(() => {

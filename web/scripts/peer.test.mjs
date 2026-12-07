@@ -1,7 +1,11 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  disambiguatePeers,
   getPeerByUrl,
   getPeerInfos,
   isPeerTopic,
@@ -17,6 +21,7 @@ import {
   normalizePeerLaunchData,
   normalizePeerTopic,
   peerForWorkspace,
+  peerNodeId,
   peersOfMe,
   peerUrlForImage,
   peerUrlForSubagent,
@@ -279,4 +284,185 @@ test('多副节点：peersOfMe / peerForWorkspace / mergeSnapshotsMulti / mergeL
   );
   assert.deepEqual(hits.map((h) => h.topic_key), ['w-t1', 'r-t1', 'mac-t1']);
   resetPeerRegistry();
+});
+
+test('多副节点同名消歧：不同 URL 同展示名时自动按节点 ID 区分，不吞工作区也不错投', () => {
+  const rubrics = { label: '计算机', url: 'node:rubrics' };
+  const winPc = { label: '计算机', url: 'node:win-pc' };
+  assert.equal(peerNodeId('node:win-pc'), 'win-pc');
+
+  const safe = disambiguatePeers([rubrics, winPc]);
+  assert.deepEqual(safe, [
+    { label: '计算机 (rubrics)', url: 'node:rubrics' },
+    { label: '计算机 (win-pc)', url: 'node:win-pc' },
+  ]);
+  // 幂等
+  assert.deepEqual(disambiguatePeers(safe), safe);
+  assert.deepEqual(peersOfMe({ peer: rubrics, peers: [rubrics, winPc] }), safe);
+
+  const launch = {
+    models: [],
+    workspaces: [{ name: 'workspace', harnesses: [] }, { name: 'repo', harnesses: [] }],
+    run_modes: [],
+    preselect: { model: 'm', effort: '', work_mode: '', redaction: 'off', workspace: 'workspace', run_mode: 'direct' },
+  };
+  const allWs = mergeLaunchWorkspacesMulti(undefined, [
+    { peer: rubrics, launch },
+    { peer: winPc, launch },
+  ]);
+  assert.deepEqual(
+    allWs.map((w) => w.name),
+    ['计算机 (rubrics)', '计算机 (rubrics) / repo', '计算机 (win-pc)', '计算机 (win-pc) / repo'],
+  );
+  assert.equal(peerForWorkspace('计算机 (rubrics)', safe)?.url, 'node:rubrics');
+  assert.equal(peerForWorkspace('计算机 (win-pc) / repo', safe)?.url, 'node:win-pc');
+
+  const merged = mergeSnapshotsMulti(
+    { projects: [], topics: [], questions: [], butler_key: null, synced_at: null },
+    [
+      { peer: rubrics, snap: { projects: [], topics: [{ key: 'r1', kind: 'topic', number: 1, title: 'R', workspace: 'workspace', state: '做完', updated_at: 10 }], questions: [], butler_key: null, synced_at: null } },
+      { peer: winPc, snap: { projects: [], topics: [{ key: 'w1', kind: 'topic', number: 1, title: 'W', workspace: 'workspace', state: '做完', updated_at: 20 }], questions: [], butler_key: null, synced_at: null } },
+    ],
+  );
+  assert.deepEqual(
+    merged.topics.map((t) => [t.key, t.workspace]),
+    [
+      ['r1', '计算机 (rubrics)'],
+      ['w1', '计算机 (win-pc)'],
+    ],
+  );
+});
+
+test('useLaunchBox 路由回归：单副节点刷新失败绝不静默错投，且同名双副节点各自路由正确', () => {
+  const webRoot = path.resolve(import.meta.dirname, '..');
+  const ts = createRequire(path.join(webRoot, 'package.json'))('typescript');
+  const loadLaunch = (deps) => {
+    const src = fs.readFileSync(path.join(webRoot, 'client/src/cv/launch.ts'), 'utf8');
+    const js = ts.transpileModule(src, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+    }).outputText;
+    const mod = {};
+    new Function('exports', 'require', js)(mod, (k) => deps[k]);
+    return mod;
+  };
+  const peerMod = {
+    disambiguatePeers,
+    mergeLaunchWorkspacesMulti,
+    normalizePeerLaunchData,
+    peerForWorkspace,
+    peerUrlForTopic,
+    rawPeerWorkspace,
+  };
+  const mkSettings = () => ({
+    data: {
+      launch: {
+        preselect: { workspace: 'workspace', model: 'm', effort: '', work_mode: '', redaction: 'off', run_mode: 'direct' },
+        models: [{ key: 'm', harness: 'h', work_modes: [] }],
+        workspaces: [{ name: 'workspace', harnesses: ['h'] }],
+        run_modes: [],
+      },
+    },
+  });
+
+  // 1) 单副节点设置刷新失败时，无论主节点是否配置开题，都不得静默改投到其他副节点或主节点
+  for (const hasLocal of [false, true]) {
+    const nodes = [
+      { url: 'node:rubrics', label: '数据机 rubrics' },
+      { url: 'node:win-pc', label: '数据机 win-pc' },
+    ];
+    const peerData = { 'node:rubrics': mkSettings(), 'node:win-pc': mkSettings() };
+    const calls = [];
+    const messages = [];
+    const hook = loadLaunch({
+      react: {
+        useState: (x) => [x, (v) => messages.push(v)],
+        useEffect: () => {},
+        useRef: (x) => ({ current: x }),
+        useSyncExternalStore: (_cb, s) => s(),
+      },
+      'react-router-dom': { useNavigate: () => () => {} },
+      '@tanstack/react-query': { useQueryClient: () => ({}) },
+      '@client/src/api/peer': peerMod,
+      '@client/src/hooks/use-workbench': {
+        usePeers: () => nodes,
+        useSettings: () => ({ data: hasLocal ? mkSettings() : null }),
+        useAllPeerSettings: () => ({ data: peerData }),
+        newOpId: () => 'op-test',
+      },
+      './lib': { pref: (_k, d) => d },
+      './opWords': {},
+      './sendOp': {
+        sendOp: (body, _a, _b, _c, url) => {
+          calls.push({ target: url ?? 'main', workspace: body.payload.workspace });
+          return new Promise(() => {});
+        },
+      },
+    });
+    let box = hook.useLaunchBox();
+    box.edit((c, s) => hook.pickWorkspace(c, s, '数据机 win-pc'));
+    box = hook.useLaunchBox();
+    box.send('first', () => {});
+    peerData['node:win-pc'] = null;
+    box = hook.useLaunchBox();
+    assert.equal(box.peerUrl, 'node:win-pc');
+    box.send('while-down', () => {});
+    assert.deepEqual(calls, [{ target: 'node:win-pc', workspace: 'workspace' }]);
+    assert.ok(messages.some((m) => typeof m === 'string' && m.includes('当前不可用')));
+    // 恢复后仍发往原目标 node:win-pc
+    peerData['node:win-pc'] = mkSettings();
+    box = hook.useLaunchBox();
+    box.send('recovered', () => {});
+    assert.deepEqual(calls, [
+      { target: 'node:win-pc', workspace: 'workspace' },
+      { target: 'node:win-pc', workspace: 'workspace' },
+    ]);
+  }
+
+  // 2) 两台副节点展示名相同时，分别选择各自发往对应 URL
+  const sameNodes = [
+    { url: 'node:rubrics', label: '计算机' },
+    { url: 'node:win-pc', label: '计算机' },
+  ];
+  const sameData = { 'node:rubrics': mkSettings(), 'node:win-pc': mkSettings() };
+  const sameCalls = [];
+  const hook2 = loadLaunch({
+    react: {
+      useState: (x) => [x, () => {}],
+      useEffect: () => {},
+      useRef: (x) => ({ current: x }),
+      useSyncExternalStore: (_cb, s) => s(),
+    },
+    'react-router-dom': { useNavigate: () => () => {} },
+    '@tanstack/react-query': { useQueryClient: () => ({}) },
+    '@client/src/api/peer': peerMod,
+    '@client/src/hooks/use-workbench': {
+      usePeers: () => sameNodes,
+      useSettings: () => ({ data: null }),
+      useAllPeerSettings: () => ({ data: sameData }),
+      newOpId: () => 'op-same',
+    },
+    './lib': { pref: (_k, d) => d },
+    './opWords': {},
+    './sendOp': {
+      sendOp: (body, _a, _b, _c, url) => {
+        sameCalls.push({ target: url ?? 'main', workspace: body.payload.workspace });
+        return new Promise(() => {});
+      },
+    },
+  });
+  let box2 = hook2.useLaunchBox();
+  assert.deepEqual(
+    box2.data.workspaces.map((w) => w.name),
+    ['计算机 (rubrics)', '计算机 (win-pc)'],
+  );
+  box2.edit((c, s) => hook2.pickWorkspace(c, s, '计算机 (rubrics)'));
+  box2 = hook2.useLaunchBox();
+  box2.send('to-rubrics', () => {});
+  box2.edit((c, s) => hook2.pickWorkspace(c, s, '计算机 (win-pc)'));
+  box2 = hook2.useLaunchBox();
+  box2.send('to-win', () => {});
+  assert.deepEqual(sameCalls, [
+    { target: 'node:rubrics', workspace: 'workspace' },
+    { target: 'node:win-pc', workspace: 'workspace' },
+  ]);
 });

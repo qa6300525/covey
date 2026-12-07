@@ -15,18 +15,36 @@ export interface PeerInfo {
   url: string;
 }
 
-/** 从 /api/me 响应中提取并去重所有副节点（兼容旧后端只返回单 peer 的情况） */
-export function peersOfMe(me?: { peer?: PeerInfo | null; peers?: readonly PeerInfo[] | null } | null): PeerInfo[] {
-  const out: PeerInfo[] = [];
+/** 从 peer.url 提取节点唯一短标识（node:win-pc -> win-pc） */
+export function peerNodeId(url: string): string {
+  const m = /^node:(.+)$/u.exec(url.trim());
+  return m ? m[1] : url.trim();
+}
+
+/** 为多个副节点按 url 去重并在展示名冲突时追加唯一节点标识（幂等），避免同名吞节点与错投 */
+export function disambiguatePeers(peers: readonly PeerInfo[]): PeerInfo[] {
+  const uniq: PeerInfo[] = [];
   const seen = new Set<string>();
-  const add = (p?: PeerInfo | null): void => {
-    if (!p?.url || seen.has(p.url)) return;
+  for (const p of peers) {
+    if (!p?.url || seen.has(p.url)) continue;
     seen.add(p.url);
-    out.push(p);
-  };
-  for (const p of me?.peers ?? []) add(p);
-  add(me?.peer);
-  return out;
+    uniq.push({ ...p, label: p.label.trim() || '数据机' });
+  }
+  const counts = new Map<string, number>();
+  for (const p of uniq) counts.set(p.label, (counts.get(p.label) ?? 0) + 1);
+  return uniq.map((p) => {
+    if ((counts.get(p.label) ?? 0) <= 1) return p;
+    const id = peerNodeId(p.url);
+    return p.label.endsWith(`(${id})`) ? p : { ...p, label: `${p.label} (${id})` };
+  });
+}
+
+/** 从 /api/me 响应中提取并去重所有副节点（兼容旧后端只返回单 peer 的情况，同名自动消歧） */
+export function peersOfMe(me?: { peer?: PeerInfo | null; peers?: readonly PeerInfo[] | null } | null): PeerInfo[] {
+  const raw: PeerInfo[] = [];
+  for (const p of me?.peers ?? []) if (p?.url) raw.push(p);
+  if (me?.peer?.url) raw.push(me.peer);
+  return disambiguatePeers(raw);
 }
 
 const WS_SEP = ' / ';
@@ -106,7 +124,7 @@ export function normalizePeerLaunchData(launch: LaunchData, peer: PeerInfo): Lau
   };
 }
 
-/** 合并本机与多个数据机的工作区列表（按名称去重） */
+/** 合并本机与多个数据机的工作区列表（按机器唯一标识 + 工作区名去重，同名副节点先消歧） */
 export function mergeLaunchWorkspacesMulti(
   local: LaunchData | undefined,
   peerEntries: ReadonlyArray<{ peer: PeerInfo; launch?: LaunchData | null }>,
@@ -114,15 +132,22 @@ export function mergeLaunchWorkspacesMulti(
   const out: LaunchWorkspace[] = [];
   const seen = new Set<string>();
   for (const w of local?.workspaces ?? []) {
-    if (!w.name || seen.has(w.name)) continue;
-    seen.add(w.name);
+    if (!w.name) continue;
+    const key = `local::${w.name}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
     out.push(w);
   }
+  const safePeers = disambiguatePeers(peerEntries.map((e) => e.peer));
+  const peerByUrl = new Map<string, PeerInfo>(safePeers.map((p) => [p.url, p]));
   for (const entry of peerEntries) {
     if (!entry.launch) continue;
-    for (const w of normalizePeerLaunchData(entry.launch, entry.peer).workspaces) {
-      if (!w.name || seen.has(w.name)) continue;
-      seen.add(w.name);
+    const peer = peerByUrl.get(entry.peer.url) ?? entry.peer;
+    for (const w of normalizePeerLaunchData(entry.launch, peer).workspaces) {
+      if (!w.name) continue;
+      const key = `${peer.url}::${w.name}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
       out.push(w);
     }
   }
@@ -220,16 +245,18 @@ export function mergeSearchHits(local: SearchHit[], peerHits: SearchHit[]): Sear
   return out.sort((a, b) => b.at - a.at);
 }
 
-/** 把多个数据机的普通话题、待答问题依次合进本机快照 */
+/** 把多个数据机的普通话题、待答问题依次合进本机快照（同名副节点先消歧） */
 export function mergeSnapshotsMulti(
   local: SnapshotResponse,
   entries: ReadonlyArray<{ peer: PeerInfo; snap?: SnapshotResponse | null }>,
   countPeerAsks?: (s: Pick<SnapshotResponse, 'topics' | 'projects' | 'questions'>) => SettingsAsks,
 ): SnapshotResponse {
+  const safePeers = disambiguatePeers(entries.map((e) => e.peer));
+  const peerByUrl = new Map<string, PeerInfo>(safePeers.map((p) => [p.url, p]));
   let acc: SnapshotResponse = local;
   for (const entry of entries) {
     if (!entry.snap) continue;
-    acc = mergeSnapshots(acc, entry.snap, entry.peer, countPeerAsks);
+    acc = mergeSnapshots(acc, entry.snap, peerByUrl.get(entry.peer.url) ?? entry.peer, countPeerAsks);
   }
   return acc;
 }
