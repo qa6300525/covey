@@ -265,6 +265,8 @@ def project_lane(env, request):
 
     if not projects.enabled():
         return reply(False, OFF_WORDS)
+    if not lanes.enabled():
+        return reply(False, "主线/副线白天免打扰未开启（COVEY_SIDE_QUIET）。")
     state, chat = Path(env.state_dir), env.chat()
     wanted = lanes.normalize(request.args.get("lane"))
     if not wanted:
