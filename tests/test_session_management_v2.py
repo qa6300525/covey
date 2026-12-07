@@ -878,6 +878,104 @@ class AntigravityHandoffSummaryTests(unittest.TestCase):
         self.assertIn("transcript-r1.md", note)
         self.assertNotIn("前序会话交接摘要", note)
 
+    def test_snapshot_wal_zero_source_sidecars_active_wal_deadline_cancel_and_budget_deduction(self):
+        import sqlite3
+        from covey.backends.agy import handoff
+
+        # 1. Cleanly closed WAL DB: snapshot leaves source directory untouched (no .db-shm / .db-wal created).
+        closed_dir = self.root / "wal_closed"
+        closed_dir.mkdir(parents=True)
+        closed_db = closed_dir / f"{SID_1}.db"
+        conn = sqlite3.connect(str(closed_db))
+        self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower(), "wal")
+        conn.execute("CREATE TABLE t(v TEXT)")
+        conn.execute("INSERT INTO t VALUES ('closed-row')")
+        conn.commit()
+        conn.close()
+        before_entries = sorted(p.name for p in closed_dir.iterdir())
+        before_bytes = closed_db.read_bytes()
+
+        dst_closed = self.root / "out_closed.db"
+        handoff.snapshot_db(closed_db, dst_closed)
+        self.assertEqual(sorted(p.name for p in closed_dir.iterdir()), before_entries)
+        self.assertEqual(closed_db.read_bytes(), before_bytes)
+        with sqlite3.connect(str(dst_closed)) as c2:
+            self.assertEqual(c2.execute("SELECT v FROM t").fetchall(), [("closed-row",)])
+
+        # 2. Active uncheckpointed WAL DB: snapshot captures committed WAL rows accurately.
+        active_dir = self.root / "wal_active"
+        active_dir.mkdir(parents=True)
+        active_db = active_dir / f"{SID_2}.db"
+        aconn = sqlite3.connect(str(active_db))
+        self.assertEqual(aconn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower(), "wal")
+        aconn.execute("PRAGMA wal_autocheckpoint=0")
+        aconn.execute("CREATE TABLE t(v TEXT)")
+        aconn.execute("INSERT INTO t VALUES ('wal-only-row')")
+        aconn.commit()
+        self.assertTrue(Path(f"{active_db}-wal").exists() and Path(f"{active_db}-wal").stat().st_size > 0)
+        dst_active = self.root / "out_active.db"
+        try:
+            handoff.snapshot_db(active_db, dst_active)
+        finally:
+            aconn.close()
+        with sqlite3.connect(str(dst_active)) as c3:
+            self.assertEqual(c3.execute("SELECT v FROM t").fetchall(), [("wal-only-row",)])
+
+        # 3. Exclusive lock on source: deadline exits within budget without waiting for unlock.
+        ctx = self._ctx()
+        backend = AntigravityBackend()
+        lock = sqlite3.connect(str(closed_db))
+        try:
+            lock.execute("PRAGMA locking_mode=EXCLUSIVE")
+            lock.execute("BEGIN EXCLUSIVE")
+            t0 = time.monotonic()
+            res_timeout = handoff.summarize(
+                backend, ctx, closed_db, SID_1, "p", {"HOME": str(self.root)}, {}, seconds=0.4
+            )
+            dt_timeout = time.monotonic() - t0
+            self.assertEqual(res_timeout, ("", "超过 0.4 秒"))
+            self.assertLess(dt_timeout, 1.2)
+
+            # 4. Exclusive lock on source: cancel aborts quickly before unlock.
+            stop = threading.Event()
+            timer = threading.Timer(0.15, stop.set)
+            timer.start()
+            t1 = time.monotonic()
+            try:
+                res_cancel = handoff.summarize(
+                    backend, ctx, closed_db, SID_1, "p", {"HOME": str(self.root)}, {}, cancel=stop, seconds=5
+                )
+            finally:
+                timer.cancel()
+            dt_cancel = time.monotonic() - t1
+            self.assertEqual(res_cancel, ("", "已停止"))
+            self.assertLess(dt_cancel, 1.0)
+        finally:
+            lock.close()
+
+        # 5. Snapshot time is deducted from the timeout passed to stream_subprocess_lines.
+        seen_timeouts = []
+
+        def slow_snapshot(src, dst):
+            time.sleep(0.25)
+            return real_snapshot(src, dst)
+
+        def fake_stream(argv, *, stdin_text, timeout, on_line, env, cwd, cancel_event):
+            seen_timeouts.append(timeout)
+            on_line(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok"}}))
+            return 0, ""
+
+        real_snapshot = handoff.snapshot_db
+        with mock.patch.object(handoff, "snapshot_db", side_effect=slow_snapshot), \
+                mock.patch.object(handoff, "stream_subprocess_lines", side_effect=fake_stream):
+            res_budget = handoff.summarize(
+                backend, ctx, closed_db, SID_1, "p", {"HOME": str(self.root)}, {}, seconds=2
+            )
+        self.assertEqual(res_budget, ("ok", "写好了"))
+        self.assertEqual(len(seen_timeouts), 1)
+        self.assertGreater(seen_timeouts[0], 0)
+        self.assertLess(seen_timeouts[0], 1.85)
+
 
 class ManagerTransientPsTimeoutTests(unittest.TestCase):
     def test_transient_ps_timeout_does_not_orphan_live_child_into_unmanaged_pid_deadlock(self):
