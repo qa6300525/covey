@@ -12,9 +12,12 @@ It never raises: ``summarize`` returns ``(text, outcome)``, with ``text`` empty 
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import json
+import shutil
 import sqlite3
 import subprocess
+import time
 from pathlib import Path
 
 from covey.core.agy_home import ScratchHome
@@ -25,6 +28,13 @@ SUMMARY_SECONDS = 180  # The new turn waits at most this long for the summary, t
 NOT_REDACTED = "开启了敏感词脱敏，Antigravity 不能脱敏"
 CONVERSATIONS = Path(".gemini") / "antigravity-cli" / "conversations"
 SQLITE_WAIT = 0.5
+SNAPSHOT_POLL = 0.05
+BACKUP_PAGES = 128
+
+# Active summarize() budget propagated into snapshot_db() without breaking its 2-arg signature.
+_SNAPSHOT_BUDGET: contextvars.ContextVar[tuple[float, object, float] | None] = contextvars.ContextVar(
+    "agy_snapshot_budget", default=None
+)
 
 
 class HandoffHome(ScratchHome):
@@ -33,12 +43,78 @@ class HandoffHome(ScratchHome):
     PREFIX = "agy-handoff-"
 
 
+def _has_wal_sidecars(source: Path) -> bool:
+    return any(Path(f"{source}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal"))
+
+
+def _is_lock_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def _check_budget(deadline: float | None, cancel, total_seconds: float | None) -> float:
+    if cancel is not None and cancel.is_set():
+        raise JobCancelled("已停止")
+    if deadline is None:
+        return SQLITE_WAIT
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired("sqlite3.backup", total_seconds or 0)
+    return remaining
+
+
 def snapshot_db(source: Path, dest: Path) -> None:
-    """Copy SQLite WAL database ``source`` into a self-contained ``dest`` without writing to ``source``."""
+    """Copy SQLite WAL database ``source`` into a self-contained ``dest`` without writing to ``source``'s directory.
+
+    For a cleanly closed WAL database (no ``-wal``/``-shm`` sidecars), copies the main file directly so SQLite never
+    creates ``-shm``/``-wal`` files in the source directory. When active sidecars exist, acquires a read lock with a
+    short busy timeout loop that respects the active summarize deadline and cancel event before running ``backup()``.
+    """
     dest.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    with contextlib.closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True, timeout=SQLITE_WAIT)) as src:
-        with contextlib.closing(sqlite3.connect(str(dest))) as dst:
-            src.backup(dst)
+    budget = _SNAPSHOT_BUDGET.get()
+    deadline, cancel, total_seconds = budget if budget is not None else (None, None, None)
+    _check_budget(deadline, cancel, total_seconds)
+
+    # Cleanly closed database (no -wal/-shm): direct file copy avoids opening source with SQLite,
+    # which would otherwise create .db-shm/.db-wal sidecar files in the source directory.
+    if not _has_wal_sidecars(source):
+        before = source.stat()
+        shutil.copyfile(source, dest)
+        after = source.stat()
+        if (not _has_wal_sidecars(source)
+                and before.st_size == after.st_size
+                and before.st_mtime_ns == after.st_mtime_ns):
+            with contextlib.closing(sqlite3.connect(str(dest), timeout=SQLITE_WAIT)) as check:
+                check.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            return
+
+    snap_deadline = deadline if deadline is not None else time.monotonic() + SQLITE_WAIT
+    uri = source.resolve().as_uri() + "?mode=ro"
+    while True:
+        remaining = _check_budget(snap_deadline, cancel, total_seconds)
+        step_wait = min(SNAPSHOT_POLL, remaining)
+        try:
+            with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=step_wait)) as src:
+                src.execute(f"PRAGMA busy_timeout = {max(1, int(step_wait * 1000))}")
+                src.execute("BEGIN DEFERRED")
+                src.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+
+                def _progress(_status, _remaining, _total):
+                    _check_budget(snap_deadline, cancel, total_seconds)
+
+                with contextlib.closing(sqlite3.connect(str(dest))) as dst:
+                    src.backup(dst, pages=BACKUP_PAGES, progress=_progress, sleep=SNAPSHOT_POLL)
+                return
+        except sqlite3.OperationalError as exc:
+            if not _is_lock_error(exc):
+                raise
+            rem = _check_budget(snap_deadline, cancel, total_seconds)
+            wait_s = min(SNAPSHOT_POLL, rem)
+            if cancel is not None:
+                if cancel.wait(wait_s):
+                    raise JobCancelled("已停止") from None
+            else:
+                time.sleep(wait_s)
 
 
 def summary_argv(backend, ctx, session_id: str, settings: dict) -> list[str]:
@@ -93,15 +169,20 @@ def summarize(backend, ctx, source: Path, session_id: str, prompt: str, env: dic
         return "", "原会话标识不对"
     if not source.is_file():
         return "", "找不到原会话文件"
+    if cancel is not None and cancel.is_set():
+        return "", "已停止"
     stdin_text = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
     rows = SummaryRows()
+    deadline = time.monotonic() + seconds if seconds > 0 else None
+    token = _SNAPSHOT_BUDGET.set((deadline, cancel, seconds))
     try:
         with HandoffHome(Path(ctx.state_dir) / "tmp", env) as home:
             snapshot_db(source, home / CONVERSATIONS / f"{session_id}.db")
+            remaining = _check_budget(deadline, cancel, seconds) if deadline is not None else 0
             rc, _ = stream_subprocess_lines(
                 summary_argv(backend, ctx, session_id, settings),
                 stdin_text=stdin_text,
-                timeout=seconds,
+                timeout=remaining,
                 on_line=rows.on_line,
                 env={**env, "HOME": str(home)},
                 cwd=str(ctx.workdir),
@@ -114,3 +195,5 @@ def summarize(backend, ctx, source: Path, session_id: str, prompt: str, env: dic
         return "", f"超过 {seconds} 秒"
     except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
         return "", f"出错（{type(exc).__name__}）"
+    finally:
+        _SNAPSHOT_BUDGET.reset(token)
