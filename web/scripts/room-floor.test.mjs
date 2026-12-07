@@ -154,3 +154,53 @@ test('话题页增量合并 mergeTopicTurns 清理已从服务端消失的幽灵
     ['t1:2', 'done', '最终答复'],
   ]);
 });
+
+test('房间增量响应触及 ROOM_LEAD=60 上限截断时，不误删仍在库中的旧回复，未触及上限时仍清理已删行（T228/T159）', () => {
+  const firstTurn = {
+    ...turn('lead/1', 1, 'earlier reply'),
+    topic_key: 'lead',
+    seq: 1,
+    status: 'running',
+    ended_at: 0,
+  };
+  const first = mergeRoomResponse(undefined, {
+    butler_key: 'butler',
+    turns: [firstTurn],
+    outbox: [],
+    cursor: 'previous',
+    has_more: false,
+  });
+
+  // 离开期间 lead/1 正常完成，随后又新增 60 条记录；增量查询按 ROOM_LEAD=60 上限仅返回最新 60 条（不含 lead/1）
+  const newer60 = Array.from({ length: 60 }, (_, idx) => {
+    const seq = idx + 2;
+    return {
+      ...turn(`lead/${seq}`, seq, 'later'),
+      topic_key: 'lead',
+      seq,
+      role: seq % 2 === 0 ? 'owner' : 'agent',
+      status: 'done',
+    };
+  });
+  const truncated = mergeRoomResponse(first, {
+    butler_key: 'butler',
+    turns: newer60,
+    outbox: [],
+    cursor: 'updated',
+    has_more: false,
+  });
+  assert.equal(truncated.turns.some((t) => t.key === 'lead/1'), true, '触及 60 条上限截断时不得误删 lead/1');
+  assert.equal(truncated.turns.length, 61);
+  assert.equal(truncated.has_more, false);
+
+  // 对照：未触及上限（增量返回 0 条）时，已被服务端删除的 lead/1 仍能被准确清理
+  const deleted = mergeRoomResponse(first, {
+    butler_key: 'butler',
+    turns: [],
+    outbox: [],
+    cursor: 'updated',
+    has_more: false,
+  });
+  assert.equal(deleted.turns.some((t) => t.key === 'lead/1'), false);
+  assert.equal(deleted.turns.length, 0);
+});

@@ -40,15 +40,51 @@ function mergeCollabs(prev: CollabView[] | undefined, next: CollabView[] | undef
   return [...byKey.values()];
 }
 
+// 与服务端 web/server/modules/workbench/workbench.query.service.ts 房间查询各桶上限保持一致
+const ROOM_BUTLER_CAP = 160;
+const ROOM_LEAD_CAP = 60;
+const ROOM_RELAYED_CAP = 80;
+const ROOM_PAGE_CAP = 40;
+
+function isRoomBucketTruncated(
+  prev: RoomWithFloor,
+  res: RoomResponse,
+  turn: TurnView,
+  topicCounts: ReadonlyMap<string, number>,
+  relayedCount: number,
+): boolean {
+  // 无游标时服务端走 roomPage(limit=40) 分页查询，满页即可能截断
+  if (!prev.cursor && res.turns.length >= ROOM_PAGE_CAP) return true;
+  if (turn.relayed_at) return relayedCount >= ROOM_RELAYED_CAP;
+  const topicKey: string = turn.topic_key ?? '';
+  const count: number = topicCounts.get(topicKey) ?? 0;
+  if (res.butler_key && topicKey === res.butler_key) return count >= ROOM_BUTLER_CAP;
+  return count >= ROOM_LEAD_CAP;
+}
+
 /** 首次拉取或增量（after）合并：首次记下首屏下界，增量沿用旧下界不被重推的更早旧行拉低；
- *  服务端 /api/room 增量查询始终带回仍在库中的 status='running' 及更新过的轮次，
- *  曾缓存为 running 却未出现在本次响应中的行已被服务端按 last_seq 清理（如负责人静默唤醒被停止/结束），必须移除。 */
+ *  服务端 /api/room 增量查询在未触及对应桶上限时始终带回仍在库中的 status='running' 及更新过的轮次，
+ *  未截断且未出现在本次响应中的旧 running 行已被服务端按 last_seq 清理（如负责人静默唤醒被停止/结束），必须移除；
+ *  触及桶上限被截断时不误删仍在库中的历史记录。 */
 export function mergeRoomResponse(prev: RoomWithFloor | undefined, res: RoomResponse): RoomWithFloor {
   if (!prev || prev.butler_key !== res.butler_key) return withFloor(res, minAt(res.turns));
-  const nextKeys = new Set<string>(res.turns.map((t: TurnView) => t.key));
+  const nextKeys = new Set<string>();
+  const topicCounts = new Map<string, number>();
+  let relayedCount = 0;
+  for (const t of res.turns) {
+    nextKeys.add(t.key);
+    if (t.relayed_at) {
+      relayedCount += 1;
+    } else {
+      const topicKey: string = t.topic_key ?? '';
+      topicCounts.set(topicKey, (topicCounts.get(topicKey) ?? 0) + 1);
+    }
+  }
   const byKey = new Map<string, TurnView>();
   for (const t of prev.turns) {
-    if (t.status === 'running' && !nextKeys.has(t.key)) continue;
+    if (t.status === 'running' && !nextKeys.has(t.key) && !isRoomBucketTruncated(prev, res, t, topicCounts, relayedCount)) {
+      continue;
+    }
     byKey.set(t.key, t);
   }
   for (const t of res.turns) byKey.set(t.key, t);
