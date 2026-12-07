@@ -187,11 +187,23 @@ def media_dir(ctx) -> Path:
     return ctx.history_path.parent / "incoming_media"
 
 
+def _is_scheduled(request, args=None) -> bool:
+    """Whether ``request`` is an internal Bridge scheduled-topic request (app/scheduled_topics.py)."""
+    raw = args if isinstance(args, dict) else getattr(request, "args", None)
+    return (isinstance(raw, dict) and raw.get("_scheduled") is True
+            and not getattr(request, "job_key", "") and str(getattr(request, "id", "") or "").startswith("sched-"))
+
+
 def handed(env, request, ctx):
     """(the owner's message the request's butler turn answers, the attachments of it the call hands ``ctx``'s
     topic, carried into its incoming_media). A project's lead's call hands on its own words (Asked with ``lead``; nothing
     said, but with 话题优先 on what the owner said in the lead's turn he is in, quoted after its task: ``lead_heard``) and
     the files of its turn it names (``attachments``), none unnamed."""
+    if _is_scheduled(request):
+        pid = arg_text(request.args.get("_project_id")) if projects.enabled() else ""
+        if pid:
+            return butler_handoff.Asked(lead=arg_text(request.args.get("_project_name")) or "专项"), []
+        return butler_handoff.Asked(), []
     lead = lead_of(env, request)
     if lead is not None:
         chosen = request.args.get("attachments")
@@ -375,7 +387,9 @@ def plan_start(env, args, settings, *, ask=False, probe=None):
         return found
     app, base = found["app"], found["base"]
     config = load_config(Path(env.state_dir), base.default_workdir)
-    workspace = defaults.workspace or arg_text(args.get("workspace"))
+    scheduled = args.get("_scheduled") is True
+    workspace = (arg_text(args.get("workspace")) or defaults.workspace) if scheduled else (
+        defaults.workspace or arg_text(args.get("workspace")))
     if workspace not in config["workspaces"]:
         return f"没有登记工作区「{workspace}」，可选：{'、'.join(config['workspaces'])}。"
     value, binding, device = config["workspaces"][workspace], None, None
@@ -394,7 +408,11 @@ def plan_start(env, args, settings, *, ask=False, probe=None):
             words = DEVICE_REDACTION_CANNOT if asked is True else DEVICE_REDACTION
             return words.format(workspace=workspace, alias=binding.device)
         return redaction_refusal(env, found["harness"], app.spec.title, asked is True)
-    run_mode = defaults.run_mode if defaults.run_mode in RUN_MODES else "direct"
+    if scheduled:
+        asked_mode = arg_text(args.get("run_mode"))
+        run_mode = asked_mode if asked_mode in RUN_MODES else "direct"
+    else:
+        run_mode = defaults.run_mode if defaults.run_mode in RUN_MODES else "direct"
     plan = {"harness": found["harness"], "model": found["model"], "model_key": found["model_key"],
             "effort": found["effort"], "work_mode": getattr(base, "work_mode", "") or "", "workspace": workspace,
             "workdir": binding.value if binding else str(Path(value).expanduser().resolve()),
@@ -655,6 +673,7 @@ def bind_topic(env, app, request, path, record, args, event, config, kind="main"
               "user_requested": args.get("user_requested") is True,
               "title": title, "at": record["at"]}
     lead = lead_of(env, request)
+    sched_pid = arg_text(args.get("_project_id")) if _is_scheduled(request, args) and projects.enabled() else ""
     if not record.get("topic_id"):
         with topic_lock(target), LOCK:
             data = read_topic(target)
@@ -664,6 +683,8 @@ def bind_topic(env, app, request, path, record, args, event, config, kind="main"
                 data[criteria.KEY] = items
             if lead is not None:  # Written with the binding: the thread's first turn is queued only after it.
                 data["project"] = projects.project_field(lead[0], projects.MEMBER)
+            elif sched_pid:
+                data["project"] = projects.project_field(sched_pid, projects.MEMBER)
             if plan["start"]:
                 data.update(model=plan["model"], effort=plan["effort"], model_settings_snapshot=True,
                             workspace_name=plan["workspace"], workdir=plan["workdir"],

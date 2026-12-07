@@ -149,6 +149,7 @@
 | `app/runs.py` | Runs: one job's turn on its Harness's backend |
 | `app/runtime.py` | Process-wide Bridge state, one object passed by reference to every part that needs it |
 | `app/saved_send.py` | A turn's saved reply, paused question or canonical text sent the same way on its first send and on each … |
+| `app/scheduled_topics.py` | 按星期定时自动开启新会话 at the Bridge (COVEY_SCHEDULED_TOPICS, default off) |
 | `app/session_recovery.py` | Session recovery, trajectory-rewind digest, and high-water context rollover for topics |
 | `app/sessions.py` | Sessions: one Harness's native-session pointer of a topic |
 | `app/settings_hub.py` | The 设置 card: the bot menu's 设置 (event key MENU_KEY) puts the butler's settings on one page, 配置, the workspace … |
@@ -388,6 +389,7 @@
 | `core/roster.py` | The Harness backends the unified bot routes, in one table |
 | `core/run_dir.py` | The run directory of a job handed to a task runner, `<state>/runs/<job>/` |
 | `core/saved_results.py` | Private saved replies |
+| `core/scheduled_topics.py` | 按星期定时自动开启新会话 (COVEY_SCHEDULED_TOPICS, default off) |
 | `core/scheduler.py` | Bounded concurrency across topics |
 | `core/search_index.py` | SQLite WAL + FTS5 trigram full-text index for butler_search: sub-millisecond turn and checkpoint lookup |
 | `core/serving.py` | The thread a local HTTP server serves on |

@@ -134,7 +134,7 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
              'settings_hub', 'overview', 'butler_env', 'butler_tools', 'butler_search', 'memguard_alerts', 'digest',
              'topic_seen', 'app_setup', 'dispatch_cards', 'project_cards', 'projects', 'project_tidy',
              'project_loop', 'patrol', 'devices', 'nodes', 'web_sync', 'web_login', 'source_watch', 'extension_features', 'features', 'menu', 'group_menu', 'group_boards',
-             'welcome', 'revisits', 'review', 'collab', 'council_cards', 'council_after')
+             'welcome', 'revisits', 'scheduled_topics', 'review', 'collab', 'council_cards', 'council_after')
 
     def __init__(self, *, script_path, component_factory=components, task_runner=False):
         self.runtime = Runtime(script_path=script_path)
@@ -311,6 +311,9 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             self.source_watch = SourceWatch(self.runtime, self.topics, self.messenger, self.voice)
             # 到点回来看 (app/revisits.py): the thread that queues a topic's turn at the time it asked, COVEY_REVISIT=1.
             self.revisits = Revisits(self.runtime, self.topics)
+            # 按星期定时自动开启新会话 (app/scheduled_topics.py): default off, zero threads unless COVEY_SCHEDULED_TOPICS is on.
+            from covey.app.scheduled_topics import ScheduledTopics
+            self.scheduled_topics = ScheduledTopics(self.runtime, self.butler_env)
             # 协作 (app/collab_flow.py), COVEY_COLLAB=1: the thread that dispatches, expires and reconciles its asks, and the
             # API the web page and cards call; without the switch it has no thread.
             self.collab = Collaboration(self.runtime, self.topics, self.messenger, self.voice)
@@ -330,7 +333,7 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
                         self.butler_search, self.settings_hub, self.butler, self.digest, self.app_setup, self.welcome,
                         self.dispatch_cards, self.project_cards, self.projects, self.project_tidy,
                         self.project_loop, self.patrol, self.devices, self.nodes, self.web_sync, self.source_watch,
-                        self.revisits, self.collab, *self.extension_features)
+                        self.revisits, self.scheduled_topics, self.collab, *self.extension_features)
             # The bot menu's items (app/bot_menu.py): each answers in the owner's private chat, its card
             # replacing the one it sent before, or folding and unfolding it while it is the newest (``menu_folds()``).
             self.menu = BotMenu(self.runtime, INBOUND_DIR,

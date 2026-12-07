@@ -491,6 +491,20 @@ def reopen(record) -> None:
         record["state"], record["state_reason"] = projects.ACTIVE, ""
 
 
+def reset_wakes(state_dir, project_id) -> None:
+    """Reset the consecutive wake-up streak for an owner-configured scheduled topic opening in ``project_id``
+    (app/scheduled_topics.py), so recurring unattended runs do not accumulate into DEFAULT_WAKES=30. Never raises."""
+    def change(data):
+        data["wakes"] = {**wakes_of(data), "streak": 0, "recent": []}
+        data.pop("stall", None)
+        if projects.folded(data):
+            reopen(data)
+    try:
+        projects.update(state_dir, project_id, change)
+    except (KeyError, ValueError, OSError):
+        return
+
+
 def answer_pause(state_dir, project_id, choice, message="", now=None) -> str:
     """What a click on the pause card (``pause_ask``, cards/project_card.py ask_card) does to the record, once and under the
     record's lock: 'ok' with the choice kept in ``pause_ask`` (``continue`` and ``finish`` start the project again,
