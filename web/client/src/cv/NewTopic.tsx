@@ -19,10 +19,8 @@ const NewTopicPage: React.FC = () => {
   const appliedRef = React.useRef<string>('');
   useEffect(() => {
     if (!box || !wantedWs || appliedRef.current === wantedWs) return;
-    if (box.data.workspaces.some((w) => w.name === wantedWs)) {
-      appliedRef.current = wantedWs;
-      box.edit((d, s) => pickWorkspace(d, s, wantedWs));
-    }
+    appliedRef.current = wantedWs;
+    box.edit((d, s) => pickWorkspace(d, s, wantedWs));
   }, [box, wantedWs]);
   if (!box) {
     // 选项跟着设置一起来：还在读、没读到、Covey 真的没推，分开说（以前三种都写“更新 Covey 后就能用”）
