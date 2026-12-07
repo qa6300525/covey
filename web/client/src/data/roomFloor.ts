@@ -4,7 +4,11 @@ import type { CollabView, RoomResponse, TurnView } from '@shared/api.interface';
  * 往上翻的下界（floor）：只由首屏和往上翻取到的连续历史段决定，仅存于前端缓存、不进数据契约。
  * 增量（after）重推较早的旧轮次时不动它，避免拉低翻页起点导致中间未加载的历史段被跳过。
  */
-export type RoomWithFloor = RoomResponse & { floor?: number };
+export type RoomWithFloor = RoomResponse & {
+  floor?: number;
+  /** 因满页截断而跳过驱逐的旧 running key，仅存于前端缓存：后续空轮询不再误删，服务端再次返回该 key 时解除 */
+  truncatedKeys?: readonly string[];
+};
 
 export function turnAt(t: TurnView): number {
   if (t.relayed_at) return t.relayed_at;
@@ -30,8 +34,15 @@ function lower(a: number | undefined, b: number | undefined): number | undefined
   return a === undefined ? b : b === undefined ? a : Math.min(a, b);
 }
 
-function withFloor(r: RoomResponse, floor: number | undefined): RoomWithFloor {
-  return floor === undefined ? r : { ...r, floor };
+function withFloor(
+  r: RoomResponse,
+  floor: number | undefined,
+  truncatedKeys?: readonly string[],
+): RoomWithFloor {
+  const out: RoomWithFloor = floor === undefined ? { ...r } : { ...r, floor };
+  if (truncatedKeys && truncatedKeys.length > 0) out.truncatedKeys = truncatedKeys;
+  else delete out.truncatedKeys;
+  return out;
 }
 
 function mergeCollabs(prev: CollabView[] | undefined, next: CollabView[] | undefined): CollabView[] {
@@ -80,14 +91,28 @@ export function mergeRoomResponse(prev: RoomWithFloor | undefined, res: RoomResp
       topicCounts.set(topicKey, (topicCounts.get(topicKey) ?? 0) + 1);
     }
   }
+  const protectedKeys = new Set<string>(prev.truncatedKeys ?? []);
+  for (const key of nextKeys) protectedKeys.delete(key);
   const byKey = new Map<string, TurnView>();
   for (const t of prev.turns) {
-    if (t.status === 'running' && !nextKeys.has(t.key) && !isRoomBucketTruncated(prev, res, t, topicCounts, relayedCount)) {
+    if (t.status === 'running' && !nextKeys.has(t.key)) {
+      if (protectedKeys.has(t.key)) {
+        byKey.set(t.key, t);
+        continue;
+      }
+      if (isRoomBucketTruncated(prev, res, t, topicCounts, relayedCount)) {
+        protectedKeys.add(t.key);
+        byKey.set(t.key, t);
+        continue;
+      }
       continue;
     }
     byKey.set(t.key, t);
   }
   for (const t of res.turns) byKey.set(t.key, t);
+  for (const key of protectedKeys) {
+    if (!byKey.has(key)) protectedKeys.delete(key);
+  }
   const turns: TurnView[] = [...byKey.values()];
   const collabs = prev.collabs || res.collabs ? mergeCollabs(prev.collabs, res.collabs) : undefined;
   const { has_more: _hm, ...rest } = {
@@ -98,7 +123,7 @@ export function mergeRoomResponse(prev: RoomWithFloor | undefined, res: RoomResp
   };
   const floor: number | undefined = turns.length ? (floorOf(prev) ?? minAt(turns) ?? minAt(res.turns)) : undefined;
   const merged: RoomResponse = prev.has_more === undefined ? rest : { ...rest, has_more: prev.has_more };
-  return withFloor(merged, floor);
+  return withFloor(merged, floor, protectedKeys.size > 0 ? [...protectedKeys] : undefined);
 }
 
 const TURNS_INCREMENTAL_LIMIT = 500;
@@ -134,5 +159,6 @@ export function mergeOlderRoom(prev: RoomWithFloor | undefined, res: RoomRespons
   return withFloor(
     { ...prev, turns: [...byKey.values()], has_more: res.has_more === true && res.turns.length > 0 },
     floor,
+    prev.truncatedKeys,
   );
 }

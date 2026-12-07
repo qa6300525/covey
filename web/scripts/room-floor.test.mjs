@@ -193,6 +193,41 @@ test('房间增量响应触及 ROOM_LEAD=60 上限截断时，不误删仍在库
   assert.equal(truncated.turns.length, 61);
   assert.equal(truncated.has_more, false);
 
+  // 紧接着连续两次空轮询（0 条返回）：被满页保护保留下来的 lead/1 不得被误删
+  const emptyPoll1 = mergeRoomResponse(truncated, {
+    butler_key: 'butler',
+    turns: [],
+    outbox: [],
+    cursor: 'next-1',
+    has_more: false,
+  });
+  assert.equal(emptyPoll1.turns.some((t) => t.key === 'lead/1'), true, '满页截断后的第 1 次空轮询不得误删 lead/1');
+  assert.equal(emptyPoll1.turns.length, 61);
+  assert.equal(emptyPoll1.has_more, false);
+
+  const emptyPoll2 = mergeRoomResponse(emptyPoll1, {
+    butler_key: 'butler',
+    turns: [],
+    outbox: [],
+    cursor: 'next-2',
+    has_more: false,
+  });
+  assert.equal(emptyPoll2.turns.some((t) => t.key === 'lead/1'), true, '满页截断后的第 2 次空轮询仍不得误删 lead/1');
+  assert.equal(emptyPoll2.turns.length, 61);
+
+  // 若后续响应再次返回 lead/1（已转为 done），正常覆盖并解除 truncatedKeys 保护
+  const refreshed = mergeRoomResponse(emptyPoll2, {
+    butler_key: 'butler',
+    turns: [{ ...firstTurn, status: 'done', body: 'final reply', ended_at: 3 }],
+    outbox: [],
+    cursor: 'next-3',
+    has_more: false,
+  });
+  const lead1 = refreshed.turns.find((t) => t.key === 'lead/1');
+  assert.equal(lead1.status, 'done');
+  assert.equal(lead1.body, 'final reply');
+  assert.equal(refreshed.truncatedKeys, undefined);
+
   // 对照：未触及上限（增量返回 0 条）时，已被服务端删除的 lead/1 仍能被准确清理
   const deleted = mergeRoomResponse(first, {
     butler_key: 'butler',
