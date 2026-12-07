@@ -539,11 +539,12 @@
 }
 
 .sf-theme-pop {
-  position: absolute;
-  bottom: calc(100% + 8px);
-  left: 0;
-  z-index: 60;
+  position: fixed;
+  z-index: 120;
   width: 248px;
+  max-width: calc(100vw - 20px);
+  overflow-y: auto;
+  box-sizing: border-box;
   padding: 10px;
   border-radius: 12px;
   border: 1px solid var(--line2);

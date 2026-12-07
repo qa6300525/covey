@@ -50,6 +50,7 @@
     "test:tidy": "node --test scripts/tidy-panel.test.mjs",
     "test:usage": "node --import ./scripts/alias.mjs --test scripts/usage.test.mjs",
     "test:quota": "node --import ./scripts/alias.mjs --test scripts/quota-orb.test.mjs",
+    "test:theme-pop": "node --import ./scripts/alias.mjs --test scripts/theme-popover.test.mjs",
     "test:process": "node --test scripts/process-fold.test.mjs",
     "test:subagent": "node --test scripts/subagent-words.test.mjs",
     "test:poll": "node --test scripts/poll-plan.test.mjs",

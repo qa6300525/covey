@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Link, Outlet, useLocation, useNavigate, useMatch } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, FolderOpen, LayoutDashboard, ListTree, Palette, PanelLeft, Pencil, Plus, Search, Settings, Share2, Sparkles } from 'lucide-react';
@@ -19,10 +20,10 @@ import SearchDialog from './SearchDialog';
 import { QuotaOrb } from './QuotaOrb';
 // 页面头 Head 在 ./Head（T86 体检 #21a：各页引它不再拖上整个外壳）
 import { SyncDot } from './Head';
-import { themeClass } from './ThemeLayer';
+import { ThemeLayer, themeClass } from './ThemeLayer';
 import { setBadgeStyle, setCollapsed, setMenu, setPalette, useUi, type UiState } from './store';
 import { notePath } from './navBack';
-import { BADGE_STYLES, PALETTES, paletteMeta } from './palettes';
+import { BADGE_STYLES, computeThemePopLayout, PALETTES, paletteMeta, type ThemePopLayout } from './palettes';
 import { listTone } from './topicText';
 import { askNumbers, asks, askSum, byProjectStart, haltWords, isEarlierProject, isHalted, isPinnedProject, QUIET_DAYS, stoppedSet, withProjectPinIntents, type Asks, type ProjectPinIntent } from './projectData';
 import { TopicDragOn, topicDragProps, useJoinDrop } from './ProjectJoin';
@@ -1018,7 +1019,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
           <Settings />
           {mini ? null : <span>设置</span>}
         </Link>
-        {mini ? null : <QuickThemePicker />}
+        {mini ? null : <QuickThemePicker active={!drawer || open} />}
         {mini ? null : <Avatar />}
       </div>
       {!mini && !drawer ? (
@@ -1141,15 +1142,59 @@ const TabBar: React.FC = () => {
   );
 };
 
-/** 侧栏底栏快捷配色按钮：不跳页即可实时切换 6 套精选配色与 3 种 T 号风格 */
-const QuickThemePicker: React.FC = () => {
+/** 侧栏底栏快捷配色按钮：不跳页即可实时切换 6 套精选配色与 3 种 T 号风格。
+ * 浮层经 Portal 挂到 body 的 ThemeLayer 上并做 fixed 防溢出定位，避免被 .side { overflow: hidden } 裁切。 */
+const QuickThemePicker: React.FC<{ active?: boolean }> = ({ active = true }) => {
   const ui = useUi();
   const [open, setOpen] = useState<boolean>(false);
+  const [layout, setLayout] = useState<ThemePopLayout | null>(null);
   const wrapRef = React.useRef<HTMLSpanElement>(null);
+  const btnRef = React.useRef<HTMLButtonElement>(null);
+  const popRef = React.useRef<HTMLDivElement>(null);
+
+  const updateLayout = useCallback((): void => {
+    const btn: HTMLButtonElement | null = btnRef.current;
+    if (!btn) return;
+    const rect: DOMRect = btn.getBoundingClientRect();
+    setLayout(
+      computeThemePopLayout(
+        { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom },
+        { width: window.innerWidth, height: window.innerHeight },
+      ),
+    );
+  }, []);
+
+  // 移动端抽屉收起时自动关闭浮层，避免抽屉关闭后浮层悬空残留
+  useEffect(() => {
+    if (!active && open) setOpen(false);
+  }, [active, open]);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setLayout(null);
+      return undefined;
+    }
+    updateLayout();
+    const onViewportChange = (): void => updateLayout();
+    window.addEventListener('resize', onViewportChange);
+    window.addEventListener('scroll', onViewportChange, true);
+    const sideEl: Element | null = btnRef.current?.closest('.side') ?? null;
+    const ro: ResizeObserver | null = typeof ResizeObserver === 'function' ? new ResizeObserver(onViewportChange) : null;
+    if (ro && sideEl) ro.observe(sideEl);
+    return () => {
+      window.removeEventListener('resize', onViewportChange);
+      window.removeEventListener('scroll', onViewportChange, true);
+      ro?.disconnect();
+    };
+  }, [open, updateLayout]);
+
   useEffect(() => {
     if (!open) return undefined;
     const onDown = (e: PointerEvent): void => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (wrapRef.current?.contains(target) || popRef.current?.contains(target)) return;
+      setOpen(false);
     };
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') setOpen(false);
@@ -1161,53 +1206,76 @@ const QuickThemePicker: React.FC = () => {
       document.removeEventListener('keydown', onKey);
     };
   }, [open]);
+
   const cur = paletteMeta(ui.palette);
+  const popover = open && layout && typeof document !== 'undefined'
+    ? createPortal(
+        <ThemeLayer>
+          <div
+            ref={popRef}
+            className="sf-theme-pop"
+            role="dialog"
+            aria-label="快捷切换外观配色"
+            style={{
+              left: layout.left,
+              width: layout.width,
+              ...(layout.top !== undefined ? { top: layout.top } : {}),
+              ...(layout.bottom !== undefined ? { bottom: layout.bottom } : {}),
+              maxHeight: layout.maxHeight,
+            }}
+          >
+            <div className="sf-theme-hd">主题配色</div>
+            <div className="sf-swatches">
+              {PALETTES.map((p) => (
+                <button
+                  key={p.key}
+                  type="button"
+                  className={`sf-swatch${ui.palette === p.key ? ' on' : ''}`}
+                  onClick={() => setPalette(p.key)}
+                  title={p.desc}
+                >
+                  <span className="sf-ring" style={{ background: `linear-gradient(135deg, ${p.swatches.bg} 45%, ${p.swatches.accent} 45%)` }} />
+                  <span>{p.name}</span>
+                </button>
+              ))}
+            </div>
+            <div className="sf-theme-hd" style={{ marginTop: 2 }}>T 号风格</div>
+            <div className="mc-seg" role="group" aria-label="T 号风格" style={{ width: '100%' }}>
+              {BADGE_STYLES.map((b) => (
+                <button
+                  key={b.key}
+                  type="button"
+                  style={{ flex: 1 }}
+                  className={ui.badgeStyle === b.key ? 'on' : undefined}
+                  title={b.desc}
+                  onClick={() => setBadgeStyle(b.key)}
+                >
+                  {b.name === '低饱和微彩' ? '微彩' : b.name === '极简单色' ? '单色' : '醒目'}
+                </button>
+              ))}
+            </div>
+          </div>
+        </ThemeLayer>,
+        document.body,
+      )
+    : null;
+
   return (
     <span className="sf-theme-wrap" ref={wrapRef}>
       <button
+        ref={btnRef}
         type="button"
         className={`sf-theme-btn${open ? ' on' : ''}`}
-        onClick={() => setOpen(!open)}
+        onClick={() => setOpen((v) => !v)}
         title={`切换配色（当前：${cur.name}）`}
         aria-label="切换配色"
+        aria-haspopup="dialog"
+        aria-expanded={open}
       >
         <Palette />
         <span>配色</span>
       </button>
-      {open ? (
-        <div className="sf-theme-pop" role="dialog" aria-label="快捷切换外观配色">
-          <div className="sf-theme-hd">主题配色</div>
-          <div className="sf-swatches">
-            {PALETTES.map((p) => (
-              <button
-                key={p.key}
-                type="button"
-                className={`sf-swatch${ui.palette === p.key ? ' on' : ''}`}
-                onClick={() => setPalette(p.key)}
-                title={p.desc}
-              >
-                <span className="sf-ring" style={{ background: `linear-gradient(135deg, ${p.swatches.bg} 45%, ${p.swatches.accent} 45%)` }} />
-                <span>{p.name}</span>
-              </button>
-            ))}
-          </div>
-          <div className="sf-theme-hd" style={{ marginTop: 2 }}>T 号风格</div>
-          <div className="mc-seg" role="group" aria-label="T 号风格" style={{ width: '100%' }}>
-            {BADGE_STYLES.map((b) => (
-              <button
-                key={b.key}
-                type="button"
-                style={{ flex: 1 }}
-                className={ui.badgeStyle === b.key ? 'on' : undefined}
-                title={b.desc}
-                onClick={() => setBadgeStyle(b.key)}
-              >
-                {b.name === '低饱和微彩' ? '微彩' : b.name === '极简单色' ? '单色' : '醒目'}
-              </button>
-            ))}
-          </div>
-        </div>
-      ) : null}
+      {popover}
     </span>
   );
 };
