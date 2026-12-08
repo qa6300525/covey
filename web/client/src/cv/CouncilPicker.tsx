@@ -385,6 +385,15 @@ export const CouncilLauncherModal: React.FC<{
               </div>
             </div>
 
+            <div className="mc-opts-row" data-testid="council-effective-timeout">
+              <span className="mc-opts-label">单轮超时</span>
+              <span className="mc-pop-sub">
+                {defaults?.timeout && defaults.timeout > 0
+                  ? `${defaults.timeout}s（已自定义，可在设置页调整）`
+                  : `默认 ${defaults?.default_timeout ?? 180}s（可在设置页调整）`}
+              </span>
+            </div>
+
             <div className="mc-field">
               <label className="mc-field-lbl" htmlFor="mc-topic-input">
                 <span>讨论议题</span>

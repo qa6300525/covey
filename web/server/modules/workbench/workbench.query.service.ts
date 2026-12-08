@@ -1638,6 +1638,12 @@ export class WorkbenchQueryService {
       if (!models.every((m: unknown) => typeof m === 'string' && m.trim().length > 0 && m.length <= 200)) {
         throw new BadRequestException('council 的 models 里有不合法的模型名');
       }
+      if (payload.timeout !== undefined && payload.timeout !== null && payload.timeout !== '') {
+        const t = payload.timeout;
+        if (typeof t !== 'number' || !Number.isInteger(t) || (t !== 0 && (t < 60 || t > 600))) {
+          throw new BadRequestException('council 的 timeout 需为 0（默认）或 60–600 秒整数');
+        }
+      }
     } else if (what === 'lane_quiet') {
       if (typeof payload.enabled !== 'boolean') {
         throw new BadRequestException('lane_quiet 的 enabled 必须是布尔值');
@@ -1757,6 +1763,12 @@ export class WorkbenchQueryService {
       }
       if (payload.auto_decide !== undefined && typeof payload.auto_decide !== 'boolean') {
         throw new BadRequestException('auto_decide 要是布尔值');
+      }
+      if (payload.timeout !== undefined && payload.timeout !== null && payload.timeout !== '') {
+        const t = payload.timeout;
+        if (typeof t !== 'number' || !Number.isInteger(t) || (t !== 0 && (t < 60 || t > 600))) {
+          throw new BadRequestException('timeout 需在 60–600 秒之间');
+        }
       }
       return;
     }

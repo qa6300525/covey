@@ -1249,6 +1249,12 @@ export interface SettingsConfigCouncil {
   mode: '' | 'chatroom' | 'classic';
   models: string[];
   max_models?: number;
+  /** 单轮发言超时（秒）；0 或省略表示沿用内置默认（180s），配置范围 60–600 */
+  timeout?: number;
+  default_timeout?: number;
+  min_timeout?: number;
+  max_timeout?: number;
+  timeout_presets?: number[];
   presets?: SettingsConfigCouncilOption[];
   modes?: SettingsConfigCouncilOption[];
 }

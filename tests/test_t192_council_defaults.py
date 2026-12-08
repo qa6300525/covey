@@ -223,6 +223,112 @@ class CouncilDefaultsSettingsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ws.change({"what": "council", "preset": "", "mode": "", "models": ["a", "b", "c", "d", "e"]}, owner=True)
 
+    def test_council_timeout_settings_validation_and_resolution(self):
+        # 1) butler_settings backward compat and validation for council.timeout
+        bad = butler_settings.from_json({"council": {"timeout": 30}})
+        self.assertEqual(bad.council.timeout, 0)
+        bad_bool = butler_settings.from_json({"council": {"timeout": True}})
+        self.assertEqual(bad_bool.council.timeout, 0)
+        bad_hi = butler_settings.from_json({"council": {"timeout": 900}})
+        self.assertEqual(bad_hi.council.timeout, 0)
+        ok_cfg = butler_settings.from_json({"council": {"timeout": 300}})
+        self.assertEqual(ok_cfg.council.timeout, 300)
+
+        # 2) _resolve_council_timeouts matrix
+        self.assertEqual(app_mc._resolve_council_timeouts(0), (180, 120, 75, 210))
+        self.assertEqual(app_mc._resolve_council_timeouts(None), (180, 120, 75, 210))
+        self.assertEqual(app_mc._resolve_council_timeouts(180), (180, 180, 75, 210))
+        self.assertEqual(app_mc._resolve_council_timeouts(240), (240, 240, 120, 240))
+        self.assertEqual(app_mc._resolve_council_timeouts(300), (300, 300, 150, 300))
+        self.assertEqual(app_mc._resolve_council_timeouts(420), (420, 420, 180, 420))
+        self.assertEqual(app_mc._resolve_council_timeouts(600), (600, 600, 180, 600))
+        self.assertEqual(app_mc._resolve_council_timeouts(60), (60, 60, 60, 210))
+
+        # 3) web_settings save / snapshot / reset / reject invalid timeout
+        env, _ = _make_env(self.state, "oc_ws_t", "t_ws_t")
+        env.settings = SimpleNamespace()
+        ws = web_settings.WebSettings(env)
+        msg = ws.change({"what": "council", "preset": "debate", "mode": "chatroom", "models": [], "timeout": 300}, owner=True)
+        self.assertIn("300s", msg)
+        saved = butler_settings.load(self.state)
+        self.assertEqual(saved.council.timeout, 300)
+        snap = ws.council(saved)
+        self.assertEqual(snap["timeout"], 300)
+        self.assertEqual(snap["default_timeout"], 180)
+        self.assertEqual(snap["min_timeout"], 60)
+        self.assertEqual(snap["max_timeout"], 600)
+        self.assertEqual(snap["timeout_presets"], [180, 240, 300, 420, 600])
+
+        msg_reset = ws.change({"what": "council", "preset": "", "mode": "", "models": [], "timeout": 0}, owner=True)
+        self.assertIn("默认超时（180s）", msg_reset)
+        self.assertEqual(butler_settings.load(self.state).council.timeout, 0)
+
+        for bad_t in (59, 601, -10, True, False, "300", 180.5):
+            if bad_t is False:
+                with self.assertRaises(ValueError):
+                    ws.change({"what": "council", "preset": "", "mode": "", "models": [], "timeout": bad_t}, owner=True)
+            else:
+                with self.assertRaises(ValueError):
+                    ws.change({"what": "council", "preset": "", "mode": "", "models": [], "timeout": bad_t}, owner=True)
+
+    def test_start_council_records_configured_timeout_and_gateway_respects_it(self):
+        chat_id, topic_id = "oc_cto", "t_cto_1"
+        write_topic(self.state, topic_id=topic_id, chat_id=chat_id, root_id="om_root", harness_id="claude", model="auto/claude-opus-5-5", title="超时配置测试")
+        butler_settings.update(self.state, council=butler_settings.CouncilDefaults(timeout=300))
+        env, host_app = _make_env(self.state, chat_id, topic_id)
+
+        with (
+            patch("covey.app.launch_models.available_models", return_value=_fake_catalog()),
+            patch("covey.app.web_launch.base_app", return_value=(host_app, host_app.harness.context)),
+            patch.object(app_mc, "_run_council_bg", return_value=None),
+        ):
+            app_mc.start_council(
+                env, host_app, self.state, chat_id, topic_id, "op_to_1",
+                {"text": "测试超时配置透传"},
+                council_id_override="mc-to-1",
+            )
+            rec = core_mc.load_council(self.state, topic_id, "mc-to-1")
+            assert rec is not None
+            self.assertEqual(rec.get("timeout"), 300)
+            self.assertEqual(app_mc._record_timeouts(rec, self.state), (300, 300, 150, 300))
+
+            # Explicit per-launch timeout override works; invalid value rejected
+            rec["status"] = "done"
+            core_mc.save_council(self.state, topic_id, rec)
+            app_mc.start_council(
+                env, host_app, self.state, chat_id, topic_id, "op_to_2",
+                {"text": "测试单次覆盖超时", "timeout": 420},
+                council_id_override="mc-to-2",
+            )
+            rec2 = core_mc.load_council(self.state, topic_id, "mc-to-2")
+            assert rec2 is not None
+            self.assertEqual(rec2.get("timeout"), 420)
+            self.assertEqual(app_mc._record_timeouts(rec2, self.state), (420, 420, 180, 420))
+
+            rec2["status"] = "done"
+            core_mc.save_council(self.state, topic_id, rec2)
+            with self.assertRaises(ValueError):
+                app_mc.start_council(
+                    env, host_app, self.state, chat_id, topic_id, "op_to_3",
+                    {"text": "非法超时", "timeout": 30},
+                    council_id_override="mc-to-3",
+                )
+
+        # Gateway guest uses configured gateway_timeout when provided, else default 120s
+        seen_gw_timeouts: list[int] = []
+
+        def _fake_gw(gw, model, system, prompt, *, timeout=120):
+            seen_gw_timeouts.append(timeout)
+            return True, "ok", ""
+
+        with (
+            patch.object(app_mc.gateways, "for_model", return_value=SimpleNamespace(name="gw")),
+            patch.object(app_mc, "_call_gateway", side_effect=_fake_gw),
+        ):
+            app_mc.ask_council_model(env, self.state, "codex", "gw/m", "sys", "usr")
+            app_mc.ask_council_model(env, self.state, "codex", "gw/m", "sys", "usr", timeout=300, gateway_timeout=300)
+        self.assertEqual(seen_gw_timeouts, [120, 300])
+
 
 if __name__ == "__main__":
     unittest.main()

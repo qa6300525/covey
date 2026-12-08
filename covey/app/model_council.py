@@ -23,7 +23,7 @@ from covey.app import council_shared, invited_subagents, model_probe
 from covey.backends.agy import bridge as agy_bridge, judge as agy_judge
 from covey.backends.codex import judge as codex_judge
 from covey.backends.gateway import connection as gateway_conn
-from covey.core import agy_home, backup, butler, gateways, model_council as store_mc, model_health, turn_source
+from covey.core import agy_home, backup, butler, butler_settings, gateways, model_council as store_mc, model_health, turn_source
 from covey.core.checkpoint import read_checkpoint
 from covey.core.harness import AskFailed, READ, RunCallbacks, RunInputs, RunRequest, TOOL_LIMIT, normalize_run_result
 from covey.core.history_storage import append_history, history_lines
@@ -349,6 +349,43 @@ def _council_needs_repo_read(prompt: str, workdir: Path | None) -> bool:
     return bool(_REPO_READ_HINT_RE.search(str(prompt or "")))
 
 
+def _resolve_council_timeouts(configured_timeout: int | None) -> tuple[int, int, int, int]:
+    """Resolve ``(model_timeout, gateway_timeout, stage0_timeout, agy_long_timeout)`` for a council turn.
+
+    Unconfigured (``None`` or ``<= 0``) keeps built-in defaults verbatim:
+    ``(MODEL_TIMEOUT=180, GATEWAY_TIMEOUT=120, STAGE0_TIMEOUT=75, AGY_LONG_TIMEOUT=210)``.
+    Configured (``60..600``): CLI & gateway guests share ``t``; agy long input uses ``max(t, 210)``;
+    Stage 0 widens safely to ``min(max(75, t // 2), 180)`` when ``t > 180`` (or ``t`` when ``t < 75``).
+    """
+    t = configured_timeout if type(configured_timeout) is int else 0
+    if t <= 0:
+        return MODEL_TIMEOUT, GATEWAY_TIMEOUT, STAGE0_TIMEOUT, AGY_LONG_TIMEOUT
+    t = max(butler_settings.COUNCIL_TIMEOUT_MIN, min(butler_settings.COUNCIL_TIMEOUT_MAX, t))
+    agy_long = max(t, AGY_LONG_TIMEOUT)
+    if t > MODEL_TIMEOUT:
+        stage0 = min(max(STAGE0_TIMEOUT, t // 2), 180)
+    elif t < STAGE0_TIMEOUT:
+        stage0 = t
+    else:
+        stage0 = STAGE0_TIMEOUT
+    return t, t, stage0, agy_long
+
+
+def _record_timeouts(record: dict[str, Any] | None, state: Path | None = None) -> tuple[int, int, int, int]:
+    """Effective timeouts for ``record`` (reading ``record['timeout']`` first, falling back to saved settings)."""
+    raw = record.get("timeout") if isinstance(record, dict) else None
+    if type(raw) is int and raw > 0:
+        return _resolve_council_timeouts(raw)
+    if state is not None and (not isinstance(record, dict) or "timeout" not in record):
+        try:
+            saved = butler_settings.load(state).council.timeout
+            if saved > 0:
+                return _resolve_council_timeouts(saved)
+        except Exception:  # noqa: BLE001 - fallback to built-in defaults
+            pass
+    return _resolve_council_timeouts(0)
+
+
 def _wait_agy_launch_slot(stop_event: threading.Event | None = None, *, stagger: float | None = None) -> bool:
     """Stagger concurrent ``agy`` guest launches to avoid language-server cold-start contention.
 
@@ -548,6 +585,7 @@ def ask_council_model(
     workdir: Path | None = None,
     timeout: int = MODEL_TIMEOUT,
     stop_event: threading.Event | None = None,
+    gateway_timeout: int | None = None,
 ) -> tuple[bool, str, str]:
     """Run one read-only ephemeral turn on ``(harness, model)`` and return ``(ok, text, error_code)``."""
     if stop_event is not None and stop_event.is_set():
@@ -558,7 +596,8 @@ def ask_council_model(
 
     gateway = gateways.for_model(harness, model) if harness in ("codex", "pi") else None
     if gateway is not None:
-        ok, text, code = _call_gateway(gateway, model, system, prompt, timeout=min(timeout, GATEWAY_TIMEOUT))
+        gw_limit = gateway_timeout if (type(gateway_timeout) is int and gateway_timeout > 0) else GATEWAY_TIMEOUT
+        ok, text, code = _call_gateway(gateway, model, system, prompt, timeout=min(timeout, gw_limit))
     else:
         base_env = child_process_env(Path.cwd())
         exe, default_dir = model_probe._executable(env.topics, harness, base_env)
@@ -659,6 +698,8 @@ def _run_stage0_explorer(
     user_prompt: str,
     workdir: Path | None,
     stop_event: threading.Event,
+    *,
+    timeout: int = STAGE0_TIMEOUT,
 ) -> str:
     """Stage 0: ask the topic's bound local CLI model (read-only) to gather workspace/codebase facts before council Round 1."""
     if stop_event.is_set() or workdir is None or not workdir.is_dir():
@@ -688,8 +729,9 @@ def _run_stage0_explorer(
     if history_excerpt:
         usr_parts.append(f"## 近期对话摘录\n{history_excerpt[:6000]}")
     usr_parts.append(f"## 即将发起多模型讨论的问题\n{user_prompt}")
-    ok, explored, _ = ask_council_model(
-        env, state, harness, model, sys_prompt, "\n\n".join(usr_parts), workdir=workdir, timeout=STAGE0_TIMEOUT
+    ok, explored, _ = _ask_council_with_stop(
+        env, state, harness, model, sys_prompt, "\n\n".join(usr_parts),
+        workdir=workdir, timeout=timeout, stop_event=stop_event,
     )
     if ok and explored.strip():
         if local_facts:
@@ -837,11 +879,13 @@ def _ask_council_with_stop(
     workdir: Path | None = None,
     timeout: int = MODEL_TIMEOUT,
     stop_event: threading.Event | None = None,
+    gateway_timeout: int | None = None,
 ) -> tuple[bool, str, str]:
-    """Call ``ask_council_model`` forwarding ``stop_event`` when unmocked (preserving compatibility with legacy test mocks)."""
-    if stop_event is not None and getattr(ask_council_model, "__module__", "") == __name__:
+    """Call ``ask_council_model`` forwarding ``stop_event`` / ``gateway_timeout`` when unmocked (preserving legacy test mocks)."""
+    if getattr(ask_council_model, "__module__", "") == __name__:
         return ask_council_model(
-            env, state, harness, model, system, prompt, workdir=workdir, timeout=timeout, stop_event=stop_event
+            env, state, harness, model, system, prompt,
+            workdir=workdir, timeout=timeout, stop_event=stop_event, gateway_timeout=gateway_timeout,
         )
     return ask_council_model(env, state, harness, model, system, prompt, workdir=workdir, timeout=timeout)
 
@@ -860,6 +904,7 @@ def _run_moderator_framing(
     *,
     council_id: str = "",
     moderator: dict[str, Any] | None = None,
+    timeout: int = STAGE0_TIMEOUT,
 ) -> tuple[dict[str, Any], str]:
     """Step 1 of chatroom: host/moderator model frames the agenda (title, summary, focus_points) and codebase facts in one read-only pass."""
     default_agenda = {
@@ -907,10 +952,11 @@ def _run_moderator_framing(
             usr_text,
             workdir=workdir,
             stop_event=stop_event,
+            timeout=timeout,
         )
     else:
         ok, out, _ = _ask_council_with_stop(
-            env, state, harness, model, sys_prompt, usr_text, workdir=workdir, timeout=STAGE0_TIMEOUT,
+            env, state, harness, model, sys_prompt, usr_text, workdir=workdir, timeout=timeout,
             stop_event=stop_event,
         )
     if not ok or not out.strip():
@@ -936,6 +982,7 @@ def run_council_guest_turn(
     workdir: Path | None = None,
     stop_event: threading.Event | None = None,
     timeout: int = MODEL_TIMEOUT,
+    gateway_timeout: int | None = None,
     stateless_direct: bool = False,
 ) -> tuple[bool, str, str, str]:
     """Run one read-only chatroom turn for ``part``, continuing its native session ``prev_sid`` when supported.
@@ -972,7 +1019,8 @@ def run_council_guest_turn(
     if not use_backend:
         full_prompt = f"{transcript_fallback}\n\n{prompt}".strip() if (prev_sid or transcript_fallback) else prompt
         ok, txt, code = _ask_council_with_stop(
-            env, state, harness, model_id, system, full_prompt, workdir=workdir, timeout=timeout, stop_event=stop_ev
+            env, state, harness, model_id, system, full_prompt,
+            workdir=workdir, timeout=timeout, stop_event=stop_ev, gateway_timeout=gateway_timeout,
         )
         return ok, txt, code, ""
 
@@ -1204,13 +1252,15 @@ def _run_round(
     if not tasks:
         return {}
     succeeded: dict[str, str] = {}
+    model_t, gw_t, _, _ = _record_timeouts(record, state)
 
     def _one(part: dict[str, str], sys_p: str, usr_p: str) -> tuple[str, bool, str, str, float]:
         t0 = time.monotonic()
         if stop_event.is_set():
             return str(part["key"]), False, "", "stopped", 0.0
         ok, text, code = _ask_council_with_stop(
-            env, state, str(part["harness"]), str(part["model"]), sys_p, usr_p, workdir=workdir, stop_event=stop_event
+            env, state, str(part["harness"]), str(part["model"]), sys_p, usr_p,
+            workdir=workdir, timeout=model_t, stop_event=stop_event, gateway_timeout=gw_t,
         )
         return str(part["key"]), ok, text, code, round(time.monotonic() - t0, 1)
 
@@ -1308,8 +1358,10 @@ def _enqueue_council_synthesis(
                 "你是本场多模型讨论聊天室的指定「主持人」（严格只读）。"
                 "请综合各位嘉宾的立论、交锋以及主人的插话偏好，输出结构清晰、可直接执行的最终拍板方案（注明共识结论、采纳取舍与少数派风险提醒）。"
             )
+            model_t, gw_t, _, _ = _record_timeouts(record, state)
             ok_m, out_m, code_m, _ = run_council_guest_turn(
-                env, state, council_id, 0, mod_part, sys_synth, synth_prompt, workdir=mod_workdir, stop_event=stop_event
+                env, state, council_id, 0, mod_part, sys_synth, synth_prompt,
+                workdir=mod_workdir, stop_event=stop_event, timeout=model_t, gateway_timeout=gw_t,
             )
             now_done = time.time()
 
@@ -1500,6 +1552,8 @@ def _run_guest_interjection_pass(
 
     slot_map = {str(p["key"]): idx for idx, p in enumerate(participants, 1)}
 
+    model_t, gw_t, _, _ = _record_timeouts(record, state)
+
     def _one_reply(part: dict[str, str]) -> tuple[str, bool, str, str, str, float]:
         k = str(part["key"])
         t0 = time.monotonic()
@@ -1516,6 +1570,8 @@ def _run_guest_interjection_pass(
             transcript_fallback=transcript_snap,
             workdir=workdir,
             stop_event=stop_event,
+            timeout=model_t,
+            gateway_timeout=gw_t,
         )
         return k, ok, txt, code, new_sid, round(time.monotonic() - t0, 1)
 
@@ -1818,6 +1874,7 @@ def _run_tiebreaker_pass(
         council_shared.notify_sync(on_update)
 
         t0 = time.monotonic()
+        model_t, gw_t, _, _ = _record_timeouts(record, state)
         ok, txt, code, _ = run_council_guest_turn(
             env,
             state,
@@ -1828,6 +1885,8 @@ def _run_tiebreaker_pass(
             usr_tb,
             workdir=workdir,
             stop_event=stop_event,
+            timeout=model_t,
+            gateway_timeout=gw_t,
             stateless_direct=has_context_file,
         )
         secs = round(time.monotonic() - t0, 1)
@@ -1905,6 +1964,7 @@ def _chatroom_step_framing(
         agenda = {"title": short_title, "summary": why_skip, "focus_points": preset_focus}
         return agenda, local_facts
 
+    _, _, stage0_t, _ = _record_timeouts(record, state)
     agenda, context_brief = _run_moderator_framing(
         env,
         app,
@@ -1918,6 +1978,7 @@ def _chatroom_step_framing(
         stop_event,
         council_id=council_id,
         moderator=record.get("moderator") if isinstance(record.get("moderator"), dict) else None,
+        timeout=stage0_t,
     )
     if stop_event.is_set():
         _mark_council_stopped(state, topic_id, record, rec_lock, on_update, stop_event=stop_event)
@@ -2028,6 +2089,7 @@ def _chatroom_step_opening(
             "并在末尾用一句话说明「什么关键事实或条件变化会让你改变这个建议」，拒绝空泛套话。"
         )
         t0 = time.monotonic()
+        model_t, gw_t, _, _ = _record_timeouts(record, state)
         ok, txt, code, new_sid = run_council_guest_turn(
             env,
             state,
@@ -2038,6 +2100,8 @@ def _chatroom_step_opening(
             usr_open,
             workdir=workdir,
             stop_event=stop_event,
+            timeout=model_t,
+            gateway_timeout=gw_t,
             stateless_direct=has_context_file,
         )
         return k, ok, txt, code, new_sid, round(time.monotonic() - t0, 1)
@@ -2187,6 +2251,7 @@ def _chatroom_step_debate(
         focus_section = f"\n\n## 本轮聚焦的核心分歧\n{unresolved_focus}" if unresolved_focus else ""
         usr_deb = "## 其他受邀模型的首轮立论\n" + "\n\n".join(others) + focus_section + early_owner_note
         prev = str((sessions_snap.get(k) or {}).get("session_id") or "")
+        model_t, gw_t, _, _ = _record_timeouts(record, state)
         ok, txt, code, new_sid = run_council_guest_turn(
             env,
             state,
@@ -2199,6 +2264,8 @@ def _chatroom_step_debate(
             transcript_fallback=transcript_snap,
             workdir=workdir,
             stop_event=stop_event,
+            timeout=model_t,
+            gateway_timeout=gw_t,
             stateless_direct=has_context_file,
         )
         return k, ok, txt, code, new_sid, round(time.monotonic() - t0, 1)
@@ -2661,8 +2728,10 @@ def _run_classic_council_bg(
                     _update_entry(record, 1, str(p["key"]), status="pending", started_at=None)
                 store_mc.save_council(state, topic_id, record)
             council_shared.notify_sync(on_update)
+            _, _, stage0_t, _ = _record_timeouts(record, state)
             context_brief = _run_stage0_explorer(
-                env, app, state, topic_id, topic_title, local_facts, history_excerpt, user_prompt, workdir, stop_event
+                env, app, state, topic_id, topic_title, local_facts, history_excerpt, user_prompt, workdir, stop_event,
+                timeout=stage0_t,
             )
             now_r1 = time.time()
             with rec_lock:
@@ -2873,7 +2942,6 @@ def start_council(
     """Validate and start a multi-model council inside ``topic_id``; returns user-facing receipt message."""
     from covey.app.launch_models import available_models
     from covey.app.web_launch import base_app
-    from covey.core import butler_settings
     from covey.core.menu_choice import tiers
 
     text = str(payload.get("text") or payload.get("prompt") or "").strip()
@@ -2922,6 +2990,15 @@ def start_council(
     focus_points = [str(x).strip()[:200] for x in raw_focus if str(x).strip()][:5] if isinstance(raw_focus, list) else []
     context_file = str(payload.get("context_file") or "").strip()
     handoff_context = str(payload.get("handoff_context") or "").strip()[:12000]
+    raw_timeout = payload.get("timeout", None)
+    if raw_timeout is None or raw_timeout == "" or (type(raw_timeout) is int and raw_timeout == 0):
+        configured_timeout = saved_defaults.timeout
+    elif type(raw_timeout) is int and butler_settings.COUNCIL_TIMEOUT_MIN <= raw_timeout <= butler_settings.COUNCIL_TIMEOUT_MAX:
+        configured_timeout = raw_timeout
+    else:
+        raise ValueError(
+            f"单轮发言超时需在 {butler_settings.COUNCIL_TIMEOUT_MIN}–{butler_settings.COUNCIL_TIMEOUT_MAX} 秒之间"
+        )
 
     with council_shared.claim_topic_start(topic_id):
         # Reject if this topic already has an active main job, active council, or active @model batch
@@ -3098,6 +3175,8 @@ def start_council(
             handoff_context=handoff_context,
             tiebreakers=tiebreaker_parts,
         )
+        if configured_timeout > 0:
+            record["timeout"] = configured_timeout
         store_mc.save_council(state, topic_id, record)
 
         stop_event = _StopSignal()

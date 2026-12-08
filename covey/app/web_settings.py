@@ -253,6 +253,11 @@ class WebSettings:
             "mode": c.mode,
             "models": list(c.models),
             "max_models": butler_settings.COUNCIL_MAX_MODELS,
+            "timeout": c.timeout,
+            "default_timeout": butler_settings.COUNCIL_TIMEOUT_DEFAULT,
+            "min_timeout": butler_settings.COUNCIL_TIMEOUT_MIN,
+            "max_timeout": butler_settings.COUNCIL_TIMEOUT_MAX,
+            "timeout_presets": list(butler_settings.COUNCIL_TIMEOUT_PRESETS),
             "presets": [
                 {"value": "", "label": "默认（方案辩论）"},
                 {"value": "quick", "label": "快速把关"},
@@ -615,13 +620,23 @@ class WebSettings:
             models.append(key)
         if len(models) > butler_settings.COUNCIL_MAX_MODELS:
             raise ValueError(f"默认加入模型最多选 {butler_settings.COUNCIL_MAX_MODELS} 个")
+        raw_timeout = payload.get("timeout", None)
+        if raw_timeout is None or raw_timeout == "" or (type(raw_timeout) is int and raw_timeout == 0):
+            timeout = 0
+        elif type(raw_timeout) is int and butler_settings.COUNCIL_TIMEOUT_MIN <= raw_timeout <= butler_settings.COUNCIL_TIMEOUT_MAX:
+            timeout = raw_timeout
+        else:
+            raise ValueError(
+                f"单轮发言超时需为 0（默认）或 {butler_settings.COUNCIL_TIMEOUT_MIN}–{butler_settings.COUNCIL_TIMEOUT_MAX} 秒整数"
+            )
         _update_settings(ctx.state_dir, {
-            "council": butler_settings.CouncilDefaults(preset=preset, mode=mode, models=tuple(models)),
+            "council": butler_settings.CouncilDefaults(preset=preset, mode=mode, models=tuple(models), timeout=timeout),
         })
         preset_words = {"": "默认（方案辩论）", "quick": "快速把关", "debate": "方案辩论", "deep": "深度共创"}
         mode_words = {"": "默认（主持讨论室）", "chatroom": "主持讨论室", "classic": "经典互评"}
         model_word = f"默认模型 {len(models)} 个" if models else "自动按健康状态选模"
-        return f"已保存讨论室默认配置：{preset_words[preset]} · {mode_words[mode]} · {model_word}"
+        timeout_word = f"单轮超时 {timeout}s" if timeout else f"默认超时（{butler_settings.COUNCIL_TIMEOUT_DEFAULT}s）"
+        return f"已保存讨论室默认配置：{preset_words[preset]} · {mode_words[mode]} · {model_word} · {timeout_word}"
 
     def change_lane_quiet(self, ctx, payload) -> str:
         """Save side-lane quiet/notify schedule into ``lane-quiet.json`` (only when COVEY_SIDE_QUIET is enabled)."""

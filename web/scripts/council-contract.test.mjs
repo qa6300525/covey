@@ -24,14 +24,36 @@ test('SETTINGS_WHATS 包含 council，保存与清空讨论室默认配置均可
     preset: '',
     mode: '',
     models: [],
+    timeout: 0,
+  }, {}));
+  assert.doesNotThrow(() => service.checkPayload('settings', {
+    what: 'council',
+    preset: 'debate',
+    mode: 'chatroom',
+    models: [],
+    timeout: 300,
   }, {}));
   for (const bad of [
     { what: 'council', preset: 'unknown', mode: '', models: [] },
     { what: 'council', preset: '', mode: 'bad', models: [] },
     { what: 'council', preset: '', mode: '', models: ['a', 'b', 'c', 'd', 'e'] },
     { what: 'council', preset: '', mode: '', models: [''] },
+    { what: 'council', preset: '', mode: '', models: [], timeout: 59 },
+    { what: 'council', preset: '', mode: '', models: [], timeout: 601 },
+    { what: 'council', preset: '', mode: '', models: [], timeout: 180.5 },
+    { what: 'council', preset: '', mode: '', models: [], timeout: '300' },
+    { what: 'council', preset: '', mode: '', models: [], timeout: true },
   ]) {
     assert.throws(() => service.checkPayload('settings', bad, {}), (error) => error.getStatus() === 400);
+  }
+});
+
+test('讨论室发起接口校验可选 timeout 覆盖（0 或 60–600 整数）', () => {
+  for (const timeout of [0, 60, 180, 300, 600]) {
+    assert.doesNotThrow(() => service.checkPayload('council', { ...payload, timeout }, request));
+  }
+  for (const timeout of [59, 601, -1, 120.5, '300', false]) {
+    assert.throws(() => service.checkPayload('council', { ...payload, timeout }, request), (error) => error.getStatus() === 400);
   }
 });
 

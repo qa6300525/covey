@@ -27,6 +27,10 @@ SUBAGENTS = ("light", "same")
 COUNCIL_PRESETS = ("", "quick", "debate", "deep")
 COUNCIL_MODES = ("", "chatroom", "classic")
 COUNCIL_MAX_MODELS = 4
+COUNCIL_TIMEOUT_MIN = 60
+COUNCIL_TIMEOUT_MAX = 600
+COUNCIL_TIMEOUT_DEFAULT = 180
+COUNCIL_TIMEOUT_PRESETS = (180, 240, 300, 420, 600)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -63,11 +67,12 @@ class LeadModel:
 
 @dataclasses.dataclass(frozen=True)
 class CouncilDefaults:
-    """Default form and invited models for multi-model councils (app/model_council.py): "" / () keeps built-in defaults
-    (debate / chatroom / auto-pick healthy diverse models)."""
+    """Default form, invited models and per-turn timeout for multi-model councils (app/model_council.py): "" / () / 0
+    keeps built-in defaults (debate / chatroom / auto-pick healthy diverse models / 180s built-in timeout)."""
     preset: str = ""
     mode: str = ""
     models: tuple[str, ...] = ()
+    timeout: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -129,10 +134,17 @@ def _council_from_json(raw) -> CouncilDefaults:
             models.append(key)
             if len(models) >= COUNCIL_MAX_MODELS:
                 break
+    raw_timeout = raw.get("timeout")
+    timeout = (
+        raw_timeout
+        if type(raw_timeout) is int and COUNCIL_TIMEOUT_MIN <= raw_timeout <= COUNCIL_TIMEOUT_MAX
+        else 0
+    )
     return CouncilDefaults(
         preset=preset if preset in COUNCIL_PRESETS else "",
         mode=mode if mode in COUNCIL_MODES else "",
         models=tuple(models),
+        timeout=timeout,
     )
 
 
@@ -171,6 +183,7 @@ def to_json(settings: Settings) -> dict:
                     "preset": settings.council.preset,
                     "mode": settings.council.mode,
                     "models": list(settings.council.models),
+                    "timeout": settings.council.timeout,
                 })
     return data
 

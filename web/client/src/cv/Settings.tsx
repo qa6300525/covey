@@ -347,9 +347,15 @@ const CouncilDefaultsSection: React.FC<{
   ops: Ops;
 }> = ({ cfg, launchModels, ops }) => {
   const maxModels = cfg.max_models ?? 4;
+  const defaultTimeout = cfg.default_timeout ?? 180;
+  const minTimeout = cfg.min_timeout ?? 60;
+  const maxTimeout = cfg.max_timeout ?? 600;
+  const timeoutPresets = cfg.timeout_presets ?? [180, 240, 300, 420, 600];
+  const savedTimeout = typeof cfg.timeout === 'number' && Number.isInteger(cfg.timeout) ? cfg.timeout : 0;
   const [preset, setPreset] = useState<'' | CouncilPreset>(cfg.preset ?? '');
   const [mode, setMode] = useState<'' | 'chatroom' | 'classic'>(cfg.mode ?? '');
   const [models, setModels] = useState<string[]>(() => (cfg.models ?? []).slice(0, maxModels));
+  const [timeoutInput, setTimeoutInput] = useState<string>(() => (savedTimeout > 0 ? String(savedTimeout) : ''));
   const id = 'council';
   const s: Phase | undefined = ops.st[id];
   const busy: boolean = s?.phase === 'saving';
@@ -358,7 +364,8 @@ const CouncilDefaultsSection: React.FC<{
     setPreset(cfg.preset ?? '');
     setMode(cfg.mode ?? '');
     setModels((cfg.models ?? []).slice(0, maxModels));
-  }, [cfg.preset, cfg.mode, cfg.models, maxModels]);
+    setTimeoutInput(savedTimeout > 0 ? String(savedTimeout) : '');
+  }, [cfg.preset, cfg.mode, cfg.models, maxModels, savedTimeout]);
 
   const sorted = React.useMemo(
     () => sortModels(launchModels, (m: LaunchModel) => m.key, (m: LaunchModel) => m.label, (m: LaunchModel) => m.health),
@@ -388,14 +395,23 @@ const CouncilDefaultsSection: React.FC<{
     });
   };
 
+  const trimmedTimeout = timeoutInput.trim();
+  const parsedTimeout = trimmedTimeout === '' ? 0 : Number(trimmedTimeout);
+  const timeoutValid =
+    trimmedTimeout === ''
+    || (Number.isInteger(parsedTimeout) && parsedTimeout >= minTimeout && parsedTimeout <= maxTimeout);
+  const effectiveTimeout = timeoutValid ? parsedTimeout : savedTimeout;
+
   const dirty =
     preset !== (cfg.preset ?? '')
     || mode !== (cfg.mode ?? '')
+    || effectiveTimeout !== savedTimeout
     || models.length !== (cfg.models ?? []).length
     || models.some((k: string, idx: number) => k !== (cfg.models ?? [])[idx]);
 
   const save = (): void => {
-    void ops.run(id, { what: 'council', preset, mode, models });
+    if (!timeoutValid) return;
+    void ops.run(id, { what: 'council', preset, mode, models, timeout: parsedTimeout });
   };
 
   const presetOpts = cfg.presets ?? [
@@ -444,6 +460,59 @@ const CouncilDefaultsSection: React.FC<{
             </button>
           ))}
         </div>
+      </div>
+      <div className="mc-opts-row" style={{ marginTop: 8, flexWrap: 'wrap', gap: 6 }}>
+        <span className="mc-opts-label">单轮超时</span>
+        <div className="mc-seg" role="group" aria-label="单轮发言超时快捷档位" data-testid="settings-council-timeout-presets">
+          <button
+            type="button"
+            className={trimmedTimeout === '' ? 'on' : undefined}
+            disabled={busy}
+            onClick={() => setTimeoutInput('')}
+          >
+            默认（{defaultTimeout}s）
+          </button>
+          {timeoutPresets.map((sec: number) => (
+            <button
+              type="button"
+              key={sec}
+              className={timeoutValid && parsedTimeout === sec ? 'on' : undefined}
+              disabled={busy}
+              onClick={() => setTimeoutInput(String(sec))}
+            >
+              {sec}s
+            </button>
+          ))}
+        </div>
+        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
+          <input
+            type="number"
+            min={minTimeout}
+            max={maxTimeout}
+            step={10}
+            value={timeoutInput}
+            placeholder={String(defaultTimeout)}
+            disabled={busy}
+            aria-label="单轮发言超时（秒）"
+            data-testid="settings-council-timeout-input"
+            onChange={(e: React.ChangeEvent<HTMLInputElement>) => setTimeoutInput(e.target.value)}
+            style={{
+              width: 74,
+              padding: '3px 6px',
+              borderRadius: 6,
+              border: '1px solid var(--border)',
+              background: 'var(--bg-subtle, transparent)',
+              color: 'inherit',
+              fontSize: 12,
+            }}
+          />
+          <span>秒（{minTimeout}–{maxTimeout}）</span>
+        </label>
+        {!timeoutValid ? (
+          <span style={{ fontSize: 12, color: 'var(--danger, #d9534f)' }} data-testid="settings-council-timeout-error">
+            请输入 {minTimeout}–{maxTimeout} 之间的整数秒，或留空使用默认
+          </span>
+        ) : null}
       </div>
       <div className="mc-field" style={{ marginTop: 10 }}>
         <div className="mc-field-lbl">
@@ -552,7 +621,7 @@ const CouncilDefaultsSection: React.FC<{
         <button
           type="button"
           className="btn sm pri"
-          disabled={busy || !dirty}
+          disabled={busy || !dirty || !timeoutValid}
           onClick={save}
           data-testid="settings-council-save"
         >
