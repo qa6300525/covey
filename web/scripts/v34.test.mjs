@@ -192,3 +192,47 @@ test('自动回看绑定会话：revisit_now 门控、侧栏紧凑徽标、两�
     assert.ok('error' in S.revisitNowShape(payload, topic, project), JSON.stringify([payload, topic, project]));
   }
 });
+
+test('回归：取消旧预约后紧接新预约时操作按钮不消失，且副节点按自身能力清单门控立即看', () => {
+  // 1) 取消旧预约 (set_at=100) 后切到新预约 (set_at=200)，本地取消/触发态必须按预约标识隔离
+  const oldMark = V.revisitMark('t1', 100);
+  const newMark = V.revisitMark('t1', 200);
+  const opsBoth = ['say', 'revisit_cancel', 'revisit_now'];
+  const newRevisit = { at: NOW + 600, set_at: 200, what: '新预约' };
+  const afterCancelOld = V.revisitActionState(opsBoth, newRevisit, newMark, {
+    cancelPhase: 'done', cancelMark: oldMark, nowPhase: 'done', nowMark: oldMark,
+  });
+  assert.equal(afterCancelOld.showNow, true);
+  assert.equal(afterCancelOld.showCancel, true);
+  assert.equal(afterCancelOld.nowDone, false);
+  const sameCancelled = V.revisitActionState(opsBoth, { at: NOW + 600, set_at: 100, what: '旧预约' }, oldMark, {
+    cancelPhase: 'done', cancelMark: oldMark, nowPhase: 'idle', nowMark: '',
+  });
+  assert.equal(sameCancelled.showNow, false);
+  assert.equal(sameCancelled.showCancel, false);
+
+  // TopicPage 的 RevisitBanner key 需包含 set_at，且 V34Bits 不再直接用未隔离的 cancelOp.phase !== 'done'
+  const topicPage = readFileSync(join(CV, 'TopicPage.tsx'), 'utf8');
+  assert.match(topicPage, /key=\{`rev:\$\{key\}:\$\{t\.revisit\.set_at/u);
+  const bits = readFileSync(join(CV, 'V34Bits.tsx'), 'utf8');
+  const banner = bits.slice(bits.indexOf('export const RevisitBanner'));
+  assert.match(banner, /revisitActionState\(/u);
+
+  // 2) 多节点能力隔离：主节点支持 revisit_now，旧版副节点仅支持 revisit_cancel，副节点不得回退读主节点 ops
+  const peerSettings = {
+    'node:gpu1': { data: { ops: ['say', 'revisit_cancel'] } },
+    'node:gpu2': { data: { ops: ['say', 'revisit_cancel', 'revisit_now'] } },
+  };
+  const gpu1Ops = V.opsForTopic(opsBoth, peerSettings, 'node:gpu1');
+  assert.equal(V.canCancelRevisit(gpu1Ops, newRevisit), true);
+  assert.equal(V.canTriggerRevisitNow(gpu1Ops, newRevisit), false);
+  const gpu2Ops = V.opsForTopic(opsBoth, peerSettings, 'node:gpu2');
+  assert.equal(V.canTriggerRevisitNow(gpu2Ops, newRevisit), true);
+  const unloadedPeerOps = V.opsForTopic(opsBoth, {}, 'node:gpu1');
+  assert.equal(V.canTriggerRevisitNow(unloadedPeerOps, newRevisit), false);
+  assert.equal(V.canTriggerRevisitNow(V.opsForTopic(opsBoth, peerSettings, undefined), newRevisit), true);
+  // V34Bits 中 RevisitBanner 与 LaterLine 均按话题所属节点取 ops，而不是直接读主节点 useOps()
+  const revisitSection = bits.slice(bits.indexOf('export const LaterLine'), bits.indexOf('export const DraftLines'));
+  assert.match(revisitSection, /useTopicOps\(/u);
+  assert.doesNotMatch(revisitSection, /const ops = useOps\(\)/u);
+});

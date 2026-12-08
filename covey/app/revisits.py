@@ -224,7 +224,8 @@ def settle(log, state, record, now=None) -> None:
             quiet.extend([True] if mine and records.unchanged(checkpoint) else [])  # The turn ``silent`` kept back.
             return records.armed(topic, chat, want, by=job_key(message, record.get("job_id")), round_=round_, now=now)
         if not mine:
-            if (data and status == "done" and data.get("state") == records.PENDING and float(data.get("due_at") or 0) <= now
+            if (data and status == "done" and data.get("state") == records.PENDING and not data.get("triggered_at")
+                    and float(data.get("due_at") or 0) <= now
                     and ended_at(record) > float(data.get("set_at") or 0)):
                 said.append(f"revisit dropped topic={topic[-8:]}: the owner moved on past its time")
                 return None  # Its time passed and the owner has been through the topic himself since: nothing is left to wake.

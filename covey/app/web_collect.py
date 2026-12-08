@@ -1846,8 +1846,12 @@ def later_and_drafts(state, topic) -> dict:
                     "set_at": found.get("set_at"), "running": found.get("state") == revisits.FIRED,
                     "round": max(1, int(found.get("round") or 1)), "max_round": revisits.MAX_ROUND}
             mins = found.get("minutes")
-            if not isinstance(mins, bool) and isinstance(mins, (int, float)) and math.isfinite(mins) and mins > 0:
-                item["minutes"] = mins
+            if not isinstance(mins, bool) and isinstance(mins, (int, float)):
+                try:
+                    if math.isfinite(mins) and mins > 0:
+                        item["minutes"] = mins
+                except OverflowError:
+                    pass
             prog = revisits.clean_progress(found.get("progress"))
             if prog is not None:
                 item["progress"] = prog

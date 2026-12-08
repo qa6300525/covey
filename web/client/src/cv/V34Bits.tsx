@@ -4,14 +4,15 @@ import { CalendarClock, Loader2, Play, RefreshCw, Send } from 'lucide-react';
 import { toast } from 'sonner';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import type { OutboxRequest, OwnerSendDraft, RoomResponse, SnapshotProject, SnapshotTopic, TurnsResponse, TurnView } from '@shared/api.interface';
-import { newOpId, ROOM_KEY, turnsKey, useSettings } from '@client/src/hooks/use-workbench';
+import { peerUrlForTopic } from '@client/src/api/peer';
+import { newOpId, ROOM_KEY, turnsKey, useAllPeerSettings, useSettings } from '@client/src/hooks/use-workbench';
 import { opWords } from './opWords';
 import { canFinish, canStop, isHalted } from './projectData';
 import { TopicBadge } from './RoleAvatar';
 import { useOutboxOp, type OpResult, type OutboxOp } from './sendOp';
 import { useTick } from './ui';
 import {
-  canCancelRevisit, canDo, canTriggerRevisitNow, draftWords, revisitBadgeInfo, revisitBarHeadline, revisitMark, revisitProgressInfo, revisitWords,
+  canCancelRevisit, canDo, draftWords, opsForTopic, revisitActionState, revisitBadgeInfo, revisitBarHeadline, revisitMark, revisitProgressInfo, revisitWords,
 } from './v34';
 
 /* 数据约定 v34 在网页上的几样：专项的收尾、停止，到点回来看，等你在飞书确认的代发草稿，记忆的「不对」。
@@ -20,6 +21,14 @@ import {
 /** 这个 Covey 认的网页操作（v34 settings.ops）；旧 Covey 是 undefined */
 export function useOps(): readonly string[] | undefined {
   return useSettings().data?.data?.ops;
+}
+
+/** 按话题所属节点取它的 settings.ops：副节点话题只读该副节点的 ops，不回退主节点 */
+export function useTopicOps(topicKey?: string | null, node?: string | null): readonly string[] | undefined {
+  const localOps = useSettings().data?.data?.ops;
+  const peerSettings = useAllPeerSettings().data;
+  const peerUrl: string | undefined = peerUrlForTopic(topicKey) ?? (node ? `node:${node}` : undefined);
+  return opsForTopic(localOps, peerSettings, peerUrl);
 }
 
 type ProjectKind = 'finish' | 'stop' | 'again';
@@ -140,33 +149,37 @@ function useCancelled(): ReadonlySet<string> {
     () => cancelledRevisits,
   );
 }
-type LaterTopic = Pick<SnapshotTopic, 'key' | 'revisit'>;
+type LaterTopic = Pick<SnapshotTopic, 'key' | 'revisit' | 'node'>;
 const stillLater = (t: LaterTopic, gone: ReadonlySet<string>): boolean => !!t.revisit && !gone.has(revisitMark(t.key, t.revisit.set_at));
 
 /** Covey 定时回看（话题总览、看板的一行）：“Covey 将于 21:40 自动回看：CI 跑完没有”，后面有「取消」（Covey 认 revisit_cancel、还没开始回看时）。
  * 取消的是这一条（带 set_at）：已经回看过、取消过或换了新的，Covey 回明确的话，页面照回执写；办好后这一行消失 */
 export const LaterLine: React.FC<{ t: LaterTopic }> = ({ t }) => {
   const now: number = useTick(30000);
-  const ops = useOps();
+  const ops = useTopicOps(t.key, t.node);
   const op = useOutboxOp();
+  const [cancelledMark, setCancelledMark] = useState<string>('');
   const gone: ReadonlySet<string> = useCancelled();
   if (!stillLater(t, gone) || !t.revisit) return null;
   const r = t.revisit;
+  const mark: string = revisitMark(t.key, r.set_at);
+  const sameCancel: boolean = cancelledMark === mark;
   return (
     <span className="v34-later">
       <CalendarClock />
       <span className="v34-lt">{revisitWords(r, now)}</span>
-      {canCancelRevisit(ops, r) && op.phase !== 'done' ? (
-        <button type="button" className="btn sm txt v34-cancel" disabled={op.busy} title="不让 Covey 到点自动回看这个话题"
+      {canCancelRevisit(ops, r) && !(sameCancel && op.phase === 'done') ? (
+        <button type="button" className="btn sm txt v34-cancel" disabled={sameCancel && op.busy} title="不让 Covey 到点自动回看这个话题"
           onClick={() => {
+            setCancelledMark(mark);
             void op.run({ op_id: newOpId(), kind: 'revisit_cancel', topic_key: t.key, payload: { set_at: r.set_at } }).then((res: OpResult) => {
-              if (res.phase === 'done') putCancelled(revisitMark(t.key, r.set_at));
+              if (res.phase === 'done') putCancelled(mark);
             });
           }}>
           取消
         </button>
       ) : null}
-      {op.line && op.phase !== 'done' ? <span className={`t3 v34-said${op.phase === 'failed' || op.phase === 'unsent' ? ' bad' : ''}`} role="status">{op.line}</span> : null}
+      {sameCancel && op.line && op.phase !== 'done' ? <span className={`t3 v34-said${op.phase === 'failed' || op.phase === 'unsent' ? ' bad' : ''}`} role="status">{op.line}</span> : null}
     </span>
   );
 };
@@ -187,23 +200,29 @@ export const RevisitRowBadge: React.FC<{ t: LaterTopic }> = ({ t }) => {
 /** 会话顶部常驻「自动回看条」（桌面与移动端折叠态也直接可见）：下次更新时间/实时倒计时/第几次、what 摘要、两层进度条（外部任务进度优先，无时退化为时间等待进度），右侧「立即看」「取消」轻按钮 */
 export const RevisitBanner: React.FC<{ t: LaterTopic | undefined }> = ({ t }) => {
   const now: number = useTick(15000);
-  const ops = useOps();
+  const ops = useTopicOps(t?.key, t?.node);
   const cancelOp = useOutboxOp();
   const nowOp = useOutboxOp();
   const gone: ReadonlySet<string> = useCancelled();
+  const [cancelledMark, setCancelledMark] = useState<string>('');
   const [triggeredMark, setTriggeredMark] = useState<string>('');
   if (!t || !stillLater(t, gone) || !t.revisit) return null;
   const r = t.revisit;
   const mark: string = revisitMark(t.key, r.set_at);
   const prog = revisitProgressInfo(r, now);
   const headline: string = revisitBarHeadline(r, now);
-  const showNow: boolean = canTriggerRevisitNow(ops, r) && cancelOp.phase !== 'done';
-  const showCancel: boolean = canCancelRevisit(ops, r) && cancelOp.phase !== 'done';
-  const nowBusy: boolean = nowOp.busy || cancelOp.busy;
-  const nowDone: boolean = triggeredMark === mark && nowOp.phase === 'done';
-  const receipt: { line: string; bad: boolean } | null = cancelOp.line && cancelOp.phase !== 'done'
+  const { nowDone, showNow, showCancel } = revisitActionState(ops, r, mark, {
+    cancelPhase: cancelOp.phase,
+    cancelMark: cancelledMark,
+    nowPhase: nowOp.phase,
+    nowMark: triggeredMark,
+  });
+  const sameCancel: boolean = cancelledMark === mark;
+  const sameNow: boolean = triggeredMark === mark;
+  const nowBusy: boolean = (sameNow && nowOp.busy) || (sameCancel && cancelOp.busy);
+  const receipt: { line: string; bad: boolean } | null = sameCancel && cancelOp.line && cancelOp.phase !== 'done'
     ? { line: cancelOp.line, bad: cancelOp.phase === 'failed' || cancelOp.phase === 'unsent' }
-    : nowOp.line
+    : sameNow && nowOp.line
       ? { line: nowOp.line, bad: nowOp.phase === 'failed' || nowOp.phase === 'unsent' }
       : null;
   const pct: number | null = prog.ratio === null ? null : Math.round(prog.ratio * 100);
@@ -265,6 +284,7 @@ export const RevisitBanner: React.FC<{ t: LaterTopic | undefined }> = ({ t }) =>
               disabled={nowBusy}
               title="不让 Covey 到点自动回看这个话题"
               onClick={() => {
+                setCancelledMark(mark);
                 void cancelOp.run({ op_id: newOpId(), kind: 'revisit_cancel', topic_key: t.key, payload: { set_at: r.set_at } }).then((res: OpResult) => {
                   if (res.phase === 'done') putCancelled(mark);
                 });

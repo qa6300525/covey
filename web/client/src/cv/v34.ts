@@ -134,6 +134,33 @@ export function revisitBarHeadline(r: TopicRevisit, now: number): string {
   return r.at <= now ? `已到点，即将自动回看${roundBit}` : `下次自动回看 ${when}（${countdown}）${roundBit}`;
 }
 
+/** 按话题所属节点解析操作能力清单：副节点只看该副节点自己的 settings.ops，绝不回退读主节点 ops */
+export function opsForTopic(
+  localOps: readonly string[] | null | undefined,
+  peerSettingsMap: Readonly<Record<string, { data?: { ops?: readonly string[] } } | null | undefined>> | null | undefined,
+  peerUrl: string | undefined,
+): readonly string[] | undefined {
+  if (peerUrl) return peerSettingsMap?.[peerUrl]?.data?.ops;
+  return localOps ?? undefined;
+}
+
+/** 按预约标识（topicKey@set_at）隔离本地取消与立即看状态，避免取消旧预约后同一会话新预约缺操作按钮 */
+export function revisitActionState(
+  ops: readonly string[] | null | undefined,
+  r: TopicRevisit | undefined,
+  mark: string,
+  state: { cancelPhase: string; cancelMark: string; nowPhase: string; nowMark: string },
+): { cancelDone: boolean; nowDone: boolean; showNow: boolean; showCancel: boolean } {
+  const cancelDone: boolean = !!mark && state.cancelMark === mark && state.cancelPhase === 'done';
+  const nowDone: boolean = !!mark && state.nowMark === mark && state.nowPhase === 'done';
+  return {
+    cancelDone,
+    nowDone,
+    showNow: canTriggerRevisitNow(ops, r) && !cancelDone,
+    showCancel: canCancelRevisit(ops, r) && !cancelDone,
+  };
+}
+
 /** 一条代发草稿的那句话：“→ 张三：周报已更新…”，没发出去的说一声 */
 export function draftWords(d: OwnerSendDraft): string {
   const to: string = d.to ? `→ ${d.to}` : '→ 收件人待定';

@@ -53,7 +53,10 @@ def _clean_number(value):
     """A finite non-bool number (int if whole, else rounded float), or None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    val = float(value)
+    try:
+        val = float(value)
+    except (OverflowError, ValueError, TypeError):
+        return None
     if not math.isfinite(val):
         return None
     return int(val) if val.is_integer() else round(val, 2)
@@ -86,9 +89,9 @@ def wanted(checkpoint) -> dict | None:
         return None
     try:
         minutes = float(raw.get("minutes"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    if minutes != minutes:  # NaN
+    if not math.isfinite(minutes):
         return None
     look = " ".join(str(raw.get("look") or "").split())[:LOOK_CHARS]
     out = {"minutes": min(max(minutes, MIN_MINUTES), MAX_MINUTES), "look": look}
@@ -165,7 +168,8 @@ def cancel(state_dir, topic_id, set_at) -> bool:
 
 
 def trigger_now(state_dir, topic_id, set_at, now=None) -> bool:
-    """Pull a matching PENDING revisit's ``due_at`` forward to ``now`` (guarded by ``set_at``); whether it was updated."""
+    """Pull a matching PENDING revisit's ``due_at`` forward to ``now`` (guarded by ``set_at``) and mark ``triggered_at``
+    so an in-flight ordinary turn finishing right after does not mistake it for an expired watch; whether it was updated."""
     now = time.time() if now is None else float(now)
     moved = []
 
@@ -174,10 +178,10 @@ def trigger_now(state_dir, topic_id, set_at, now=None) -> bool:
                 and abs(float(record.get("set_at") or 0) - float(set_at)) < 0.001):
             due = float(record.get("due_at") or now)
             moved.append(True)
-            return {**record, "due_at": min(due, now)}
+            return {**record, "due_at": min(due, now), "triggered_at": now}
         return record or None
     try:
         change(state_dir, topic_id, edit)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
     return bool(moved)

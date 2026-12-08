@@ -244,14 +244,14 @@ const TopicPage: React.FC = () => {
               onExpand={() => setOvState('open')}
               onCollapse={() => setOvState('closed')}
             />
-            {t?.revisit ? <RevisitBanner key={`rev:${key}`} t={t} /> : null}
+            {t?.revisit ? <RevisitBanner key={`rev:${key}:${t.revisit.set_at ?? ''}`} t={t} /> : null}
           </div>
         ) : (
           <>
             <MobileStatus key={`mstat:${key}`} topicKey={key} />
             {t?.revisit ? (
               <div className="a-ovwrap a-mrev">
-                <RevisitBanner key={`rev:${key}`} t={t} />
+                <RevisitBanner key={`rev:${key}:${t.revisit.set_at ?? ''}`} t={t} />
               </div>
             ) : null}
           </>

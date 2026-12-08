@@ -198,6 +198,16 @@ class LaterAndDraftsTest(WebCase):
                                           "round": 3, "max_round": 24, "minutes": 15,
                                           "progress": {"done": 34, "total": 77, "label": "评测"}})
 
+    def test_revisit_with_overflow_progress_or_minutes_degrades_gracefully(self):
+        pending = {"state": revisits.PENDING, "due_at": 1800000000.0, "set_at": 1799999100.0, "look": "看训练",
+                   "round": 2, "minutes": 10 ** 309, "progress": {"done": 10 ** 309, "total": 100}}
+        with mock.patch.object(revisits, "enabled", return_value=True), mock.patch.object(revisits, "read", return_value=pending), \
+                mock.patch.object(web_collect.revisit_rules, "ordinary", return_value=True), \
+                mock.patch.object(web_collect.owner_send, "enabled", return_value=False):
+            out = web_collect.later_and_drafts(self.state, TOPIC)
+        self.assertEqual(out["revisit"], {"at": 1800000000, "what": "看训练", "set_at": 1799999100.0, "running": False,
+                                          "round": 2, "max_round": 24})
+
     def test_off_or_nothing_pending_adds_nothing(self):
         with mock.patch.object(revisits, "enabled", return_value=False), mock.patch.object(web_collect.owner_send, "enabled", return_value=False):
             self.assertEqual(web_collect.later_and_drafts(self.state, TOPIC), {})
