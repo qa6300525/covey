@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from covey.app import butler_topics, project_loop
+from covey.app.runtime import Runtime
 from covey.app.scheduled_topics import ScheduledTopics
 from covey.core import projects
 from covey.core import scheduled_topics as records
@@ -27,6 +28,7 @@ class ScheduledTopicsCoreTest(unittest.TestCase):
     def test_disabled_by_default(self):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("COVEY_SCHEDULED_TOPICS", None)
+            os.environ.pop("LARK_BRIDGE_SCHEDULED_TOPICS", None)
             self.assertFalse(records.enabled())
             self.assertIsNone(records.config_path("/tmp/state"))
 
@@ -68,7 +70,7 @@ class ScheduledTopicsAppTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.state_dir = Path(self.tmp.name)
         self.logs = []
-        self.runtime = SimpleNamespace(log=self.logs.append, stop_event=SimpleNamespace(wait=lambda _t: True))
+        self.runtime = SimpleNamespace(log=self.logs.append, shutdown=SimpleNamespace(wait=lambda _t: True))
         self.ctx = SimpleNamespace(state_dir=self.state_dir)
         self.chat_id = "oc_owner_chat"
         self.env = SimpleNamespace(state_dir=self.state_dir, chat=lambda: self.chat_id)
@@ -206,6 +208,21 @@ class ScheduledTopicsAppTest(unittest.TestCase):
             project_loop.reset_wakes(self.state_dir, pid)
             proj = projects.read_record(self.state_dir, pid)
             self.assertEqual(proj["wakes"]["streak"], 0)
+
+    def test_worker_loop_uses_real_runtime_shutdown(self):
+        runtime = Runtime(script_path=Path(__file__))
+        feature = ScheduledTopics(runtime, self.env)
+        ticked = []
+
+        def fake_tick(_ctx):
+            ticked.append(True)
+            runtime.shutdown.set()
+
+        with mock.patch("covey.app.scheduled_topics.START_WAIT", 0), \
+             mock.patch("covey.app.scheduled_topics.TICK", 0.01), \
+             mock.patch.object(feature, "tick", side_effect=fake_tick):
+            feature._loop(self.ctx)
+        self.assertEqual(ticked, [True])
 
 
 if __name__ == "__main__":

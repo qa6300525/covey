@@ -45,7 +45,7 @@ class ScheduledTopics:
         return (("scheduled-topics", self._loop),)
 
     def _loop(self, ctx) -> None:
-        if self.runtime.stop_event.wait(START_WAIT):
+        if self.runtime.shutdown.wait(START_WAIT):
             return
         every(self.runtime, TICK, self.tick, args=(ctx,), isolate="scheduled-topics")
 
