@@ -321,7 +321,7 @@
                   "type": "object",
                   "properties": {
                     "node": { "type": "string" },
-                    "synced_at": { "type": "string" },
+                    "synced_at": { "type": "string", "nullable": true },
                     "total": { "type": "number" },
                     "truncated": { "type": "boolean" },
                     "topics": { "type": "array", "items": { "type": "object" } },
@@ -354,12 +354,12 @@
                   "type": "object",
                   "properties": {
                     "node": { "type": "string" },
-                    "synced_at": { "type": "string" },
+                    "synced_at": { "type": "string", "nullable": true },
                     "total_turns": { "type": "number" },
                     "turns_truncated": { "type": "boolean" },
                     "topic": { "type": "object" },
                     "turns": { "type": "array", "items": { "type": "object" } },
-                    "question": { "type": "object" },
+                    "question": { "type": "object", "nullable": true },
                     "outbox": { "type": "array", "items": { "type": "object" } }
                   },
                   "required": ["node", "total_turns", "turns_truncated", "topic", "turns", "outbox"]
@@ -388,7 +388,7 @@
                   "type": "object",
                   "properties": {
                     "node": { "type": "string" },
-                    "synced_at": { "type": "string" },
+                    "synced_at": { "type": "string", "nullable": true },
                     "q": { "type": "string" },
                     "hits": { "type": "array", "items": { "type": "object" } }
                   },
