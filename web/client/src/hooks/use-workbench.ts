@@ -118,15 +118,23 @@ export function afterOf(prev: TurnsResponse | undefined): number | null {
   return live ? Math.min(maxSeq, live.seq - 1) : maxSeq;
 }
 
+/** 节点清单的内容签名（按 url + label 比较，避免 React Query 结构共享导致引用不等而反复失效设置缓存） */
+function mePeersSig(me: WorkbenchMe | null | undefined): string {
+  if (!me) return '';
+  return peersOfMe(me)
+    .map((p: PeerInfo) => `${p.url}=${p.label}`)
+    .join('\n');
+}
+
 export async function fetchMerged(qc: QueryClient, key: string): Promise<TurnsResponse> {
   const prev: TurnsResponse | undefined = qc.getQueryData<TurnsResponse>(turnsKey(key));
   const after: number | null = afterOf(prev);
   // since：排在在跑那一轮前面、后来才补全的行（你那一行的图后传上来）也要换新的；只按 after 取，它们要刷新页面才看得到（2026-11-28 T932）
   const res: TurnsResponse = await fetchTurns(key, after, prev?.cursor ?? null);
-  // 若 fetchTurns 遇到新接入节点刷新了 /api/me，同步最新节点清单进 React Query 缓存，驱动页头与配置栏立即显示配置机名
+  // 仅当 /api/me 返回的节点清单内容真正变化时（如新接入节点或配置机名更新），才同步 ME_KEY 并触发一次设置刷新
   const latestMe = getLatestMe();
   const cachedMe = qc.getQueryData<WorkbenchMe>(ME_KEY);
-  if (latestMe && latestMe !== cachedMe) {
+  if (latestMe && mePeersSig(latestMe) !== mePeersSig(cachedMe)) {
     qc.setQueryData<WorkbenchMe>(ME_KEY, latestMe);
     void qc.invalidateQueries({ queryKey: PEER_SETTINGS_KEY });
   }

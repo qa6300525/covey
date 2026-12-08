@@ -1386,3 +1386,93 @@ test('T244 #4648 回归 2：同标签页直达新节点刷新 /api/me 拿到配�
   assert.equal(secondFallback.topic.workspace, '数据机 unknown-peer / late-ws');
   assert.equal(displayWorkspaceForNode(secondFallback.topic.workspace, topicNodeInfo(secondFallback.topic)), 'late-ws');
 });
+
+test('T244 #4668 回归：节点清单稳定后空闲轮询 fetchMerged 不因结构共享引用差异重复失效 PEER_SETTINGS_KEY', async () => {
+  resetPeerRegistry();
+  const webRoot = path.resolve(import.meta.dirname, '..');
+  const ts = createRequire(path.join(webRoot, 'package.json'))('typescript');
+  const src = fs.readFileSync(path.join(webRoot, 'client/src/hooks/use-workbench.ts'), 'utf8');
+  const js = ts.transpileModule(src, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText;
+
+  let latestMe = { name: 'owner', peers: [{ label: '数据机 win-pc', url: 'node:win-pc' }] };
+  const hooks = {};
+  new Function('exports', 'require', js)(hooks, (k) => ({
+    '@tanstack/react-query': { keepPreviousData: () => {}, useMutation: () => {}, useQuery: () => {}, useQueryClient: () => ({}) },
+    react: { useEffect: () => {}, useMemo: (f) => f(), useRef: (v) => ({ current: v }) },
+    '@client/src/api/workbench': {
+      fetchAllPeerSettings: async () => ({}),
+      fetchMe: async () => latestMe,
+      fetchReport: async () => ({}),
+      fetchRoom: async () => ({}),
+      fetchSearch: async () => [],
+      fetchSettings: async () => null,
+      fetchStats: async () => ({}),
+      fetchSubagent: async () => ({}),
+      fetchTidy: async () => null,
+      fetchSnapshot: async () => ({}),
+      fetchTurns: async () => ({
+        topic: { key: 't-idle', kind: 'topic', title: 'Idle', state: '做完', round: 1, node: 'new-peer', workspace: '新接入评测机 / late-ws' },
+        turns: [{ key: 'turn-1', seq: 1, role: 'agent', status: 'done', body: 'ok' }],
+        question: null,
+        outbox: [],
+      }),
+      fetchUsage: async () => null,
+      getLatestMe: () => latestMe,
+      isActionBurstWindow: () => false,
+      postOutbox: async () => ({}),
+      postTopicArchive: async () => ({}),
+      postTopicTitle: async () => ({}),
+      ROOM_FIRST: 40,
+    },
+    '@client/src/api/peer': { isPeerTopic, peersOfMe, peerUrlForTopic },
+    '@client/src/cv/collab': { mergeCollabs: (a, b) => b ?? a },
+    '@client/src/cv/pollPlan': { ASIDE_TURNS_MS: 10000, subagentPollMs: () => 2500 },
+    '@client/src/cv/joinPlan': { applyPendingJoins: (x) => x },
+    '@client/src/cv/projectData': { askCounts: () => ({ waiting: 0, stopped: 0, stuck: 0 }), asks: () => [] },
+    '@client/src/data/roomFloor': { mergeOlderRoom: (x) => x, mergeRoomResponse: (x) => x, mergeTopicTurns: (_p, n) => n, olderRoomBefore: () => null },
+    '@client/src/cv/sendOp': { trackOp: () => {}, waitOutbox: async () => ({}) },
+  }[k]));
+
+  // 模拟 React Query 结构共享：每次 setQueryData 都存一份克隆对象（引用永远 !== latestMe）
+  const cache = new Map();
+  let setMeCalls = 0;
+  const invalidated = [];
+  const keyStr = (qk) => JSON.stringify(qk);
+  cache.set(keyStr(hooks.ME_KEY), structuredClone(latestMe));
+  const qc = {
+    getQueryData: (qk) => cache.get(keyStr(qk)),
+    setQueryData: (qk, val) => {
+      if (keyStr(qk) === keyStr(hooks.ME_KEY)) setMeCalls += 1;
+      cache.set(keyStr(qk), structuredClone(val));
+    },
+    invalidateQueries: ({ queryKey }) => {
+      invalidated.push(keyStr(queryKey));
+    },
+  };
+
+  // 1) 初始稳定态：即使 cachedMe 与 latestMe 引用不同，也不触发 setQueryData 或 invalidateQueries
+  await hooks.fetchMerged(qc, 't-idle');
+  assert.equal(setMeCalls, 0);
+  assert.equal(invalidated.length, 0);
+
+  // 2) 新节点接入导致 /api/me 清单变化：仅触发 1 次 ME_KEY 更新与 1 次 PEER_SETTINGS_KEY 失效
+  latestMe = {
+    name: 'owner',
+    peers: [
+      { label: '新接入评测机', url: 'node:new-peer' },
+      { label: '数据机 win-pc', url: 'node:win-pc' },
+    ],
+  };
+  await hooks.fetchMerged(qc, 't-idle');
+  assert.equal(setMeCalls, 1);
+  assert.deepEqual(invalidated, [keyStr(hooks.PEER_SETTINGS_KEY)]);
+
+  // 3) 清单稳定后连续 4 轮空闲详情轮询（引用仍不同）：0 次重复更新、0 次设置失效
+  for (let i = 0; i < 4; i += 1) {
+    await hooks.fetchMerged(qc, 't-idle');
+  }
+  assert.equal(setMeCalls, 1);
+  assert.equal(invalidated.length, 1);
+});
