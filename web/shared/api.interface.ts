@@ -841,6 +841,8 @@ export interface RunningNow {
 
 export interface SnapshotResponse {
   synced_at: string | null;
+  /** 多节点快照合并后保留的主节点自身同步时间（不借用副节点心跳） */
+  local_synced_at?: string | null;
   butler_key: string | null;
   projects: SnapshotProject[];
   topics: SnapshotTopic[];

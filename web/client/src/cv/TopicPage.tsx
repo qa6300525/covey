@@ -219,7 +219,8 @@ const TopicPage: React.FC = () => {
   const ui = useUi();
   const { data: snap } = useSnapshot();
   const { data } = useTurns(key);
-  const t: SnapshotTopic | undefined = snap?.topics.find((x: SnapshotTopic) => x.key === key);
+  const t: SnapshotTopic | undefined =
+    snap?.topics.find((x: SnapshotTopic) => x.key === key) ?? (data?.topic as SnapshotTopic | undefined);
   const turns: TurnView[] = data?.turns ?? [];
   const last: TurnView | undefined = lastAgent(turns);
   const running: boolean = (!!t && isRunning(t)) || turns.some((x: TurnView) => x.status === 'running');

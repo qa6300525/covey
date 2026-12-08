@@ -301,7 +301,7 @@ export function useLaunchBox(): LaunchBox | null {
   );
   const nodes: LaunchNodeOption[] = buildLaunchNodes({
     localAvailable: !!localLaunch,
-    localLastSync: snap?.synced_at ?? settings?.at,
+    localLastSync: snap ? (snap.local_synced_at !== undefined ? snap.local_synced_at : snap.synced_at) : settings?.at,
     peers: safePeers,
     peerAvailable,
     peerLastSyncByUrl,
@@ -320,13 +320,17 @@ export function useLaunchBox(): LaunchBox | null {
         : undefined;
 
   const selectNode = (nextPeerUrl: string | null): void => {
+    // 发送进行中/等待回执期间禁止切节点或重置发送状态，防止同一草稿重复入队
+    if (phase === 'sending') return;
+    // 点击当前已选中的节点直接 no-op
+    if (nextPeerUrl === (boundPeerUrl ?? null)) return;
     setMessage('');
     setPhase('idle');
     if (nextPeerUrl === null) {
       if (localLaunch) {
         put({ touched: { ...localLaunch.preselect }, targetPeerUrl: null });
       } else {
-        put({ targetPeerUrl: null });
+        put({ touched: { ...sel, workspace: '' }, targetPeerUrl: null });
       }
       return;
     }
@@ -335,11 +339,16 @@ export function useLaunchBox(): LaunchBox | null {
       put({ touched: { ...nextEntry.normalized.preselect }, targetPeerUrl: nextPeerUrl });
       return;
     }
-    put({ targetPeerUrl: nextPeerUrl });
+    put({ touched: { ...sel, workspace: '' }, targetPeerUrl: nextPeerUrl });
   };
 
   const edit = (f: (d: LaunchData, s: Sel) => Sel): void => {
     const rawNext: Sel = f(data, sel);
+    // 仅当修改了工作区时才按工作区反推目标节点；改思考预算/模型/Harness 等配置必须保持当前已选机器节点，不得被旧工作区改写
+    if (rawNext.workspace === sel.workspace) {
+      put({ touched: rawNext });
+      return;
+    }
     const nextPeer = resolvePeerForWs(rawNext.workspace);
     const nextIsLocal: boolean = localWsNames.has(rawNext.workspace);
     // 只有明确匹配到副节点或本机工作区时才锁定 targetPeerUrl；冷启动节点尚未发现时置为 undefined 待恢复后自动重绑

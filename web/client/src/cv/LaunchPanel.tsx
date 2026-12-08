@@ -29,6 +29,7 @@ import './picker.css';
  *  fixedPlace（v36，负责人的换配置）：不画工作区、运行方式两行，选择里照带原值（负责人留在它读的地方） */
 export type PanelBox = Pick<LaunchBox, 'data' | 'sel' | 'edit' | 'setRedaction' | 'peerUrl'> & {
   fixedPlace?: boolean;
+  phase?: LaunchBox['phase'];
   nodes?: LaunchNodeOption[];
   selectedNodeKey?: string;
   selectedNodeLabel?: string;
@@ -157,6 +158,7 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
                         type="button"
                         role="radio"
                         aria-checked={on}
+                        disabled={box.phase === 'sending'}
                         className={`mp-seg-btn mp-node-btn${on ? ' on' : ''}${n.online ? '' : ' off'}`}
                         title={n.statusDetail}
                         onClick={() => box.selectNode?.(n.peerUrl)}
@@ -176,6 +178,7 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
                   searchable
                   searchPlaceholder="搜索机器节点…"
                   showHealthDot
+                  disabled={box.phase === 'sending'}
                   options={nodeChoices.map((n: LaunchNodeOption) => ({
                     value: n.key,
                     text: n.label,

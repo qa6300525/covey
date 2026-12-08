@@ -293,6 +293,7 @@ export function mergeSnapshots(
     topics: [...local.topics, ...peerTopics],
     questions: [...local.questions, ...peerQuestions],
     synced_at: newerIso(local.synced_at, peerSnap.synced_at),
+    local_synced_at: local.local_synced_at !== undefined ? local.local_synced_at : local.synced_at,
     ...(asks ? { asks } : {}),
   };
 }
