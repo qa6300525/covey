@@ -1052,10 +1052,60 @@ class FeishuResponseOnlyModeTest(unittest.TestCase):
             self.assertIn("不用", sent_card_json)
             sent_calls.clear()
 
-            # 3. tidy_proposals.send_proposal & tidy_run.send_tidy: suppressed
-            tp = tidy_proposals.ProposalCards(runtime, messenger, voice, SimpleNamespace(), SimpleNamespace(), SimpleNamespace())
-            self.assertEqual(tp.send_proposal(ctx, "oc_1", {"id": "prop12345678", "topics": []}), "")
-            tr = tidy_run.Runs(runtime, messenger, voice, SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), tp)
+            # 3. tidy_proposals.send_proposal & tidy_run.send_tidy: suppressed in Feishu,
+            #    AND web-only real-time CREATE proposal stays visible in waiting() and decidable via TidyWeb.decide()
+            from covey.app import tidy_clicks, tidy_state, tidy_web
+            from covey.core import project_proposals
+            words_stub = SimpleNamespace(
+                topic_rows=lambda *_a, **_kw: [],
+                row_item=lambda _ctx, rec: {
+                    "id": rec["id"],
+                    "kind": rec["kind"],
+                    "tag": "新建",
+                    "verb": "建专项",
+                    "headline": rec.get("name", ""),
+                    "from": "",
+                    "topics": [],
+                },
+            )
+            tp = tidy_proposals.ProposalCards(runtime, messenger, voice, SimpleNamespace(), words_stub, SimpleNamespace())
+            t_a, t_b = "a" * 64, "b" * 64
+            saved_prop, _ = project_proposals.put_proposal(
+                state,
+                {
+                    "id": "a1b2c3d4e5f60718",
+                    "kind": project_proposals.CREATE,
+                    "name": "新专项提议",
+                    "topics": [t_a, t_b],
+                    "state": project_proposals.OPEN,
+                    "created_at": 1000.0,
+                },
+            )
+            self.assertEqual(tp.send_proposal(ctx, "oc_1", saved_prop), "")
+            self.assertEqual(sent_calls, [])
+            # Visible in project_proposals.waiting() and TidyWeb.web_view()
+            waiting_ids = [r["id"] for r in project_proposals.waiting(state)]
+            self.assertIn(saved_prop["id"], waiting_ids)
+
+            shared = tidy_state.TidyState()
+            tr = tidy_run.Runs(runtime, messenger, voice, SimpleNamespace(), shared, words_stub, SimpleNamespace(), tp)
+            clicks = tidy_clicks.Clicks(runtime, messenger, voice, shared, words_stub, SimpleNamespace(), tp, tr)
+            web_env = SimpleNamespace(state_dir=state, profile="p")
+            web_runtime = SimpleNamespace(
+                log=runtime.log,
+                access=SimpleNamespace(notify_chat=lambda: "oc_1", owner_chat=lambda: "oc_1"),
+            )
+            tw = tidy_web.WebSide(web_runtime, web_env, shared, words_stub, clicks)
+            view_before = tw.view()
+            self.assertEqual([p["id"] for p in view_before["proposals"]], [saved_prop["id"]])
+
+            # Decidable on web ("decline") -> persists DECLINED without needing a Feishu card or tidy run
+            ok, msg = tw.decide(saved_prop["id"], "decline")
+            self.assertTrue(ok, msg)
+            after_prop = project_proposals.read_proposal(state, saved_prop["id"])
+            self.assertEqual(after_prop.get("state"), project_proposals.DECLINED)
+            self.assertEqual(sent_calls, [])
+
             self.assertEqual(tr.send_tidy(ctx, "oc_1", "run1", {}), "")
             self.assertEqual(sent_calls, [])
 

@@ -122,7 +122,7 @@ class WebSide:
         own = str((record.get("card") or {}).get("message_id") or "")
 
         def _execute() -> str:
-            if record.get("kind") == proposals.CREATE and own:
+            if record.get("kind") == proposals.CREATE and (own or record.get("web_only") or record.get("held")):
                 return self.clicks.decide(ctx, chat, {}, {"kind": cards.CREATE_KIND if ok else cards.DECLINE_KIND, "proposal": pid},
                                           own, immediate=True)
             run = str(record.get("run") or "")
