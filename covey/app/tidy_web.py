@@ -96,7 +96,8 @@ class WebSide:
                     put(record, row["item"], run.get("run") or path.stem, row.get("note") or "")
         decided = [record for record in proposals.proposals(state, (proposals.DONE, proposals.FAILED, proposals.DECLINED,
                                                                      proposals.NEVER))
-                   if record.get("kind") == proposals.CREATE and (record.get("card") or {}).get("message_id")]
+                   if record.get("kind") == proposals.CREATE
+                   and ((record.get("card") or {}).get("message_id") or record.get("web_only") or record.get("held"))]
         for record in [*proposals.waiting(state), *decided]:
             if record["id"] not in seen and (record.get("state") == proposals.OPEN
                                              or now - float(record.get("decided_at") or 0) <= WEB_DECIDED_HOURS * 3600):
