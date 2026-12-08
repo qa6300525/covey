@@ -241,3 +241,66 @@ test('房间增量响应触及 ROOM_LEAD=60 上限截断时，不误删仍在库
   assert.equal(deleted.turns.some((t) => t.key === 'lead/1'), false);
   assert.equal(deleted.turns.length, 0);
 });
+
+test('满页截断时仅统计 agent 终态且按 seq 判定：owner 补充行和更小 seq 失败轮不得误杀/误结在途 running（T228/T159）', () => {
+  const runningTurn = {
+    ...turn('lead/10', 1000, '正在执行'),
+    topic_key: 'lead',
+    seq: 10,
+    role: 'agent',
+    status: 'running',
+    ended_at: 0,
+  };
+  const first = mergeRoomResponse(undefined, {
+    butler_key: 'butler',
+    turns: [runningTurn],
+    outbox: [],
+    cursor: 'p0',
+    has_more: false,
+  });
+
+  // 场景 1：满页 60 条全是 owner 补充行（含更晚时间与更大 seq）——绝不能把 owner/done 算作负责人完成信号
+  const ownerOnly60 = Array.from({ length: 60 }, (_, idx) => {
+    const seq = 11 + idx;
+    return {
+      ...turn(`lead/${seq}`, 1010 + idx, '主人补充'),
+      topic_key: 'lead',
+      seq,
+      role: 'owner',
+      status: 'done',
+    };
+  });
+  const afterOwner60 = mergeRoomResponse(first, {
+    butler_key: 'butler',
+    turns: ownerOnly60,
+    outbox: [],
+    cursor: 'p1',
+    has_more: false,
+  });
+  const kept = afterOwner60.turns.find((t) => t.key === 'lead/10');
+  assert.ok(kept, '满页全是 owner 补充时，在途 running 行不得被移除');
+  assert.equal(kept.status, 'running', 'owner/done 绝不能把在途 agent/running 误标为 done');
+
+  // 场景 2：失败旧轮 seq=9 的 ended_at=1001 晚于重试新轮 seq=10 的 started_at=1000，不得因 ±1s 钟差误结 seq=10
+  const failedOlderAndOwners = [
+    {
+      ...turn('lead/9', 990, '旧轮失败'),
+      topic_key: 'lead',
+      seq: 9,
+      role: 'agent',
+      status: 'failed',
+      ended_at: 1001,
+    },
+    ...ownerOnly60.slice(0, 59),
+  ];
+  const afterRetrySkew = mergeRoomResponse(first, {
+    butler_key: 'butler',
+    turns: failedOlderAndOwners,
+    outbox: [],
+    cursor: 'p2',
+    has_more: false,
+  });
+  const retryRow = afterRetrySkew.turns.find((t) => t.key === 'lead/10');
+  assert.ok(retryRow, '更小 seq 失败轮 ended_at=started_at+1 不得误删重试新轮');
+  assert.equal(retryRow.status, 'running', '更小 seq 失败轮 ended_at=started_at+1 不得把重试新轮误标为 done');
+});

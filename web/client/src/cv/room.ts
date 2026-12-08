@@ -98,6 +98,13 @@ interface Build {
   butler: string | null;
 }
 
+/** 快照兜底清理僵尸 running 气泡的时钟/竞态安全缓冲（秒），避免同秒或 ±1s 钟差误杀刚启动的新轮 */
+const STALE_SNAPSHOT_BUFFER_SEC = 5;
+
+function isFinishedAgentTurn(t: TurnView): boolean {
+  return t.role === 'agent' && t.status !== 'running' && t.status !== 'waiting';
+}
+
 /**
  * 排成一条线：
  * - 管家：全部轮次；你说的那句后面写交给了谁（取它后面紧跟的那条管家回答的 handed）。
@@ -121,24 +128,25 @@ export function buildRoom({ turns, outbox, snap, butler }: Build): RoomTurn[] {
     list.sort((a: TurnView, b: TurnView) => a.seq - b.seq);
     const lead: SnapshotProject | undefined = leads.get(key);
     const topicSnap: SnapshotTopic | undefined = topics.get(key);
-    let maxFinishedAt = 0;
+    let maxFinishedAgentSeq = 0;
     for (const item of list) {
-      if (item.role !== 'event' && item.status !== 'running') {
-        const at: number = turnAt(item);
-        if (at > maxFinishedAt) maxFinishedAt = at;
+      if (isFinishedAgentTurn(item) && item.seq > maxFinishedAgentSeq) {
+        maxFinishedAgentSeq = item.seq;
       }
     }
-    const isStaleRunning = (at: number): boolean => {
-      if (maxFinishedAt > at) return true;
-      if (lead && GONE_PROJECT[lead.status] && (lead.updated_at ?? 0) >= at) return true;
-      if (topicSnap && topicSnap.state !== '在做' && topicSnap.tone !== 'running' && topicSnap.tone !== 'queued'
-        && (topicSnap.updated_at ?? 0) > at) return true;
+    const topicRunning: boolean = !!topicSnap
+      && (topicSnap.state === '在做' || topicSnap.tone === 'running' || topicSnap.tone === 'queued');
+    const isStaleRunning = (seq: number, at: number): boolean => {
+      if (maxFinishedAgentSeq > seq) return true;
+      if (topicRunning || at <= 0) return false;
+      if (lead && GONE_PROJECT[lead.status] && (lead.updated_at ?? 0) > at + STALE_SNAPSHOT_BUFFER_SEC) return true;
+      if (topicSnap && (topicSnap.updated_at ?? 0) > at + STALE_SNAPSHOT_BUFFER_SEC) return true;
       return false;
     };
     list.forEach((t: TurnView, i: number) => {
       const row: RoomTurn = { ...t, topic_key: key, room_at: turnAt(t), orig_seq: t.seq };
       if (key === butler || lead) {
-        if (row.status === 'running' && isStaleRunning(row.room_at)) {
+        if (row.role === 'agent' && row.status === 'running' && isStaleRunning(row.orig_seq ?? row.seq, row.room_at)) {
           if (!row.body.trim() && !(row.steps?.length)) return;
           row.status = 'done';
         }

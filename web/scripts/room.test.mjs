@@ -182,3 +182,70 @@ test('负责人/专项已结束或已有更新终态轮次时，过滤空占位�
   const liveRow = liveRows.find((r) => r.key === `${L}:163`);
   assert.ok(liveRow && liveRow.status === 'running', '刚启动的真实 running 气泡不可被误杀');
 });
+
+test('在途任务收到主人补充及 ±1s 时间边界时，不误隐藏也不误标 done（T228/T159）', () => {
+  const withLeadTopic = (extra) => [
+    ...snap.topics,
+    { key: L, number: 0, title: '夜航改版', kind: 'lead', project_key: 'p1', unseen: false, ...extra },
+  ];
+  const runningSnap = {
+    ...snap,
+    topics: withLeadTopic({ state: '在做', tone: 'running', updated_at: 1005 }),
+  };
+
+  // 1a. 在途空运行气泡 + 主人补充 owner/done：必须保留且保持 running
+  const emptyWithOwner = [
+    turn(L, 10, 'agent', 1000, { status: 'running', ended_at: 0, body: '' }),
+    turn(L, 11, 'owner', 1005, { status: 'done', ended_at: 1005, body: '补充一条约束' }),
+  ];
+  const emptyRows = R.onlyLead(R.buildRoom({ turns: emptyWithOwner, outbox: [], snap: runningSnap, butler: B }), L, 'p1', runningSnap, B);
+  const emptyRunning = emptyRows.find((r) => r.key === `${L}:10`);
+  assert.ok(emptyRunning && emptyRunning.status === 'running', '在途空运行气泡收到 owner/done 补充时必须保持 running');
+
+  // 1b. 在途带步骤运行气泡 + 主人补充 owner/done：必须保持 running（不得被改成 done）
+  const steppedWithOwner = [
+    turn(L, 10, 'agent', 1000, { status: 'running', ended_at: 0, body: '', steps: [{ kind: 'tool', label: '读文件', detail: '', status: 'running' }] }),
+    turn(L, 11, 'owner', 1005, { status: 'done', ended_at: 1005, body: '再顺便查下日志' }),
+  ];
+  const steppedRows = R.onlyLead(R.buildRoom({ turns: steppedWithOwner, outbox: [], snap: runningSnap, butler: B }), L, 'p1', runningSnap, B);
+  const steppedRunning = steppedRows.find((r) => r.key === `${L}:10`);
+  assert.ok(steppedRunning && steppedRunning.status === 'running', '在途带步骤运行气泡收到 owner/done 补充时必须保持 running');
+
+  // 2a. 已结束专项的 lead.updated_at 与新轮 started_at 相等（同秒边界）：不误隐藏
+  const sameSecSnap = {
+    ...snap,
+    projects: snap.projects.map((p) => (p.key === 'p1' ? { ...p, status: '做完', updated_at: 1000 } : p)),
+    topics: withLeadTopic({ state: '做完', tone: 'done', updated_at: 1000 }),
+  };
+  const sameSecRows = R.onlyLead(
+    R.buildRoom({ turns: [turn(L, 20, 'agent', 1000, { status: 'running', ended_at: 0, body: '' })], outbox: [], snap: sameSecSnap, butler: B }),
+    L, 'p1', sameSecSnap, B,
+  );
+  const sameSecRow = sameSecRows.find((r) => r.key === `${L}:20`);
+  assert.ok(sameSecRow && sameSecRow.status === 'running', 'lead.updated_at === started_at 同秒边界不得误隐藏新轮');
+
+  // 2b. 旧话题快照 topicSnap.updated_at 比新轮 started_at 晚 1 秒：不误隐藏
+  const skewSnap = {
+    ...snap,
+    topics: withLeadTopic({ state: '做完', tone: 'done', updated_at: 1001 }),
+  };
+  const skewRows = R.onlyLead(
+    R.buildRoom({ turns: [turn(L, 21, 'agent', 1000, { status: 'running', ended_at: 0, body: '' })], outbox: [], snap: skewSnap, butler: B }),
+    L, 'p1', skewSnap, B,
+  );
+  const skewRow = skewRows.find((r) => r.key === `${L}:21`);
+  assert.ok(skewRow && skewRow.status === 'running', 'topicSnap.updated_at = started_at + 1 秒不得误隐藏新轮');
+
+  // 2c. 失败轮 ended_at 比重试新轮 started_at 晚 1 秒：按 seq 判定不误隐藏重试新轮
+  const retryTurns = [
+    turn(L, 30, 'agent', 990, { status: 'failed', ended_at: 1001, body: '上游瞬时错误' }),
+    turn(L, 31, 'agent', 1000, { status: 'running', ended_at: 0, body: '' }),
+  ];
+  const retrySnap = {
+    ...snap,
+    topics: withLeadTopic({ state: '失败', tone: 'failed', updated_at: 1001 }),
+  };
+  const retryRows = R.onlyLead(R.buildRoom({ turns: retryTurns, outbox: [], snap: retrySnap, butler: B }), L, 'p1', retrySnap, B);
+  const retryRow = retryRows.find((r) => r.key === `${L}:31`);
+  assert.ok(retryRow && retryRow.status === 'running', '失败轮 ended_at = 重试轮 started_at + 1 时不得误隐藏重试新轮');
+});

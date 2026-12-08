@@ -73,6 +73,11 @@ function isRoomBucketTruncated(
   return count >= ROOM_LEAD_CAP;
 }
 
+/** 仅将 agent 的终态轮次计为完成信号，排除 owner（主人补充）及非终态（running/waiting） */
+function isFinishedAgentTurn(t: TurnView): boolean {
+  return t.role === 'agent' && t.status !== 'running' && t.status !== 'waiting';
+}
+
 /** 首次拉取或增量（after）合并：首次记下首屏下界，增量沿用旧下界不被重推的更早旧行拉低；
  *  服务端 /api/room 增量查询在未触及对应桶上限时始终带回仍在库中的 status='running' 及更新过的轮次，
  *  未截断且未出现在本次响应中的旧 running 行已被服务端按 last_seq 清理（如负责人静默唤醒被停止/结束），必须移除；
@@ -81,18 +86,17 @@ export function mergeRoomResponse(prev: RoomWithFloor | undefined, res: RoomResp
   if (!prev || prev.butler_key !== res.butler_key) return withFloor(res, minAt(res.turns));
   const nextKeys = new Set<string>();
   const topicCounts = new Map<string, number>();
-  const maxFinishedAtByTopic = new Map<string, number>();
-  const noteFinished = (t: TurnView): void => {
-    if (t.role === 'event' || t.status === 'running') return;
+  const maxFinishedAgentSeqByTopic = new Map<string, number>();
+  const noteFinishedAgent = (t: TurnView): void => {
+    if (!isFinishedAgentTurn(t)) return;
     const topicKey: string = t.topic_key ?? '';
-    const at: number = turnAt(t);
-    if (at > (maxFinishedAtByTopic.get(topicKey) ?? 0)) maxFinishedAtByTopic.set(topicKey, at);
+    if (t.seq > (maxFinishedAgentSeqByTopic.get(topicKey) ?? 0)) maxFinishedAgentSeqByTopic.set(topicKey, t.seq);
   };
   let relayedCount = 0;
-  for (const t of prev.turns) noteFinished(t);
+  for (const t of prev.turns) noteFinishedAgent(t);
   for (const t of res.turns) {
     nextKeys.add(t.key);
-    noteFinished(t);
+    noteFinishedAgent(t);
     if (t.relayed_at) {
       relayedCount += 1;
     } else {
@@ -109,10 +113,10 @@ export function mergeRoomResponse(prev: RoomWithFloor | undefined, res: RoomResp
       const truncatedNow: boolean = !keepProtected && isRoomBucketTruncated(prev, res, t, topicCounts, relayedCount);
       if (keepProtected || truncatedNow) {
         const topicKey: string = t.topic_key ?? '';
-        const superseded: boolean = (maxFinishedAtByTopic.get(topicKey) ?? 0) > turnAt(t);
+        const superseded: boolean = t.role === 'agent' && (maxFinishedAgentSeqByTopic.get(topicKey) ?? 0) > t.seq;
         if (superseded) {
           protectedKeys.delete(t.key);
-          // 同话题已有更晚的终态轮次：空占位（无正文无步骤）直接清除；有正文的历史行保留内容但结算为 done
+          // 同话题已有更大 seq 的 agent 终态轮次：空占位（无正文无步骤）直接清除；有正文的历史行保留内容但结算为 done
           if (!t.body.trim() && !(t.steps?.length)) continue;
           byKey.set(t.key, { ...t, status: 'done' });
           continue;
