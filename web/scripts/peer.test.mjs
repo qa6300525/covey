@@ -671,4 +671,9 @@ test('markSeenSent 按版本去重：同轮不重复发，新一轮 updated_at �
   assert.equal(convStore.markSeenSent('win-t1', 200), true, '新一轮 updated_at 增大后必须允许重新发送 seen');
   assert.equal(convStore.markSeenSent('win-t1', 200), false);
   convStore.resetSeenSent();
+
+  // 确认 Conversation.tsx 上报 seen 时携带页面看到的 seen_at 版本，且乐观清点仅清 updated_at <= seenAt
+  const convSrc = fs.readFileSync(new URL('../client/src/cv/Conversation.tsx', import.meta.url), 'utf8');
+  assert.match(convSrc, /kind:\s*'seen'[\s\S]{0,120}seen_at:\s*seenAt/, 'Conversation.tsx 发送 seen 必须携带 seen_at');
+  assert.match(convSrc, /t\.key === topicKey && t\.updated_at <= seenAt/, '乐观清点必须按 updated_at <= seenAt 防误清新一轮');
 });

@@ -739,14 +739,10 @@ export class WorkbenchQueryService {
   }
 
   /** 网页侧持久化话题已读水位（存 outbox 专用行 web-seen-topics，state='done' 不进 Covey 收件箱，满足妙搭 RLS 主人读写策略）：
-   * 即使副节点不支持 seen 或延迟回推，刷新页面也不回弹未读蓝点与结果绿点；话题有新一轮更新（updated_at > seenAt）时自动重新亮起 */
-  private async recordWebSeen(topicKey: string): Promise<void> {
+   * 按页面实际看到的版本 seenAt 与已有水位取 GREATEST 单调合并；即使副节点不支持 seen 或延迟回推，刷新也不回弹，且晚到的旧 seen 绝不覆盖新一轮 */
+  private async recordWebSeen(topicKey: string, seenAt: number): Promise<void> {
     const k: string = str(topicKey).trim();
-    if (!k) return;
-    const topicRow = asRows<{ updated_at: number | string | null }>(
-      await this.db.execute(sql`select updated_at from topics where key = ${k} limit 1`),
-    )[0];
-    const seenAt: number = Math.max(Date.now() / 1000, num(topicRow?.updated_at));
+    if (!k || !Number.isFinite(seenAt) || seenAt <= 0) return;
     const at: string = new Date().toISOString();
     const initVal: string = JSON.stringify({ seen: { [k]: seenAt }, at });
     await this.db.execute(
@@ -756,7 +752,17 @@ export class WorkbenchQueryService {
           payload = jsonb_build_object(
             'seen',
             (case when jsonb_typeof(outbox.payload->'seen') = 'object' then outbox.payload->'seen' else '{}'::jsonb end)
-              || jsonb_build_object(${k}::text, ${seenAt}::double precision),
+              || jsonb_build_object(
+                ${k}::text,
+                greatest(
+                  case
+                    when jsonb_typeof(outbox.payload->'seen'->${k}::text) = 'number'
+                    then (outbox.payload->'seen'->>${k}::text)::double precision
+                    else 0::double precision
+                  end,
+                  ${seenAt}::double precision
+                )
+              ),
             'at', ${at}::text
           ),
           state = 'done',
@@ -1455,18 +1461,37 @@ export class WorkbenchQueryService {
         if (num(ok?.n) !== new Set(ids).size) throw new BadRequestException('有附件没传完或已过期，删掉重传');
       }
     }
+    const topicKey: string = str(req.topic_key);
+    let staleSeen = false;
+    let effectiveSeenAt = 0;
+    if (req.kind === 'seen' && topicKey) {
+      const rawSeenAt: unknown = payload.seen_at;
+      const clientSeenAt: number | null = typeof rawSeenAt === 'number' && Number.isFinite(rawSeenAt) && rawSeenAt > 0 ? rawSeenAt : null;
+      const topicRow = asRows<{ updated_at: number | string | null }>(
+        await this.db.execute(sql`select updated_at from topics where key = ${topicKey} limit 1`),
+      )[0];
+      const currentUpdatedAt: number = num(topicRow?.updated_at);
+      if (clientSeenAt !== null) {
+        effectiveSeenAt = clientSeenAt;
+        staleSeen = currentUpdatedAt > clientSeenAt;
+      } else {
+        effectiveSeenAt = currentUpdatedAt > 0 ? currentUpdatedAt : Date.now() / 1000;
+      }
+    }
+    const initState: string = staleSeen ? 'done' : 'new';
+    const initMessage: string = staleSeen ? 'stale_seen' : '';
     const res = await this.db.execute(
-      sql`insert into outbox(op_id, kind, topic_key, project_key, payload)
-        values (${opId}, ${req.kind}, ${str(req.topic_key) || null}, ${str(req.project_key) || null},
-          ${JSON.stringify(payload)}::jsonb)
+      sql`insert into outbox(op_id, kind, topic_key, project_key, payload, state, message)
+        values (${opId}, ${req.kind}, ${topicKey || null}, ${str(req.project_key) || null},
+          ${JSON.stringify(payload)}::jsonb, ${initState}, ${initMessage})
         on conflict (op_id) do nothing returning seq::int as seq, op_id, state`,
     );
     const row = asRows<OutboxResponse>(res)[0];
     if (!row) throw new ConflictException('这个操作已经发过了');
-    if (req.kind === 'seen' && str(req.topic_key)) {
-      await this.recordWebSeen(str(req.topic_key));
+    if (req.kind === 'seen' && topicKey && effectiveSeenAt > 0) {
+      await this.recordWebSeen(topicKey, effectiveSeenAt);
     }
-    this.wake?.notifyInbox();
+    if (!staleSeen) this.wake?.notifyInbox();
     const clampedWait: number = Math.min(Math.max(Math.floor(waitMs) || 0, 0), 10000);
     if (clampedWait <= 0 || row.state !== 'new') return row;
     const finished = await this.waitOutboxSettled(opId, clampedWait, signal);
@@ -2002,7 +2027,12 @@ export class WorkbenchQueryService {
       return;
     }
     if (!str(req.topic_key)) throw new BadRequestException(`${kind} 要 topic_key`);
-    if (kind === 'seen') return;
+    if (kind === 'seen') {
+      if (payload.seen_at !== undefined && (typeof payload.seen_at !== 'number' || !Number.isFinite(payload.seen_at) || payload.seen_at < 0)) {
+        throw new BadRequestException('seen_at 要是非负数字');
+      }
+      return;
+    }
     if (kind === 'stop') {
       // v31：带 collab 时只停这次协作排队和在跑的咨询轮；专项页负责人对话可带 room: true
       if (payload.collab !== undefined && !isId(payload.collab)) throw new BadRequestException('stop 的 collab 不合法');

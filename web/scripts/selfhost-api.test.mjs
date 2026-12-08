@@ -395,14 +395,22 @@ test('多台机器：数据机推的话题、问题、设置记在它名下，�
   assert.equal(beforeSeenTopic?.unseen, true);
   assert.equal(beforeSeenTopic?.tone, 'result');
 
-  // 页面发 seen（即使副节点将其 ack 为 failed）
-  const seenPost = await api('/api/outbox', { method: 'POST', cookie, headers: winHeaders, body: { op_id: 'win-seen-1', kind: 'seen', topic_key: 'w-seen', payload: {} } });
+  // 页面发 seen（携带页面看到的 updated_at，即使副节点以 results 回执 failed）
+  const seenPost = await api('/api/outbox', {
+    method: 'POST',
+    cookie,
+    headers: winHeaders,
+    body: { op_id: 'win-seen-1', kind: 'seen', topic_key: 'w-seen', payload: { seen_at: tSeen1 } },
+  });
   assert.equal(seenPost.status < 300, true, await seenPost.clone().text());
   const seenAck = await openNode('win-pc', 'ack', {
     method: 'POST',
-    body: { items: [{ op_id: 'win-seen-1', state: 'failed', message: 'win-pc 不支持 seen' }] },
+    body: { results: [{ op_id: 'win-seen-1', state: 'failed', message: 'win-pc 不支持 seen' }] },
   });
   assert.equal(seenAck.status < 300, true, await seenAck.clone().text());
+  assert.equal((await seenAck.json()).updated, 1, '副节点失败回执必须真正落库');
+  const seenStatus = await (await api('/api/outbox/win-seen-1', { cookie })).json();
+  assert.equal(seenStatus.state, 'failed');
 
   // 刷新快照与详情：unseen 必须为 false、tone 降为 done（不回弹）
   const afterSeenSnap = await (await api('/api/snapshot', { cookie, headers: winHeaders })).json();
@@ -414,11 +422,12 @@ test('多台机器：数据机推的话题、问题、设置记在它名下，�
   assert.equal(afterSeenTurns.topic.tone, 'done');
 
   // 新一轮完成（updated_at 变大且 unseen=true）：未读蓝点与结果绿点重新亮起
+  const tSeen2 = tSeen1 + 20;
   const winNextRound = await openNode('win-pc', 'upsert', {
     method: 'POST',
     body: {
       items: [
-        { type: 'topic', key: 'w-seen', rev: 'ws2', data: { title: 'Win 未读测试', state: '做完', tone: 'result', unseen: true, number: 2, updated_at: tSeen1 + 20 } },
+        { type: 'topic', key: 'w-seen', rev: 'ws2', data: { title: 'Win 未读测试', state: '做完', tone: 'result', unseen: true, number: 2, updated_at: tSeen2 } },
       ],
     },
   });
@@ -427,6 +436,105 @@ test('多台机器：数据机推的话题、问题、设置记在它名下，�
   const nextTopic = nextSnap.topics.find((t) => t.key === 'w-seen');
   assert.equal(nextTopic?.unseen, true, '新一轮完成后 unseen 应重新亮起');
   assert.equal(nextTopic?.tone, 'result', '新一轮完成后 tone 应重新为 result');
+
+  // 乱序回归（副节点）：旧版本 seen 晚于新一轮到达，不得吞掉新一轮未读蓝点与绿点，且不应进收件箱
+  const stalePeerSeen = await api('/api/outbox', {
+    method: 'POST',
+    cookie,
+    headers: winHeaders,
+    body: { op_id: 'win-seen-stale', kind: 'seen', topic_key: 'w-seen', payload: { seen_at: tSeen1 } },
+  });
+  assert.equal(stalePeerSeen.status < 300, true, await stalePeerSeen.clone().text());
+  assert.equal((await stalePeerSeen.json()).state, 'done', '过期 seen 应直接收敛为 done 不进收件箱');
+  const winInboxAfterStale = (await (await openNode('win-pc', 'inbox')).json()).items.map((i) => i.op_id);
+  assert.ok(!winInboxAfterStale.includes('win-seen-stale'), '过期 seen 不应进入副节点收件箱');
+  const afterStaleSnap = await (await api('/api/snapshot', { cookie, headers: winHeaders })).json();
+  const afterStaleTopic = afterStaleSnap.topics.find((t) => t.key === 'w-seen');
+  assert.equal(afterStaleTopic?.unseen, true, '旧 seen 晚到不应吞掉新一轮 unseen');
+  assert.equal(afterStaleTopic?.tone, 'result', '旧 seen 晚到不应吞掉新一轮 result 绿点');
+  const afterStaleTurns = await (await api('/api/topics/w-seen/turns', { cookie })).json();
+  assert.equal(afterStaleTurns.topic.unseen, true, '旧 seen 晚到不应吞掉 turns 的 unseen');
+  assert.equal(afterStaleTurns.topic.tone, 'result', '旧 seen 晚到不应吞掉 turns 的 result 绿点');
+
+  // 随后看到新一轮版本上报 seen（副节点回执 failed）：立即清点；之后再晚到更旧 seen 也不回退水位
+  const seenPost2 = await api('/api/outbox', {
+    method: 'POST',
+    cookie,
+    headers: winHeaders,
+    body: { op_id: 'win-seen-2', kind: 'seen', topic_key: 'w-seen', payload: { seen_at: tSeen2 } },
+  });
+  assert.equal(seenPost2.status < 300, true, await seenPost2.clone().text());
+  const seenAck2 = await openNode('win-pc', 'ack', {
+    method: 'POST',
+    body: { results: [{ op_id: 'win-seen-2', state: 'failed', message: 'win-pc 不支持 seen' }] },
+  });
+  assert.equal((await seenAck2.json()).updated, 1);
+  const olderAfterSeen2 = await api('/api/outbox', {
+    method: 'POST',
+    cookie,
+    headers: winHeaders,
+    body: { op_id: 'win-seen-older', kind: 'seen', topic_key: 'w-seen', payload: { seen_at: tSeen1 } },
+  });
+  assert.equal(olderAfterSeen2.status < 300, true, await olderAfterSeen2.clone().text());
+  const afterSeen2Snap = await (await api('/api/snapshot', { cookie, headers: winHeaders })).json();
+  const afterSeen2Topic = afterSeen2Snap.topics.find((t) => t.key === 'w-seen');
+  assert.equal(afterSeen2Topic?.unseen, false, '看到新一轮后应清掉 unseen');
+  assert.equal(afterSeen2Topic?.tone, 'done', '看到新一轮后应清掉 result 绿点');
+
+  // 乱序回归（主节点）：过期 seen 晚到时直接记 done 不进主节点收件箱，避免 Bridge 误清新一轮；新版本 seen 正常入队并清点
+  const tMain1 = tSeen1;
+  const tMain2 = tSeen2;
+  assert.equal(
+    (await open('upsert', {
+      method: 'POST',
+      key: SECOND_KEY,
+      body: {
+        items: [
+          { type: 'topic', key: 'm-seen', rev: 'ms1', data: { title: 'Main 未读测试', state: '做完', tone: 'result', unseen: true, number: 9, updated_at: tMain1 } },
+        ],
+      },
+    })).status < 300,
+    true,
+  );
+  assert.equal(
+    (await open('upsert', {
+      method: 'POST',
+      key: SECOND_KEY,
+      body: {
+        items: [
+          { type: 'topic', key: 'm-seen', rev: 'ms2', data: { title: 'Main 未读测试', state: '做完', tone: 'result', unseen: true, number: 9, updated_at: tMain2 } },
+        ],
+      },
+    })).status < 300,
+    true,
+  );
+  const staleMainSeen = await api('/api/outbox', {
+    method: 'POST',
+    cookie,
+    body: { op_id: 'main-seen-stale', kind: 'seen', topic_key: 'm-seen', payload: { seen_at: tMain1 } },
+  });
+  assert.equal(staleMainSeen.status < 300, true, await staleMainSeen.clone().text());
+  assert.equal((await staleMainSeen.json()).state, 'done', '主节点过期 seen 应直接记 done');
+  const mainInboxAfterStale = (await (await open('inbox', { key: SECOND_KEY })).json()).items.map((i) => i.op_id);
+  assert.ok(!mainInboxAfterStale.includes('main-seen-stale'), '主节点过期 seen 不应进 Bridge 收件箱');
+  const mainSnapAfterStale = await (await api('/api/snapshot', { cookie })).json();
+  const mainTopicAfterStale = mainSnapAfterStale.topics.find((t) => t.key === 'm-seen');
+  assert.equal(mainTopicAfterStale?.unseen, true, '主节点旧 seen 不应吞掉新一轮 unseen');
+  assert.equal(mainTopicAfterStale?.tone, 'result', '主节点旧 seen 不应吞掉新一轮 result 绿点');
+
+  const freshMainSeen = await api('/api/outbox', {
+    method: 'POST',
+    cookie,
+    body: { op_id: 'main-seen-2', kind: 'seen', topic_key: 'm-seen', payload: { seen_at: tMain2 } },
+  });
+  assert.equal(freshMainSeen.status < 300, true, await freshMainSeen.clone().text());
+  assert.equal((await freshMainSeen.json()).state, 'new', '主节点当前版本 seen 应正常进入收件箱');
+  const mainInboxAfterFresh = (await (await open('inbox', { key: SECOND_KEY })).json()).items.map((i) => i.op_id);
+  assert.ok(mainInboxAfterFresh.includes('main-seen-2'), '主节点当前版本 seen 应在收件箱中');
+  const mainSnapAfterFresh = await (await api('/api/snapshot', { cookie })).json();
+  const mainTopicAfterFresh = mainSnapAfterFresh.topics.find((t) => t.key === 'm-seen');
+  assert.equal(mainTopicAfterFresh?.unseen, false);
+  assert.equal(mainTopicAfterFresh?.tone, 'done');
 
   assert.deepEqual((await (await api('/api/search?q=hello-rubrics', { cookie })).json()).map((h) => h.topic_key), []);
   assert.deepEqual((await (await api('/api/search?q=hello-rubrics', { cookie, headers: RUBRICS })).json()).map((h) => h.topic_key), ['r1']);

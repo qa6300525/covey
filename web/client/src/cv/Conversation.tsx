@@ -253,18 +253,26 @@ export const Conversation: React.FC<{
 
   useEffect(() => {
     if (butler || (!topic?.unseen && topic?.tone !== 'result') || topic.kind !== 'topic') return;
-    if (!markSeenSent(topicKey, topic.updated_at || 0)) return;
+    const seenAt: number = topic.updated_at || 0;
+    if (!markSeenSent(topicKey, seenAt)) return;
     qc.setQueryData<SnapshotResponse>(SNAPSHOT_KEY, (prev) =>
       prev
         ? {
             ...prev,
             topics: prev.topics.map((t: SnapshotTopic) =>
-              t.key === topicKey ? { ...t, unseen: false, ...(t.tone === 'result' ? { tone: 'done' } : {}) } : t,
+              t.key === topicKey && t.updated_at <= seenAt
+                ? { ...t, unseen: false, ...(t.tone === 'result' ? { tone: 'done' } : {}) }
+                : t,
             ),
           }
         : prev,
     );
-    postOutboxQuiet({ op_id: newOpId(), kind: 'seen', topic_key: topicKey, payload: {} });
+    postOutboxQuiet({
+      op_id: newOpId(),
+      kind: 'seen',
+      topic_key: topicKey,
+      payload: seenAt > 0 ? { seen_at: seenAt } : {},
+    });
   }, [butler, topic?.unseen, topic?.tone, topic?.kind, topic?.updated_at, topicKey, qc]);
 
   useEffect(() => {
