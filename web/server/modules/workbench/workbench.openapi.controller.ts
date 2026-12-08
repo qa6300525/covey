@@ -1,18 +1,24 @@
-import { BadRequestException, Body, Controller, Get, Param, Post, Query, Res } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Param, Post, Query, Res } from '@nestjs/common';
 import type { Response } from 'express';
 import type {
   ImageHaveRequest,
   ImageHaveResponse,
   ImageUploadRequest,
   InboxResponse,
+  OpenPeerNodesResponse,
+  OpenPeerSearchResponse,
+  OpenPeerTopicsResponse,
+  OpenPeerTurnsResponse,
   OpenUploadInfo,
   OpenUploadPart,
+  SnapshotTopic,
   SyncAckRequest,
   SyncAckResponse,
   SyncUpsertRequest,
   SyncUpsertResponse,
 } from '@shared/api.interface';
 import { WorkbenchImagesService } from './workbench.images.service';
+import { WorkbenchQueryService } from './workbench.query.service';
 import { WorkbenchSyncService } from './workbench.sync.service';
 import { WorkbenchUploadsService } from './workbench.uploads.service';
 import { nodeName } from './workbench.util';
@@ -47,11 +53,33 @@ function mustNode(v: string): string {
   return node;
 }
 
+function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
+  const n: number = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.min(Math.max(Math.trunc(n), min), max);
+}
+
+function matchesTopicQuery(topic: SnapshotTopic, needle: string): boolean {
+  const hay: string = [
+    topic.number != null ? `t${topic.number}` : '',
+    topic.key,
+    topic.title,
+    topic.workspace ?? '',
+    topic.latest,
+    topic.gist?.essence ?? '',
+    topic.gist?.goal ?? '',
+  ]
+    .join('\n')
+    .toLowerCase();
+  return hay.includes(needle);
+}
+
 /** 主节点（Covey 的 base_url 是 …/openapi） */
 @Controller('openapi/sync')
 export class WorkbenchOpenApiController {
   constructor(
     private readonly svc: WorkbenchSyncService,
+    private readonly query: WorkbenchQueryService,
     private readonly images: WorkbenchImagesService,
     private readonly uploads: WorkbenchUploadsService,
   ) {}
@@ -100,6 +128,67 @@ export class WorkbenchOpenApiController {
   @Post('ack')
   ack(@Body() body: SyncAckRequest): Promise<SyncAckResponse> {
     return this.svc.ack(body);
+  }
+
+  /** 主节点只读查询：已同步的副节点列表与最近同步时间（绝不挂在 /openapi/node/:node/*） */
+  @Get('nodes')
+  async nodes(): Promise<OpenPeerNodesResponse> {
+    return { nodes: await this.query.nodes() };
+  }
+
+  /** 主节点只读查询：按副节点机器名查话题列表与状态摘要 */
+  @Get('peers/topics')
+  async peerTopics(
+    @Query('node') node?: string,
+    @Query('q') q?: string,
+    @Query('limit') limit?: string,
+  ): Promise<OpenPeerTopicsResponse> {
+    const target: string = mustNode(node ?? '');
+    const snap = await this.query.snapshot(target);
+    const needle: string = (q ?? '').trim().toLowerCase();
+    const filtered: SnapshotTopic[] = needle ? snap.topics.filter((t) => matchesTopicQuery(t, needle)) : snap.topics;
+    const cap: number = clampInt(limit, 50, 1, 200);
+    return {
+      node: target,
+      synced_at: snap.synced_at,
+      total: filtered.length,
+      truncated: filtered.length > cap,
+      topics: filtered.slice(0, cap),
+      questions: snap.questions,
+    };
+  }
+
+  /** 主节点只读查询：查指定副节点话题的轮次正文与状态（核验确属副节点/指定副节点，防止反读主节点） */
+  @Get('peers/topics/:key/turns')
+  async peerTopicTurns(
+    @Param('key') key: string,
+    @Query('node') node?: string,
+    @Query('after') after?: string,
+    @Query('since') since?: string,
+  ): Promise<OpenPeerTurnsResponse> {
+    const expected: string = node?.trim() ? mustNode(node) : '';
+    const afterNum: number | null = after !== undefined && after !== '' && Number.isFinite(Number(after)) ? Number(after) : null;
+    const res = await this.query.turns(key, afterNum, since ?? null);
+    const ownerNode: string = (res.topic.node ?? '').trim();
+    if (!ownerNode) throw new ForbiddenException('只能查询副节点的话题');
+    if (expected && ownerNode !== expected) throw new ForbiddenException('该话题不属于指定副节点');
+    const syncedAt: string | null = await this.query.syncedAt(ownerNode);
+    return { ...res, node: ownerNode, synced_at: syncedAt };
+  }
+
+  /** 主节点只读查询：按副节点搜索话题与轮次 */
+  @Get('peers/search')
+  async peerSearch(
+    @Query('node') node?: string,
+    @Query('q') q?: string,
+    @Query('limit') limit?: string,
+  ): Promise<OpenPeerSearchResponse> {
+    const target: string = mustNode(node ?? '');
+    const text: string = (q ?? '').trim();
+    if (!text) throw new BadRequestException('请提供搜索词 q');
+    const cap: number = clampInt(limit, 20, 1, 100);
+    const [hits, syncedAt] = await Promise.all([this.query.search(text, cap, target), this.query.syncedAt(target)]);
+    return { node: target, synced_at: syncedAt, q: text, hits };
   }
 }
 

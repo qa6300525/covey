@@ -478,7 +478,7 @@ export class WorkbenchQueryService {
     };
   }
 
-  private async syncedAt(node = ''): Promise<string | null> {
+  async syncedAt(node = ''): Promise<string | null> {
     const res = await this.db.execute(sql`select value from sync_state where name = ${nodeStateName('last_sync', node)}`);
     const row = asRows<{ value: Record<string, unknown> }>(res)[0];
     return row ? str(row.value?.at) || null : null;

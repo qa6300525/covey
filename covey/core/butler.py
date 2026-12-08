@@ -277,6 +277,10 @@ def mcp_config(release: Path, state_dir: Path, job_key: str, python: str, lead: 
         handed["COVEY_PROJECT_AUTOWAKE"] = cenv.get("COVEY_PROJECT_AUTOWAKE", "").strip()
     if lead and projects.enabled():
         handed[LEAD_ENV] = lead
+    from covey.core import web_sync
+    if web_sync.primary_configured():
+        handed[web_sync.ENV] = "1"
+        handed[web_sync.CONFIG_ENV] = cenv.get(web_sync.CONFIG_ENV, "").strip()
     for name, value in handed.items():
         if value:
             cenv.put(env, name, value)  # Both spellings: the server may be an older release's.

@@ -387,6 +387,53 @@ test('多台机器：数据机推的话题、问题、设置记在它名下，�
   assert.equal((await api('/api/snapshot', { cookie, headers: { 'x-covey-node': 'Bad!' } })).status, 400);
 });
 
+test('主节点 OpenAPI 只读查询副节点：nodes、topics、turns、search 与防反读/路由隔离', async () => {
+  // 1) 已同步副节点列表与 last_sync
+  const nodesRes = await open('nodes', { key: SECOND_KEY });
+  assert.equal(nodesRes.status, 200, await nodesRes.clone().text());
+  const nodesBody = await nodesRes.json();
+  assert.deepEqual(nodesBody.nodes.map((n) => n.node), ['win-pc', 'rubrics']);
+  assert.ok(nodesBody.nodes.every((n) => typeof n.at === 'string' && n.at.length > 0));
+
+  // 2) 按节点查副节点话题列表、筛选与截断
+  const topicsRes = await open('peers/topics?node=rubrics&limit=10', { key: SECOND_KEY });
+  assert.equal(topicsRes.status, 200, await topicsRes.clone().text());
+  const topicsBody = await topicsRes.json();
+  assert.equal(topicsBody.node, 'rubrics');
+  assert.ok(topicsBody.synced_at);
+  assert.deepEqual(topicsBody.topics.map((t) => t.key), ['r1']);
+  assert.equal(topicsBody.total, 1);
+  assert.equal(topicsBody.truncated, false);
+  assert.equal((await open('peers/topics?node=Bad!', { key: SECOND_KEY })).status, 400);
+
+  // 3) 查指定副节点话题轮次正文与状态，且严禁查主节点或跨节点越权
+  const turnsRes = await open('peers/topics/r1/turns?node=rubrics', { key: SECOND_KEY });
+  assert.equal(turnsRes.status, 200, await turnsRes.clone().text());
+  const turnsBody = await turnsRes.json();
+  assert.equal(turnsBody.node, 'rubrics');
+  assert.ok(turnsBody.synced_at);
+  assert.equal(turnsBody.topic.key, 'r1');
+  assert.ok(turnsBody.turns.some((t) => String(t.body).includes('hello-rubrics')));
+
+  // 查主节点话题 t1 必须 403
+  assert.equal((await open('peers/topics/t1/turns', { key: SECOND_KEY })).status, 403);
+  // 指定 node=win-pc 查 rubrics 的 r1 必须 403
+  assert.equal((await open('peers/topics/r1/turns?node=win-pc', { key: SECOND_KEY })).status, 403);
+
+  // 4) 按节点搜索
+  const searchRes = await open('peers/search?node=rubrics&q=hello-rubrics&limit=10', { key: SECOND_KEY });
+  assert.equal(searchRes.status, 200, await searchRes.clone().text());
+  const searchBody = await searchRes.json();
+  assert.equal(searchBody.node, 'rubrics');
+  assert.deepEqual(searchBody.hits.map((h) => h.topic_key), ['r1']);
+  assert.equal((await open('peers/search?node=rubrics&q=', { key: SECOND_KEY })).status, 400);
+
+  // 5) 副节点路由 /openapi/node/:node/sync/* 绝不挂载只读查询路由（404）
+  assert.equal((await openNode('win-pc', 'nodes')).status, 404);
+  assert.equal((await openNode('win-pc', 'peers/topics?node=rubrics')).status, 404);
+  assert.equal((await openNode('win-pc', 'peers/topics/r1/turns')).status, 404);
+});
+
 test('多台机器：指令只交给该做的那台——对着话题的按话题所在机器，开新话题按请求头', async () => {
   const cookie = approved.session;
   const post = (op, headers = {}) => api('/api/outbox', { method: 'POST', cookie, body: op, headers });

@@ -9,7 +9,7 @@ Every handler answers {"ok": bool, "text": what the model reads, "data": {...}};
 from __future__ import annotations
 
 from covey.core import env as cenv, lanes
-from covey.core import topic_first
+from covey.core import topic_first, web_sync
 from covey.core.text import ZI_RULE
 
 ASK_SHORT = "部署、删除、花钱、对外发送、占机器"
@@ -228,7 +228,39 @@ HISTORY_TOOLS = (
          "workspace": {"type": "string", "description": "可选：只查这个工作区"},
          "since": {"type": "string", "description": "可选：只查最近多久，如 30d（天数）"}}}},
 )
-ALL_NAMES = NAMES + tuple(tool["name"] for tool in KNOWLEDGE_TOOLS + HISTORY_TOOLS)
+PEER_TOOLS = (
+    {"name": "peer_nodes",
+     "description": "只读查询：列出已同步到网页工作台的其他机器/副节点（如 win-pc）及其最近同步时间。"
+                    "要查看某台副节点上有哪些话题或先确认副节点机器名时用它；本工具仅只读查询，不能操作副节点。",
+     "input_schema": {"type": "object", "properties": {}}},
+    {"name": "peer_topics",
+     "description": "只读查询：按副节点机器名（如 win-pc）查该节点已同步的话题列表与状态摘要（含同步时间、T 号、状态、工作区、模型、最新摘要、待答问题）。"
+                    "仅只读，不能向副节点发消息或停任务。",
+     "input_schema": {"type": "object", "required": ["node"], "properties": {
+         "node": {"type": "string", "description": "副节点机器名（如 win-pc；不确定时先调 peer_nodes）"},
+         "query": {"type": "string", "description": "可选：按 T 号、标题、工作区或摘要关键词过滤"},
+         "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "最多列多少个话题，默认 20，最多 50"}}}},
+    {"name": "peer_topic_read",
+     "description": "只读查询：查看指定副节点某个话题的最近几轮正文、状态与待答问题（附带同步时间与截断范围说明）。"
+                    "仅只读，不能向副节点发消息、回答问题或停任务。",
+     "input_schema": {"type": "object", "required": ["node", "topic"], "properties": {
+         "node": {"type": "string", "description": "副节点机器名（如 win-pc）"},
+         "topic": {"type": "string", "description": "该副节点的话题：T 号（如 T12）或话题 key"},
+         "turns": {"type": "integer", "minimum": 1, "maximum": 10, "description": "读取最近几轮，默认 3，最多 10"}}}},
+    {"name": "peer_search",
+     "description": "只读查询：在指定副节点已同步的话题与轮次中按关键词搜索（返回命中片段、话题 T 号/key 与同步时间）。",
+     "input_schema": {"type": "object", "required": ["node", "query"], "properties": {
+         "node": {"type": "string", "description": "副节点机器名（如 win-pc）"},
+         "query": {"type": "string", "description": "要搜索的关键词、文件名或 T 号"},
+         "limit": {"type": "integer", "minimum": 1, "maximum": 30, "description": "最多返回多少条命中，默认 10，最多 30"}}}},
+)
+PEER_NAMES = tuple(tool["name"] for tool in PEER_TOOLS)
+ALL_NAMES = NAMES + tuple(tool["name"] for tool in KNOWLEDGE_TOOLS + HISTORY_TOOLS + PEER_TOOLS)
+
+
+def peer_listed(environ=None) -> bool:
+    """Whether the read-only peer-node query tools are listed (COVEY_WEB=1 with a primary web.json)."""
+    return web_sync.primary_configured(environ)
 
 
 BUTLER_RULES_ENV = "COVEY_BUTLER_RULES"
@@ -582,7 +614,9 @@ def lead_tools(environ=None) -> tuple:
         tools = tuple({**tool, "description": tool["description"].replace(WOKEN, NOT_WOKEN)}
                       if tool["name"] == "project_topic_start" else tool for tool in tools)
     lane_on = environ is not None and lanes.enabled(environ)
-    return (tuple(tool for tool in TOOLS if tool["name"] in LEAD_READ) + tools + (CHECKLIST_TOOLS if collab else ())
+    peer_on = environ is not None and peer_listed(environ)
+    return (tuple(tool for tool in TOOLS if tool["name"] in LEAD_READ) + (PEER_TOOLS if peer_on else ())
+            + tools + (CHECKLIST_TOOLS if collab else ())
             + (asked if triage else ()) + (TOPIC_FIRST_TOOLS if first else ()) + ((LANE_TOOL,) if lane_on else ()))
 
 
@@ -595,6 +629,8 @@ def listed(environ) -> tuple:
     extra = KNOWLEDGE_TOOLS if str(cenv.get(KNOWLEDGE_ENV, "", environ)).strip() == "1" else ()
     if str(cenv.get(HISTORY_ENV, "", environ)).strip().startswith("/"):
         extra += HISTORY_TOOLS
+    if peer_listed(environ):
+        extra += PEER_TOOLS
     tools = TOOLS + extra
     tools = butler_tools(tools) if str(cenv.get(BUTLER_RULES_ENV, "", environ)).strip() == "1" else tools
     if str(cenv.get(PROJECTS_ENV, "", environ)).strip() != "1":

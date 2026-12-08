@@ -88,3 +88,50 @@ export class KeySource {
     }
   }
 }
+
+const NODE_KEY_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/u;
+
+export function parseNodeKeys(raw: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const line of raw.split(/[\r\n,]+/u)) {
+    const text: string = line.trim();
+    if (!text || text.startsWith('#')) continue;
+    const eq: number = text.indexOf('=');
+    if (eq <= 0) continue;
+    const node: string = text.slice(0, eq).trim().toLowerCase();
+    const secret: string = text.slice(eq + 1).trim();
+    if (NODE_KEY_RE.test(node) && secret) out.set(node, secret);
+  }
+  return out;
+}
+
+/** 副节点专用开放接口密钥（可选，COVEY_WEB_NODE_KEYS_FILE 或 COVEY_WEB_NODE_KEYS）。
+ * 每个条目格式 node=secret，命中后只允许访问 /openapi/node/<node>/sync/*，不能访问主节点 /openapi/sync/* 或其他副节点。
+ * 未配置时返回空 Map，保持原有单密钥向后兼容。 */
+export class NodeKeySource {
+  private cache: { path: string; mtimeMs: number; keys: Map<string, string> } | null = null;
+
+  private readonly env: NodeJS.ProcessEnv;
+
+  constructor(env: NodeJS.ProcessEnv = process.env) {
+    this.env = env;
+  }
+
+  entries(): Map<string, string> {
+    const file: string = this.env.COVEY_WEB_NODE_KEYS_FILE || '';
+    if (!file) {
+      const raw: string = (this.env.COVEY_WEB_NODE_KEYS || '').trim();
+      return raw ? parseNodeKeys(raw) : new Map();
+    }
+    try {
+      const mtimeMs: number = statSync(file).mtimeMs;
+      if (!this.cache || this.cache.path !== file || this.cache.mtimeMs !== mtimeMs) {
+        this.cache = { path: file, mtimeMs, keys: parseNodeKeys(readFileSync(file, 'utf8')) };
+      }
+      return this.cache.keys;
+    } catch {
+      this.cache = null;
+      return new Map();
+    }
+  }
+}

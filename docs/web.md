@@ -102,6 +102,10 @@ python3 -B -m covey.service.web_selfhost --restore-db /absolute/path/to/backups/
 - 网页发出的操作交给该做的那台：对着话题的，交给话题所在的机器；开新话题、改设置这类不对着话题的，页面在请求头 `x-covey-node` 里写明机器，网页记在 `payload._node`，Covey 取走前去掉。没写的归主节点。
 - 页面读别的机器的看板、设置、搜索和动态时带 `x-covey-node`；话题详情不用带，返回的 `topic.node` 标出归属。`/api/me` 的 `peer` 是最近同步过的那台（`{"label": "数据机 rubrics", "url": "node:rubrics"}`）；名字默认“数据机 <机器名>”，网页应用的环境变量 `COVEY_WEB_NODE_NAMES`（`rubrics=数据机 rubrics,spark=…`）可以改。
 - 页面里，别的机器的工作区排在左侧「工作区与会话」，名字是“<机器名字> / <工作区>”（默认工作区只写机器名字）；在那里开新话题、换配置用那台机器的模型目录。
+- **主节点管家与负责人只读查副节点**：当主节点开启 `COVEY_WEB=1` 且 `web.json` 指向主节点地址（不含 `/openapi/node/`）时，主节点的管家和专项负责人会自动获得只读工具 `peer_nodes`、`peer_topics`、`peer_topic_read`、`peer_search`，通过主节点开放接口 `GET /openapi/sync/nodes`、`GET /openapi/sync/peers/topics`、`GET /openapi/sync/peers/topics/:key/turns`、`GET /openapi/sync/peers/search` 查询副节点已同步的话题与轮次（附带同步时间与截断范围说明，短超时、不持记录锁，不支持向副节点发消息或停任务）。
+- **主副节点鉴权隔离**：上述只读查询路由仅挂在主节点 `/openapi/sync/*`（不挂在 `/openapi/node/:node/sync/*`），且 `peers/topics/:key/turns` 会核验目标话题确属非主节点/指定副节点。
+  - 妙搭模式：建议为每个副节点单独创建受限 OpenAPI Key，在网关仅放行 `/openapi/node/<机器名>/sync/*`，不给主节点 `/openapi/sync/*` 权限。
+  - 自托管模式：可通过网页服务端的 `COVEY_WEB_NODE_KEYS` 或 `COVEY_WEB_NODE_KEYS_FILE`（每行一条 `<机器名>=<密钥>`，按文件修改时间热重载）为副节点分配独立密钥；配置后，副节点密钥仅允许访问自身 `/openapi/node/<机器名>/sync/*`，访问 `/openapi/sync/*`、`/openapi/selfhost/*` 或其他副节点均返回 `403`。未配置副节点密钥时沿用原有单密钥配置，保持向后兼容。
 
 限制：页面目前只并一台别的机器；两台机器的 T 号各自从 T1 编起，正文里的 T 号只链到主节点的话题；别的机器的话题不能拖进主节点的专项。
 

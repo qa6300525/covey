@@ -8,8 +8,8 @@ import {
   CODE_ALPHABET, CODE_LENGTH, LoginLimiter, agentLabel, bearerOk, buildCookie, clearCookie, isLoopback, loginStateOf,
   newLoginCode, newToken, parseCookies, parseUserAgent, safeEqual, sha256Hex,
 } from '../server/selfhost/auth.logic.ts';
-import { isApiPath, isLoginRoute, isOpenapiPath } from '../server/selfhost/guards.ts';
-import { KeySource, databaseUrlOf, loadConfig } from '../server/selfhost/config.ts';
+import { isApiPath, isLoginRoute, isOpenapiPath, openapiGuard, openapiNodeOfPath } from '../server/selfhost/guards.ts';
+import { KeySource, NodeKeySource, databaseUrlOf, loadConfig, parseNodeKeys } from '../server/selfhost/config.ts';
 
 test('对照码：4 位，只用不易混淆的字符', () => {
   assert.equal(CODE_LENGTH, 4);
@@ -189,4 +189,63 @@ test('WakeHub：发件长轮询与回执等待在同进程 0ms 唤醒，支持�
   setTimeout(() => ctrl.abort(), 15);
   assert.equal(await waitAborted, null);
   assert.ok(Date.now() - tAbort < 500, 'abort cancelled wait immediately');
+});
+
+test('主副节点开放接口密钥隔离：NodeKeySource 热重载与 openapiGuard 路径限制', () => {
+  assert.equal(openapiNodeOfPath('/openapi/node/win-pc/sync/inbox'), 'win-pc');
+  assert.equal(openapiNodeOfPath('/OPENAPI/NODE/Win-PC/SYNC/upsert'), 'win-pc');
+  assert.equal(openapiNodeOfPath('/openapi/sync/nodes'), null);
+  assert.equal(openapiNodeOfPath('/openapi/node/win-pc/other'), null);
+
+  const parsed = parseNodeKeys('# comment\nwin-pc = win-secret\nrubrics=rub-secret, bad!=x\n');
+  assert.deepEqual([...parsed.entries()], [['win-pc', 'win-secret'], ['rubrics', 'rub-secret']]);
+
+  const dir = mkdtempSync(join(tmpdir(), 'covey-node-keys-'));
+  try {
+    const f = join(dir, 'node-keys.txt');
+    writeFileSync(f, 'win-pc=win-secret-1\n');
+    const mainKeys = new KeySource({ COVEY_WEB_OPENAPI_KEY: 'main-secret' });
+    const nodeKeys = new NodeKeySource({ COVEY_WEB_NODE_KEYS_FILE: f });
+    const guard = openapiGuard(mainKeys, false, nodeKeys);
+
+    const run = (path, token) => {
+      let status = 200;
+      let passed = false;
+      const req = { path, headers: token ? { authorization: `Bearer ${token}` } : {}, socket: { remoteAddress: '127.0.0.1' } };
+      const res = {
+        status(code) { status = code; return this; },
+        json() { return this; },
+      };
+      guard(req, res, () => { passed = true; });
+      return { status, passed };
+    };
+
+    // 主密钥：主节点只读接口和副节点同步接口全通
+    assert.deepEqual(run('/openapi/sync/nodes', 'main-secret'), { status: 200, passed: true });
+    assert.deepEqual(run('/openapi/sync/peers/topics', 'main-secret'), { status: 200, passed: true });
+    assert.deepEqual(run('/openapi/node/win-pc/sync/inbox', 'main-secret'), { status: 200, passed: true });
+
+    // 副节点密钥：仅允许访问自己的 /openapi/node/win-pc/sync/*
+    assert.deepEqual(run('/openapi/node/win-pc/sync/inbox', 'win-secret-1'), { status: 200, passed: true });
+    assert.deepEqual(run('/openapi/node/win-pc/sync/upsert', 'win-secret-1'), { status: 200, passed: true });
+
+    // 副节点密钥反读主节点或越权读其他副节点 -> 403
+    assert.deepEqual(run('/openapi/sync/nodes', 'win-secret-1'), { status: 403, passed: false });
+    assert.deepEqual(run('/openapi/sync/peers/topics', 'win-secret-1'), { status: 403, passed: false });
+    assert.deepEqual(run('/openapi/sync/upsert', 'win-secret-1'), { status: 403, passed: false });
+    assert.deepEqual(run('/openapi/node/rubrics/sync/inbox', 'win-secret-1'), { status: 403, passed: false });
+    assert.deepEqual(run('/openapi/selfhost/backup', 'win-secret-1'), { status: 403, passed: false });
+
+    // 错误密钥 -> 401
+    assert.deepEqual(run('/openapi/node/win-pc/sync/inbox', 'wrong-key'), { status: 401, passed: false });
+
+    // 热重载副节点密钥文件
+    writeFileSync(f, 'win-pc=win-secret-2\n');
+    const later = new Date(Date.now() + 5000);
+    utimesSync(f, later, later);
+    assert.deepEqual(run('/openapi/node/win-pc/sync/inbox', 'win-secret-1'), { status: 401, passed: false });
+    assert.deepEqual(run('/openapi/node/win-pc/sync/inbox', 'win-secret-2'), { status: 200, passed: true });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

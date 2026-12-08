@@ -273,6 +273,9 @@ def lead_rules(style=None, practice=PRACTICE, *, state_dir=None) -> str:
     tools = base_tools if not triage.enabled() else (*(rule.replace(NOT_YET, "") for rule in base_tools), *TRIAGE_RULES)
     if turn_source.enabled():
         tools = (*tools, *COLLAB_RULES, *((EVIDENCE_RULE,) if triage.enabled() else ()))
+    from covey.core import web_sync
+    if web_sync.primary_configured():
+        tools = (*tools, "- 需要参考其他机器/副节点（如 win-pc）上的话题或轮次时，用 peer_nodes、peer_topics、peer_topic_read、peer_search 只读查询（注意核对同步时间）；当前仅支持只读，不能跨节点派活、发消息或停任务。")
     identity = topic_first_lines(IDENTITY) if first else IDENTITY
     identity = identity if projects.autowake_enabled() else tuple(rule.replace(WOKEN, NOT_WOKEN) for rule in identity)
     layers = [*identity, *tools, style_rule(style_of({"style": style})) if style else style_rule(STYLE_DEFAULT)]
