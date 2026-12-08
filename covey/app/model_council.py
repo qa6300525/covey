@@ -905,6 +905,7 @@ def _run_moderator_framing(
     council_id: str = "",
     moderator: dict[str, Any] | None = None,
     timeout: int = STAGE0_TIMEOUT,
+    maso_timeout: int = MODEL_TIMEOUT,
 ) -> tuple[dict[str, Any], str]:
     """Step 1 of chatroom: host/moderator model frames the agenda (title, summary, focus_points) and codebase facts in one read-only pass."""
     default_agenda = {
@@ -952,7 +953,7 @@ def _run_moderator_framing(
             usr_text,
             workdir=workdir,
             stop_event=stop_event,
-            timeout=timeout,
+            timeout=maso_timeout,
         )
     else:
         ok, out, _ = _ask_council_with_stop(
@@ -1964,7 +1965,7 @@ def _chatroom_step_framing(
         agenda = {"title": short_title, "summary": why_skip, "focus_points": preset_focus}
         return agenda, local_facts
 
-    _, _, stage0_t, _ = _record_timeouts(record, state)
+    model_t, _, stage0_t, _ = _record_timeouts(record, state)
     agenda, context_brief = _run_moderator_framing(
         env,
         app,
@@ -1979,6 +1980,7 @@ def _chatroom_step_framing(
         council_id=council_id,
         moderator=record.get("moderator") if isinstance(record.get("moderator"), dict) else None,
         timeout=stage0_t,
+        maso_timeout=model_t,
     )
     if stop_event.is_set():
         _mark_council_stopped(state, topic_id, record, rec_lock, on_update, stop_event=stop_event)

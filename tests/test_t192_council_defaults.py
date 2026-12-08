@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from covey.app import model_council as app_mc, web_settings
 from covey.core import butler_settings, model_council as core_mc, model_health
+from covey.core.harness import BridgeContext, RunResult
 from covey.core.state import write_json
 from support.records import write_topic
 
@@ -328,6 +329,84 @@ class CouncilDefaultsSettingsTests(unittest.TestCase):
             app_mc.ask_council_model(env, self.state, "codex", "gw/m", "sys", "usr")
             app_mc.ask_council_model(env, self.state, "codex", "gw/m", "sys", "usr", timeout=300, gateway_timeout=300)
         self.assertEqual(seen_gw_timeouts, [120, 300])
+
+    def test_framing_timeouts_preserve_maso_default_180s_and_apply_configured_values(self):
+        import threading
+
+        chat_id, topic_id = "oc_maso_fr", "t_maso_fr"
+        write_topic(
+            self.state, topic_id=topic_id, chat_id=chat_id, root_id="om_root",
+            harness_id="maso", model="maso-pro", title="Maso开场超时回归",
+        )
+        seen_maso_timeouts: list[int] = []
+
+        class _FakeMasoBackend:
+            def run(self, req):
+                seen_maso_timeouts.append(req.context.timeout)
+                return RunResult('```json\n{"title":"T","summary":"S","focus_points":["F"]}\n```', "", False)
+
+        maso_ctx = BridgeContext(
+            profile="p", workspace_name="covey", default_workdir=self.state, workdir=self.state,
+            state_dir=self.state, history_path=self.state / "h.jsonl", session_path=self.state / "s",
+            sessions_dir=self.state / "sessions", model="maso-pro", effort="", timeout=180,
+            backend_cmd=["maso"], skip_permissions=True, options={"maso_port": 18888},
+        )
+        maso_app = SimpleNamespace(
+            spec=SimpleNamespace(name="maso"),
+            harness=SimpleNamespace(backend=_FakeMasoBackend(), context=maso_ctx),
+        )
+        env = SimpleNamespace(
+            runtime=SimpleNamespace(log=lambda *_a, **_k: None),
+            topics=SimpleNamespace(apps={"maso": maso_app}),
+        )
+
+        # 1) Maso moderator framing: default timeout=0 -> 180s; explicit timeout=300 -> 300s
+        for cfg_t, cid in ((0, "mc-maso-def"), (300, "mc-maso-300")):
+            rec = core_mc.make_council(
+                council_id=cid, topic_id=topic_id, message_id="m1", prompt="讨论方案",
+                participants=[{"key": "codex:a", "harness": "codex", "model": "a", "label": "A"}],
+                rounds=1, mode="chatroom", moderator_harness="maso", moderator_model="maso-pro",
+                moderator_key="maso:maso-pro", moderator_label="Maso",
+            )
+            if cfg_t > 0:
+                rec["timeout"] = cfg_t
+            core_mc.save_council(self.state, topic_id, rec)
+            app_mc._chatroom_step_framing(
+                env, maso_app, self.state, topic_id, "Maso开场超时回归", "讨论方案",
+                "", "", "", self.state, rec, threading.Lock(), threading.Event(), None,
+            )
+        self.assertEqual(seen_maso_timeouts, [180, 300])
+
+        # 2) Regular Stage 0 framing (non-Maso): default timeout=0 -> 75s; explicit timeout=300 -> 150s
+        seen_stage0_timeouts: list[int] = []
+
+        def _fake_ask(_env, _state, _h, _m, _sys, _usr, *, workdir=None, timeout=180):
+            seen_stage0_timeouts.append(timeout)
+            return True, '```json\n{"title":"T","summary":"S","focus_points":["F"]}\n```', ""
+
+        claude_app = SimpleNamespace(
+            spec=SimpleNamespace(name="claude"),
+            harness=SimpleNamespace(context=SimpleNamespace(model="claude-opus-5-5")),
+        )
+        with (
+            patch.object(app_mc.gateways, "for_model", return_value=None),
+            patch.object(app_mc, "ask_council_model", side_effect=_fake_ask),
+        ):
+            for cfg_t, cid in ((0, "mc-s0-def"), (300, "mc-s0-300")):
+                rec = core_mc.make_council(
+                    council_id=cid, topic_id=topic_id, message_id="m2", prompt="讨论方案",
+                    participants=[{"key": "codex:a", "harness": "codex", "model": "a", "label": "A"}],
+                    rounds=1, mode="chatroom", moderator_harness="claude", moderator_model="claude-opus-5-5",
+                    moderator_key="claude:claude-opus-5-5", moderator_label="Claude",
+                )
+                if cfg_t > 0:
+                    rec["timeout"] = cfg_t
+                core_mc.save_council(self.state, topic_id, rec)
+                app_mc._chatroom_step_framing(
+                    env, claude_app, self.state, topic_id, "常规Stage0", "讨论方案",
+                    "", "", "", self.state, rec, threading.Lock(), threading.Event(), None,
+                )
+        self.assertEqual(seen_stage0_timeouts, [75, 150])
 
 
 if __name__ == "__main__":
