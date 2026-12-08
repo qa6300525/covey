@@ -180,6 +180,11 @@ class NodeAlerts:
         return (chat, "") if chat else None
 
     def send(self, ctx, path, alert):
+        from covey.core import placement
+        if placement.feishu_quiet(ctx.state_dir):
+            write_json(path, dict(alert, state="unsent", why="feishu_quiet"), ensure_ascii=False)
+            self.runtime.log(f"feishu_quiet suppressed node alert {alert.get('event', {}).get('alias')} {alert.get('event', {}).get('rule')}")
+            return
         now = time.time()
         while self.sent and now - self.sent[0] > 3600:
             self.sent.popleft()

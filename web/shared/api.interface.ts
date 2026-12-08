@@ -1264,6 +1264,7 @@ export interface SettingsLaneQuiet {
   end: string;
   days: number[];
   tz: string;
+  feishu_response_only?: boolean;
   summary: string;
 }
 export interface SettingsConfigPage {

@@ -38,6 +38,10 @@ class ProposalCards:
         return found
 
     def send_proposal(self, ctx, chat, record) -> str:
+        from covey.core import placement
+        if placement.feishu_quiet(ctx.state_dir):
+            self.runtime.log(f"feishu_quiet suppressed tidy proposal={record['id'][:8]}")
+            return ""
         state = Path(ctx.state_dir)
         topics = record.get("topics") or ()
         view = {**facts.proposal_view(state, record), "rows": self.words.topic_rows(ctx, chat, topics),

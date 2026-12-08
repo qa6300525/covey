@@ -195,7 +195,7 @@ class AcceptanceCriteriaRoutingTest(unittest.TestCase):
                 turn_source="",
                 status="waiting_user",
             )
-            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1", "COVEY_BUTLER": "1"}):
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1", "COVEY_BUTLER": "1", "COVEY_FEISHU_QUIET": "0"}):
                 with mock.patch("covey.core.lanes.in_quiet_window", return_value=True):
                     # 1) Core predicate suppresses DM
                     self.assertTrue(lane_routing.should_suppress_dm(state, bg_job))
@@ -292,7 +292,7 @@ class AcceptanceCriteriaRoutingTest(unittest.TestCase):
                 sender_id="",
                 turn_source="",
             )
-            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1"}):
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1", "COVEY_FEISHU_QUIET": "0"}):
                 self.assertFalse(lane_routing.should_suppress_dm(state, bg_job, now=MON_QUIET))
                 rec = projects.read_record(state, "projmain99")
                 self.assertFalse(lane_routing.should_suppress_project_dm(state, rec, now=MON_QUIET))
@@ -321,7 +321,7 @@ class AcceptanceCriteriaRoutingTest(unittest.TestCase):
             _make_project(state, "projside88", "副线测试", lane="side", threads=["t_side_owner"])
             _write_topic(state, "t_side_owner", project={"id": "projside88", "role": projects.MEMBER}, lane="side")
 
-            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1"}):
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1", "COVEY_FEISHU_QUIET": "0"}):
                 # 1) Owner Feishu direct message -> allowed
                 owner_dm = {"topic_id": "t_side_owner", "chat_id": "oc_owner", "message_id": "om_owner_msg_1", "sender_id": "ou_owner"}
                 self.assertTrue(lane_routing.owner_initiated_turn(state, owner_dm))
@@ -362,7 +362,7 @@ class AcceptanceCriteriaRoutingTest(unittest.TestCase):
             img = state / "lead.png"
             img.write_bytes(b"png")
 
-            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1", "COVEY_BUTLER": "1"}):
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1", "COVEY_BUTLER": "1", "COVEY_FEISHU_QUIET": "0"}):
                 old_state = butler._state
                 butler.configure_state(state)
                 try:
@@ -689,7 +689,7 @@ class ContextInjectionAndWebContractTest(unittest.TestCase):
             _write_topic(state, "t_m", project={"id": "projm1", "role": projects.MEMBER}, lane="main")
             _write_topic(state, "t_s", project={"id": "projs1", "role": projects.MEMBER}, lane="side")
 
-            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1"}):
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1", "COVEY_FEISHU_QUIET": "0"}):
                 note_m = lane_routing.turn_lane_note(state, "t_m", chat_id="oc_owner")
                 note_s = lane_routing.turn_lane_note(state, "t_s", chat_id="oc_owner")
                 self.assertIn("主线（main）", note_m)
@@ -926,6 +926,134 @@ class LaneQuietConfigTest(unittest.TestCase):
                 self.assertEqual(cfg_on["lane_quiet"]["start"], "10:00")
                 self.assertEqual(cfg_on["lane_quiet"]["end"], "17:30")
                 self.assertEqual(cfg_on["lane_quiet"]["days"], [1, 2, 3, 4, 5, 6])
+
+
+class FeishuResponseOnlyModeTest(unittest.TestCase):
+    def test_runtime_toggle_overrides_feishu_quiet_and_persists_in_web_settings(self) -> None:
+        from covey.app.web_settings import WebSettings
+        from covey.core import placement
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            env_stub = SimpleNamespace(
+                state_dir=state,
+                default_workdir=str(state),
+                runtime=SimpleNamespace(access=SimpleNamespace(app_id="cli_test"), log=lambda *_a, **_kw: None),
+                topics=SimpleNamespace(harnesses={}),
+            )
+            ws = WebSettings(env_stub)
+            ctx = SimpleNamespace(state_dir=state, default_workdir=str(state))
+
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_FEISHU_QUIET": "0", "COVEY_REVIEW": "0"}, clear=False):
+                self.assertFalse(placement.feishu_quiet(state))
+                msg = ws.change_lane_quiet(
+                    ctx,
+                    {
+                        "what": "lane_quiet",
+                        "enabled": True,
+                        "start": "09:30",
+                        "end": "18:30",
+                        "days": [1, 2, 3, 4, 5],
+                        "feishu_response_only": True,
+                    },
+                )
+                self.assertIn("飞书仅需回应时提醒", msg)
+                self.assertTrue(placement.feishu_quiet(state))
+
+                # Turning off overrides even when COVEY_FEISHU_QUIET=1
+                with mock.patch.dict(os.environ, {"COVEY_FEISHU_QUIET": "1"}, clear=False):
+                    ws.change_lane_quiet(
+                        ctx,
+                        {
+                            "what": "lane_quiet",
+                            "enabled": True,
+                            "start": "09:30",
+                            "end": "18:30",
+                            "days": [1, 2, 3, 4, 5],
+                            "feishu_response_only": False,
+                        },
+                    )
+                    self.assertFalse(placement.feishu_quiet(state))
+
+    def test_proactive_non_response_push_paths_suppressed_under_feishu_response_only(self) -> None:
+        from covey.app import butler_relay, digest, node_alerts, tidy_proposals, tidy_run, turn_images
+        from covey.core.state import read_object
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            lanes.save_config(
+                state,
+                enabled=False,
+                start="09:30",
+                end="18:30",
+                days=[1, 2, 3, 4, 5],
+                feishu_response_only=True,
+            )
+            ctx = SimpleNamespace(state_dir=state, profile="p", reply_to_message_id="om_thread_1")
+            sent_calls: list[tuple] = []
+            messenger = SimpleNamespace(
+                send_message=lambda *a, **kw: sent_calls.append(("msg", a, kw)) or True,
+                send_image=lambda *a, **kw: sent_calls.append(("img", a, kw)) or "om_img",
+            )
+            runtime = SimpleNamespace(log=lambda *_a, **_kw: None)
+            voice = SimpleNamespace(key=lambda *a: "-".join(str(x) for x in a), safe_key=lambda k: k)
+
+            # 1. turn_images: non-Feishu (web-...) suppressed even when urgent=True; om_... allowed
+            img_file = state / "pic.png"
+            img_file.write_bytes(b"png")
+            web_job = SimpleNamespace(job_id=1, message_id="web-1", chat_id="oc_1", topic_id="t1")
+            ti_web = turn_images.TurnImages(ctx, web_job, messenger=messenger, voice=voice, log=runtime.log)
+            ti_web.send(img_file, "截图", True, "m1")
+            self.assertEqual(sent_calls, [])
+
+            om_job = SimpleNamespace(job_id=2, message_id="om_owner_1", chat_id="oc_1", topic_id="t1")
+            ti_om = turn_images.TurnImages(ctx, om_job, messenger=messenger, voice=voice, log=runtime.log)
+            ti_om.send(img_file, "截图", False, "m2")
+            self.assertEqual(len(sent_calls), 2)
+            sent_calls.clear()
+
+            # 2. digest.send: suppressed and pending cleared
+            dg = digest.Digest(runtime=runtime, messenger=messenger, voice=voice)
+            saved_slots: list[dict] = []
+            dg.save = lambda _ctx, **kw: saved_slots.append(kw)
+            dg.send(ctx, 100.0, {"chat_id": "oc_1", "text": "汇总", "key": "k", "card": {}, "tries": 0}, 100.0)
+            self.assertEqual(sent_calls, [])
+            self.assertTrue(saved_slots and saved_slots[-1].get("pending") is None)
+
+            # 3. tidy_proposals.send_proposal & tidy_run.send_tidy: suppressed
+            tp = tidy_proposals.ProposalCards(runtime, messenger, voice, SimpleNamespace(), SimpleNamespace(), SimpleNamespace())
+            self.assertEqual(tp.send_proposal(ctx, "oc_1", {"id": "prop12345678", "topics": []}), "")
+            tr = tidy_run.Runs(runtime, messenger, voice, SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), tp)
+            self.assertEqual(tr.send_tidy(ctx, "oc_1", "run1", {}), "")
+            self.assertEqual(sent_calls, [])
+
+            # 4. node_alerts.send: suppressed and marked unsent/feishu_quiet
+            na = node_alerts.NodeAlerts(runtime, messenger, voice)
+            alert_path = state / "alert.json"
+            na.send(ctx, alert_path, {"event": {"alias": "n1", "rule": "cpu"}, "key": "a1"})
+            self.assertEqual(sent_calls, [])
+            saved_alert = read_object(alert_path)
+            self.assertEqual(saved_alert.get("state"), "unsent")
+            self.assertEqual(saved_alert.get("why"), "feishu_quiet")
+
+            # 5. butler_relay.after_turn: awaited DONE relay suppressed for web-initiated turn
+            delivery = SimpleNamespace(
+                ctx=ctx,
+                job=SimpleNamespace(job_id=9, message_id="web-9", chat_id="oc_1", topic_id="t9"),
+                turn=SimpleNamespace(status="done", verified_delivery=SimpleNamespace(text="done")),
+                retry=None,
+                runtime=runtime,
+                cards=SimpleNamespace(harness=None),
+                artifacts=SimpleNamespace(),
+            )
+            fake_plan = SimpleNamespace(row=SimpleNamespace(question_copy="top", conclusion="", stop=""))
+            with mock.patch("covey.app.butler_relay.placement.plan", return_value=fake_plan), \
+                 mock.patch("covey.app.butler_relay.outcome_of", return_value=butler_relay.DONE), \
+                 mock.patch("covey.app.butler_relay.awaited_target", return_value=("t0", "om_0")), \
+                 mock.patch("covey.app.butler_relay.relay") as mock_relay:
+                res = butler_relay.after_turn(delivery, True, "done", messenger=messenger, profile="p", voice=voice)
+            self.assertIsNone(res)
+            mock_relay.assert_not_called()
 
 
 if __name__ == "__main__":

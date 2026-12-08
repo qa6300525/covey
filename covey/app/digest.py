@@ -1023,6 +1023,11 @@ class Digest:
         self.send(ctx, slot, pending, now)
 
     def send(self, ctx, slot, pending, now):
+        from covey.core import placement
+        if placement.feishu_quiet(ctx.state_dir):
+            self.save(ctx, last_slot=slot, pending=None)
+            self.runtime.log("digest suppressed by feishu_quiet")
+            return
         pending = {**pending, "tries": int(pending.get("tries") or 0) + 1, "tried_at": now}
         self.save(ctx, pending=pending)  # The try counts even if the process ends during it.
         cards = []

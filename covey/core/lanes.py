@@ -216,17 +216,28 @@ def format_days(days) -> str:
     return "、".join(_DAY_LABELS[d] for d in ordered) if ordered else "未选日期"
 
 
+def feishu_response_only_override(state_dir=None) -> bool | None:
+    """Explicit ``feishu_response_only`` boolean stored in ``lane-quiet.json``, or ``None`` when unset."""
+    override = _read_override(state_dir if state_dir is not None else _state)
+    val = override.get("feishu_response_only")
+    return val if isinstance(val, bool) else None
+
+
 def config_summary(cfg: dict) -> str:
     """Human-readable Chinese summary of when side-lane is quiet vs when it notifies."""
     if not cfg.get("enabled"):
-        return "已暂停副线静默：主线与副线全天均照常提醒"
-    days_text = format_days(cfg.get("days") or ())
-    start = str(cfg.get("start") or "09:30")
-    end = str(cfg.get("end") or "18:30")
-    return f"{days_text} {start}–{end} 副线静默，其余时段照常提醒"
+        base = "已暂停副线静默：主线与副线全天均照常提醒"
+    else:
+        days_text = format_days(cfg.get("days") or ())
+        start = str(cfg.get("start") or "09:30")
+        end = str(cfg.get("end") or "18:30")
+        base = f"{days_text} {start}–{end} 副线静默，其余时段照常提醒"
+    if cfg.get("feishu_response_only"):
+        return f"{base} · 飞书仅需回应时提醒"
+    return base
 
 
-def load_config(state_dir=None, environ=None) -> dict:
+def load_config(state_dir=None, environ=None, *, feishu_default: bool = False) -> dict:
     """Effective runtime quiet-window config (file override on top of env defaults)."""
     env_start, env_end = quiet_hours(environ)
     env_days = quiet_days(environ)
@@ -246,21 +257,34 @@ def load_config(state_dir=None, environ=None) -> dict:
     days = _parse_days(override.get("days")) if "days" in override else None
     eff_days = sorted(days if days is not None else env_days)
     tz = str(override.get("tz") or "").strip() or env_tz
+    fro = override["feishu_response_only"] if isinstance(override.get("feishu_response_only"), bool) else bool(feishu_default)
     cfg = {
         "enabled": on,
         "start": _fmt_hhmm(start_m),
         "end": _fmt_hhmm(end_m),
         "days": eff_days,
         "tz": tz,
+        "feishu_response_only": fro,
     }
     cfg["summary"] = config_summary(cfg)
     return cfg
 
 
-def save_config(state_dir, *, enabled: bool, start: str, end: str, days, tz: str | None = None) -> dict:
+def save_config(
+    state_dir,
+    *,
+    enabled: bool,
+    start: str,
+    end: str,
+    days,
+    tz: str | None = None,
+    feishu_response_only: bool | None = None,
+) -> dict:
     """Validate and atomically persist ``lane-quiet.json`` under ``state_dir``."""
     if not isinstance(enabled, bool):
         raise ValueError("静默开关必须是布尔值")
+    if feishu_response_only is not None and not isinstance(feishu_response_only, bool):
+        raise ValueError("仅需回应开关必须是布尔值")
     s_m = _parse_hhmm(start)
     e_m = _parse_hhmm(end)
     if s_m is None or e_m is None:
@@ -277,6 +301,8 @@ def save_config(state_dir, *, enabled: bool, start: str, end: str, days, tz: str
         raise ValueError(f"不认识的时区：{tz_name}") from exc
 
     path = config_path(state_dir)
+    existing_fro = feishu_response_only_override(state_dir)
+    eff_fro = existing_fro if feishu_response_only is None else feishu_response_only
     payload = {
         "schema_version": SCHEMA_VERSION,
         "enabled": enabled,
@@ -286,6 +312,8 @@ def save_config(state_dir, *, enabled: bool, start: str, end: str, days, tz: str
         "days": sorted(parsed_days),
         "tz": tz_name,
     }
+    if eff_fro is not None:
+        payload["feishu_response_only"] = eff_fro
     with resource_lock("lane-quiet", path):
         write_json(path, payload, ensure_ascii=False, indent=2)
     _cache.pop(str(path), None)

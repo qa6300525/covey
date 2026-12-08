@@ -153,6 +153,10 @@ class TurnImages:
             if isinstance(path, device_files.RemoteImage):  # The hub's copy of the device's file is what is sent.
                 path = Path(path.fetch(ctx.state_dir, self.key))
             from covey.app import lane_routing
+            from covey.core import placement
+            if placement.feishu_quiet(ctx.state_dir) and not placement.feishu_owner_turn(ctx.state_dir, job):
+                self.log(f"feishu_quiet suppressed turn image job=#{job.job_id} {path.name}")
+                return
             suppress_dm = lane_routing.should_suppress_dm(ctx.state_dir, job, topic_id=topic)
             thread = ""
             send_in_thread = bool(ctx.reply_to_message_id) if suppress_dm else (not main)

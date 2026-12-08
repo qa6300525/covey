@@ -237,9 +237,9 @@ class WebSettings:
             found["lead"] = {"title": cards.SECTIONS[cards.LEAD_PART], "note": cards.LEAD_NOTE,
                              "rows": rows_of(cards.lead_setting_list(settings, choices, LIMIT))}
         found["council"] = self.council(settings)
-        from covey.core import lanes
+        from covey.core import lanes, placement
         if lanes.enabled():
-            found["lane_quiet"] = lanes.load_config(ctx.state_dir)
+            found["lane_quiet"] = lanes.load_config(ctx.state_dir, feishu_default=placement.feishu_quiet_env())
         return {**found, "more": rows_of([cards.subagent_setting(settings)]), "more_note": cards.SUBAGENT_NOTE,
                 "locked": cards.LOCKED if on else ""}
 
@@ -640,7 +640,7 @@ class WebSettings:
 
     def change_lane_quiet(self, ctx, payload) -> str:
         """Save side-lane quiet/notify schedule into ``lane-quiet.json`` (only when COVEY_SIDE_QUIET is enabled)."""
-        from covey.core import lanes
+        from covey.core import lanes, placement
         if not lanes.enabled():
             raise ValueError("未开启主线/副线静默免打扰功能（COVEY_SIDE_QUIET）")
         enabled = payload.get("enabled")
@@ -656,12 +656,17 @@ class WebSettings:
         tz = payload.get("tz")
         if tz is not None and not isinstance(tz, str):
             raise ValueError("时区格式不正确")
-        saved = lanes.save_config(
+        fro = payload.get("feishu_response_only")
+        if fro is not None and not isinstance(fro, bool):
+            raise ValueError("仅需回应开关必须是布尔值")
+        lanes.save_config(
             ctx.state_dir,
             enabled=enabled,
             start=start,
             end=end,
             days=days,
             tz=tz,
+            feishu_response_only=fro,
         )
+        saved = lanes.load_config(ctx.state_dir, feishu_default=placement.feishu_quiet_env())
         return f"已保存主副线静默配置：{saved['summary']}"

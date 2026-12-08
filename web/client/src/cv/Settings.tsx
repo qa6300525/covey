@@ -646,6 +646,7 @@ const WEEKDAY_OPTS: readonly { day: number; label: string }[] = [
 
 const LaneQuietSection: React.FC<{ cfg: SettingsLaneQuiet; ops: Ops }> = ({ cfg, ops }) => {
   const [enabled, setEnabled] = useState<boolean>(cfg.enabled);
+  const [feishuResponseOnly, setFeishuResponseOnly] = useState<boolean>(cfg.feishu_response_only === true);
   const [start, setStart] = useState<string>(cfg.start || '09:30');
   const [end, setEnd] = useState<string>(cfg.end || '18:30');
   const [days, setDays] = useState<number[]>(() => [...(cfg.days ?? [1, 2, 3, 4, 5])].sort((a, b) => a - b));
@@ -655,10 +656,11 @@ const LaneQuietSection: React.FC<{ cfg: SettingsLaneQuiet; ops: Ops }> = ({ cfg,
 
   useEffect(() => {
     setEnabled(cfg.enabled);
+    setFeishuResponseOnly(cfg.feishu_response_only === true);
     setStart(cfg.start || '09:30');
     setEnd(cfg.end || '18:30');
     setDays([...(cfg.days ?? [1, 2, 3, 4, 5])].sort((a, b) => a - b));
-  }, [cfg.enabled, cfg.start, cfg.end, cfg.days]);
+  }, [cfg.enabled, cfg.feishu_response_only, cfg.start, cfg.end, cfg.days]);
 
   const toggleDay = (d: number): void => {
     setDays((prev: number[]) => (prev.includes(d) ? prev.filter((x: number) => x !== d) : [...prev, d].sort((a, b) => a - b)));
@@ -667,6 +669,7 @@ const LaneQuietSection: React.FC<{ cfg: SettingsLaneQuiet; ops: Ops }> = ({ cfg,
   const origDays: number[] = [...(cfg.days ?? [])].sort((a, b) => a - b);
   const dirty: boolean =
     enabled !== cfg.enabled
+    || feishuResponseOnly !== (cfg.feishu_response_only === true)
     || start !== cfg.start
     || end !== cfg.end
     || days.length !== origDays.length
@@ -680,18 +683,35 @@ const LaneQuietSection: React.FC<{ cfg: SettingsLaneQuiet; ops: Ops }> = ({ cfg,
       ? '请至少选择一天生效星期'
       : '';
 
-  const previewText: string = !enabled
+  const basePreview: string = !enabled
     ? '已暂停副线静默：主线与副线全天均照常提醒'
     : `${days.join(',') === '1,2,3,4,5' ? '周一至周五' : days.length === 7 ? '每天' : days.map((d) => WEEKDAY_OPTS[d - 1]?.label ?? '').join('、')} ${start}–${end} 副线静默，其余时段照常提醒`;
+  const previewText: string = feishuResponseOnly ? `${basePreview} · 飞书仅需回应时提醒` : basePreview;
 
   const save = (): void => {
     if (invalidMsg) return;
-    void ops.run(id, { what: 'lane_quiet', enabled, start, end, days, tz: cfg.tz }, true);
+    void ops.run(
+      id,
+      { what: 'lane_quiet', enabled, start, end, days, tz: cfg.tz, feishu_response_only: feishuResponseOnly },
+      true,
+    );
   };
 
   return (
     <section className="st-sec" data-testid="settings-lane-quiet-section">
       <h3 className="st-h">主副线静默免打扰</h3>
+      <div className="mc-opts-row" style={{ alignItems: 'center', justifyContent: 'space-between' }}>
+        <span className="mc-opts-label">仅需我回应才弹飞书</span>
+        <Switch
+          on={feishuResponseOnly}
+          busy={busy}
+          label="仅需我回应才弹飞书"
+          onClick={() => setFeishuResponseOnly((v: boolean) => !v)}
+        />
+      </div>
+      <div style={{ marginTop: 4, marginBottom: 10, fontSize: 12, color: 'var(--t3)' }}>
+        全天生效（主线+副线）：仅待答问题/暂停拍板、终态失败/被拒与飞书直聊回复弹飞书；其余完成汇报、图片、整理提议与汇总仅落盘到网页工作台。
+      </div>
       <div className="mc-opts-row" style={{ alignItems: 'center', justifyContent: 'space-between' }}>
         <span className="mc-opts-label">启用副线静默</span>
         <Switch
