@@ -53,7 +53,7 @@ const NewTopicPage: React.FC = () => {
               placeholder="写下要开的新话题：要做什么"
               launch={box}
               launchOnly
-              extra={summaryTags(box.data, box.sel).join(' · ')}
+              extra={summaryTags(box.data, box.sel, box.selectedNodeLabel).join(' · ')}
               hint={`${SEND_KEY} 开始任务 · ${NEWLINE_KEY} 换行 · 可以粘贴截图、拖文件进来`}
             />
           </div>

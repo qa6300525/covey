@@ -72,11 +72,19 @@ export class WorkbenchController {
   @Get('me')
   async me(
     @Req() req: Request,
-  ): Promise<{ name: string | null; peer?: { label: string; url: string }; peers?: { label: string; url: string }[] }> {
+  ): Promise<{
+    name: string | null;
+    peer?: { label: string; url: string; last_sync?: string };
+    peers?: { label: string; url: string; last_sync?: string }[];
+  }> {
     mustBeOwner(req);
     const name: string = String(req.userContext?.userName ?? '').trim();
     const nodes = await this.svc.nodes();
-    const peers = nodes.map((n) => ({ label: n.label, url: `node:${n.node}` }));
+    const peers = nodes.map((n) => ({
+      label: n.label,
+      url: `node:${n.node}`,
+      ...(n.at ? { last_sync: n.at } : {}),
+    }));
     return peers.length ? { name: name || null, peer: peers[0], peers } : { name: name || null };
   }
 

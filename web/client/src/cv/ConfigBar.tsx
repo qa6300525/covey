@@ -1,10 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
-import { ChevronDown, ChevronUp } from 'lucide-react';
+import { ChevronDown, ChevronUp, Server } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import type { LaunchData, LaunchModel, SnapshotTopic, SwitchPayload } from '@shared/api.interface';
-import { getPeerByUrl, normalizePeerLaunchData, peerUrlForTopic, rawPeerWorkspace } from '@client/src/api/peer';
+import { displayWorkspaceForNode, getPeerByUrl, normalizePeerLaunchData, peerUrlForTopic, rawPeerWorkspace, topicNodeInfo } from '@client/src/api/peer';
 import { newOpId, SNAPSHOT_KEY, turnsKey, usePeers, useSettingsForTopic } from '@client/src/hooks/use-workbench';
 import { LaunchPanel, type PanelBox } from './LaunchPanel';
 import { HealthDot } from './CustomSelect';
@@ -116,14 +116,33 @@ export const ConfigBar: React.FC<{
   const effectiveBase: SwitchSel | null = optimistic && topic?.key === optimistic.key ? optimistic.sel : base;
   const effectiveModelKey: string | undefined = effectiveBase?.model ?? config?.model;
   const effectiveWorkspace: string = effectiveBase?.workspace ?? config?.workspace ?? workspace;
+  const nodeInfo = topicNodeInfo(topic, peers);
+  const shownWorkspace: string = displayWorkspaceForNode(effectiveWorkspace, nodeInfo);
   const model: LaunchModel | undefined = all && effectiveModelKey ? all.models.find((m: LaunchModel) => m.key === effectiveModelKey) : undefined;
   const label: string = [
-    effectiveWorkspace ? `工作区 ${effectiveWorkspace}` : '',
+    shownWorkspace ? `工作区 ${shownWorkspace}` : '',
     // 话题现在绑定的模型（config.model）在目录里时一律用目录名：topic.model_name 可能还是上一轮实际跑的模型，
     // 和 harness_title 拼在一起会出现「Codex · Gemini 4 Neon」这种换了却看不出来的混搭
     model ? `${model.harness_title} · ${model.label}` : engineText(topic),
   ].filter(Boolean).join(' · ');
-  if (!all || !data || !config || !base || !effectiveBase) return <span className="t3 cfg-ro" style={{ fontSize: 12 }}>{label}</span>;
+  const nodeBadge = (
+    <span
+      className={`cfg-node${nodeInfo.isPeer ? ' peer' : ''}`}
+      title={nodeInfo.isPeer ? `机器节点：${nodeInfo.label}（${nodeInfo.nodeId}）` : '机器节点：主节点（本机）'}
+      data-testid="config-node-badge"
+    >
+      <Server aria-hidden="true" />
+      <span>{nodeInfo.label}</span>
+    </span>
+  );
+  if (!all || !data || !config || !base || !effectiveBase) {
+    return (
+      <span className="t3 cfg-ro" style={{ fontSize: 12 }}>
+        {nodeBadge}
+        <span className="cfg-tx">{label}</span>
+      </span>
+    );
+  }
 
   const cur: SwitchSel = sel ?? effectiveBase;
   const blocked: string = switchBlock(all, effectiveBase, cur, busy, lead);
@@ -223,6 +242,7 @@ export const ConfigBar: React.FC<{
   return (
     <span className="cfg" ref={wrap}>
       <button type="button" className={`cfg-btn${open ? ' on' : ''}`} onClick={toggle} aria-expanded={open} title={lead ? '换负责人的配置：Harness、模型、思考预算' : '换配置：Harness、模型、思考预算、工作区…'} data-testid="config-bar">
+        {nodeBadge}
         <HealthDot health={model?.health} />
         <span className="cfg-tx">{label}</span>
         {open ? <ChevronUp /> : <ChevronDown />}
@@ -231,7 +251,7 @@ export const ConfigBar: React.FC<{
         <div className="cfg-pop" role="dialog" aria-label={lead ? '换负责人的配置' : '换配置'}>
           <div className="cfg-head">
             <b>{lead ? '换负责人的配置' : '换配置'}</b>
-            <span className="t3">{lead ? '同飞书专项卡上的「换配置」' : '同飞书话题里的「换配置」'}</span>
+            <span className="t3">机器节点：{nodeInfo.label} · {lead ? '同飞书专项卡上的「换配置」' : '同飞书话题里的「换配置」'}</span>
           </div>
           <LaunchPanel box={box} className="flat" foot={foot} />
         </div>

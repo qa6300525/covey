@@ -1,10 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { Archive, ArchiveRestore, PanelRight, Pencil, Share2 } from 'lucide-react';
+import { Archive, ArchiveRestore, PanelRight, Pencil, Server, Share2 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { SnapshotTopic, TurnView } from '@shared/api.interface';
+import { displayWorkspaceForNode, topicNodeInfo } from '@client/src/api/peer';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { useArchiveTopic, useRenameTopic, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
+import { useArchiveTopic, usePeers, useRenameTopic, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
 import { errorText, shortTime } from '@client/src/lib/workbench-format';
 import { Conversation } from './Conversation';
 import { Head } from './Head';
@@ -25,13 +26,15 @@ import { isPinned } from '@client/src/data/topicPins';
 export const TopicHead: React.FC<{
   t: SnapshotTopic | undefined;
   workspace: string;
+  node?: string;
   failed: boolean;
   railOpen?: boolean;
   railActive?: boolean;
   onToggleRail?: () => void;
-}> = ({ t, workspace, failed, railOpen, railActive, onToggleRail }) => {
+}> = ({ t, workspace, node, failed, railOpen, railActive, onToggleRail }) => {
   const nav = useNavigate();
   const desktop: boolean = useIsDesktop();
+  const peers = usePeers();
   const canPin: boolean = useCanPin(t?.key);
   const archiveMut = useArchiveTopic();
   const renameMut = useRenameTopic();
@@ -58,8 +61,20 @@ export const TopicHead: React.FC<{
   const word: string = toneWord(tn);
   // 只有子 Agent 在做（v37）：页头写几个子 Agent，不写第几轮（那一轮已经结束了）
   const stateText: string = onlySubagents(t) ? `${word} · ${liveSubagents(t)} 个子 Agent` : t.round ? `${word} · 第 ${t.round} 轮` : word;
+  const nodeInfo = topicNodeInfo({ key: t.key, node: node || t.node }, peers);
+  const shownWorkspace: string = displayWorkspaceForNode(workspace, nodeInfo);
   const started: string = t.started_at ? `${shortTime(t.started_at).split(' ')[0]} 起` : '';
-  const meta: string = [engineText(t), workspace, started].filter(Boolean).join(' · ');
+  const meta: string = [engineText(t), shownWorkspace, started].filter(Boolean).join(' · ');
+  const nodeChip = (
+    <span
+      className={`a-node-chip${nodeInfo.isPeer ? ' peer' : ''}`}
+      title={nodeInfo.isPeer ? `运行节点：${nodeInfo.label}（${nodeInfo.nodeId}）` : '运行节点：主节点（本机）'}
+      data-testid="topic-node-badge"
+    >
+      <Server aria-hidden="true" />
+      <span>{nodeInfo.label}</span>
+    </span>
+  );
   const archived: boolean = !!t.archived;
   const beginRename = (): void => {
     setDraft(t.title);
@@ -154,10 +169,10 @@ export const TopicHead: React.FC<{
     <Head
       title={titleNode}
       docTitle={t.number ? `T${t.number} ${t.title}` : t.title}
-      sub={desktop ? undefined : stateText}
+      sub={desktop ? undefined : `${nodeInfo.label} · ${stateText}`}
       back={desktop ? undefined : t.project_key ? `/projects/${encodeURIComponent(t.project_key)}` : '/board'}
       tags={t.number && desktop ? <TopicBadge number={t.number} /> : undefined}
-      badge={desktop ? <Pill tone={tn} text={stateText} /> : undefined}
+      badge={desktop ? <><Pill tone={tn} text={stateText} />{nodeChip}</> : undefined}
       right={
         desktop ? (
           <span className="a-hmeta">
@@ -204,7 +219,8 @@ const TopicPage: React.FC = () => {
   const ui = useUi();
   const { data: snap } = useSnapshot();
   const { data } = useTurns(key);
-  const t: SnapshotTopic | undefined = snap?.topics.find((x: SnapshotTopic) => x.key === key);
+  const t: SnapshotTopic | undefined =
+    snap?.topics.find((x: SnapshotTopic) => x.key === key) ?? (data?.topic as SnapshotTopic | undefined);
   const turns: TurnView[] = data?.turns ?? [];
   const last: TurnView | undefined = lastAgent(turns);
   const running: boolean = (!!t && isRunning(t)) || turns.some((x: TurnView) => x.status === 'running');
@@ -230,6 +246,7 @@ const TopicPage: React.FC = () => {
         <TopicHead
           t={t}
           workspace={workspace}
+          node={data?.topic.node}
           failed={failed}
           railOpen={railOpen}
           railActive={hasRailInfo}

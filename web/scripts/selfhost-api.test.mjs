@@ -352,8 +352,13 @@ test('多台机器：数据机推的话题、问题、设置记在它名下，�
   assert.ok(!mainSettings.includes('"marker":"rubrics"'), '主节点的设置被数据机覆盖了');
 
   const me = await (await api('/api/me', { cookie })).json();
-  assert.deepEqual(me.peer, { label: '数据机 rubrics', url: 'node:rubrics' });
-  assert.deepEqual(me.peers, [{ label: '数据机 rubrics', url: 'node:rubrics' }]);
+  assert.equal(me.peer.label, '数据机 rubrics');
+  assert.equal(me.peer.url, 'node:rubrics');
+  assert.ok(typeof me.peer.last_sync === 'string' && !Number.isNaN(Date.parse(me.peer.last_sync)));
+  assert.equal(me.peers.length, 1);
+  assert.equal(me.peers[0].label, '数据机 rubrics');
+  assert.equal(me.peers[0].url, 'node:rubrics');
+  assert.ok(typeof me.peers[0].last_sync === 'string' && !Number.isNaN(Date.parse(me.peers[0].last_sync)));
 
   // 接入第二台副节点 win-pc 后，/api/me 的 peers 同时返回两台（按最近同步降序），且快照/设置彼此隔离
   const winHeaders = { 'x-covey-node': 'win-pc' };
@@ -368,11 +373,17 @@ test('多台机器：数据机推的话题、问题、设置记在它名下，�
   });
   assert.equal(winUp.status < 300, true, await winUp.clone().text());
   const me2 = await (await api('/api/me', { cookie })).json();
-  assert.deepEqual(me2.peers, [
-    { label: '数据机 win-pc', url: 'node:win-pc' },
-    { label: '数据机 rubrics', url: 'node:rubrics' },
-  ]);
-  assert.deepEqual(me2.peer, { label: '数据机 win-pc', url: 'node:win-pc' });
+  assert.deepEqual(
+    me2.peers.map((p) => ({ label: p.label, url: p.url })),
+    [
+      { label: '数据机 win-pc', url: 'node:win-pc' },
+      { label: '数据机 rubrics', url: 'node:rubrics' },
+    ],
+  );
+  assert.ok(me2.peers.every((p) => typeof p.last_sync === 'string' && !Number.isNaN(Date.parse(p.last_sync))));
+  assert.equal(me2.peer.label, '数据机 win-pc');
+  assert.equal(me2.peer.url, 'node:win-pc');
+  assert.ok(typeof me2.peer.last_sync === 'string' && !Number.isNaN(Date.parse(me2.peer.last_sync)));
   const winSnap = await (await api('/api/snapshot', { cookie, headers: winHeaders })).json();
   assert.deepEqual(winSnap.topics.map((t) => t.key), ['w1']);
   assert.equal((await (await api('/api/settings', { cookie, headers: winHeaders })).json()).data.marker, 'win-pc');

@@ -1,8 +1,9 @@
 import React, { useMemo, useState } from 'react';
-import { Activity, ChevronDown, ChevronUp, Loader2 } from 'lucide-react';
+import { Activity, ChevronDown, ChevronUp, Loader2, Server } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import type { LaunchModel, ModelHealthBadge, SettingsOption } from '@shared/api.interface';
+import type { LaunchModel, LaunchWorkspace, ModelHealthBadge, SettingsOption } from '@shared/api.interface';
+import { displayWorkspaceForNode } from '@client/src/api/peer';
 import { newOpId, PEER_SETTINGS_KEY, SETTINGS_KEY, usePeerSettings, useSettings } from '@client/src/hooks/use-workbench';
 import { CustomSelect, HealthDot, type CustomSelectOption } from './CustomSelect';
 import { sortModels } from './modelSort';
@@ -16,6 +17,7 @@ import {
   providerOptions,
   summaryTags,
   type LaunchBox,
+  type LaunchNodeOption,
 } from './launch';
 import { opWords } from './opWords';
 import { sendOp, type OpResult } from './sendOp';
@@ -25,7 +27,16 @@ import './picker.css';
 
 /** 面板只用到的那几样：开新话题的 LaunchBox 是，话题页换配置（v20）也拼得出。
  *  fixedPlace（v36，负责人的换配置）：不画工作区、运行方式两行，选择里照带原值（负责人留在它读的地方） */
-export type PanelBox = Pick<LaunchBox, 'data' | 'sel' | 'edit' | 'setRedaction' | 'peerUrl'> & { fixedPlace?: boolean };
+export type PanelBox = Pick<LaunchBox, 'data' | 'sel' | 'edit' | 'setRedaction' | 'peerUrl'> & {
+  fixedPlace?: boolean;
+  phase?: LaunchBox['phase'];
+  nodes?: LaunchNodeOption[];
+  selectedNodeKey?: string;
+  selectedNodeLabel?: string;
+  selectNode?: (peerUrl: string | null) => void;
+  activeWorkspaces?: LaunchWorkspace[];
+  nodeHint?: string;
+};
 
 function bestHealth(models: LaunchModel[]): ModelHealthBadge | undefined {
   if (models.some((x) => x.health?.state === 'healthy')) {
@@ -85,6 +96,28 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
   const modes: CustomSelectOption[] = (m?.work_modes ?? []).map((v: string) => ({ value: v, text: m?.work_mode_texts?.[v] ?? v }));
   const device: boolean = onDevice(data, sel);
   const place: boolean = !box.fixedPlace;
+  const nodeChoices: LaunchNodeOption[] = box.nodes ?? [];
+  const hasNodePicker: boolean = place && nodeChoices.length > 0 && !!box.selectNode;
+  const selectedNodeKey: string = box.selectedNodeKey ?? (box.peerUrl ?? 'local');
+  const selectedNode: LaunchNodeOption | undefined = nodeChoices.find((n) => n.key === selectedNodeKey);
+  const workspaceList: LaunchWorkspace[] = hasNodePicker && box.activeWorkspaces ? box.activeWorkspaces : data.workspaces;
+  const workspaceOptions: CustomSelectOption[] = useMemo(
+    () =>
+      workspaceList.map((w) => {
+        const cleanName = selectedNode?.isPeer
+          ? displayWorkspaceForNode(w.name, { isPeer: true, label: selectedNode.shortLabel })
+          : w.name;
+        return {
+          value: w.name,
+          text: w.device ? `${cleanName}（${w.device}）` : cleanName,
+        };
+      }),
+    [workspaceList, selectedNode?.isPeer, selectedNode?.shortLabel],
+  );
+  const nodeHealthOf = (n: LaunchNodeOption): ModelHealthBadge =>
+    n.online
+      ? { state: 'healthy', label: n.statusLabel, detail: n.statusDetail }
+      : { state: 'cooldown', label: n.statusLabel, detail: n.statusDetail };
 
   const runProbe = (keys: string[], tag: string): void => {
     if (!keys.length || probing) return;
@@ -110,6 +143,62 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
   return (
     <div className={`lx-panel${className ? ` ${className}` : ''}`}>
       <div className="mp-wrap">
+        {/* 机器节点选择（新建会话时展示主节点与全部已接入副节点及其在线状态） */}
+        {hasNodePicker ? (
+          <div className="mp-row">
+            <div className="mp-field grow">
+              <span className="mp-label">机器节点</span>
+              {nodeChoices.length <= 4 ? (
+                <div className="mp-seg" role="radiogroup" aria-label="机器节点" data-testid="launch-node-picker">
+                  {nodeChoices.map((n: LaunchNodeOption) => {
+                    const on = n.key === selectedNodeKey;
+                    return (
+                      <button
+                        key={n.key}
+                        type="button"
+                        role="radio"
+                        aria-checked={on}
+                        disabled={box.phase === 'sending'}
+                        className={`mp-seg-btn mp-node-btn${on ? ' on' : ''}${n.online ? '' : ' off'}`}
+                        title={n.statusDetail}
+                        onClick={() => box.selectNode?.(n.peerUrl)}
+                      >
+                        <span className={`mp-node-dot ${n.state}`} aria-hidden="true" />
+                        <Server className="mp-node-ico" aria-hidden="true" />
+                        <span>{n.label}</span>
+                        <span className={`mp-node-st ${n.state}`}>{n.statusLabel}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <CustomSelect
+                  label="机器节点"
+                  compact
+                  searchable
+                  searchPlaceholder="搜索机器节点…"
+                  showHealthDot
+                  disabled={box.phase === 'sending'}
+                  options={nodeChoices.map((n: LaunchNodeOption) => ({
+                    value: n.key,
+                    text: n.label,
+                    sub: n.statusDetail,
+                    health: nodeHealthOf(n),
+                  }))}
+                  value={selectedNodeKey}
+                  onPick={(v: string) => {
+                    const target = nodeChoices.find((n) => n.key === v);
+                    if (target) box.selectNode?.(target.peerUrl);
+                  }}
+                />
+              )}
+            </div>
+          </div>
+        ) : null}
+        {hasNodePicker && box.nodeHint ? (
+          <div className="mp-node-hint" role="status">{box.nodeHint}</div>
+        ) : null}
+
         {/* 第一行：Harness 分段切换 + 供应商 */}
         <div className="mp-row">
           <div className="mp-field">
@@ -272,7 +361,7 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
                   compact
                   searchable
                   searchPlaceholder="搜索工作区…"
-                  options={data.workspaces.map((w) => ({ value: w.name, text: w.device ? `${w.name}（${w.device}）` : w.name }))}
+                  options={workspaceOptions}
                   value={sel.workspace}
                   onPick={(v: string) => box.edit((d, s) => pickWorkspace(d, s, v))}
                 />
@@ -349,7 +438,7 @@ export const LaunchLine: React.FC<{ box: LaunchBox }> = ({ box }) => {
       {fresh ? (
         <>
           <div className="lx-tags">
-            {summaryTags(box.data, box.sel).map((t: string, i: number) => (
+            {summaryTags(box.data, box.sel, box.selectedNodeLabel).map((t: string, i: number) => (
               <span className="lx-tag" key={`${i}-${t}`}>{t}</span>
             ))}
           </div>
