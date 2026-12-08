@@ -1,6 +1,6 @@
 import React, { useState, useSyncExternalStore } from 'react';
 import { Link } from 'react-router-dom';
-import { CalendarClock, Play, Send } from 'lucide-react';
+import { CalendarClock, Loader2, Play, RefreshCw, Send } from 'lucide-react';
 import { toast } from 'sonner';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import type { OutboxRequest, OwnerSendDraft, RoomResponse, SnapshotProject, SnapshotTopic, TurnsResponse, TurnView } from '@shared/api.interface';
@@ -10,7 +10,9 @@ import { canFinish, canStop, isHalted } from './projectData';
 import { TopicBadge } from './RoleAvatar';
 import { useOutboxOp, type OpResult, type OutboxOp } from './sendOp';
 import { useTick } from './ui';
-import { canCancelRevisit, canDo, draftWords, revisitMark, revisitWords } from './v34';
+import {
+  canCancelRevisit, canDo, canTriggerRevisitNow, draftWords, revisitBadgeInfo, revisitBarHeadline, revisitMark, revisitProgressInfo, revisitWords,
+} from './v34';
 
 /* 数据约定 v34 在网页上的几样：专项的收尾、停止，到点回来看，等你在飞书确认的代发草稿，记忆的「不对」。
  * 新按钮只在 Covey 认这个操作（settings.ops）时画：旧 Covey 照旧只读，不会点了才说“不认识的操作”。 */
@@ -166,6 +168,114 @@ export const LaterLine: React.FC<{ t: LaterTopic }> = ({ t }) => {
       ) : null}
       {op.line && op.phase !== 'done' ? <span className={`t3 v34-said${op.phase === 'failed' || op.phase === 'unsent' ? ' bad' : ''}`} role="status">{op.line}</span> : null}
     </span>
+  );
+};
+
+/** 左侧栏会话行尾紧凑回看徽标：等待中显示“⏱ 15:15”，正在回看显示“⏱ 回看中”；悬停提示展示倒计时、第几次、外部进度与 what 摘要 */
+export const RevisitRowBadge: React.FC<{ t: LaterTopic }> = ({ t }) => {
+  const now: number = useTick(30000);
+  const gone: ReadonlySet<string> = useCancelled();
+  if (!stillLater(t, gone) || !t.revisit) return null;
+  const info = revisitBadgeInfo(t.revisit, now);
+  return (
+    <span className={`a-tprev${info.running ? ' live' : ''}`} title={info.title} aria-label={info.title}>
+      {info.text}
+    </span>
+  );
+};
+
+/** 会话顶部常驻「自动回看条」（桌面与移动端折叠态也直接可见）：下次更新时间/实时倒计时/第几次、what 摘要、两层进度条（外部任务进度优先，无时退化为时间等待进度），右侧「立即看」「取消」轻按钮 */
+export const RevisitBanner: React.FC<{ t: LaterTopic | undefined }> = ({ t }) => {
+  const now: number = useTick(15000);
+  const ops = useOps();
+  const cancelOp = useOutboxOp();
+  const nowOp = useOutboxOp();
+  const gone: ReadonlySet<string> = useCancelled();
+  const [triggeredMark, setTriggeredMark] = useState<string>('');
+  if (!t || !stillLater(t, gone) || !t.revisit) return null;
+  const r = t.revisit;
+  const mark: string = revisitMark(t.key, r.set_at);
+  const prog = revisitProgressInfo(r, now);
+  const headline: string = revisitBarHeadline(r, now);
+  const showNow: boolean = canTriggerRevisitNow(ops, r) && cancelOp.phase !== 'done';
+  const showCancel: boolean = canCancelRevisit(ops, r) && cancelOp.phase !== 'done';
+  const nowBusy: boolean = nowOp.busy || cancelOp.busy;
+  const nowDone: boolean = triggeredMark === mark && nowOp.phase === 'done';
+  const receipt: { line: string; bad: boolean } | null = cancelOp.line && cancelOp.phase !== 'done'
+    ? { line: cancelOp.line, bad: cancelOp.phase === 'failed' || cancelOp.phase === 'unsent' }
+    : nowOp.line
+      ? { line: nowOp.line, bad: nowOp.phase === 'failed' || nowOp.phase === 'unsent' }
+      : null;
+  const pct: number | null = prog.ratio === null ? null : Math.round(prog.ratio * 100);
+  return (
+    <section
+      className={`v34-bar${r.running ? ' live' : ''}${prog.kind === 'task' ? ' has-task' : ''}`}
+      aria-label="自动回看状态"
+    >
+      <div className="v34-barmain">
+        <span className="v34-baric" aria-hidden="true">
+          {r.running ? <Loader2 className="spin" /> : <CalendarClock />}
+        </span>
+        <div className="v34-barinfo">
+          <div className="v34-barhead">
+            <span className="v34-barh1">{headline}</span>
+            {r.what ? <span className="v34-barwhat" title={r.what}>{r.what}</span> : null}
+          </div>
+          <div className="v34-barprog">
+            {pct !== null ? (
+              <span
+                className={`v34-track ${prog.kind}`}
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={pct}
+                aria-label={prog.kind === 'task' ? `外部任务进度 ${prog.text}` : `等待进度 ${prog.text}`}
+              >
+                <i className="v34-fill" style={{ width: `${Math.max(pct, prog.kind === 'task' && pct > 0 ? 4 : 2)}%` }} />
+              </span>
+            ) : null}
+            <span className={`v34-ptext ${prog.kind}`} title={prog.text}>{prog.text}</span>
+          </div>
+        </div>
+      </div>
+      {(showNow || showCancel || receipt) ? (
+        <div className="v34-barops">
+          {receipt ? (
+            <span className={`v34-barsaid${receipt.bad ? ' bad' : ''}`} role="status">{receipt.line}</span>
+          ) : null}
+          {showNow ? (
+            <button
+              type="button"
+              className="btn sm txt v34-now"
+              disabled={nowBusy || nowDone}
+              title="提前触发一次自动回看"
+              onClick={() => {
+                setTriggeredMark(mark);
+                void nowOp.run({ op_id: newOpId(), kind: 'revisit_now', topic_key: t.key, payload: { set_at: r.set_at } });
+              }}
+            >
+              <RefreshCw className={nowOp.busy ? 'spin' : undefined} />
+              <span>{nowDone ? '已触发' : '立即看'}</span>
+            </button>
+          ) : null}
+          {showCancel ? (
+            <button
+              type="button"
+              className="btn sm txt v34-cancel"
+              disabled={nowBusy}
+              title="不让 Covey 到点自动回看这个话题"
+              onClick={() => {
+                void cancelOp.run({ op_id: newOpId(), kind: 'revisit_cancel', topic_key: t.key, payload: { set_at: r.set_at } }).then((res: OpResult) => {
+                  if (res.phase === 'done') putCancelled(mark);
+                });
+              }}
+            >
+              取消
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </section>
   );
 };
 

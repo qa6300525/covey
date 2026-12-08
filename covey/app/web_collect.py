@@ -1842,8 +1842,16 @@ def later_and_drafts(state, topic) -> dict:
         # An ordinary topic's only (a record left from before the topic joined a project is not shown; the Bridge's thread removes it).
         if (found.get("state") in (revisits.PENDING, revisits.FIRED) and isinstance(found.get("due_at"), (int, float))
                 and revisit_rules.may_revisit(state, topic, str(found.get("chat_id") or ""))):
-            out["revisit"] = {"at": round(found["due_at"]), "what": " ".join(str(found.get("look") or "").split())[:200],
-                              "set_at": found.get("set_at"), "running": found.get("state") == revisits.FIRED}
+            item = {"at": round(found["due_at"]), "what": " ".join(str(found.get("look") or "").split())[:200],
+                    "set_at": found.get("set_at"), "running": found.get("state") == revisits.FIRED,
+                    "round": max(1, int(found.get("round") or 1)), "max_round": revisits.MAX_ROUND}
+            mins = found.get("minutes")
+            if not isinstance(mins, bool) and isinstance(mins, (int, float)) and math.isfinite(mins) and mins > 0:
+                item["minutes"] = mins
+            prog = revisits.clean_progress(found.get("progress"))
+            if prog is not None:
+                item["progress"] = prog
+            out["revisit"] = item
     if owner_send.enabled():
         drafts = [row for row in owner_send_records.topic_records(state, topic) if row.get("status") in DRAFT_WAITS]
         if drafts:

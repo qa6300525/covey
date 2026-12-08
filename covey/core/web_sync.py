@@ -35,7 +35,7 @@ BODY_BYTES = 64 * 1024
 CUT_NOTE = "\n\n（内容太长，已截断）"
 LEDGER_KEPT = 2000
 KINDS = ("say", "answer", "stop", "reopen", "seen", "forget", "tidy", "settings", "dismiss", "tidy_decide", "launch", "switch",
-         "memory_fix", "recover", "login", "project_finish", "project_stop", "memory_undo", "revisit_cancel",
+         "memory_fix", "recover", "login", "project_finish", "project_stop", "memory_undo", "revisit_cancel", "revisit_now",
          "file_preview", "file_open", "semantic_search", "edit_resend", "end", "council", "council_say", "council_decide", "council_stop",
          "queue_edit", "queue_remove", "queue_steer", "quota_refresh", "quota_config", "project_join", "project_pin", "project_lane", "topic_pin", "topic_archive")
 TYPES = ("project", "topic", "turn", "question", "settings", "collab")

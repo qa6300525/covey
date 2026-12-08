@@ -11,6 +11,7 @@ Standard library only.
 """
 from __future__ import annotations
 
+import math
 import time
 from pathlib import Path
 
@@ -25,6 +26,8 @@ PENDING, FIRED = "pending", "fired"
 MIN_MINUTES, MAX_MINUTES = 3, 7 * 24 * 60
 MAX_ROUND = 24  # Revisit turns in a row that may ask for the next one: past it the watch ends and its reply goes out.
 LOOK_CHARS = 200
+PROGRESS_CHARS = 80
+PROGRESS_LABEL_CHARS = 40
 
 
 def enabled() -> bool:
@@ -46,9 +49,38 @@ def is_revisit(message) -> bool:
     return isinstance(message, str) and message.startswith(PREFIX)
 
 
+def _clean_number(value):
+    """A finite non-bool number (int if whole, else rounded float), or None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    if not math.isfinite(val):
+        return None
+    return int(val) if val.is_integer() else round(val, 2)
+
+
+def clean_progress(raw):
+    """Sanitize optional external-task progress: a single-line string (at most PROGRESS_CHARS) or
+    ``{done, total, label?}`` with finite non-negative ``done`` and positive ``total``. None for anything else."""
+    if isinstance(raw, str):
+        text = " ".join(raw.split())[:PROGRESS_CHARS]
+        return text or None
+    if isinstance(raw, dict):
+        done = _clean_number(raw.get("done"))
+        total = _clean_number(raw.get("total"))
+        label = " ".join(str(raw.get("label") or "").split())[:PROGRESS_LABEL_CHARS]
+        if done is not None and total is not None and done >= 0 and total > 0:
+            out = {"done": done, "total": total}
+            if label:
+                out["label"] = label
+            return out
+        return label or None
+    return None
+
+
 def wanted(checkpoint) -> dict | None:
-    """The checkpoint's ``revisit`` as {minutes, look}: minutes a number (or its digits), kept within MIN_MINUTES and
-    MAX_MINUTES; look its words on one line, at most LOOK_CHARS. None without one, or with no number of minutes."""
+    """The checkpoint's ``revisit`` as {minutes, look, progress?}: minutes a number (or its digits), kept within MIN_MINUTES and
+    MAX_MINUTES; look its words on one line, at most LOOK_CHARS; optional progress cleaned by ``clean_progress``. None without one, or with no number of minutes."""
     raw = checkpoint.get("revisit") if isinstance(checkpoint, dict) else None
     if not isinstance(raw, dict) or isinstance(raw.get("minutes"), bool):
         return None
@@ -59,7 +91,11 @@ def wanted(checkpoint) -> dict | None:
     if minutes != minutes:  # NaN
         return None
     look = " ".join(str(raw.get("look") or "").split())[:LOOK_CHARS]
-    return {"minutes": min(max(minutes, MIN_MINUTES), MAX_MINUTES), "look": look}
+    out = {"minutes": min(max(minutes, MIN_MINUTES), MAX_MINUTES), "look": look}
+    progress = clean_progress(raw.get("progress"))
+    if progress is not None:
+        out["progress"] = progress
+    return out
 
 
 def unchanged(checkpoint) -> bool:
@@ -103,9 +139,13 @@ def change(state_dir, topic_id, edit):
 def armed(topic_id, chat_id, want, *, by, round_, now=None) -> dict:
     """The record of a revisit of ``topic_id`` ``want['minutes']`` from ``now``, asked for by the turn ``by``."""
     now = time.time() if now is None else now
-    return {"topic_id": topic_id, "chat_id": chat_id, "state": PENDING, "due_at": now + want["minutes"] * 60,
-            "minutes": want["minutes"], "look": want["look"], "set_at": now, "set_by": by, "round": int(round_),
-            "tries": 0}
+    record = {"topic_id": topic_id, "chat_id": chat_id, "state": PENDING, "due_at": now + want["minutes"] * 60,
+              "minutes": want["minutes"], "look": want["look"], "set_at": now, "set_by": by, "round": int(round_),
+              "tries": 0}
+    progress = clean_progress(want.get("progress"))
+    if progress is not None:
+        record["progress"] = progress
+    return record
 
 
 def cancel(state_dir, topic_id, set_at) -> bool:
@@ -122,3 +162,22 @@ def cancel(state_dir, topic_id, set_at) -> bool:
     except (TypeError, ValueError):
         return False
     return bool(gone)
+
+
+def trigger_now(state_dir, topic_id, set_at, now=None) -> bool:
+    """Pull a matching PENDING revisit's ``due_at`` forward to ``now`` (guarded by ``set_at``); whether it was updated."""
+    now = time.time() if now is None else float(now)
+    moved = []
+
+    def edit(record):
+        if (record and record.get("state") == PENDING
+                and abs(float(record.get("set_at") or 0) - float(set_at)) < 0.001):
+            due = float(record.get("due_at") or now)
+            moved.append(True)
+            return {**record, "due_at": min(due, now)}
+        return record or None
+    try:
+        change(state_dir, topic_id, edit)
+    except (TypeError, ValueError):
+        return False
+    return bool(moved)

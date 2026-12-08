@@ -82,6 +82,7 @@ export const OP_NAME: Record<string, string> = {
   project_stop: '停止专项',
   memory_undo: '撤销记忆',
   revisit_cancel: '取消定时回看',
+  revisit_now: '立即回看',
   project_join: '收进专项',
   project_pin: '置顶专项',
   quota_refresh: '刷新额度',
@@ -104,6 +105,6 @@ export function opLine(o: Pick<OutboxView, 'kind' | 'payload' | 'state' | 'messa
   const lesser: string = o.kind !== 'answer' ? '' : p.skip === true ? '补充说明' : p.ask === true ? '先问一句' : p.aside === true ? '不处理' : p.restore === true ? '撤销不处理' : '';
   const what: string = lesser || (o.kind === 'stop' && p.collab ? '停止本次协作' : OP_NAME[o.kind] ?? o.kind);
   const phase: OpPhase = rowPhase(o.state);
-  if ((o.kind === 'switch' || o.kind === 'recover' || o.kind === 'memory_undo' || o.kind === 'revisit_cancel') && phase === 'done' && plainReceipt(o.message)) return plainReceipt(o.message);
+  if ((o.kind === 'switch' || o.kind === 'recover' || o.kind === 'memory_undo' || o.kind === 'revisit_cancel' || o.kind === 'revisit_now') && phase === 'done' && plainReceipt(o.message)) return plainReceipt(o.message);
   return `${what}：${opWords(phase, o.message)}`;
 }

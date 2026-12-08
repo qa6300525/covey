@@ -14,6 +14,7 @@ import { Pill } from './ui';
 import { engineText, harnessName, isRunning, isWaiting, toneOf, toneWord, type ToneKey } from './lib';
 import { liveSubagents, onlySubagents } from './subagentWords';
 import { MobileStatus, ProgressRail, TopicOverview } from './TopicOverview';
+import { RevisitBanner } from './V34Bits';
 import { TopicBadge } from './RoleAvatar';
 import { lastAgent, listTone, stopPressing } from './topicText';
 import { MoveToProjectButton, MoveToProjectSheet } from './ProjectJoin';
@@ -243,9 +244,17 @@ const TopicPage: React.FC = () => {
               onExpand={() => setOvState('open')}
               onCollapse={() => setOvState('closed')}
             />
+            {t?.revisit ? <RevisitBanner key={`rev:${key}`} t={t} /> : null}
           </div>
         ) : (
-          <MobileStatus key={`mstat:${key}`} topicKey={key} />
+          <>
+            <MobileStatus key={`mstat:${key}`} topicKey={key} />
+            {t?.revisit ? (
+              <div className="a-ovwrap a-mrev">
+                <RevisitBanner key={`rev:${key}`} t={t} />
+              </div>
+            ) : null}
+          </>
         )}
         <Conversation
           key={`conv:${key}`}

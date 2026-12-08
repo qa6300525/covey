@@ -13,7 +13,7 @@ export const TOPIC_STATES = ['等你', '在做', '做完', '已停止', '失败'
 export type TopicState = (typeof TOPIC_STATES)[number];
 
 /** memory_fix（v31）：三层记忆的纠正（改条件、只限当次、确认长期），见 MemoryFixPayload；topic_pin（v59）：置顶或取消置顶普通话题 */
-export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'file_preview', 'file_open', 'semantic_search', 'edit_resend', 'end', 'council', 'council_say', 'council_decide', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh', 'quota_config', 'project_join', 'project_pin', 'project_lane', 'topic_pin', 'topic_archive'] as const;
+export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'revisit_now', 'file_preview', 'file_open', 'semantic_search', 'edit_resend', 'end', 'council', 'council_say', 'council_decide', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh', 'quota_config', 'project_join', 'project_pin', 'project_lane', 'topic_pin', 'topic_archive'] as const;
 export type OutboxKind = (typeof OUTBOX_KINDS)[number];
 export const isOutboxKind = (v: string): v is OutboxKind =>
   (OUTBOX_KINDS as readonly string[]).includes(v);
@@ -1590,15 +1590,28 @@ export interface TidyDecidePayload {
 }
 
 /* ---- v34：到点回来看、代发草稿、完成标准与改动、要你处理的权威计数 ---- */
+export interface TopicRevisitProgress {
+  done: number;
+  total: number;
+  label?: string;
+}
 export interface TopicRevisit {
   /** 约好的时刻（秒） */
   at: number;
   /** 到点要看什么（一句话） */
   what: string;
-  /** v35：这条预约是几点约下的（秒，带小数）；「取消」带上它，Covey 只取消同一条，换了新的不误删。旧 Covey 没有，就不画「取消」 */
+  /** v35：这条预约是几点约下的（秒，带小数）；「取消」/「立即看」带上它，Covey 只操作同一条，换了新的不误删。旧 Covey 没有，就不画操作按钮 */
   set_at?: number;
-  /** v35：Covey 已经排出回看那一轮、正在回看（这时取消不了） */
+  /** v35：Covey 已经排出回看那一轮、正在回看（这时取消/立即看不了） */
   running?: boolean;
+  /** 第几次回看（从 1 开始） */
+  round?: number;
+  /** 连续自动回看上限（默认 24） */
+  max_round?: number;
+  /** 本次等待间隔（分钟） */
+  minutes?: number;
+  /** 可选外部任务真实进度（字符串如 "34/77" 或对象 {done, total, label?}） */
+  progress?: string | TopicRevisitProgress;
 }
 export interface OwnerSendDraft {
   id: string;

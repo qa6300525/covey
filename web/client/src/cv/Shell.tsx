@@ -29,6 +29,7 @@ import { askNumbers, asks, askSum, byProjectStart, haltWords, isEarlierProject, 
 import { TopicDragOn, topicDragProps, useJoinDrop } from './ProjectJoin';
 import { joinable } from './joinPlan';
 import { canDo } from './v34';
+import { RevisitRowBadge } from './V34Bits';
 import { useStaleReload } from './staleReload';
 import { canPinTopic, PinButton, ProjectLaneButton, ProjectPinButton, usePinIntents, useProjectLaneIntents, useProjectPinIntents } from './PinBits';
 import { useFlip } from './flip';
@@ -150,6 +151,7 @@ const TopicRow = React.memo(function TopicRow({
               {/* 夜航 v2：一行一条不折行；T645：行首是话题头像（彩色 T 号，状态点在它右下角），标题左对齐成一条线，行尾不再写 T 号 */}
               <TopicLogo n={t.number} tone={tn} />
               <MarqueeTitle text={t.title} className="a-tt" />
+              {t.revisit ? <RevisitRowBadge t={t} /> : null}
               {t.unseen ? <i className="a-blue" aria-label="做完还没看" /> : null}
             </Link>
             {subs.length ? (

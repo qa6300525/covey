@@ -68,6 +68,8 @@ KINDS) as the owner's own and says (state, message) for the ack.
   back already says so, ``done``.
 - ``revisit_cancel`` (data contract v35): 取消 on a topic's 定时回看, ``payload.set_at`` the time it was asked for (core/revisits.py cancel);
   gone already says so, ``done``; one Covey is looking at now, or a newer one that replaced it, is ``failed`` and stays.
+- ``revisit_now``: 立即看 on a topic's 定时回看, ``payload.set_at`` the time it was asked for (app/revisits.py trigger_now);
+  pulls a matching PENDING record's ``due_at`` forward and wakes the revisits thread; already running is idempotent ``done``.
 - ``project_join`` (data contract v38): the owner takes an ordinary topic (``topic_key``) into the project ``project_key``, dragged onto it
   on the page or 移到专项… on a phone, as app/project_members.py join_topic does it with ``by`` owner: its running turn goes on, a question it
   waits on stays his, the lead gets the receipt 主人把话题「…」归进了这个专项 and the topic's cards say 已归进 · 移出. One the owner took out of
@@ -85,7 +87,7 @@ import re
 import time
 from pathlib import Path
 
-from covey.app import auto_retry, memory_collect, project_clicks, project_lead, project_loop, project_tools, web_files, web_local_ops, web_semantic_search
+from covey.app import auto_retry, memory_collect, project_clicks, project_lead, project_loop, project_tools, revisits as revisit_rules, web_files, web_local_ops, web_semantic_search
 from covey.app.answers import AnswerIncomplete, answer_fields, skip_all_fields, submitted_answer
 from covey.app.binding import stale_job_card
 from covey.app.runtime import job_stage, supplement_target_of
@@ -152,7 +154,7 @@ class Ops:
                        "dismiss": self.dismiss, "tidy_decide": self.tidy_decide, "launch": self.launch,
                        "switch": self.switch, "memory_fix": self.memory_fix, "recover": self.recover,
                        "login": self.login, "project_finish": self.project_finish, "project_stop": self.project_stop,
-                       "memory_undo": self.memory_undo, "revisit_cancel": self.revisit_cancel,
+                       "memory_undo": self.memory_undo, "revisit_cancel": self.revisit_cancel, "revisit_now": self.revisit_now,
                        "file_preview": self.file_preview, "file_open": self.file_open,
                        "semantic_search": self.semantic_search,
                        "edit_resend": self.edit_resend, "end": self.end,
@@ -1270,6 +1272,32 @@ class Ops:
             return "这条定时回看已经没有了（已经回看过，或已取消）"
         self.runtime.log(f"revisit cancelled from the page topic={topic[-8:]}")
         return "已取消定时回看"
+
+    def revisit_now(self, state, chat, row, payload) -> str:
+        """立即看 on a topic's 定时回看 (app/revisits.py trigger_now): pulls a matching PENDING record's ``due_at``
+        forward to now and wakes the revisits thread. Guarded by ``payload.set_at`` and owner-only access."""
+        topic = str(row.get("topic_key") or "")
+        if not TOPIC_ID.fullmatch(topic):
+            raise ValueError("没有话题编号")
+        set_at = payload.get("set_at")
+        if isinstance(set_at, bool) or not isinstance(set_at, (int, float)) or set_at != set_at or set_at <= 0:
+            raise ValueError("没有预约时刻 set_at")
+        if self.runtime.access.is_owner(self.runtime.owner_open_id or "") is not True:
+            raise ValueError("只有主人能触发立即回看")
+        self.topic(state, chat, topic)
+        found = revisits.read(state, topic) if revisits.enabled() else {}
+        if not found or found.get("chat_id") != chat:
+            raise ValueError("这条定时回看已经没有了（已经回看过，或已取消）")
+        if abs(float(found.get("set_at") or 0) - float(set_at)) >= 0.001:
+            raise ValueError("这条定时回看已经换成了新的，没有触发，请看页面上最新的")
+        if found.get("state") == revisits.FIRED:
+            return "Covey 已经在回看了"
+        if not revisit_rules.trigger_now(state, topic, set_at, revisits=getattr(self.env, "revisits", None)):
+            raise ValueError("这条定时回看状态已变化，请刷新查看最新状态")
+        if self.on_touch is not None:
+            self.on_touch(topic)
+        self.runtime.log(f"revisit triggered now from the page topic={topic[-8:]}")
+        return "已安排立即回看"
 
     def reopen(self, state, chat, row, payload) -> str:
         pid = str(row.get("project_key") or "")

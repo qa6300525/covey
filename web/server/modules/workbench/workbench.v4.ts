@@ -10,6 +10,7 @@ import {
   type SessionNext,
   type SettingsAsks,
   type TopicRevisit,
+  type TopicRevisitProgress,
   type TurnCriterion,
   type TurnDelivery,
   type FailureButton,
@@ -198,14 +199,45 @@ export function recoverShape(payload: Record<string, unknown>, topicKey: string,
 /* ---- v34：到点回来看、代发草稿、完成标准与改动；形状不对就当没有 ---- */
 const clip = (v: unknown, n: number): string => Array.from(str(v).trim()).slice(0, n).join('');
 
-/** 话题的定时回看 {at, what, set_at?, running?}：at 是正数秒；set_at 是正数秒（v35，取消时核对）；running 只认 true（Covey 正在回看） */
+function revisitProgressOf(v: unknown): string | TopicRevisitProgress | undefined {
+  if (typeof v === 'string') {
+    const text: string = clip(v.replace(/\s+/gu, ' '), 80);
+    return text || undefined;
+  }
+  if (isObj(v)) {
+    const d: Record<string, unknown> = obj(v);
+    const done: number | undefined = finite(d.done);
+    const total: number | undefined = finite(d.total);
+    const label: string = clip(str(d.label).replace(/\s+/gu, ' '), 40);
+    if (done !== undefined && total !== undefined && done >= 0 && total > 0) {
+      return { done, total, ...(label ? { label } : {}) };
+    }
+    return label || undefined;
+  }
+  return undefined;
+}
+
+/** 话题的定时回看 {at, what, set_at?, running?, round?, max_round?, minutes?, progress?}：at 是正数秒；set_at 是正数秒（v35）；running 只认 true */
 export function revisitOf(v: unknown): TopicRevisit | undefined {
   if (!isObj(v)) return undefined;
   const d: Record<string, unknown> = obj(v);
   const at: number | undefined = finite(d.at);
   if (at === undefined || at <= 0) return undefined;
   const setAt: number | undefined = finite(d.set_at);
-  return { at, what: clip(d.what, 200), ...(setAt !== undefined && setAt > 0 ? { set_at: setAt } : {}), ...(d.running === true ? { running: true } : {}) };
+  const round: number | undefined = finite(d.round);
+  const maxRound: number | undefined = finite(d.max_round);
+  const minutes: number | undefined = finite(d.minutes);
+  const progress: string | TopicRevisitProgress | undefined = revisitProgressOf(d.progress);
+  return {
+    at,
+    what: clip(d.what, 200),
+    ...(setAt !== undefined && setAt > 0 ? { set_at: setAt } : {}),
+    ...(d.running === true ? { running: true } : {}),
+    ...(round !== undefined && round >= 1 ? { round: Math.round(round) } : {}),
+    ...(maxRound !== undefined && maxRound >= 1 ? { max_round: Math.round(maxRound) } : {}),
+    ...(minutes !== undefined && minutes > 0 ? { minutes } : {}),
+    ...(progress !== undefined ? { progress } : {}),
+  };
 }
 
 const SESSION_WHAT: readonly string[] = ['compact', 'rebuild', 'none'];
@@ -313,6 +345,15 @@ export function revisitCancelShape(payload: Record<string, unknown>, topicKey: s
   if (Object.keys(payload).some((k: string) => k !== 'set_at')) return { error: 'revisit_cancel 只有 set_at' };
   const at: number | undefined = finite(payload.set_at);
   if (at === undefined || at <= 0) return { error: 'revisit_cancel 要预约时刻 set_at' };
+  return { set_at: at };
+}
+
+/** 立即触发一条定时回看：要 topic_key、不带 project_key，payload 只有 set_at（正数秒，Covey 核对是同一条才触发） */
+export function revisitNowShape(payload: Record<string, unknown>, topicKey: string, projectKey: string): { set_at: number } | { error: string } {
+  if (!topicKey || projectKey) return { error: 'revisit_now 要 topic_key、不带 project_key' };
+  if (Object.keys(payload).some((k: string) => k !== 'set_at')) return { error: 'revisit_now 只有 set_at' };
+  const at: number | undefined = finite(payload.set_at);
+  if (at === undefined || at <= 0) return { error: 'revisit_now 要预约时刻 set_at' };
   return { set_at: at };
 }
 

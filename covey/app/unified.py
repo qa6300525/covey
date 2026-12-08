@@ -311,6 +311,7 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             self.source_watch = SourceWatch(self.runtime, self.topics, self.messenger, self.voice)
             # 到点回来看 (app/revisits.py): the thread that queues a topic's turn at the time it asked, COVEY_REVISIT=1.
             self.revisits = Revisits(self.runtime, self.topics)
+            self.butler_env.revisits = self.revisits
             # 按星期定时自动开启新会话 (app/scheduled_topics.py): default off, zero threads unless COVEY_SCHEDULED_TOPICS is on.
             from covey.app.scheduled_topics import ScheduledTopics
             self.scheduled_topics = ScheduledTopics(self.runtime, self.butler_env)

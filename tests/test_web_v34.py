@@ -181,10 +181,22 @@ class LaterAndDraftsTest(WebCase):
                 mock.patch.object(web_collect.owner_send, "enabled", return_value=True), \
                 mock.patch.object(web_collect.owner_send_records, "topic_records", return_value=drafts):
             out = web_collect.later_and_drafts(self.state, TOPIC)
-        self.assertEqual(out["revisit"], {"at": 1800000000, "what": "CI 跑完没有 再看一眼", "set_at": 1799999000.25, "running": False})
+        self.assertEqual(out["revisit"], {"at": 1800000000, "what": "CI 跑完没有 再看一眼", "set_at": 1799999000.25, "running": False,
+                                          "round": 1, "max_round": revisits.MAX_ROUND})
         self.assertEqual([(d["id"], d["to"], d["state"], d["preview"]) for d in out["owner_send"]],
                          [("d1", "张三", "waiting", "周报已更新， 请看"), ("d3", "王五", "failed", "重发")])
         self.assertEqual(out["owner_send"][0]["created_at"], 1700000001)
+
+    def test_revisit_includes_round_max_round_minutes_and_optional_progress(self):
+        pending = {"state": revisits.PENDING, "due_at": 1800000000.0, "set_at": 1799999100.0, "look": "看评测",
+                   "round": 3, "minutes": 15, "progress": {"done": 34, "total": 77, "label": "评测"}}
+        with mock.patch.object(revisits, "enabled", return_value=True), mock.patch.object(revisits, "read", return_value=pending), \
+                mock.patch.object(web_collect.revisit_rules, "ordinary", return_value=True), \
+                mock.patch.object(web_collect.owner_send, "enabled", return_value=False):
+            out = web_collect.later_and_drafts(self.state, TOPIC)
+        self.assertEqual(out["revisit"], {"at": 1800000000, "what": "看评测", "set_at": 1799999100.0, "running": False,
+                                          "round": 3, "max_round": 24, "minutes": 15,
+                                          "progress": {"done": 34, "total": 77, "label": "评测"}})
 
     def test_off_or_nothing_pending_adds_nothing(self):
         with mock.patch.object(revisits, "enabled", return_value=False), mock.patch.object(web_collect.owner_send, "enabled", return_value=False):
@@ -202,7 +214,8 @@ class LaterAndDraftsTest(WebCase):
                 mock.patch.object(web_collect.owner_send, "enabled", return_value=False):
             with mock.patch.object(web_collect.revisit_rules, "ordinary", return_value=True):
                 out = web_collect.later_and_drafts(self.state, TOPIC)
-            self.assertEqual(out["revisit"], {"at": 1800000000, "what": "看 CI", "set_at": 1799999000.0, "running": True})
+            self.assertEqual(out["revisit"], {"at": 1800000000, "what": "看 CI", "set_at": 1799999000.0, "running": True,
+                                              "round": 1, "max_round": revisits.MAX_ROUND})
             with mock.patch.object(web_collect.revisit_rules, "ordinary", return_value=False):  # A project's topic now.
                 self.assertEqual(web_collect.later_and_drafts(self.state, TOPIC), {})
 
@@ -260,6 +273,50 @@ class RevisitCancelTest(V34Case):
         self.assertEqual(self.run_op("revisit_cancel", "op-r7", topic=TOPIC)["state"], "failed")
         self.assertEqual(self.run_op("revisit_cancel", "op-r8", topic=TOPIC, set_at="x")["state"], "failed")
         self.assertEqual(revisits.read(self.state, TOPIC)["set_at"], self.set_at)
+
+
+class RevisitNowTest(V34Case):
+    """立即看 on the page's 定时回看 (``revisit_now``): pulls due_at forward and wakes the revisits loop."""
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.dict("os.environ", {revisits.SWITCH: "1"})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.set_at = 1800000000.5
+
+    def arm(self, **extra):
+        revisits.change(self.state, TOPIC, lambda data: {**revisits.armed(TOPIC, CHAT, {"minutes": 30, "look": "看 CI"}, by="job", round_=2,
+                                                                        now=self.set_at), **extra})
+
+    def test_the_kind_is_one_the_page_may_send(self):
+        self.assertIn("revisit_now", web_sync.KINDS)
+
+    def test_the_owner_triggers_now_wakes_revisits_and_touches_topic(self):
+        self.arm()
+        touched, woken = [], []
+        self.sync.collector.touch = touched.append
+        self.sync.ops.env.revisits = SimpleNamespace(wake=lambda: woken.append(True))
+        ack = self.run_op("revisit_now", "op-rn1", topic=TOPIC, set_at=self.set_at)
+        self.assertEqual((ack["state"], ack["message"]), ("done", "已安排立即回看"), ack)
+        saved = revisits.read(self.state, TOPIC)
+        self.assertLessEqual(saved["due_at"], self.set_at + 1800)
+        self.assertEqual(woken, [True])
+        self.assertIn(TOPIC, touched)
+        self.assertTrue(any("revisit triggered now from the page" in line for line in self.logs))
+
+    def test_already_fired_is_idempotent_and_stale_or_non_owner_is_refused(self):
+        self.arm(state=revisits.FIRED)
+        ack = self.run_op("revisit_now", "op-rn2", topic=TOPIC, set_at=self.set_at)
+        self.assertEqual((ack["state"], ack["message"]), ("done", "Covey 已经在回看了"), ack)
+        self.arm()
+        self.assertEqual(self.run_op("revisit_now", "op-rn3", topic=TOPIC, set_at=self.set_at - 10)["state"], "failed")
+        self.runtime.access.is_owner = lambda open_id: False
+        self.assertEqual(self.run_op("revisit_now", "op-rn4", topic=TOPIC, set_at=self.set_at)["state"], "failed")
+        self.runtime.access.is_owner = lambda open_id: open_id == "ou_owner"
+        self.assertEqual(self.run_op("revisit_now", "op-rn5", topic=TOPIC)["state"], "failed")
+        revisits.cancel(self.state, TOPIC, self.set_at)
+        self.assertEqual(self.run_op("revisit_now", "op-rn6", topic=TOPIC, set_at=self.set_at)["state"], "failed")
 
 
 class AsksPushTest(WebCase):

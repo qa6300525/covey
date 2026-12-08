@@ -60,7 +60,7 @@ import { WAKE_FALLBACK_MS } from './workbench.wake.logic';
 import { collabOf, turnCollabOf } from '@shared/collab';
 import { arr, asRows, missingTable, nodeName, nodeStateName, num, obj, oneLine, str, unescapeHtml } from './workbench.util';
 import {
-  answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectLaneShape, projectOpShape, projectPinShape, recoverShape, revisitCancelShape, revisitOf, sessionOf, topicArchiveShape, topicPinShape,
+  answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectLaneShape, projectOpShape, projectPinShape, recoverShape, revisitCancelShape, revisitNowShape, revisitOf, sessionOf, topicArchiveShape, topicPinShape,
 } from './workbench.v4';
 
 interface ProjectRow {
@@ -1930,6 +1930,13 @@ export class WorkbenchQueryService {
     if (kind === 'revisit_cancel') {
       // v35：取消话题的定时回看；set_at 是约下它的时刻，Covey 只取消同一条
       const shape = revisitCancelShape(payload, str(req.topic_key), str(req.project_key));
+      if ('error' in shape) throw new BadRequestException(shape.error);
+      payload.set_at = shape.set_at;
+      return;
+    }
+    if (kind === 'revisit_now') {
+      // 立即触发话题的定时回看；set_at 是约下它的时刻，Covey 只触发同一条
+      const shape = revisitNowShape(payload, str(req.topic_key), str(req.project_key));
       if ('error' in shape) throw new BadRequestException(shape.error);
       payload.set_at = shape.set_at;
       return;

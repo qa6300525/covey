@@ -23,8 +23,116 @@ export function revisitWords(r: TopicRevisit, now: number): string {
 export const canCancelRevisit = (ops: readonly string[] | null | undefined, r: TopicRevisit | undefined): boolean =>
   canDo(ops, 'revisit_cancel') && !!r && typeof r.set_at === 'number' && r.set_at > 0 && !r.running;
 
+/** 这条定时回看页面上能不能点「立即看」：Covey 认 revisit_now（settings.ops）、带 set_at、Covey 还没开始回看 */
+export const canTriggerRevisitNow = (ops: readonly string[] | null | undefined, r: TopicRevisit | undefined): boolean =>
+  canDo(ops, 'revisit_now') && !!r && typeof r.set_at === 'number' && r.set_at > 0 && !r.running;
+
 /** 页面上刚取消掉的定时回看的标识（话题 + 预约时刻）：Covey 办好后再推新数据之前也不画它 */
 export const revisitMark = (topicKey: string, setAt: number | undefined): string => `${topicKey}@${setAt ?? ''}`;
+
+/** 自动回看时刻短文案：今天写 HH:MM，跨天写 MM-DD HH:MM */
+export function revisitWhen(at: number, now: number): string {
+  return day(at) === day(now) ? clock(at) : `${day(at)} ${clock(at)}`;
+}
+
+/** 距离下次自动回看的倒计时短文案 */
+export function revisitCountdown(at: number, now: number): string {
+  const diff: number = Math.round(at - now);
+  if (diff <= 0) return '即将开始';
+  if (diff < 60) return '不足 1 分钟';
+  if (diff < 3600) return `还剩 ${Math.ceil(diff / 60)} 分钟`;
+  const h: number = Math.floor(diff / 3600);
+  const m: number = Math.floor((diff % 3600) / 60);
+  if (diff < 86400) return m > 0 ? `还剩 ${h} 小时 ${m} 分钟` : `还剩 ${h} 小时`;
+  return `还剩 ${Math.floor(diff / 86400)} 天`;
+}
+
+export interface RevisitProgressView {
+  /** 'task' 为外部任务真实进度，'time' 为基于 set_at → at 的时间等待进度 */
+  kind: 'task' | 'time';
+  /** 0..1 进度比例；纯文本外部进度无法解析比例时为 null */
+  ratio: number | null;
+  /** 进度条旁展示的简短文案 */
+  text: string;
+}
+
+/** 自动回看两层进度解析：优先展示外部任务真实进度（revisit.progress），无时自动退化为时间等待进度（set_at → at） */
+export function revisitProgressInfo(r: TopicRevisit, now: number): RevisitProgressView {
+  const prog = r.progress;
+  if (prog && typeof prog === 'object') {
+    const { done, total, label } = prog;
+    if (typeof done === 'number' && typeof total === 'number' && Number.isFinite(done) && Number.isFinite(total) && total > 0 && done >= 0) {
+      const ratio: number = Math.max(0, Math.min(1, done / total));
+      const pct: number = Math.round(ratio * 100);
+      const frac: string = `${done}/${total}`;
+      return { kind: 'task', ratio, text: label ? `${label} ${frac} (${pct}%)` : `${frac} (${pct}%)` };
+    }
+  } else if (typeof prog === 'string' && prog.trim()) {
+    const clean: string = prog.trim();
+    const m: RegExpMatchArray | null = clean.match(/(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)/u);
+    if (m) {
+      const done: number = Number(m[1]);
+      const total: number = Number(m[2]);
+      if (Number.isFinite(done) && Number.isFinite(total) && total > 0 && done >= 0) {
+        const ratio: number = Math.max(0, Math.min(1, done / total));
+        const pct: number = Math.round(ratio * 100);
+        const text: string = /%/u.test(clean) ? clean : `${clean} (${pct}%)`;
+        return { kind: 'task', ratio, text };
+      }
+    }
+    return { kind: 'task', ratio: null, text: clean };
+  }
+  if (r.running) return { kind: 'time', ratio: 1, text: '回看中' };
+  const start: number | undefined = typeof r.set_at === 'number' && r.set_at > 0
+    ? r.set_at
+    : typeof r.minutes === 'number' && r.minutes > 0
+      ? r.at - r.minutes * 60
+      : undefined;
+  if (start !== undefined && r.at > start) {
+    const ratio: number = Math.max(0, Math.min(1, (now - start) / (r.at - start)));
+    return { kind: 'time', ratio, text: revisitCountdown(r.at, now) };
+  }
+  return { kind: 'time', ratio: r.at <= now ? 1 : 0, text: revisitCountdown(r.at, now) };
+}
+
+export interface RevisitBadgeView {
+  text: string;
+  title: string;
+  running: boolean;
+}
+
+/** 左侧栏会话行尾的紧凑回看徽标：等待中显示“⏱ 15:15”，正在回看显示“⏱ 回看中”；悬停展示倒计时、第几次、外部进度与 what 摘要 */
+export function revisitBadgeInfo(r: TopicRevisit, now: number): RevisitBadgeView {
+  const running: boolean = !!r.running;
+  const roundBit: string = r.round ? ` · 第 ${r.round} 次${r.max_round ? `/${r.max_round}` : ''}` : '';
+  const prog = revisitProgressInfo(r, now);
+  const progBit: string = prog.kind === 'task' ? `\n进度：${prog.text}` : '';
+  const whatBit: string = r.what ? `\n要看：${r.what}` : '';
+  if (running) {
+    return {
+      running: true,
+      text: '⏱ 回看中',
+      title: `Covey 正在自动回看${roundBit}${progBit}${whatBit}`,
+    };
+  }
+  const shortWhen: string = r.at <= now ? '即将' : day(r.at) === day(now) ? clock(r.at) : day(r.at);
+  const fullWhen: string = revisitWhen(r.at, now);
+  const countdown: string = revisitCountdown(r.at, now);
+  return {
+    running: false,
+    text: `⏱ ${shortWhen}`,
+    title: `下次自动回看 ${fullWhen}（${countdown}）${roundBit}${progBit}${whatBit}`,
+  };
+}
+
+/** 会话顶部常驻「自动回看条」的主标题文案 */
+export function revisitBarHeadline(r: TopicRevisit, now: number): string {
+  const roundBit: string = r.round ? ` · 第 ${r.round} 次` : '';
+  if (r.running) return `正在自动回看${roundBit}`;
+  const when: string = revisitWhen(r.at, now);
+  const countdown: string = revisitCountdown(r.at, now);
+  return r.at <= now ? `已到点，即将自动回看${roundBit}` : `下次自动回看 ${when}（${countdown}）${roundBit}`;
+}
 
 /** 一条代发草稿的那句话：“→ 张三：周报已更新…”，没发出去的说一声 */
 export function draftWords(d: OwnerSendDraft): string {

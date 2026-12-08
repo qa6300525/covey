@@ -36,6 +36,7 @@ thread, no record, nothing read.
 """
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 
@@ -47,7 +48,6 @@ from covey.core.butler import is_butler_topic
 from covey.core.checkpoint import read_checkpoint
 from covey.core.history_storage import append_history
 from covey.core.jobs import find_job_record, job_field, job_key, select_job_records, topic_job_records
-from covey.core.loops import every
 from covey.core.projects import topic_project
 from covey.core.statuses import ENDED, NOT_ENDED
 from covey.core.topic_seen import read_seen, record_reads
@@ -64,7 +64,8 @@ WAKE = ("[Bridge 叫醒] 到了上一轮约定的回看时间，要看的是：{
         "还要接着等，就再写 revisit。")
 # Put after the checkpoint file in an ordinary topic's turns (app/runs.py _revisit_note), only with the switch on.
 REVISIT_RULE = ("到点回来看：要等外部的事（训练、CI、部署）出结果时，不要在这一轮里反复查：在检查点写 "
-                "revisit：{\"minutes\":30,\"look\":\"回来看什么\"}，回复里说几点回来看，然后结束这一轮，Bridge 到点再叫醒这个话题一次。"
+                "revisit：{\"minutes\":30,\"look\":\"回来看什么\"}（知道外部任务进度时可顺手写进 revisit.progress，如 \"34/77\" 或 {\"done\":34,\"total\":77,\"label\":\"评测\"}），"
+                "回复里说几点回来看，然后结束这一轮，Bridge 到点再叫醒这个话题一次。"
                 "被叫醒的那一轮没有变化就写 \"unchanged\": true（不打扰主人）。只有主人明说要定期看时，才在每次看完后再写 revisit。")
 
 
@@ -304,6 +305,16 @@ def board_rows(state_dir, chat_id, clock) -> list:
     return rows
 
 
+def trigger_now(state_dir, topic_id, set_at, *, now=None, revisits=None) -> bool:
+    """Pull a matching PENDING revisit forward to ``now`` (guarded by ``set_at``) and wake the revisits thread if given."""
+    if not records.trigger_now(state_dir, topic_id, set_at, now=now):
+        return False
+    wake = getattr(revisits, "wake", None)
+    if callable(wake):
+        wake()
+    return True
+
+
 class Revisits:
     """The feature object (app/unified.py PARTS ``revisits``): its thread, none with the switch off. ``topics``:
     app/topics.py Topics (the Harness apps by name)."""
@@ -311,6 +322,15 @@ class Revisits:
 
     def __init__(self, runtime, topics) -> None:
         self.runtime, self.topics = runtime, topics
+        self._wake = threading.Event()
+
+    def wake(self) -> None:
+        """Wake the revisits loop immediately (e.g. after ``trigger_now`` pulls a record's due_at forward)."""
+        self._wake.set()
+
+    def trigger_now(self, state_dir, topic_id, set_at, now=None) -> bool:
+        """Pull a matching PENDING revisit forward to ``now`` and wake this loop to check it immediately."""
+        return trigger_now(state_dir, topic_id, set_at, now=now, revisits=self)
 
     def threads(self):
         return ((self.name, self.run),) if records.enabled() else ()
@@ -318,7 +338,20 @@ class Revisits:
     def run(self, ctx) -> None:
         if self.runtime.shutdown.wait(START_WAIT):
             return
-        every(self.runtime, TICK, self.tick, args=(ctx,), isolate=self.name)
+        while not self.runtime.shutdown.is_set():
+            self._wake.clear()
+            try:
+                self.tick(ctx)
+            except Exception as exc:  # noqa: BLE001
+                self.runtime.log(f"{self.name} step {self.tick.__module__}.{self.tick.__name__} failed: {type(exc).__name__}")
+            if self.runtime.shutdown.is_set():
+                break
+            deadline = time.monotonic() + TICK
+            while not self.runtime.shutdown.is_set() and not self._wake.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._wake.wait(min(remaining, 1.0))
 
     def tick(self, ctx, now=None) -> None:
         """One look at every revisit."""

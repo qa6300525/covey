@@ -14,7 +14,7 @@ const CV = join(dirname(fileURLToPath(import.meta.url)), '..', 'client', 'src', 
 const NOW = Date.parse('2026-11-23T10:00:00+08:00') / 1000;
 
 test('新操作和新的设置条目网页认得：收尾、停止、记忆的不对，settings 的 asks', () => {
-  for (const k of ['project_finish', 'project_stop', 'memory_undo', 'revisit_cancel']) assert.ok(OUTBOX_KINDS.includes(k), k);
+  for (const k of ['project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'revisit_now']) assert.ok(OUTBOX_KINDS.includes(k), k);
   assert.ok(SETTINGS_KEYS.includes('asks'));
 });
 
@@ -128,4 +128,67 @@ test('服务端：收尾、停止要 project_key、payload 空；不对要 topic
   assert.match(S.memoryUndoShape({ job_id: 'x', entry_id: 'e1' }, 't1', '').error, /job_id/u);
   assert.match(S.memoryUndoShape({ job_id: '7', entry_id: 'a b' }, 't1', '').error, /entry_id/u);
   assert.match(S.memoryUndoShape({ job_id: '7', entry_id: 'e1' }, '', 'p1').error, /topic_key/u);
+});
+
+test('自动回看绑定会话：revisit_now 门控、侧栏紧凑徽标、两层进度条与服务端进度清洗', () => {
+  const r = { at: NOW + 720, set_at: NOW - 1080, what: '看评测进度', round: 3, max_round: 24, minutes: 30 };
+  // revisit_now 能力门控
+  assert.equal(V.canTriggerRevisitNow(['say', 'revisit_now'], r), true);
+  assert.equal(V.canTriggerRevisitNow(['say', 'revisit_cancel'], r), false);
+  assert.equal(V.canTriggerRevisitNow(undefined, r), false);
+  assert.equal(V.canTriggerRevisitNow(['revisit_now'], { ...r, running: true }), false);
+  assert.equal(V.canTriggerRevisitNow(['revisit_now'], { at: NOW + 60, what: 'x' }), false);
+
+  // 侧栏紧凑徽标（等待中 / 回看中）
+  const waitBadge = V.revisitBadgeInfo(r, NOW);
+  assert.equal(waitBadge.text, '⏱ 10:12');
+  assert.equal(waitBadge.running, false);
+  assert.match(waitBadge.title, /10:12.*还剩 12 分钟.*第 3 次\/24/u);
+  assert.match(waitBadge.title, /看评测进度/u);
+  const runBadge = V.revisitBadgeInfo({ ...r, running: true, progress: { done: 34, total: 77, label: '评测' } }, NOW);
+  assert.equal(runBadge.text, '⏱ 回看中');
+  assert.equal(runBadge.running, true);
+  assert.match(runBadge.title, /评测 34\/77 \(44%\)/u);
+
+  // 会话顶部常驻条主文案
+  assert.equal(V.revisitBarHeadline(r, NOW), '下次自动回看 10:12（还剩 12 分钟） · 第 3 次');
+  assert.equal(V.revisitBarHeadline({ ...r, running: true }, NOW), '正在自动回看 · 第 3 次');
+
+  // 两层进度：有外部任务 progress 时优先展示任务进度（对象与字符串）
+  const objProg = V.revisitProgressInfo({ ...r, progress: { done: 34, total: 77, label: '评测' } }, NOW);
+  assert.equal(objProg.kind, 'task');
+  assert.equal(Math.round((objProg.ratio ?? 0) * 100), 44);
+  assert.equal(objProg.text, '评测 34/77 (44%)');
+  const strProg = V.revisitProgressInfo({ ...r, progress: '34/77' }, NOW);
+  assert.equal(strProg.kind, 'task');
+  assert.equal(Math.round((strProg.ratio ?? 0) * 100), 44);
+  assert.equal(strProg.text, '34/77 (44%)');
+  const plainProg = V.revisitProgressInfo({ ...r, progress: '阶段 2 同步中' }, NOW);
+  assert.equal(plainProg.kind, 'task');
+  assert.equal(plainProg.ratio, null);
+  assert.equal(plainProg.text, '阶段 2 同步中');
+
+  // 无 progress 时退化为基于 set_at -> at 的时间等待进度（已过 1080s / 总 1800s = 60%）
+  const timeProg = V.revisitProgressInfo(r, NOW);
+  assert.equal(timeProg.kind, 'time');
+  assert.equal(Math.round((timeProg.ratio ?? 0) * 100), 60);
+  assert.equal(timeProg.text, '还剩 12 分钟');
+
+  // 服务端 revisitOf 扩展字段清洗与 revisitNowShape 校验
+  assert.deepEqual(
+    S.revisitOf({ at: 1800000000, what: '看评测', set_at: 1799999000, round: 3, max_round: 24, minutes: 15, progress: { done: 34, total: 77, label: '评测' } }),
+    { at: 1800000000, what: '看评测', set_at: 1799999000, round: 3, max_round: 24, minutes: 15, progress: { done: 34, total: 77, label: '评测' } },
+  );
+  assert.deepEqual(
+    S.revisitOf({ at: 1800000000, what: '看评测', progress: ' 34/77 ' }),
+    { at: 1800000000, what: '看评测', progress: '34/77' },
+  );
+  assert.deepEqual(
+    S.revisitOf({ at: 1800000000, what: '看评测', round: 0, max_round: -1, minutes: -5, progress: { done: -1, total: 0 } }),
+    { at: 1800000000, what: '看评测' },
+  );
+  assert.deepEqual(S.revisitNowShape({ set_at: 1799999000.25 }, 'topic1', ''), { set_at: 1799999000.25 });
+  for (const [payload, topic, project] of [[{}, 'topic1', ''], [{ set_at: 'x' }, 'topic1', ''], [{ set_at: 5, extra: 1 }, 'topic1', ''], [{ set_at: 5 }, '', ''], [{ set_at: 5 }, 'topic1', 'p1']]) {
+    assert.ok('error' in S.revisitNowShape(payload, topic, project), JSON.stringify([payload, topic, project]));
+  }
 });

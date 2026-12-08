@@ -44,6 +44,34 @@ class RecordTest(unittest.TestCase):
             self.assertIsNone(records.wanted(bad), bad)
         self.assertTrue(records.unchanged({"unchanged": True}))
         self.assertFalse(records.unchanged({"unchanged": "true"}))
+        # Optional external-task progress (string or {done, total, label?}) is cleaned and bounded.
+        self.assertEqual(records.wanted({"revisit": {"minutes": 10, "look": "看评测", "progress": "  34/77 \n 已过半  "}}),
+                         {"minutes": 10.0, "look": "看评测", "progress": "34/77 已过半"})
+        self.assertEqual(records.wanted({"revisit": {"minutes": 10, "progress": {"done": 34, "total": 77, "label": " 评测 "}}}),
+                         {"minutes": 10.0, "look": "", "progress": {"done": 34, "total": 77, "label": "评测"}})
+        self.assertEqual(len(records.wanted({"revisit": {"minutes": 10, "progress": "x" * 200}})["progress"]), records.PROGRESS_CHARS)
+        for bad_prog in ("   ", 123, True, {"done": -1, "total": 10}, {"done": 1, "total": 0}, {"done": True, "total": 5}, {"done": float("nan"), "total": 5}):
+            self.assertNotIn("progress", records.wanted({"revisit": {"minutes": 10, "progress": bad_prog}}), bad_prog)
+        self.assertIn("revisit.progress", revisits.REVISIT_RULE)
+
+    def test_trigger_now_pulls_matching_pending_forward_and_guards_set_at_and_state(self):
+        state = state_dir(self)
+        first = records.change(state, "t1", lambda _: records.armed(
+            "t1", "chat", {"minutes": 30, "look": "看训练", "progress": {"done": 12, "total": 50}}, by="k1", round_=2, now=100.0))
+        self.assertEqual(first["progress"], {"done": 12, "total": 50})
+        self.assertFalse(records.trigger_now(state, "t1", 99.0, now=120.0))  # Mismatched set_at.
+        self.assertEqual(records.read(state, "t1")["due_at"], 1900.0)
+        woken = []
+        fake_revisits = SimpleNamespace(wake=lambda: woken.append(True))
+        self.assertTrue(revisits.trigger_now(state, "t1", 100.0, now=120.0, revisits=fake_revisits))
+        self.assertEqual(records.read(state, "t1")["due_at"], 120.0)
+        self.assertEqual(woken, [True])
+        # Already FIRED is not touched.
+        records.change(state, "t1", lambda data: {**data, "state": records.FIRED})
+        self.assertFalse(records.trigger_now(state, "t1", 100.0, now=130.0))
+        # Cancelled record is not touched.
+        records.cancel(state, "t1", 100.0)
+        self.assertFalse(records.trigger_now(state, "t1", 100.0, now=140.0))
 
     def test_one_record_a_topic_the_owner_takes_back_only_the_one_he_saw(self):
         state = state_dir(self)
