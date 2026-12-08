@@ -100,9 +100,20 @@ interface Build {
 
 /** 快照兜底清理僵尸 running 气泡的时钟/竞态安全缓冲（秒），避免同秒或 ±1s 钟差误杀刚启动的新轮 */
 const STALE_SNAPSHOT_BUFFER_SEC = 5;
+const ACTIVE_TOPIC_STATES = new Set<string>(['在做', '排队', '等你', '可能卡住']);
+const ACTIVE_TOPIC_TONES = new Set<string>(['running', 'queued', 'waiting', 'stuck']);
 
 function isFinishedAgentTurn(t: TurnView): boolean {
   return t.role === 'agent' && t.status !== 'running' && t.status !== 'waiting';
+}
+
+/** 话题快照仍处于运行/排队/待答/卡住或带有活跃进度时，绝不用快照兜底清理在途 running 气泡 */
+function isTopicSnapshotActive(topicSnap: SnapshotTopic | undefined): boolean {
+  if (!topicSnap) return false;
+  if (topicSnap.progress != null || topicSnap.running != null) return true;
+  if (ACTIVE_TOPIC_STATES.has(topicSnap.state)) return true;
+  if (topicSnap.tone && ACTIVE_TOPIC_TONES.has(topicSnap.tone)) return true;
+  return false;
 }
 
 /**
@@ -134,11 +145,10 @@ export function buildRoom({ turns, outbox, snap, butler }: Build): RoomTurn[] {
         maxFinishedAgentSeq = item.seq;
       }
     }
-    const topicRunning: boolean = !!topicSnap
-      && (topicSnap.state === '在做' || topicSnap.tone === 'running' || topicSnap.tone === 'queued');
+    const topicActive: boolean = isTopicSnapshotActive(topicSnap);
     const isStaleRunning = (seq: number, at: number): boolean => {
       if (maxFinishedAgentSeq > seq) return true;
-      if (topicRunning || at <= 0) return false;
+      if (topicActive || at <= 0) return false;
       if (lead && GONE_PROJECT[lead.status] && (lead.updated_at ?? 0) > at + STALE_SNAPSHOT_BUFFER_SEC) return true;
       if (topicSnap && (topicSnap.updated_at ?? 0) > at + STALE_SNAPSHOT_BUFFER_SEC) return true;
       return false;

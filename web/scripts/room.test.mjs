@@ -248,4 +248,46 @@ test('在途任务收到主人补充及 ±1s 时间边界时，不误隐藏也�
   const retryRows = R.onlyLead(R.buildRoom({ turns: retryTurns, outbox: [], snap: retrySnap, butler: B }), L, 'p1', retrySnap, B);
   const retryRow = retryRows.find((r) => r.key === `${L}:31`);
   assert.ok(retryRow && retryRow.status === 'running', '失败轮 ended_at = 重试轮 started_at + 1 时不得误隐藏重试新轮');
+
+  // 3. 负责人待答期间（state='等你'、tone='waiting'、带 progress、updated_at > started_at + 5s）另开新轮：同时保留旧问题与新任务运行气泡
+  const waitingWithRunSnap = {
+    ...snap,
+    topics: withLeadTopic({
+      state: '等你',
+      tone: 'waiting',
+      updated_at: 1012,
+      progress: { phase: '运行中', started_at: 1000, elapsed_sec: 12 },
+    }),
+    questions: [
+      ...snap.questions,
+      { token: 'q-lead', topic_key: L, turn_key: `${L}:40`, questions: [{ id: 'q1', question: '确认上线范围？', options: [] }], state: 'open', answer: null, asked_at: 900 },
+    ],
+  };
+  const waitingTurns = [
+    turn(L, 40, 'agent', 900, { status: 'waiting', ended_at: 905, body: '请确认上线范围' }),
+    turn(L, 41, 'owner', 1000, { status: 'done', ended_at: 1000, body: '顺便查一下另一项' }),
+    turn(L, 42, 'agent', 1000, { status: 'running', ended_at: 0, body: '' }),
+  ];
+  const waitingRows = R.onlyLead(R.buildRoom({ turns: waitingTurns, outbox: [], snap: waitingWithRunSnap, butler: B }), L, 'p1', waitingWithRunSnap, B);
+  const waitingQ = waitingRows.find((r) => r.key === 'q-q-lead');
+  const waitingNewRun = waitingRows.find((r) => r.key === `${L}:42`);
+  assert.ok(waitingQ, '待答期间的旧开放问题必须保留');
+  assert.ok(waitingNewRun && waitingNewRun.status === 'running', '待答期间（waiting + progress + updated_at > started_at + 5s）新开任务的 running 气泡不得被误隐藏');
+
+  // 3b. 运行中可能卡住（tone='stuck' 且带 progress）时同样不得误隐藏
+  const stuckSnap = {
+    ...snap,
+    topics: withLeadTopic({
+      state: '在做',
+      tone: 'stuck',
+      updated_at: 1020,
+      progress: { phase: '运行中', started_at: 1000, elapsed_sec: 20, maybe_stuck: true },
+    }),
+  };
+  const stuckRows = R.onlyLead(
+    R.buildRoom({ turns: [turn(L, 43, 'agent', 1000, { status: 'running', ended_at: 0, body: '' })], outbox: [], snap: stuckSnap, butler: B }),
+    L, 'p1', stuckSnap, B,
+  );
+  const stuckRow = stuckRows.find((r) => r.key === `${L}:43`);
+  assert.ok(stuckRow && stuckRow.status === 'running', 'tone=stuck 且带 progress 的在途任务不得被误隐藏');
 });
