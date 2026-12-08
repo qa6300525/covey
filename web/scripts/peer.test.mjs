@@ -660,3 +660,15 @@ test('NewTopic 冷启动回归：/api/me 首次失败前不锁死为本机，发
   box.send('after-discover', () => {});
   assert.deepEqual(calls, [{ target: 'node:win-pc', workspace: 'workspace' }]);
 });
+
+test('markSeenSent 按版本去重：同轮不重复发，新一轮 updated_at 变大后重新放行上报', async () => {
+  const convStore = await import('../client/src/lib/conv-store.ts');
+  assert.equal(typeof convStore.resetSeenSent, 'function', '缺少 resetSeenSent');
+  convStore.resetSeenSent();
+  assert.equal(convStore.markSeenSent('win-t1', 100), true);
+  assert.equal(convStore.markSeenSent('win-t1', 100), false, '同一轮次不应重复发送 seen');
+  assert.equal(convStore.markSeenSent('win-t1', 99), false, '更旧版本不应重复发送 seen');
+  assert.equal(convStore.markSeenSent('win-t1', 200), true, '新一轮 updated_at 增大后必须允许重新发送 seen');
+  assert.equal(convStore.markSeenSent('win-t1', 200), false);
+  convStore.resetSeenSent();
+});

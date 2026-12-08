@@ -35,12 +35,16 @@ export function flushDrafts(): void {
   drafts.forEach((v: string, k: string) => setDraft(k, v));
 }
 
-/** 每个会话只发一次 seen */
-const seenSent = new Set<string>();
-export const markSeenSent = (key: string): boolean => {
-  if (seenSent.has(key)) return false;
-  seenSent.add(key);
+/** 每个会话按版本（updated_at）去重发送 seen：同一轮不重复发，有新一轮完成时再次放行 */
+const seenSent = new Map<string, number>();
+export const markSeenSent = (key: string, version = 0): boolean => {
+  const prev: number | undefined = seenSent.get(key);
+  if (prev !== undefined && prev >= version) return false;
+  seenSent.set(key, version);
   return true;
+};
+export const resetSeenSent = (): void => {
+  seenSent.clear();
 };
 
 export interface Pending {

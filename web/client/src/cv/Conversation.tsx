@@ -2,10 +2,10 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { useNavigate } from 'react-router-dom';
 import { ArrowDown, Paperclip, RotateCw, X } from 'lucide-react';
 import { toast } from 'sonner';
-import type { CollabView, CouncilView, OutboxView, QueuedInputView, SayFile, SnapshotTopic, SubagentCard, TurnView } from '@shared/api.interface';
+import type { CollabView, CouncilView, OutboxView, QueuedInputView, SayFile, SnapshotResponse, SnapshotTopic, SubagentCard, TurnView } from '@shared/api.interface';
 import { useQueryClient } from '@tanstack/react-query';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { loadOlderRoom, newOpId, postOutboxQuiet, useRoomTurns, useSendOutbox, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
+import { loadOlderRoom, newOpId, postOutboxQuiet, SNAPSHOT_KEY, useRoomTurns, useSendOutbox, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
 import { addPending, getDraft, keepLocalImages, localImagesOf, markSeenSent, patchPending, removePending, setDraft, usePending, type LocalImage, type Pending, type PendingFile } from '@client/src/lib/conv-store';
 import { ageMs, errorText } from '@client/src/lib/workbench-format';
 import type { LaunchBox } from './launch';
@@ -252,10 +252,20 @@ export const Conversation: React.FC<{
   const form = useQuestionForm(topicKey, question, roomAsk ? roomAsk.ops : outbox, butler);
 
   useEffect(() => {
-    if (butler || !topic?.unseen || topic.kind !== 'topic') return;
-    if (!markSeenSent(topicKey)) return;
+    if (butler || (!topic?.unseen && topic?.tone !== 'result') || topic.kind !== 'topic') return;
+    if (!markSeenSent(topicKey, topic.updated_at || 0)) return;
+    qc.setQueryData<SnapshotResponse>(SNAPSHOT_KEY, (prev) =>
+      prev
+        ? {
+            ...prev,
+            topics: prev.topics.map((t: SnapshotTopic) =>
+              t.key === topicKey ? { ...t, unseen: false, ...(t.tone === 'result' ? { tone: 'done' } : {}) } : t,
+            ),
+          }
+        : prev,
+    );
     postOutboxQuiet({ op_id: newOpId(), kind: 'seen', topic_key: topicKey, payload: {} });
-  }, [butler, topic?.unseen, topic?.kind, topicKey]);
+  }, [butler, topic?.unseen, topic?.tone, topic?.kind, topic?.updated_at, topicKey, qc]);
 
   useEffect(() => {
     if (!pending.length || !loaded) return;

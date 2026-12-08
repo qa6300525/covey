@@ -727,10 +727,55 @@ export class WorkbenchQueryService {
     return { ok: true, key: k, title: clean };
   }
 
+  private async seenWatermarks(): Promise<Record<string, number>> {
+    const res = await this.db.execute(sql`select payload from outbox where op_id = 'web-seen-topics'`);
+    const row = asRows<{ payload: unknown }>(res)[0];
+    const raw = obj(obj(row?.payload).seen);
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) out[k] = v;
+    }
+    return out;
+  }
+
+  /** 网页侧持久化话题已读水位（存 outbox 专用行 web-seen-topics，state='done' 不进 Covey 收件箱，满足妙搭 RLS 主人读写策略）：
+   * 即使副节点不支持 seen 或延迟回推，刷新页面也不回弹未读蓝点与结果绿点；话题有新一轮更新（updated_at > seenAt）时自动重新亮起 */
+  private async recordWebSeen(topicKey: string): Promise<void> {
+    const k: string = str(topicKey).trim();
+    if (!k) return;
+    const topicRow = asRows<{ updated_at: number | string | null }>(
+      await this.db.execute(sql`select updated_at from topics where key = ${k} limit 1`),
+    )[0];
+    const seenAt: number = Math.max(Date.now() / 1000, num(topicRow?.updated_at));
+    const at: string = new Date().toISOString();
+    const initVal: string = JSON.stringify({ seen: { [k]: seenAt }, at });
+    await this.db.execute(
+      sql`insert into outbox(op_id, kind, topic_key, project_key, payload, state, message)
+        values ('web-seen-topics', 'seen_state', null, null, ${initVal}::jsonb, 'done', '')
+        on conflict (op_id) do update set
+          payload = jsonb_build_object(
+            'seen',
+            (case when jsonb_typeof(outbox.payload->'seen') = 'object' then outbox.payload->'seen' else '{}'::jsonb end)
+              || jsonb_build_object(${k}::text, ${seenAt}::double precision),
+            'at', ${at}::text
+          ),
+          state = 'done',
+          _updated_at = now()`,
+    );
+  }
+
+  private applyTopicSeen(t: SnapshotTopic, seenMap: Record<string, number>): SnapshotTopic {
+    if (t.kind !== 'topic') return t;
+    if (!t.unseen && t.tone !== 'result') return t;
+    const seenAt: number | undefined = seenMap[t.key];
+    if (typeof seenAt !== 'number' || seenAt < t.updated_at) return t;
+    return { ...t, unseen: false, ...(t.tone === 'result' ? { tone: 'done' } : {}) };
+  }
+
   /** 侧栏、看板、专项页的列表都从这里来：几条 SQL 并行，一次返回 */
   /** node：读哪台机器的（页面带 x-covey-node 请求头），主节点 ''。专项只在主节点 */
   async snapshot(node = ''): Promise<SnapshotResponse> {
-    const [topicRes, projectRes, questionRes, syncedAt, asks, archState, titleMap, settingsSnap] = await Promise.all([
+    const [topicRes, projectRes, questionRes, syncedAt, asks, archState, titleMap, seenMap, settingsSnap] = await Promise.all([
       this.db.execute(sql`${SNAP_TOPICS} where ${onNode('t', node)} order by t.updated_at desc`),
       node ? Promise.resolve([]) : this.db.execute(sql`select key, title, status, updated_at, data from projects order by updated_at desc`),
       this.db.execute(sql`select key, topic_key, turn_key, state, data from questions q where state = 'open' and ${onNode('q', node)}`),
@@ -738,11 +783,12 @@ export class WorkbenchQueryService {
       this.snapshotData(nodeStateName('asks', node)),
       this.archiveState(),
       this.customTitles(),
+      this.seenWatermarks(),
       this.snapshotData(nodeStateName('settings', node)),
     ]);
     const coveyArchiveOn: boolean = arr<unknown>(settingsSnap?.ops).includes('topic_archive');
     const all: SnapshotTopic[] = asRows<SnapTopicRow>(topicRes).map((r: SnapTopicRow) => {
-      const t: SnapshotTopic = this.snapTopic(r);
+      const t: SnapshotTopic = this.applyTopicSeen(this.snapTopic(r), seenMap);
       const customTitle: string | undefined = titleMap[t.key];
       const archived: boolean = this.resolveTopicArchived(t, coveyArchiveOn, archState);
       if (!customTitle && archived === (t.archived === true)) return t;
@@ -883,12 +929,13 @@ export class WorkbenchQueryService {
     const extra = asRows<{ workspace: string | null; project_title: string | null; memory: unknown }>(extraRes)[0];
     const q: QuestionRow | undefined = asRows<QuestionRow>(qRes)[0];
     const memory: MemoryItem[] = arr<MemoryItem>(extra?.memory);
-    const [archState, titleMap, settingsSnap] = await Promise.all([
+    const [archState, titleMap, seenMap, settingsSnap] = await Promise.all([
       this.archiveState(),
       this.customTitles(),
+      this.seenWatermarks(),
       this.snapshotData(nodeStateName('settings', str(head.node))),
     ]);
-    const builtHead: SnapshotTopic = this.snapTopic(head);
+    const builtHead: SnapshotTopic = this.applyTopicSeen(this.snapTopic(head), seenMap);
     const customTitle: string | undefined = titleMap[builtHead.key];
     if (customTitle) builtHead.title = customTitle;
     const headArchived: boolean = this.resolveTopicArchived(builtHead, arr<unknown>(settingsSnap?.ops).includes('topic_archive'), archState);
@@ -1416,6 +1463,9 @@ export class WorkbenchQueryService {
     );
     const row = asRows<OutboxResponse>(res)[0];
     if (!row) throw new ConflictException('这个操作已经发过了');
+    if (req.kind === 'seen' && str(req.topic_key)) {
+      await this.recordWebSeen(str(req.topic_key));
+    }
     this.wake?.notifyInbox();
     const clampedWait: number = Math.min(Math.max(Math.floor(waitMs) || 0, 0), 10000);
     if (clampedWait <= 0 || row.state !== 'new') return row;

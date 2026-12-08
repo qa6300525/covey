@@ -379,6 +379,55 @@ test('多台机器：数据机推的话题、问题、设置记在它名下，�
   const rubricsSnapAgain = await (await api('/api/snapshot', { cookie, headers: RUBRICS })).json();
   assert.ok(rubricsSnapAgain.topics.some((t) => t.key === 'r1') && !rubricsSnapAgain.topics.some((t) => t.key === 'w1'));
 
+  // 副节点不支持 seen（回执 failed 且未改写 topics.unseen/tone）时，网页发 seen 后服务端仍持久化已读水位且不回弹；新一轮 updated_at 增大后重新亮起
+  const tSeen1 = Math.floor(Date.now() / 1000) + 10;
+  const winUnseen = await openNode('win-pc', 'upsert', {
+    method: 'POST',
+    body: {
+      items: [
+        { type: 'topic', key: 'w-seen', rev: 'ws1', data: { title: 'Win 未读测试', state: '做完', tone: 'result', unseen: true, number: 2, updated_at: tSeen1 } },
+      ],
+    },
+  });
+  assert.equal(winUnseen.status < 300, true, await winUnseen.clone().text());
+  const beforeSeenSnap = await (await api('/api/snapshot', { cookie, headers: winHeaders })).json();
+  const beforeSeenTopic = beforeSeenSnap.topics.find((t) => t.key === 'w-seen');
+  assert.equal(beforeSeenTopic?.unseen, true);
+  assert.equal(beforeSeenTopic?.tone, 'result');
+
+  // 页面发 seen（即使副节点将其 ack 为 failed）
+  const seenPost = await api('/api/outbox', { method: 'POST', cookie, headers: winHeaders, body: { op_id: 'win-seen-1', kind: 'seen', topic_key: 'w-seen', payload: {} } });
+  assert.equal(seenPost.status < 300, true, await seenPost.clone().text());
+  const seenAck = await openNode('win-pc', 'ack', {
+    method: 'POST',
+    body: { items: [{ op_id: 'win-seen-1', state: 'failed', message: 'win-pc 不支持 seen' }] },
+  });
+  assert.equal(seenAck.status < 300, true, await seenAck.clone().text());
+
+  // 刷新快照与详情：unseen 必须为 false、tone 降为 done（不回弹）
+  const afterSeenSnap = await (await api('/api/snapshot', { cookie, headers: winHeaders })).json();
+  const afterSeenTopic = afterSeenSnap.topics.find((t) => t.key === 'w-seen');
+  assert.equal(afterSeenTopic?.unseen, false, '已查看后刷新快照 unseen 不应回弹为 true');
+  assert.equal(afterSeenTopic?.tone, 'done', '已查看后刷新快照 tone 不应残留 result 绿点');
+  const afterSeenTurns = await (await api('/api/topics/w-seen/turns', { cookie })).json();
+  assert.equal(afterSeenTurns.topic.unseen, false);
+  assert.equal(afterSeenTurns.topic.tone, 'done');
+
+  // 新一轮完成（updated_at 变大且 unseen=true）：未读蓝点与结果绿点重新亮起
+  const winNextRound = await openNode('win-pc', 'upsert', {
+    method: 'POST',
+    body: {
+      items: [
+        { type: 'topic', key: 'w-seen', rev: 'ws2', data: { title: 'Win 未读测试', state: '做完', tone: 'result', unseen: true, number: 2, updated_at: tSeen1 + 20 } },
+      ],
+    },
+  });
+  assert.equal(winNextRound.status < 300, true, await winNextRound.clone().text());
+  const nextSnap = await (await api('/api/snapshot', { cookie, headers: winHeaders })).json();
+  const nextTopic = nextSnap.topics.find((t) => t.key === 'w-seen');
+  assert.equal(nextTopic?.unseen, true, '新一轮完成后 unseen 应重新亮起');
+  assert.equal(nextTopic?.tone, 'result', '新一轮完成后 tone 应重新为 result');
+
   assert.deepEqual((await (await api('/api/search?q=hello-rubrics', { cookie })).json()).map((h) => h.topic_key), []);
   assert.deepEqual((await (await api('/api/search?q=hello-rubrics', { cookie, headers: RUBRICS })).json()).map((h) => h.topic_key), ['r1']);
   const stats = await api('/api/stats', { cookie, headers: RUBRICS });
