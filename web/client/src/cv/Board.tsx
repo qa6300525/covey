@@ -559,7 +559,7 @@ const Board: React.FC = () => {
           {unseen.length ? (
             <>
               <h2 className="nb-sh">{STATES.result.heading}<em>{unseen.length}</em></h2>
-              <div className="nb-rows">{unseen.slice(0, 12).map((t: SnapshotTopic) => <ResultRow key={t.key} t={t} />)}</div>
+              <div className="nb-rows">{unseen.slice(0, 12).map((t: SnapshotTopic) => <ResultRow key={`${t.key}:${t.updated_at}`} t={t} />)}</div>
             </>
           ) : null}
           {/* v34：Covey 定时回看的话题、等你在飞书确认的代发草稿 */}

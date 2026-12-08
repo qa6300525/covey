@@ -679,9 +679,10 @@ test('markSeenSent 按版本去重：同轮不重复发，新一轮 updated_at �
   assert.match(convSrc, /kind:\s*'seen'[\s\S]{0,120}seen_at:\s*seenAt/, 'Conversation.tsx 发送 seen 必须携带 seen_at');
   assert.match(convSrc, /t\.key === topicKey && t\.updated_at <= seenAt/, '乐观清点必须按 updated_at <= seenAt 防误清新一轮');
 
-  // 确认 Board.tsx「记为看过」携带卡片当前显示的 seen_at，且 opTrack 乐观更新按 seen_at 护栏
+  // 确认 Board.tsx「记为看过」携带卡片当前显示的 seen_at，ResultRow 按 key+updated_at 防止新一轮复用旧态，且 opTrack 乐观更新按 seen_at 护栏
   const boardSrc = fs.readFileSync(new URL('../client/src/cv/Board.tsx', import.meta.url), 'utf8');
   assert.match(boardSrc, /kind:\s*'seen'[\s\S]{0,120}seen_at:\s*seenAt/, 'Board.tsx 记为看过必须携带当前显示的 seen_at');
+  assert.match(boardSrc, /<ResultRow key=\{`\$\{t\.key\}:\$\{t\.updated_at\}`\} t=\{t\} \/>/, 'ResultRow 行键必须含 t.updated_at 防新一轮复用旧态');
   const { optimisticTopic } = await import('../client/src/cv/opTrack.ts');
   const v200 = { key: 't1', kind: 'topic', unseen: true, tone: 'result', updated_at: 200 };
   assert.equal(optimisticTopic({ kind: 'seen', payload: { seen_at: 100 } }, v200), null, '旧 seen_at 乐观更新不得误清 V200');
