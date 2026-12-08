@@ -4,14 +4,16 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from covey.app import butler_peer, project_lead, prompts
+from covey.app import butler_peer, butler_tools, project_lead, prompts
 from covey.app.web_push_client import WebError
-from covey.core import butler, butler_tool_specs, web_sync
+from covey.core import butler, butler_mcp, butler_requests, butler_tool_specs, web_sync
 
 
 def _write_web_config(root: Path, base_url: str, key: str = "secret-key", name: str = "web.json") -> Path:
@@ -63,7 +65,29 @@ class PeerToolGatingTest(unittest.TestCase):
             for name in butler_tool_specs.PEER_NAMES:
                 self.assertIn(name, butler_names)
                 self.assertIn(name, lead_names)
-                self.assertIn(name, butler_tool_specs.ALL_NAMES)
+                self.assertNotIn(name, butler_tool_specs.ALL_NAMES)
+
+            # 无效凭据文件（不存在或为空）不得暴露 peer_* 工具
+            missing_key_cfg = root / "missing_key.json"
+            missing_key_cfg.write_text(json.dumps({
+                "base_url": "https://example.test/app/demo/openapi",
+                "key_file": str(root / "does-not-exist.key"),
+            }), encoding="utf-8")
+            empty_key_cfg = _write_web_config(root, "https://example.test/app/demo/openapi", key="   ", name="empty.json")
+            for bad_cfg in (missing_key_cfg, empty_key_cfg):
+                bad_env = {"COVEY_WEB": "1", "COVEY_WEB_CONFIG": str(bad_cfg)}
+                self.assertFalse(web_sync.primary_configured(bad_env))
+                self.assertFalse(any(t["name"] in butler_tool_specs.PEER_NAMES for t in butler_tool_specs.listed(bad_env)))
+                self.assertFalse(any(t["name"] in butler_tool_specs.PEER_NAMES for t in butler_tool_specs.lead_tools(bad_env)))
+
+            # MCP Server 在主节点有效配置下接受 peer_nodes，关闭时拒绝
+            seen = []
+            submit = lambda state, name, args, job_key: seen.append(name) or {"ok": True, "text": "ok", "data": {}}  # noqa: E731
+            srv_on = butler_mcp.Server({butler.STATE_ENV: str(root), butler.JOB_ENV: "j", **primary_env}, submit=submit)
+            self.assertFalse(srv_on.call({"name": "peer_nodes", "arguments": {}})["isError"])
+            self.assertEqual(seen, ["peer_nodes"])
+            srv_off = butler_mcp.Server({butler.STATE_ENV: str(root), butler.JOB_ENV: "j"}, submit=submit)
+            self.assertTrue(srv_off.call({"name": "peer_nodes", "arguments": {}})["isError"])
 
     def test_mcp_config_and_rules_only_when_primary_web_enabled(self):
         with tempfile.TemporaryDirectory() as td:
@@ -153,18 +177,20 @@ class ButlerPeerHandlersTest(unittest.TestCase):
     def test_peer_topic_read_resolves_t_number_and_truncates(self):
         long_body = "A" * (butler_peer.TURN_CHARS + 50)
         client = FakeClient({
-            "/sync/peers/topics?node=win-pc&limit=200": {
+            "/sync/peers/topics?node=win-pc&number=12&limit=5": {
                 "node": "win-pc",
                 "topics": [{"key": "win-topic-1", "number": 12, "title": "Unity 构建排查"}],
             },
             "/sync/peers/topics/win-topic-1/turns?node=win-pc": {
                 "node": "win-pc",
                 "synced_at": "2026-12-08T15:05:00Z",
+                "total_turns": 240,
+                "turns_truncated": True,
                 "topic": {"key": "win-topic-1", "number": 12, "title": "Unity 构建排查", "state": "等你", "workspace": "game"},
                 "question": {"state": "open", "questions": [{"id": "q1"}]},
                 "turns": [
-                    {"seq": 1, "role": "owner", "body": "第一轮"},
-                    {"seq": 2, "role": "assistant", "status": "completed", "body": long_body},
+                    {"seq": 239, "role": "owner", "body": "第 239 轮"},
+                    {"seq": 240, "role": "assistant", "status": "completed", "body": long_body},
                 ],
             },
         })
@@ -173,8 +199,13 @@ class ButlerPeerHandlersTest(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertIn("最近同步：2026-12-08T15:05:00Z", res["text"])
         self.assertIn("当前待答问题：1 题", res["text"])
+        self.assertIn("本次返回最近 2 轮，已同步共 240 轮", res["text"])
+        self.assertIn("更早轮次已在服务端截断", res["text"])
         self.assertIn("已省略更早的 1 轮", res["text"])
         self.assertIn("已截断", res["text"])
+        self.assertEqual(res["data"]["total_turns"], 240)
+        self.assertEqual(res["data"]["returned_turns"], 2)
+        self.assertTrue(res["data"]["server_truncated"])
         self.assertTrue(res["data"]["truncated"])
 
     def test_peer_errors_and_switch_off_return_clear_chinese_value_error(self):
@@ -189,6 +220,70 @@ class ButlerPeerHandlersTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=True):
             with self.assertRaisesRegex(ValueError, "COVEY_WEB!=1"):
                 butler_peer.peer_nodes(env, self._req("peer_nodes"))
+
+        # key_file 指向不存在文件时，报 ValueError 而非 FileNotFoundError
+        missing_cfg = self.root / "bad_web.json"
+        missing_cfg.write_text(json.dumps({
+            "base_url": "https://example.test/app/demo/openapi",
+            "key_file": str(self.root / "nonexistent.key"),
+        }), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"COVEY_WEB": "1", "COVEY_WEB_CONFIG": str(missing_cfg)}, clear=True):
+            with self.assertRaisesRegex(ValueError, "未配置主节点"):
+                butler_peer.peer_nodes(env, self._req("peer_nodes"))
+
+    def test_peer_query_runs_off_main_tools_queue_without_blocking_local_tools(self):
+        started = threading.Event()
+        release = threading.Event()
+        local_done = threading.Event()
+
+        def slow_peer(env, req):
+            started.set()
+            release.wait(timeout=5.0)
+            return {"ok": True, "text": "peer ok", "data": {}}
+
+        def fast_local(env, req):
+            local_done.set()
+            return {"ok": True, "text": "local ok", "data": {}}
+
+        env = SimpleNamespace(
+            state_dir=self.root,
+            runtime=SimpleNamespace(log=lambda *a, **k: None, access=SimpleNamespace(owner_chat=lambda: "oc_owner")),
+            serving=lambda chat: mock.MagicMock(__enter__=lambda s: None, __exit__=lambda s, *a: False),
+            chat=lambda: "oc_owner",
+        )
+        tools = butler_tools.ButlerTools(env, handlers={"peer_nodes": slow_peer, "workspaces_list": fast_local})
+        tools.refusal = lambda req: None
+
+        req_dir = butler_requests.folder(self.root)
+        peer_req_id = "req-peer-1"
+        local_req_id = "req-local-1"
+        now = time.time()
+        (req_dir / f"{peer_req_id}.json").write_text(
+            json.dumps({"id": peer_req_id, "tool": "peer_nodes", "args": {}, "job_key": "job-1", "created_at": now}),
+            encoding="utf-8",
+        )
+        (req_dir / f"{local_req_id}.json").write_text(
+            json.dumps({"id": local_req_id, "tool": "workspaces_list", "args": {}, "job_key": "job-1", "created_at": now + 0.01}),
+            encoding="utf-8",
+        )
+
+        tools.tick()
+        self.assertTrue(started.wait(timeout=2.0), "slow peer tool should start on background thread")
+        self.assertTrue(local_done.wait(timeout=2.0), "local tool must not be blocked by slow peer tool")
+        local_ans = json.loads((req_dir / f"{local_req_id}.answer.json").read_text(encoding="utf-8"))
+        self.assertEqual(local_ans.get("text"), "local ok")
+
+        # 放行远端查询后，peer_nodes 也应正常写回结果
+        release.set()
+        deadline = threading.Event()
+        peer_ans_path = req_dir / f"{peer_req_id}.answer.json"
+        for _ in range(50):
+            if peer_ans_path.exists():
+                break
+            deadline.wait(0.05)
+        self.assertTrue(peer_ans_path.exists(), "peer tool should write answer after release")
+        peer_ans = json.loads(peer_ans_path.read_text(encoding="utf-8"))
+        self.assertEqual(peer_ans.get("text"), "peer ok")
 
 
 if __name__ == "__main__":

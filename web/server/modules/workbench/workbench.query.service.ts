@@ -484,6 +484,12 @@ export class WorkbenchQueryService {
     return row ? str(row.value?.at) || null : null;
   }
 
+  async countTurns(key: string): Promise<number> {
+    const res = await this.db.execute(sql`select count(*)::int as n from turns where topic_key = ${key}`);
+    const row = asRows<{ n: number }>(res)[0];
+    return Number(row?.n ?? 0) || 0;
+  }
+
   private async outboxFor(column: 'topic_key' | 'project_key', key: string, n: number): Promise<OutboxView[]> {
     const res =
       column === 'topic_key'

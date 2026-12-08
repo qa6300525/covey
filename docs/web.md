@@ -104,7 +104,7 @@ python3 -B -m covey.service.web_selfhost --restore-db /absolute/path/to/backups/
 - 页面里，别的机器的工作区排在左侧「工作区与会话」，名字是“<机器名字> / <工作区>”（默认工作区只写机器名字）；在那里开新话题、换配置用那台机器的模型目录。
 - **主节点管家与负责人只读查副节点**：当主节点开启 `COVEY_WEB=1` 且 `web.json` 指向主节点地址（不含 `/openapi/node/`）时，主节点的管家和专项负责人会自动获得只读工具 `peer_nodes`、`peer_topics`、`peer_topic_read`、`peer_search`，通过主节点开放接口 `GET /openapi/sync/nodes`、`GET /openapi/sync/peers/topics`、`GET /openapi/sync/peers/topics/:key/turns`、`GET /openapi/sync/peers/search` 查询副节点已同步的话题与轮次（附带同步时间与截断范围说明，短超时、不持记录锁，不支持向副节点发消息或停任务）。
 - **主副节点鉴权隔离**：上述只读查询路由仅挂在主节点 `/openapi/sync/*`（不挂在 `/openapi/node/:node/sync/*`），且 `peers/topics/:key/turns` 会核验目标话题确属非主节点/指定副节点。
-  - 妙搭模式：建议为每个副节点单独创建受限 OpenAPI Key，在网关仅放行 `/openapi/node/<机器名>/sync/*`，不给主节点 `/openapi/sync/*` 权限。
+  - 妙搭模式：应用代码层不感知妙搭 OpenAPI Key 身份（由平台网关在转发前验签），部署脚本默认创建的 `--scope-all` 密钥对所有 `/openapi/*` 有效；因此生产隔离边界依赖妙搭后台为每个副节点单独创建按路径受限的 OpenAPI Key（仅放行 `/openapi/node/<机器名>/sync/*`，不给 `/openapi/sync/*` 权限）。若副节点暂未单独建受限密钥而共用 `--scope-all` 密钥，则副节点与主节点处于同一信任域，仅靠路由分离与回执节点归属校验避免误操作，无法在应用层阻止副节点凭主密钥自行拼接调用 `/openapi/sync/*`。
   - 自托管模式：可通过网页服务端的 `COVEY_WEB_NODE_KEYS` 或 `COVEY_WEB_NODE_KEYS_FILE`（每行一条 `<机器名>=<密钥>`，按文件修改时间热重载）为副节点分配独立密钥；配置后，副节点密钥仅允许访问自身 `/openapi/node/<机器名>/sync/*`，访问 `/openapi/sync/*`、`/openapi/selfhost/*` 或其他副节点均返回 `403`。未配置副节点密钥时沿用原有单密钥配置，保持向后兼容。
 
 限制：页面目前只并一台别的机器；两台机器的 T 号各自从 T1 编起，正文里的 T 号只链到主节点的话题；别的机器的话题不能拖进主节点的专项。

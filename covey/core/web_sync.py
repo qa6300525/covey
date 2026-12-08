@@ -64,20 +64,18 @@ def is_peer_url(url) -> bool:
 
 
 def primary_configured(environ=None) -> bool:
-    """Whether COVEY_WEB=1 and COVEY_WEB_CONFIG points to a readable primary-node web.json (not a peer node's).
-    Reads no key contents and never raises."""
+    """Whether COVEY_WEB=1 and COVEY_WEB_CONFIG loads a valid primary-node web.json (readable non-empty key_file,
+    not a peer node's URL). Aligns with ``load_config`` and never raises."""
     if not enabled(environ):
         return False
     path = str(cenv.get(CONFIG_ENV, "", environ) or "").strip()
     if not path:
         return False
     try:
-        data = read_object(Path(path))
+        cfg = load_config(path)
     except (OSError, ValueError, TypeError):
         return False
-    base = str(data.get("base_url") or "").strip().rstrip("/")
-    key_file = str(data.get("key_file") or "").strip()
-    return bool(base and key_file and base_url_ok(base) and not is_peer_url(base))
+    return not is_peer_url(cfg.base_url)
 
 
 @dataclasses.dataclass(frozen=True)

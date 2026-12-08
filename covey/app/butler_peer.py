@@ -142,7 +142,7 @@ def _resolve_peer_topic_key(client, node: str, raw_topic: str) -> str:
     if not matched:
         return raw_topic
     target_num = int(matched.group(1))
-    data = _get(client, f"/sync/peers/topics?{urlencode({'node': node, 'limit': '200'})}")
+    data = _get(client, f"/sync/peers/topics?{urlencode({'node': node, 'number': str(target_num), 'limit': '5'})}")
     for topic in data.get("topics") or []:
         if isinstance(topic, dict) and topic.get("number") == target_num and topic.get("key"):
             return str(topic["key"])
@@ -162,6 +162,9 @@ def peer_topic_read(env, request) -> dict:
     data = _get(client, path)
     topic = data.get("topic") if isinstance(data.get("topic"), dict) else {}
     all_turns = [t for t in (data.get("turns") or []) if isinstance(t, dict)]
+    returned_turns = len(all_turns)
+    total_turns = data.get("total_turns") if isinstance(data.get("total_turns"), int) and data.get("total_turns") >= returned_turns else returned_turns
+    server_truncated = bool(data.get("turns_truncated")) or total_turns > returned_turns
     question = data.get("question") if isinstance(data.get("question"), dict) else None
     synced_at = data.get("synced_at")
 
@@ -184,7 +187,10 @@ def peer_topic_read(env, request) -> dict:
     if not shown_turns:
         lines.append("（该话题暂无已同步的轮次正文）")
     else:
-        lines.append(f"最近 {len(shown_turns)} 轮（共 {len(all_turns)} 轮已同步）：")
+        if server_truncated:
+            lines.append(f"最近 {len(shown_turns)} 轮（本次返回最近 {returned_turns} 轮，已同步共 {total_turns} 轮，更早轮次已在服务端截断）：")
+        else:
+            lines.append(f"最近 {len(shown_turns)} 轮（本次返回 {returned_turns} 轮，已同步共 {total_turns} 轮）：")
         for turn in shown_turns:
             seq = turn.get("seq", "?")
             role = str(turn.get("role") or "?").strip()
@@ -195,14 +201,17 @@ def peer_topic_read(env, request) -> dict:
             lines.append(head)
             lines.append(body or "（空）")
     notes = []
-    if len(all_turns) > len(shown_turns):
-        notes.append(f"已省略更早的 {len(all_turns) - len(shown_turns)} 轮，可调大 turns（最多 10）")
+    if server_truncated:
+        notes.append(f"服务端单次最多返回最近 {returned_turns} 轮，已同步总计 {total_turns} 轮")
+    if returned_turns > len(shown_turns):
+        notes.append(f"本次返回中已省略更早的 {returned_turns - len(shown_turns)} 轮，可调大 turns（最多 10）")
     if cut_any:
         notes.append(f"单轮超过 {TURN_CHARS} 字的正文已截断")
     if notes:
         lines.append("（" + "；".join(notes) + "）")
     return reply(True, "\n".join(lines), node=node, topic_key=topic_key, synced_at=synced_at,
-                 total_turns=len(all_turns), shown_turns=len(shown_turns), truncated=cut_any or len(all_turns) > len(shown_turns))
+                 total_turns=total_turns, returned_turns=returned_turns, shown_turns=len(shown_turns),
+                 server_truncated=server_truncated, truncated=cut_any or server_truncated or returned_turns > len(shown_turns))
 
 
 def peer_search(env, request) -> dict:

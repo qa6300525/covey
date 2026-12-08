@@ -127,7 +127,7 @@ export class WorkbenchOpenApiController {
 
   @Post('ack')
   ack(@Body() body: SyncAckRequest): Promise<SyncAckResponse> {
-    return this.svc.ack(body);
+    return this.svc.ack(body, '');
   }
 
   /** 主节点只读查询：已同步的副节点列表与最近同步时间（绝不挂在 /openapi/node/:node/*） */
@@ -136,17 +136,24 @@ export class WorkbenchOpenApiController {
     return { nodes: await this.query.nodes() };
   }
 
-  /** 主节点只读查询：按副节点机器名查话题列表与状态摘要 */
+  /** 主节点只读查询：按副节点机器名查话题列表与状态摘要（支持 number 精确按 T 号查找，不受 200 条截断限制） */
   @Get('peers/topics')
   async peerTopics(
     @Query('node') node?: string,
     @Query('q') q?: string,
+    @Query('number') numberRaw?: string,
     @Query('limit') limit?: string,
   ): Promise<OpenPeerTopicsResponse> {
     const target: string = mustNode(node ?? '');
     const snap = await this.query.snapshot(target);
+    let filtered: SnapshotTopic[] = snap.topics;
+    if (numberRaw !== undefined && numberRaw.trim() !== '') {
+      const parsed: number = Number(numberRaw.trim().replace(/^[tT]/u, ''));
+      if (!Number.isInteger(parsed) || parsed <= 0) throw new BadRequestException('number 必须是正整数');
+      filtered = filtered.filter((t) => t.number === parsed);
+    }
     const needle: string = (q ?? '').trim().toLowerCase();
-    const filtered: SnapshotTopic[] = needle ? snap.topics.filter((t) => matchesTopicQuery(t, needle)) : snap.topics;
+    if (needle) filtered = filtered.filter((t) => matchesTopicQuery(t, needle));
     const cap: number = clampInt(limit, 50, 1, 200);
     return {
       node: target,
@@ -172,8 +179,14 @@ export class WorkbenchOpenApiController {
     const ownerNode: string = (res.topic.node ?? '').trim();
     if (!ownerNode) throw new ForbiddenException('只能查询副节点的话题');
     if (expected && ownerNode !== expected) throw new ForbiddenException('该话题不属于指定副节点');
-    const syncedAt: string | null = await this.query.syncedAt(ownerNode);
-    return { ...res, node: ownerNode, synced_at: syncedAt };
+    const [syncedAt, totalTurns] = await Promise.all([this.query.syncedAt(ownerNode), this.query.countTurns(key)]);
+    return {
+      ...res,
+      node: ownerNode,
+      synced_at: syncedAt,
+      total_turns: totalTurns,
+      turns_truncated: totalTurns > res.turns.length,
+    };
   }
 
   /** 主节点只读查询：按副节点搜索话题与轮次 */
@@ -246,7 +259,6 @@ export class WorkbenchNodeOpenApiController {
 
   @Post('ack')
   ack(@Param('node') node: string, @Body() body: SyncAckRequest): Promise<SyncAckResponse> {
-    mustNode(node);
-    return this.svc.ack(body);
+    return this.svc.ack(body, mustNode(node));
   }
 }

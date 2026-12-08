@@ -268,6 +268,137 @@
           }
         }
       }
+    },
+    "/openapi/sync/nodes": {
+      "get": {
+        "operationId": "peerNodes",
+        "summary": "主节点只读查询：列出已同步的副节点机器名、显示名与最近同步时间",
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "nodes": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "node": { "type": "string" },
+                          "label": { "type": "string" },
+                          "at": { "type": "string" }
+                        },
+                        "required": ["node", "label", "at"]
+                      }
+                    }
+                  },
+                  "required": ["nodes"]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/openapi/sync/peers/topics": {
+      "get": {
+        "operationId": "peerTopics",
+        "summary": "主节点只读查询：按副节点机器名查话题列表与状态摘要（支持 number 精确按 T 号查与 q 筛选）",
+        "parameters": [
+          { "in": "query", "name": "node", "required": true, "schema": { "type": "string" }, "description": "副节点机器名" },
+          { "in": "query", "name": "number", "required": false, "schema": { "type": "string" }, "description": "可选：精确按话题 T 号查询" },
+          { "in": "query", "name": "q", "required": false, "schema": { "type": "string" }, "description": "可选：按标题/工作区/摘要过滤" },
+          { "in": "query", "name": "limit", "required": false, "schema": { "type": "string" }, "description": "最多返回条数（1..200，默认 50）" }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "node": { "type": "string" },
+                    "synced_at": { "type": "string" },
+                    "total": { "type": "number" },
+                    "truncated": { "type": "boolean" },
+                    "topics": { "type": "array", "items": { "type": "object" } },
+                    "questions": { "type": "array", "items": { "type": "object" } }
+                  },
+                  "required": ["node", "total", "truncated", "topics", "questions"]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/openapi/sync/peers/topics/{key}/turns": {
+      "get": {
+        "operationId": "peerTopicTurns",
+        "summary": "主节点只读查询：查指定副节点话题的轮次正文、状态与总轮次数（核验归属非主节点/目标副节点）",
+        "parameters": [
+          { "in": "path", "name": "key", "required": true, "schema": { "type": "string" }, "description": "副节点话题 key" },
+          { "in": "query", "name": "node", "required": false, "schema": { "type": "string" }, "description": "可选：校验话题确属该副节点" },
+          { "in": "query", "name": "after", "required": false, "schema": { "type": "string" }, "description": "可选：增量起点 seq" },
+          { "in": "query", "name": "since", "required": false, "schema": { "type": "string" }, "description": "可选：增量时间游标" }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "node": { "type": "string" },
+                    "synced_at": { "type": "string" },
+                    "total_turns": { "type": "number" },
+                    "turns_truncated": { "type": "boolean" },
+                    "topic": { "type": "object" },
+                    "turns": { "type": "array", "items": { "type": "object" } },
+                    "question": { "type": "object" },
+                    "outbox": { "type": "array", "items": { "type": "object" } }
+                  },
+                  "required": ["node", "total_turns", "turns_truncated", "topic", "turns", "outbox"]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/openapi/sync/peers/search": {
+      "get": {
+        "operationId": "peerSearch",
+        "summary": "主节点只读查询：按副节点机器名搜索话题与轮次",
+        "parameters": [
+          { "in": "query", "name": "node", "required": true, "schema": { "type": "string" }, "description": "副节点机器名" },
+          { "in": "query", "name": "q", "required": true, "schema": { "type": "string" }, "description": "搜索关键词" },
+          { "in": "query", "name": "limit", "required": false, "schema": { "type": "string" }, "description": "最多返回条数（1..100，默认 20）" }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "node": { "type": "string" },
+                    "synced_at": { "type": "string" },
+                    "q": { "type": "string" },
+                    "hits": { "type": "array", "items": { "type": "object" } }
+                  },
+                  "required": ["node", "q", "hits"]
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

@@ -480,7 +480,7 @@ export class WorkbenchSyncService {
     return { items };
   }
 
-  async ack(body: SyncAckRequest): Promise<SyncAckResponse> {
+  async ack(body: SyncAckRequest, node = ''): Promise<SyncAckResponse> {
     const rows = arr<SyncAckRequest['results'][number]>(body?.results);
     for (const r of rows) {
       if (r?.state !== 'done' && r?.state !== 'failed') {
@@ -494,8 +494,14 @@ export class WorkbenchSyncService {
         const opId: string = str(r.op_id);
         const msg: string = str(r.message);
         const res = await exec.execute(
-          sql`update outbox set state = ${r.state}, message = ${msg}, acked_at = now(), _updated_at = now()
-            where op_id = ${opId} and state = 'new' returning 1 as n`,
+          sql`update outbox o set state = ${r.state}, message = ${msg}, acked_at = now(), _updated_at = now()
+            where o.op_id = ${opId} and o.state = 'new'
+              and coalesce(
+                nullif((select t.data->>'node' from topics t where t.key = o.topic_key), ''),
+                nullif(o.payload->>'_node', ''),
+                ''
+              ) = ${node}
+            returning 1 as n`,
         );
         if (asRows<{ n: number }>(res).length > 0) {
           acked.push({ opId, state: r.state, message: msg });

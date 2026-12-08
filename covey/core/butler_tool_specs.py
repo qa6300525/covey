@@ -255,7 +255,7 @@ PEER_TOOLS = (
          "limit": {"type": "integer", "minimum": 1, "maximum": 30, "description": "最多返回多少条命中，默认 10，最多 30"}}}},
 )
 PEER_NAMES = tuple(tool["name"] for tool in PEER_TOOLS)
-ALL_NAMES = NAMES + tuple(tool["name"] for tool in KNOWLEDGE_TOOLS + HISTORY_TOOLS + PEER_TOOLS)
+ALL_NAMES = NAMES + tuple(tool["name"] for tool in KNOWLEDGE_TOOLS + HISTORY_TOOLS)
 
 
 def peer_listed(environ=None) -> bool:

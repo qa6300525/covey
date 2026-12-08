@@ -921,6 +921,8 @@ export interface OpenPeerTopicsResponse {
 export interface OpenPeerTurnsResponse extends TurnsResponse {
   node: string;
   synced_at: string | null;
+  total_turns: number;
+  turns_truncated: boolean;
 }
 
 export interface OpenPeerSearchResponse {
