@@ -140,3 +140,45 @@ test('专项页的负责人对话接上了负责人自己的题：顶上“等�
   // 负责人在等你时输入框不写“写你的回答”：不引用问题卡对它说的话是它新的一轮，题照旧等着（和飞书一样）
   assert.match(src, /waiting && !butler && topic\?\.kind !== 'lead' \? '写你的回答'/u);
 });
+
+test('负责人/专项已结束或已有更新终态轮次时，过滤空占位僵尸 running 气泡并结算带正文旧 running 行，不误伤新启动的真实 running（T228）', () => {
+  const doneSnap = {
+    ...snap,
+    projects: snap.projects.map((p) => (p.key === 'p1' ? { ...p, status: '做完', updated_at: 300 } : p)),
+    topics: snap.topics.map((t) => (t.key === L ? { ...t, state: '做完', tone: 'done', updated_at: 300 } : t)),
+  };
+  const turns = [
+    turn(L, 161, 'agent', 200, { status: 'failed', body: '模型列表里已经没有 gemini-4-carbon' }),
+    // 复现 14:16 空占位僵尸气泡（无正文、无步骤）
+    turn(L, 163, 'agent', 210, { status: 'running', ended_at: 0, body: '' }),
+    // 复现 14:20 #4427 正常完成
+    turn(L, 162, 'agent', 300, { status: 'done', body: '已核验并调用 project_finish' }),
+  ];
+  const rows = R.onlyLead(R.buildRoom({ turns, outbox: [], snap: doneSnap, butler: B }), L, 'p1', doneSnap, B);
+  assert.equal(rows.some((r) => r.key === `${L}:163`), false, '已结束专项下的空占位僵尸 running 气泡必须隐藏');
+  assert.equal(rows.some((r) => r.status === 'running'), false, '不应残留任何 running 状态');
+  assert.equal(rows.some((r) => r.key === `${L}:162` && r.status === 'done'), true);
+
+  // 带正文的历史截断 running 行（如满页截断保留）：保留正文但结算为 done，不再标在做
+  const withBody = [
+    turn(L, 1, 'agent', 100, { status: 'running', ended_at: 0, body: 'earlier reply' }),
+    turn(L, 61, 'agent', 300, { status: 'done', body: 'later' }),
+  ];
+  const settledRows = R.onlyLead(R.buildRoom({ turns: withBody, outbox: [], snap: doneSnap, butler: B }), L, 'p1', doneSnap, B);
+  const first = settledRows.find((r) => r.key === `${L}:1`);
+  assert.ok(first, '带正文的历史记录不得消失');
+  assert.equal(first.status, 'done');
+
+  // 对照：新启动的真实 running 气泡（started_at=350 > snap.updated_at=300 且晚于已有终态轮次），即使快照晚半拍未更新也必须保留
+  const liveSnap = {
+    ...snap,
+    topics: snap.topics.map((t) => (t.key === L ? { ...t, state: '做完', tone: 'done', updated_at: 300 } : t)),
+  };
+  const liveTurns = [
+    turn(L, 162, 'agent', 300, { status: 'done', body: '上一轮完成' }),
+    turn(L, 163, 'agent', 350, { status: 'running', ended_at: 0, body: '' }),
+  ];
+  const liveRows = R.onlyLead(R.buildRoom({ turns: liveTurns, outbox: [], snap: liveSnap, butler: B }), L, 'p1', liveSnap, B);
+  const liveRow = liveRows.find((r) => r.key === `${L}:163`);
+  assert.ok(liveRow && liveRow.status === 'running', '刚启动的真实 running 气泡不可被误杀');
+});

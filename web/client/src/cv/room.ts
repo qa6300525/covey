@@ -120,8 +120,29 @@ export function buildRoom({ turns, outbox, snap, butler }: Build): RoomTurn[] {
   for (const [key, list] of byTopic) {
     list.sort((a: TurnView, b: TurnView) => a.seq - b.seq);
     const lead: SnapshotProject | undefined = leads.get(key);
+    const topicSnap: SnapshotTopic | undefined = topics.get(key);
+    let maxFinishedAt = 0;
+    for (const item of list) {
+      if (item.role !== 'event' && item.status !== 'running') {
+        const at: number = turnAt(item);
+        if (at > maxFinishedAt) maxFinishedAt = at;
+      }
+    }
+    const isStaleRunning = (at: number): boolean => {
+      if (maxFinishedAt > at) return true;
+      if (lead && GONE_PROJECT[lead.status] && (lead.updated_at ?? 0) >= at) return true;
+      if (topicSnap && topicSnap.state !== '在做' && topicSnap.tone !== 'running' && topicSnap.tone !== 'queued'
+        && (topicSnap.updated_at ?? 0) > at) return true;
+      return false;
+    };
     list.forEach((t: TurnView, i: number) => {
       const row: RoomTurn = { ...t, topic_key: key, room_at: turnAt(t), orig_seq: t.seq };
+      if (key === butler || lead) {
+        if (row.status === 'running' && isStaleRunning(row.room_at)) {
+          if (!row.body.trim() && !(row.steps?.length)) return;
+          row.status = 'done';
+        }
+      }
       if (key === butler) {
         if (t.role === 'owner') {
           const answer: TurnView | undefined = list.slice(i + 1).find((x: TurnView) => x.role !== 'owner');

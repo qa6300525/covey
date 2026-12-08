@@ -81,9 +81,18 @@ export function mergeRoomResponse(prev: RoomWithFloor | undefined, res: RoomResp
   if (!prev || prev.butler_key !== res.butler_key) return withFloor(res, minAt(res.turns));
   const nextKeys = new Set<string>();
   const topicCounts = new Map<string, number>();
+  const maxFinishedAtByTopic = new Map<string, number>();
+  const noteFinished = (t: TurnView): void => {
+    if (t.role === 'event' || t.status === 'running') return;
+    const topicKey: string = t.topic_key ?? '';
+    const at: number = turnAt(t);
+    if (at > (maxFinishedAtByTopic.get(topicKey) ?? 0)) maxFinishedAtByTopic.set(topicKey, at);
+  };
   let relayedCount = 0;
+  for (const t of prev.turns) noteFinished(t);
   for (const t of res.turns) {
     nextKeys.add(t.key);
+    noteFinished(t);
     if (t.relayed_at) {
       relayedCount += 1;
     } else {
@@ -96,12 +105,19 @@ export function mergeRoomResponse(prev: RoomWithFloor | undefined, res: RoomResp
   const byKey = new Map<string, TurnView>();
   for (const t of prev.turns) {
     if (t.status === 'running' && !nextKeys.has(t.key)) {
-      if (protectedKeys.has(t.key)) {
-        byKey.set(t.key, t);
-        continue;
-      }
-      if (isRoomBucketTruncated(prev, res, t, topicCounts, relayedCount)) {
-        protectedKeys.add(t.key);
+      const keepProtected: boolean = protectedKeys.has(t.key);
+      const truncatedNow: boolean = !keepProtected && isRoomBucketTruncated(prev, res, t, topicCounts, relayedCount);
+      if (keepProtected || truncatedNow) {
+        const topicKey: string = t.topic_key ?? '';
+        const superseded: boolean = (maxFinishedAtByTopic.get(topicKey) ?? 0) > turnAt(t);
+        if (superseded) {
+          protectedKeys.delete(t.key);
+          // 同话题已有更晚的终态轮次：空占位（无正文无步骤）直接清除；有正文的历史行保留内容但结算为 done
+          if (!t.body.trim() && !(t.steps?.length)) continue;
+          byKey.set(t.key, { ...t, status: 'done' });
+          continue;
+        }
+        if (truncatedNow) protectedKeys.add(t.key);
         byKey.set(t.key, t);
         continue;
       }

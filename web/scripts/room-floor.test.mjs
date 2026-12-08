@@ -192,6 +192,8 @@ test('房间增量响应触及 ROOM_LEAD=60 上限截断时，不误删仍在库
   assert.equal(truncated.turns.some((t) => t.key === 'lead/1'), true, '触及 60 条上限截断时不得误删 lead/1');
   assert.equal(truncated.turns.length, 61);
   assert.equal(truncated.has_more, false);
+  // 同话题已有更新的终态轮次（seq 2..61），带正文的 lead/1 保留历史的同时结算为 done，不再作为僵尸 running 残留
+  assert.equal(truncated.turns.find((t) => t.key === 'lead/1').status, 'done');
 
   // 紧接着连续两次空轮询（0 条返回）：被满页保护保留下来的 lead/1 不得被误删
   const emptyPoll1 = mergeRoomResponse(truncated, {
