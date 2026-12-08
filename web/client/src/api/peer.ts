@@ -13,6 +13,85 @@ import type {
 export interface PeerInfo {
   label: string;
   url: string;
+  /** 最近同步时间 ISO 字符串（来自 /api/me 的 last_sync@<node>） */
+  last_sync?: string;
+}
+
+export const LOCAL_NODE_LABEL = '主节点';
+export const LOCAL_NODE_PICKER_LABEL = '主节点（本机）';
+/** 与页面顶栏 SyncDot 口径一致：3 分钟内有同步视为在线 */
+export const NODE_ONLINE_MS = 180_000;
+
+export interface NodeSyncStatus {
+  online: boolean;
+  state: 'online' | 'offline' | 'unknown';
+  label: string;
+  detail: string;
+}
+
+/** 判定机器节点在线/离线状态与可读说明 */
+export function nodeSyncStatus(lastSync: string | null | undefined, nowMs: number = Date.now()): NodeSyncStatus {
+  const raw = (lastSync ?? '').trim();
+  if (!raw) return { online: false, state: 'unknown', label: '未同步', detail: '尚未收到同步心跳' };
+  const ts = Date.parse(raw);
+  if (!Number.isFinite(ts)) return { online: false, state: 'unknown', label: '未同步', detail: `同步时间：${raw}` };
+  const diffMs = Math.max(0, nowMs - ts);
+  if (diffMs <= NODE_ONLINE_MS) {
+    return { online: true, state: 'online', label: '在线', detail: `最近同步 ${raw}` };
+  }
+  const mins = Math.floor(diffMs / 60_000);
+  const ago =
+    mins < 60
+      ? `${mins} 分钟前`
+      : mins < 1440
+        ? `${Math.floor(mins / 60)} 小时前`
+        : `${Math.floor(mins / 1440)} 天前`;
+  return { online: false, state: 'offline', label: '离线', detail: `已离线（最后同步 ${ago}，${raw}）` };
+}
+
+export interface TopicNodeInfo {
+  isPeer: boolean;
+  nodeId: string;
+  peerUrl?: string;
+  label: string;
+}
+
+/** 解析会话所属机器节点（主节点与副节点均返回明确标签） */
+export function topicNodeInfo(
+  topic: { key?: string | null; node?: string | null } | null | undefined,
+  peers: readonly PeerInfo[] = currentPeers,
+): TopicNodeInfo {
+  const safePeers = peers.length ? disambiguatePeers(peers) : currentPeers;
+  const regUrl = topic?.key ? peerUrlForTopic(topic.key) : undefined;
+  const rawNode = (topic?.node ?? '').trim();
+  const targetUrl = regUrl || (rawNode ? `node:${rawNode}` : '');
+  if (!targetUrl) {
+    return { isPeer: false, nodeId: '', label: LOCAL_NODE_LABEL };
+  }
+  const nodeId = peerNodeId(targetUrl);
+  const matched =
+    safePeers.find((p) => p.url === targetUrl) ??
+    safePeers.find((p) => peerNodeId(p.url) === nodeId) ??
+    getPeerByUrl(targetUrl);
+  return {
+    isPeer: true,
+    nodeId,
+    peerUrl: targetUrl,
+    label: matched?.label || `数据机 ${nodeId}`,
+  };
+}
+
+/** 在明确展示节点名后，去掉工作区里重复的「节点名 / 」前缀，避免界面出现双份机器名 */
+export function displayWorkspaceForNode(
+  displayWorkspace: string | null | undefined,
+  node: Pick<TopicNodeInfo, 'isPeer' | 'label'> | null | undefined,
+): string {
+  const ws = (displayWorkspace ?? '').trim();
+  if (!ws || !node?.isPeer) return ws;
+  const prefix = `${node.label}${WS_SEP}`;
+  if (ws.startsWith(prefix)) return ws.slice(prefix.length) || 'workspace';
+  if (ws === node.label) return 'workspace';
+  return ws;
 }
 
 /** 从 peer.url 提取节点唯一短标识（node:win-pc -> win-pc） */
@@ -287,6 +366,7 @@ export function mergeSearchHitsMulti(
 
 /* ---------- 运行时归属登记表（按 key 自动把请求路由到对应机器） ---------- */
 let currentPeers: PeerInfo[] = [];
+const peerSyncAt = new Map<string, string>();
 const peerTopics = new Map<string, string>();
 const peerOps = new Map<string, string>();
 const peerUploads = new Map<string, string>();
@@ -295,6 +375,13 @@ const peerSubagents = new Map<string, string>();
 
 export function setPeerInfos(peers: readonly PeerInfo[]): void {
   currentPeers = peersOfMe({ peers });
+  for (const p of currentPeers) {
+    if (p.last_sync) peerSyncAt.set(p.url, p.last_sync);
+  }
+}
+export function peerLastSync(url: string | null | undefined): string | undefined {
+  if (!url) return undefined;
+  return peerSyncAt.get(url) ?? currentPeers.find((p) => p.url === url)?.last_sync;
 }
 export function getPeerInfos(): PeerInfo[] {
   return currentPeers;
@@ -350,6 +437,7 @@ export function peerUrlForSubagent(threadId: string): string | undefined {
 
 /** 登记快照里所有数据机话题和子 Agent */
 export function registerPeerSnapshot(snap: SnapshotResponse, peer: PeerInfo): void {
+  if (snap.synced_at) peerSyncAt.set(peer.url, snap.synced_at);
   for (const t of snap.topics) {
     if (t.kind !== 'topic') continue;
     peerTopics.set(t.key, peer.url);
@@ -375,6 +463,7 @@ export function registerPeerTurns(res: TurnsResponse, peer: PeerInfo): TurnsResp
 /** 单测重置用 */
 export function resetPeerRegistry(): void {
   currentPeers = [];
+  peerSyncAt.clear();
   peerTopics.clear();
   peerOps.clear();
   peerUploads.clear();

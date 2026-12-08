@@ -650,6 +650,9 @@ a.rtl-nm:hover span:last-child{color:var(--accent-t)}
 .cv .a-topic .hd h1,.cv .a-board .hd h1{overflow:hidden;text-overflow:ellipsis;min-width:0}
 .cv .a-topic .hd .ttl,.cv .a-topic .hd .l1{min-width:0}
 .cv .a-topic .hd .l1 .pill{flex:none}
+.cv .a-node-chip{display:inline-flex;align-items:center;gap:4px;flex:none;height:22px;padding:0 8px;border-radius:999px;border:1px solid var(--line2);background:var(--s2);color:var(--t2);font-size:11.5px;font-weight:500;white-space:nowrap}
+.cv .a-node-chip svg{width:12px;height:12px;flex:none;opacity:.8}
+.cv .a-node-chip.peer{border-color:color-mix(in srgb,var(--a1) 38%,var(--line2));background:color-mix(in srgb,var(--a1) 10%,var(--s2));color:var(--a1)}
 .cv .a-hmeta{display:flex;align-items:center;gap:10px;color:var(--t3);font-size:12px;white-space:nowrap;min-width:0}
 .cv .a-hmeta>span:first-child{overflow:hidden;text-overflow:ellipsis}
 .cv .a-hpin{display:inline-flex;align-items:center;gap:4px}

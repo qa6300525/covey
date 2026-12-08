@@ -6,10 +6,13 @@ import assert from 'node:assert/strict';
 
 import {
   disambiguatePeers,
+  displayWorkspaceForNode,
   getPeerByUrl,
   getPeerInfos,
   isPeerTopic,
   isPeerWorkspace,
+  LOCAL_NODE_LABEL,
+  LOCAL_NODE_PICKER_LABEL,
   mergeLaunchWorkspaces,
   mergeLaunchWorkspacesMulti,
   mergeSearchHits,
@@ -18,9 +21,11 @@ import {
   mergeSnapshotsMulti,
   mergeStats,
   mergeStatsMulti,
+  nodeSyncStatus,
   normalizePeerLaunchData,
   normalizePeerTopic,
   peerForWorkspace,
+  peerLastSync,
   peerNodeId,
   peersOfMe,
   peerUrlForImage,
@@ -34,6 +39,7 @@ import {
   registerPeerTurns,
   resetPeerRegistry,
   setPeerInfos,
+  topicNodeInfo,
 } from '../client/src/api/peer.ts';
 import { joinBlock, joinable } from '../client/src/cv/joinPlan.ts';
 
@@ -347,9 +353,14 @@ test('useLaunchBox 路由回归：单副节点刷新失败绝不静默错投，�
   };
   const peerMod = {
     disambiguatePeers,
+    displayWorkspaceForNode,
+    LOCAL_NODE_LABEL,
+    LOCAL_NODE_PICKER_LABEL,
     mergeLaunchWorkspacesMulti,
+    nodeSyncStatus,
     normalizePeerLaunchData,
     peerForWorkspace,
+    peerLastSync,
     peerUrlForTopic,
     rawPeerWorkspace,
   };
@@ -386,6 +397,7 @@ test('useLaunchBox 路由回归：单副节点刷新失败绝不静默错投，�
       '@client/src/hooks/use-workbench': {
         usePeers: () => nodes,
         useSettings: () => ({ data: hasLocal ? mkSettings() : null }),
+        useSnapshot: () => ({ data: undefined }),
         useAllPeerSettings: () => ({ data: peerData }),
         newOpId: () => 'op-test',
       },
@@ -438,6 +450,7 @@ test('useLaunchBox 路由回归：单副节点刷新失败绝不静默错投，�
     '@client/src/hooks/use-workbench': {
       usePeers: () => sameNodes,
       useSettings: () => ({ data: null }),
+      useSnapshot: () => ({ data: undefined }),
       useAllPeerSettings: () => ({ data: sameData }),
       newOpId: () => 'op-same',
     },
@@ -482,9 +495,14 @@ test('NewTopic 侧栏首次开题回归：URL 指定目标副节点设置不可�
   };
   const peerMod = {
     disambiguatePeers,
+    displayWorkspaceForNode,
+    LOCAL_NODE_LABEL,
+    LOCAL_NODE_PICKER_LABEL,
     mergeLaunchWorkspacesMulti,
+    nodeSyncStatus,
     normalizePeerLaunchData,
     peerForWorkspace,
+    peerLastSync,
     peerUrlForTopic,
     rawPeerWorkspace,
   };
@@ -509,7 +527,7 @@ test('NewTopic 侧栏首次开题回归：URL 指定目标副节点设置不可�
     const getSettings = () => ({ data: hasLocal ? mkSettings() : null });
     const hook = load('cv/launch.ts', {
       react: { useState: (v) => [v, () => {}], useEffect: () => {}, useRef: (v) => ({ current: v }), useSyncExternalStore: (_, get) => get() },
-      '@client/src/hooks/use-workbench': { usePeers: () => peers, useSettings: getSettings, useAllPeerSettings: () => ({ data: peerSettings }), newOpId: () => 'op-sidebar' },
+      '@client/src/hooks/use-workbench': { usePeers: () => peers, useSettings: getSettings, useSnapshot: () => ({ data: undefined }), useAllPeerSettings: () => ({ data: peerSettings }), newOpId: () => 'op-sidebar' },
       'react-router-dom': { useNavigate: () => () => {} },
       '@tanstack/react-query': { useQueryClient: () => ({}) },
       '@client/src/api/peer': peerMod,
@@ -576,9 +594,14 @@ test('NewTopic 冷启动回归：/api/me 首次失败前不锁死为本机，发
   };
   const peerMod = {
     disambiguatePeers,
+    displayWorkspaceForNode,
+    LOCAL_NODE_LABEL,
+    LOCAL_NODE_PICKER_LABEL,
     mergeLaunchWorkspacesMulti,
+    nodeSyncStatus,
     normalizePeerLaunchData,
     peerForWorkspace,
+    peerLastSync,
     peerUrlForTopic,
     rawPeerWorkspace,
   };
@@ -606,6 +629,7 @@ test('NewTopic 冷启动回归：/api/me 首次失败前不锁死为本机，发
     '@client/src/hooks/use-workbench': {
       usePeers: () => discoveredPeers,
       useSettings: getSettings,
+      useSnapshot: () => ({ data: undefined }),
       useAllPeerSettings: () => ({ data: peerSettings }),
       newOpId: () => 'op-cold',
     },
@@ -659,4 +683,167 @@ test('NewTopic 冷启动回归：/api/me 首次失败前不锁死为本机，发
   assert.equal(box.peerUrl, 'node:win-pc');
   box.send('after-discover', () => {});
   assert.deepEqual(calls, [{ target: 'node:win-pc', workspace: 'workspace' }]);
+});
+
+test('节点状态与会话归属解析：nodeSyncStatus / topicNodeInfo / displayWorkspaceForNode', () => {
+  resetPeerRegistry();
+  const now = Date.parse('2026-12-08T15:50:00.000Z');
+  const onlineSt = nodeSyncStatus('2026-12-08T15:48:30.000Z', now);
+  assert.equal(onlineSt.online, true);
+  assert.equal(onlineSt.state, 'online');
+  assert.equal(onlineSt.label, '在线');
+
+  const offlineSt = nodeSyncStatus('2026-12-04T08:12:17.970Z', now);
+  assert.equal(offlineSt.online, false);
+  assert.equal(offlineSt.state, 'offline');
+  assert.equal(offlineSt.label, '离线');
+  assert.ok(offlineSt.detail.includes('4 天前'));
+
+  const unknownSt = nodeSyncStatus('', now);
+  assert.equal(unknownSt.online, false);
+  assert.equal(unknownSt.state, 'unknown');
+  assert.equal(unknownSt.label, '未同步');
+
+  const peers = [
+    { label: '数据机 win-pc', url: 'node:win-pc', last_sync: '2026-12-08T15:49:00.000Z' },
+    { label: '数据机 rubrics', url: 'node:rubrics', last_sync: '2026-12-04T08:12:17.970Z' },
+  ];
+  setPeerInfos(peers);
+  assert.equal(peerLastSync('node:win-pc'), '2026-12-08T15:49:00.000Z');
+  registerPeerSnapshot(
+    { topics: [{ key: 'w-1', kind: 'topic', workspace: 'Windows 调试', state: '做完', title: 'W' }], projects: [], questions: [], synced_at: '2026-12-08T15:49:50.000Z' },
+    peers[0],
+  );
+  assert.equal(peerLastSync('node:win-pc'), '2026-12-08T15:49:50.000Z');
+
+  // 主节点会话
+  const localInfo = topicNodeInfo({ key: 'local-1' }, peers);
+  assert.deepEqual(localInfo, { isPeer: false, nodeId: '', label: '主节点' });
+  assert.equal(displayWorkspaceForNode('covey', localInfo), 'covey');
+
+  // 已登记副节点会话
+  const winInfo = topicNodeInfo({ key: 'w-1' }, peers);
+  assert.equal(winInfo.isPeer, true);
+  assert.equal(winInfo.nodeId, 'win-pc');
+  assert.equal(winInfo.label, '数据机 win-pc');
+  assert.equal(displayWorkspaceForNode('数据机 win-pc / Windows 调试', winInfo), 'Windows 调试');
+
+  // 直达链接仅带 topic.node 的副节点会话
+  const rubricsInfo = topicNodeInfo({ key: 'r-direct', node: 'rubrics' }, peers);
+  assert.equal(rubricsInfo.isPeer, true);
+  assert.equal(rubricsInfo.nodeId, 'rubrics');
+  assert.equal(rubricsInfo.label, '数据机 rubrics');
+  assert.equal(displayWorkspaceForNode('数据机 rubrics', rubricsInfo), 'workspace');
+
+  // peers 尚未拉到时按 node 兜底
+  const fallbackInfo = topicNodeInfo({ key: 'x-direct', node: 'gpu-1' }, []);
+  assert.equal(fallbackInfo.isPeer, true);
+  assert.equal(fallbackInfo.label, '数据机 gpu-1');
+});
+
+test('新建会话机器节点选择：列出主节点与全部副节点（含离线节点）并按节点切换工作区与发件目标', () => {
+  resetPeerRegistry();
+  const webRoot = path.resolve(import.meta.dirname, '..');
+  const ts = createRequire(path.join(webRoot, 'package.json'))('typescript');
+  const src = fs.readFileSync(path.join(webRoot, 'client/src/cv/launch.ts'), 'utf8');
+  const js = ts.transpileModule(src, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText;
+  const nowIso = new Date().toISOString();
+  const oldIso = '2026-12-04T08:12:17.970Z';
+  const peers = [
+    { url: 'node:win-pc', label: '数据机 win-pc', last_sync: nowIso },
+    { url: 'node:rubrics', label: '数据机 rubrics', last_sync: oldIso },
+  ];
+  const mkLaunch = (wsName) => ({
+    data: {
+      launch: {
+        models: [{ key: 'm1', label: 'Model 1', harness: 'codex', harness_title: 'Codex', provider: 'p', provider_title: 'P', work_modes: [], budgets: [{ value: 'medium', text: '中' }], start_budget: 'medium', redaction: false }],
+        preselect: { workspace: wsName, model: 'm1', effort: 'medium', work_mode: '', redaction: 'off', run_mode: 'direct' },
+        workspaces: [{ name: wsName, device: '', harnesses: ['codex'] }],
+        run_modes: [{ value: 'direct', text: '原目录' }],
+      },
+    },
+  });
+  const peerSettings = {
+    'node:win-pc': mkLaunch('Windows 调试'),
+    'node:rubrics': null, // 模拟离线且无配置
+  };
+  const calls = [];
+  const deps = {
+    react: { useState: (v) => [v, () => {}], useEffect: () => {}, useRef: (v) => ({ current: v }), useSyncExternalStore: (_, get) => get() },
+    'react-router-dom': { useNavigate: () => () => {} },
+    '@tanstack/react-query': { useQueryClient: () => ({}) },
+    '@client/src/api/peer': {
+      disambiguatePeers,
+      displayWorkspaceForNode,
+      LOCAL_NODE_LABEL,
+      LOCAL_NODE_PICKER_LABEL,
+      mergeLaunchWorkspacesMulti,
+      nodeSyncStatus,
+      normalizePeerLaunchData,
+      peerForWorkspace,
+      peerLastSync,
+      peerUrlForTopic,
+      rawPeerWorkspace,
+    },
+    '@client/src/hooks/use-workbench': {
+      usePeers: () => peers,
+      useSettings: () => ({ data: mkLaunch('covey') }),
+      useSnapshot: () => ({ data: { synced_at: nowIso } }),
+      useAllPeerSettings: () => ({ data: peerSettings }),
+      newOpId: () => 'op-node-pick',
+    },
+    './lib': { pref: (_, v) => v },
+    './opWords': {},
+    './sendOp': {
+      sendOp: (body, _a, _b, _c, url) => {
+        calls.push({ target: url ?? 'main', workspace: body.payload.workspace });
+        return new Promise(() => {});
+      },
+    },
+  };
+  const mod = {};
+  new Function('exports', 'require', js)(mod, (k) => deps[k]);
+
+  let box = mod.useLaunchBox();
+  // 默认选中主节点，nodes 包含主节点 + win-pc(在线) + rubrics(离线)
+  assert.equal(box.selectedNodeKey, 'local');
+  assert.equal(box.selectedNodeLabel, '主节点');
+  assert.deepEqual(
+    box.nodes.map((n) => ({ key: n.key, online: n.online, available: n.available })),
+    [
+      { key: 'local', online: true, available: true },
+      { key: 'node:win-pc', online: true, available: true },
+      { key: 'node:rubrics', online: false, available: false },
+    ],
+  );
+  assert.deepEqual(box.activeWorkspaces.map((w) => w.name), ['covey']);
+
+  // 切换到副节点 win-pc：工作区切为 win-pc 的工作区，摘要带节点名且工作区不重复前缀
+  box.selectNode('node:win-pc');
+  box = mod.useLaunchBox();
+  assert.equal(box.selectedNodeKey, 'node:win-pc');
+  assert.equal(box.peerUrl, 'node:win-pc');
+  assert.deepEqual(box.activeWorkspaces.map((w) => w.name), ['数据机 win-pc / Windows 调试']);
+  const tags = mod.summaryTags(box.data, box.sel, box.selectedNodeLabel);
+  assert.equal(tags[0], '数据机 win-pc');
+  assert.ok(tags.includes('Windows 调试'));
+  box.send('run on win-pc', () => {});
+  assert.deepEqual(calls, [{ target: 'node:win-pc', workspace: 'Windows 调试' }]);
+
+  // 切换到离线/无配置的副节点 rubrics：给出明确提示且阻止误发
+  box.selectNode('node:rubrics');
+  box = mod.useLaunchBox();
+  assert.equal(box.selectedNodeKey, 'node:rubrics');
+  assert.ok(box.nodeHint && box.nodeHint.includes('数据机 rubrics'));
+  box.send('should-block', () => {});
+  assert.equal(calls.length, 1);
+
+  // 切回主节点
+  box.selectNode(null);
+  box = mod.useLaunchBox();
+  assert.equal(box.selectedNodeKey, 'local');
+  assert.equal(box.peerUrl, undefined);
+  assert.deepEqual(box.activeWorkspaces.map((w) => w.name), ['covey']);
 });
