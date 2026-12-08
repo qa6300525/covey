@@ -1023,6 +1023,16 @@ class Digest:
         self.send(ctx, slot, pending, now)
 
     def send(self, ctx, slot, pending, now):
+        from covey.core import placement
+        view = pending.get("view") if isinstance(pending.get("view"), dict) else {}
+        has_open_remember = any(
+            isinstance(row, dict) and row.get("state") == memory_candidates.OPEN
+            for row in (view.get("remember") or ())
+        )
+        if placement.feishu_quiet(ctx.state_dir) and not has_open_remember:
+            self.save(ctx, last_slot=slot, pending=None)
+            self.runtime.log("digest suppressed by feishu_quiet")
+            return
         pending = {**pending, "tries": int(pending.get("tries") or 0) + 1, "tried_at": now}
         self.save(ctx, pending=pending)  # The try counts even if the process ends during it.
         cards = []

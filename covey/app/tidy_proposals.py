@@ -38,10 +38,15 @@ class ProposalCards:
         return found
 
     def send_proposal(self, ctx, chat, record) -> str:
+        from covey.core import placement
         state = Path(ctx.state_dir)
         topics = record.get("topics") or ()
         view = {**facts.proposal_view(state, record), "rows": self.words.topic_rows(ctx, chat, topics),
                 "choices": self.choices(ctx, chat, topics)}
+        if placement.feishu_quiet(ctx.state_dir):
+            proposals.update_proposal(state, record["id"], lambda data: data.update(web_only=True, view=view))
+            self.runtime.log(f"feishu_quiet kept tidy proposal web-only proposal={record['id'][:8]}")
+            return ""
         sent = []
         text = f"这几个话题像是一件事：{cards.topics_line(view['labels'])}。建成专项「{view['name']}」？"
         if not self.messenger.send_message(ctx.profile, chat, text, self.voice.safe_key(self.voice.key("tidy-proposal", record["id"])),

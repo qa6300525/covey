@@ -195,7 +195,7 @@ class AcceptanceCriteriaRoutingTest(unittest.TestCase):
                 turn_source="",
                 status="waiting_user",
             )
-            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1", "COVEY_BUTLER": "1"}):
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1", "COVEY_BUTLER": "1", "COVEY_FEISHU_QUIET": "0"}):
                 with mock.patch("covey.core.lanes.in_quiet_window", return_value=True):
                     # 1) Core predicate suppresses DM
                     self.assertTrue(lane_routing.should_suppress_dm(state, bg_job))
@@ -292,7 +292,7 @@ class AcceptanceCriteriaRoutingTest(unittest.TestCase):
                 sender_id="",
                 turn_source="",
             )
-            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1"}):
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1", "COVEY_FEISHU_QUIET": "0"}):
                 self.assertFalse(lane_routing.should_suppress_dm(state, bg_job, now=MON_QUIET))
                 rec = projects.read_record(state, "projmain99")
                 self.assertFalse(lane_routing.should_suppress_project_dm(state, rec, now=MON_QUIET))
@@ -321,7 +321,7 @@ class AcceptanceCriteriaRoutingTest(unittest.TestCase):
             _make_project(state, "projside88", "副线测试", lane="side", threads=["t_side_owner"])
             _write_topic(state, "t_side_owner", project={"id": "projside88", "role": projects.MEMBER}, lane="side")
 
-            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1"}):
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1", "COVEY_FEISHU_QUIET": "0"}):
                 # 1) Owner Feishu direct message -> allowed
                 owner_dm = {"topic_id": "t_side_owner", "chat_id": "oc_owner", "message_id": "om_owner_msg_1", "sender_id": "ou_owner"}
                 self.assertTrue(lane_routing.owner_initiated_turn(state, owner_dm))
@@ -362,7 +362,7 @@ class AcceptanceCriteriaRoutingTest(unittest.TestCase):
             img = state / "lead.png"
             img.write_bytes(b"png")
 
-            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1", "COVEY_BUTLER": "1"}):
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1", "COVEY_BUTLER": "1", "COVEY_FEISHU_QUIET": "0"}):
                 old_state = butler._state
                 butler.configure_state(state)
                 try:
@@ -689,7 +689,7 @@ class ContextInjectionAndWebContractTest(unittest.TestCase):
             _write_topic(state, "t_m", project={"id": "projm1", "role": projects.MEMBER}, lane="main")
             _write_topic(state, "t_s", project={"id": "projs1", "role": projects.MEMBER}, lane="side")
 
-            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1"}):
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1", "COVEY_FEISHU_QUIET": "0"}):
                 note_m = lane_routing.turn_lane_note(state, "t_m", chat_id="oc_owner")
                 note_s = lane_routing.turn_lane_note(state, "t_s", chat_id="oc_owner")
                 self.assertIn("主线（main）", note_m)
@@ -926,6 +926,382 @@ class LaneQuietConfigTest(unittest.TestCase):
                 self.assertEqual(cfg_on["lane_quiet"]["start"], "10:00")
                 self.assertEqual(cfg_on["lane_quiet"]["end"], "17:30")
                 self.assertEqual(cfg_on["lane_quiet"]["days"], [1, 2, 3, 4, 5, 6])
+
+
+class FeishuResponseOnlyModeTest(unittest.TestCase):
+    def test_runtime_toggle_overrides_feishu_quiet_and_persists_in_web_settings(self) -> None:
+        from covey.app.web_settings import WebSettings
+        from covey.core import placement
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            env_stub = SimpleNamespace(
+                state_dir=state,
+                default_workdir=str(state),
+                runtime=SimpleNamespace(access=SimpleNamespace(app_id="cli_test"), log=lambda *_a, **_kw: None),
+                topics=SimpleNamespace(harnesses={}),
+            )
+            ws = WebSettings(env_stub)
+            ctx = SimpleNamespace(state_dir=state, default_workdir=str(state))
+
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_FEISHU_QUIET": "0", "COVEY_REVIEW": "0"}, clear=False):
+                self.assertFalse(placement.feishu_quiet(state))
+                msg = ws.change_lane_quiet(
+                    ctx,
+                    {
+                        "what": "lane_quiet",
+                        "enabled": True,
+                        "start": "09:30",
+                        "end": "18:30",
+                        "days": [1, 2, 3, 4, 5],
+                        "feishu_response_only": True,
+                    },
+                )
+                self.assertIn("飞书仅需回应时提醒", msg)
+                self.assertTrue(placement.feishu_quiet(state))
+
+                # Turning off overrides even when COVEY_FEISHU_QUIET=1
+                with mock.patch.dict(os.environ, {"COVEY_FEISHU_QUIET": "1"}, clear=False):
+                    ws.change_lane_quiet(
+                        ctx,
+                        {
+                            "what": "lane_quiet",
+                            "enabled": True,
+                            "start": "09:30",
+                            "end": "18:30",
+                            "days": [1, 2, 3, 4, 5],
+                            "feishu_response_only": False,
+                        },
+                    )
+                    self.assertFalse(placement.feishu_quiet(state))
+
+    def test_proactive_non_response_push_paths_suppressed_under_feishu_response_only(self) -> None:
+        from covey.app import butler_relay, digest, node_alerts, tidy_proposals, tidy_run, turn_images
+        from covey.core.state import read_object
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            lanes.save_config(
+                state,
+                enabled=False,
+                start="09:30",
+                end="18:30",
+                days=[1, 2, 3, 4, 5],
+                feishu_response_only=True,
+            )
+            ctx = SimpleNamespace(state_dir=state, profile="p", reply_to_message_id="om_thread_1")
+            sent_calls: list[tuple] = []
+            messenger = SimpleNamespace(
+                send_message=lambda *a, **kw: sent_calls.append(("msg", a, kw)) or True,
+                send_image=lambda *a, **kw: sent_calls.append(("img", a, kw)) or "om_img",
+            )
+            runtime = SimpleNamespace(log=lambda *_a, **_kw: None)
+            voice = SimpleNamespace(key=lambda *a: "-".join(str(x) for x in a), safe_key=lambda k: k)
+
+            # 1. turn_images: non-Feishu (web-...) suppressed even when urgent=True; om_... allowed
+            img_file = state / "pic.png"
+            img_file.write_bytes(b"png")
+            web_job = SimpleNamespace(job_id=1, message_id="web-1", chat_id="oc_1", topic_id="t1")
+            ti_web = turn_images.TurnImages(ctx, web_job, messenger=messenger, voice=voice, log=runtime.log)
+            ti_web.send(img_file, "截图", True, "m1")
+            self.assertEqual(sent_calls, [])
+
+            om_job = SimpleNamespace(job_id=2, message_id="om_owner_1", chat_id="oc_1", topic_id="t1")
+            ti_om = turn_images.TurnImages(ctx, om_job, messenger=messenger, voice=voice, log=runtime.log)
+            ti_om.send(img_file, "截图", False, "m2")
+            self.assertEqual(len(sent_calls), 2)
+            sent_calls.clear()
+
+            # 2. digest.send: pure informational digest suppressed; evening digest with OPEN memory candidates delivered
+            dg = digest.Digest(runtime=runtime, messenger=messenger, voice=voice)
+            saved_slots: list[dict] = []
+            dg.save = lambda _ctx, **kw: saved_slots.append(kw)
+            dg.send(
+                ctx,
+                100.0,
+                {"chat_id": "oc_1", "text": "汇总", "key": "k", "view": {"done": [{"title": "x"}]}, "card": {}, "tries": 0},
+                100.0,
+            )
+            self.assertEqual(sent_calls, [])
+            self.assertTrue(saved_slots and saved_slots[-1].get("pending") is None)
+
+            # Evening digest containing an OPEN memory candidate (with 记下 / 不用 buttons) MUST be delivered
+            import json
+            from covey.app import memory_candidates
+            remember_view = {
+                "slot": 200.0,
+                "since": 100.0,
+                "waiting": [],
+                "stale": [],
+                "running": [],
+                "done": [],
+                "remember": [
+                    {"id": "cand-1", "text": "部署前先跑全量", "state": memory_candidates.OPEN},
+                ],
+            }
+            remember_card = digest.digest_card(remember_view)
+            dg.send(
+                ctx,
+                200.0,
+                {"chat_id": "oc_1", "text": "晚间汇总", "key": "k2", "view": remember_view, "card": remember_card, "tries": 0},
+                200.0,
+            )
+            self.assertEqual(len(sent_calls), 1)
+            sent_card_json = json.dumps(sent_calls[0][2].get("card") or {}, ensure_ascii=False)
+            self.assertIn("记下", sent_card_json)
+            self.assertIn("不用", sent_card_json)
+            sent_calls.clear()
+
+            # 3. tidy_proposals.send_proposal & tidy_run.send_tidy: suppressed in Feishu,
+            #    AND web-only real-time CREATE proposal stays visible in waiting() and decidable via TidyWeb.decide()
+            from covey.app import tidy_clicks, tidy_state, tidy_web
+            from covey.core import project_proposals
+            words_stub = SimpleNamespace(
+                topic_rows=lambda *_a, **_kw: [],
+                row_item=lambda _ctx, rec: {
+                    "id": rec["id"],
+                    "kind": rec["kind"],
+                    "tag": "新建",
+                    "verb": "建专项",
+                    "headline": rec.get("name", ""),
+                    "from": "",
+                    "topics": [],
+                },
+            )
+            tp = tidy_proposals.ProposalCards(runtime, messenger, voice, SimpleNamespace(), words_stub, SimpleNamespace())
+            t_a, t_b = "a" * 64, "b" * 64
+            saved_prop, _ = project_proposals.put_proposal(
+                state,
+                {
+                    "id": "a1b2c3d4e5f60718",
+                    "kind": project_proposals.CREATE,
+                    "name": "新专项提议",
+                    "topics": [t_a, t_b],
+                    "state": project_proposals.OPEN,
+                    "created_at": 1000.0,
+                },
+            )
+            self.assertEqual(tp.send_proposal(ctx, "oc_1", saved_prop), "")
+            self.assertEqual(sent_calls, [])
+            # Visible in project_proposals.waiting() and TidyWeb.web_view()
+            waiting_ids = [r["id"] for r in project_proposals.waiting(state)]
+            self.assertIn(saved_prop["id"], waiting_ids)
+
+            shared = tidy_state.TidyState()
+            tr = tidy_run.Runs(runtime, messenger, voice, SimpleNamespace(), shared, words_stub, SimpleNamespace(), tp)
+            clicks = tidy_clicks.Clicks(runtime, messenger, voice, shared, words_stub, SimpleNamespace(), tp, tr)
+            web_env = SimpleNamespace(state_dir=state, profile="p")
+            web_runtime = SimpleNamespace(
+                log=runtime.log,
+                access=SimpleNamespace(notify_chat=lambda: "oc_1", owner_chat=lambda: "oc_1"),
+            )
+            tw = tidy_web.WebSide(web_runtime, web_env, shared, words_stub, clicks)
+            with mock.patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_TIDY": "suggest"}):
+                view_before = tw.view()
+                self.assertIsNotNone(view_before)
+                self.assertEqual([p["id"] for p in view_before["proposals"]], [saved_prop["id"]])
+
+                # Decidable on web ("decline") -> persists DECLINED without needing a Feishu card or tidy run
+                ok, msg = tw.decide(saved_prop["id"], "decline")
+                self.assertTrue(ok, msg)
+                after_prop = project_proposals.read_proposal(state, saved_prop["id"])
+                self.assertEqual(after_prop.get("state"), project_proposals.DECLINED)
+                self.assertEqual(sent_calls, [])
+
+                # Re-reading web panel within 24h retains the decided result
+                view_after = tw.view()
+                self.assertIsNotNone(view_after)
+                after_rows = {p["id"]: p for p in view_after["proposals"]}
+                self.assertIn(saved_prop["id"], after_rows)
+                self.assertEqual(after_rows[saved_prop["id"]]["state"], "declined")
+                self.assertEqual(after_rows[saved_prop["id"]]["project"], "")
+
+            self.assertEqual(tr.send_tidy(ctx, "oc_1", "run1", {}), "")
+            self.assertEqual(sent_calls, [])
+
+            # 4. node_alerts.send: suppressed and marked unsent/feishu_quiet
+            na = node_alerts.NodeAlerts(runtime, messenger, voice)
+            alert_path = state / "alert.json"
+            na.send(ctx, alert_path, {"event": {"alias": "n1", "rule": "cpu"}, "key": "a1"})
+            self.assertEqual(sent_calls, [])
+            saved_alert = read_object(alert_path)
+            self.assertEqual(saved_alert.get("state"), "unsent")
+            self.assertEqual(saved_alert.get("why"), "feishu_quiet")
+
+            # 5. butler_relay.after_turn: awaited DONE relay suppressed for web-initiated turn
+            delivery = SimpleNamespace(
+                ctx=ctx,
+                job=SimpleNamespace(job_id=9, message_id="web-9", chat_id="oc_1", topic_id="t9"),
+                turn=SimpleNamespace(status="done", verified_delivery=SimpleNamespace(text="done")),
+                retry=None,
+                runtime=runtime,
+                cards=SimpleNamespace(harness=None),
+                artifacts=SimpleNamespace(),
+            )
+            fake_plan = SimpleNamespace(row=SimpleNamespace(question_copy="top", conclusion="", stop=""))
+            with mock.patch("covey.app.butler_relay.placement.plan", return_value=fake_plan), \
+                 mock.patch("covey.app.butler_relay.outcome_of", return_value=butler_relay.DONE), \
+                 mock.patch("covey.app.butler_relay.awaited_target", return_value=("t0", "om_0")), \
+                 mock.patch("covey.app.butler_relay.relay") as mock_relay:
+                res = butler_relay.after_turn(delivery, True, "done", messenger=messenger, profile="p", voice=voice)
+            self.assertIsNone(res)
+            mock_relay.assert_not_called()
+
+    def test_feishu_quiet_tidy_proposals_keep_24h_decided_results_and_project_link_on_web(self) -> None:
+        """Under feishu_response_only, both real-time and scheduled-batch CREATE proposals stay visible for 24h after
+        accept/decline on web, and accepted rows retain the project id for the 去专项 link."""
+        import time
+        from covey.app import tidy_clicks, tidy_proposals, tidy_run, tidy_state, tidy_web
+        from covey.core import project_proposals
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            lanes.save_config(
+                state,
+                enabled=False,
+                start="09:30",
+                end="18:30",
+                days=[1, 2, 3, 4, 5],
+                feishu_response_only=True,
+            )
+            ctx = SimpleNamespace(state_dir=state, profile="p")
+            sent_calls = []
+            messenger = SimpleNamespace(
+                send_message=lambda *a, **kw: (sent_calls.append((a, kw)), True)[1],
+                patch_card=lambda *a, **kw: True,
+            )
+            voice = SimpleNamespace(key=lambda *a: ":".join(str(x) for x in a), safe_key=lambda k: k)
+            runtime = SimpleNamespace(
+                log=lambda *_a, **_kw: None,
+                access=SimpleNamespace(notify_chat=lambda: "oc_1", owner_chat=lambda: "oc_1"),
+            )
+            words_stub = SimpleNamespace(
+                topic_rows=lambda *_a, **_kw: [],
+                row_item=lambda _ctx, rec: {
+                    "id": rec["id"],
+                    "kind": rec["kind"],
+                    "tag": "新建",
+                    "verb": "建专项",
+                    "headline": f"新建专项「{rec.get('name', '')}」",
+                    "from": "",
+                    "topics": [],
+                },
+                line=lambda *_a, **_kw: "line",
+            )
+
+            def fake_create(_ctx, chat, rec, **_kw):
+                proj_rec = projects.new_record(chat_id=chat, name=rec.get("name") or "新专项")
+                created, _ = projects.create(state, proj_rec)
+                return created["id"]
+
+            applier_stub = SimpleNamespace(create=fake_create)
+            shared = tidy_state.TidyState()
+            tp = tidy_proposals.ProposalCards(runtime, messenger, voice, SimpleNamespace(), words_stub, applier_stub)
+            tr = tidy_run.Runs(runtime, messenger, voice, SimpleNamespace(), shared, words_stub, applier_stub, tp)
+            clicks = tidy_clicks.Clicks(runtime, messenger, voice, shared, words_stub, applier_stub, tp, tr)
+            tw = tidy_web.WebSide(runtime, SimpleNamespace(state_dir=state, profile="p"), shared, words_stub, clicks)
+
+            with mock.patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_TIDY": "suggest"}), \
+                 mock.patch("covey.app.tidy_proposals.quiet_hours.quiet", return_value=False), \
+                 mock.patch.object(tp, "gists", return_value=None):
+                # 1. Real-time CREATE proposal -> accept ("ok") -> 24h decided result + 去专项 project link
+                rt_ok_id = "1111222233334444"
+                rt_ok, _ = project_proposals.put_proposal(
+                    state,
+                    {
+                        "id": rt_ok_id,
+                        "kind": project_proposals.CREATE,
+                        "name": "实时接受专项",
+                        "topics": ["1" * 64, "2" * 64],
+                        "state": project_proposals.OPEN,
+                        "created_at": 1000.0,
+                    },
+                )
+                self.assertEqual(tp.send_proposal(ctx, "oc_1", rt_ok), "")
+                self.assertEqual(sent_calls, [])
+                ok, msg = tw.decide(rt_ok_id, "ok")
+                self.assertTrue(ok, msg)
+                rt_ok_saved = project_proposals.read_proposal(state, rt_ok_id)
+                self.assertEqual(rt_ok_saved.get("state"), project_proposals.DONE)
+                rt_ok_proj = rt_ok_saved.get("project_made") or ""
+                self.assertTrue(rt_ok_proj)
+
+                # 2. Real-time CREATE proposal -> decline ("decline") -> 24h decided result
+                rt_no_id = "2222333344445555"
+                rt_no, _ = project_proposals.put_proposal(
+                    state,
+                    {
+                        "id": rt_no_id,
+                        "kind": project_proposals.CREATE,
+                        "name": "实时拒绝专项",
+                        "topics": ["3" * 64, "4" * 64],
+                        "state": project_proposals.OPEN,
+                        "created_at": 1001.0,
+                    },
+                )
+                self.assertEqual(tp.send_proposal(ctx, "oc_1", rt_no), "")
+                ok, msg = tw.decide(rt_no_id, "decline")
+                self.assertTrue(ok, msg)
+
+                # 3. Scheduled-batch CREATE proposals (via tidy_run.settle + send_tidy) -> accept & decline
+                run_view = {"run": "run-batch-1", "state": "running", "did": [], "rows": [], "skipped": []}
+                run_record = {"run": "run-batch-1", "chat_id": "oc_1", "origin": "scheduled", "started_at": time.time(), "view": run_view}
+                run_record["message_id"] = tr.send_tidy(ctx, "oc_1", "run-batch-1", run_view)
+                self.assertEqual(run_record["message_id"], "")
+                tr.save_run(state, run_record)
+
+                batch_ok_id = "3333444455556666"
+                batch_no_id = "4444555566667777"
+                tr.settle(
+                    ctx,
+                    "oc_1",
+                    run_record,
+                    [
+                        {
+                            "id": batch_ok_id,
+                            "kind": project_proposals.CREATE,
+                            "name": "批次接受专项",
+                            "topics": ["5" * 64, "6" * 64],
+                            "confidence": 0.9,
+                            "state": project_proposals.OPEN,
+                            "created_at": 1002.0,
+                        },
+                        {
+                            "id": batch_no_id,
+                            "kind": project_proposals.CREATE,
+                            "name": "批次拒绝专项",
+                            "topics": ["7" * 64, "8" * 64],
+                            "confidence": 0.9,
+                            "state": project_proposals.OPEN,
+                            "created_at": 1003.0,
+                        },
+                    ],
+                )
+                self.assertEqual(sent_calls, [])
+
+                ok, msg = tw.decide(batch_ok_id, "ok")
+                self.assertTrue(ok, msg)
+                batch_ok_proj = project_proposals.read_proposal(state, batch_ok_id).get("project_made") or ""
+                self.assertTrue(batch_ok_proj)
+
+                ok, msg = tw.decide(batch_no_id, "decline")
+                self.assertTrue(ok, msg)
+                self.assertEqual(sent_calls, [])
+
+                # Re-read web panel within 24h: all 4 decided items (2 real-time + 2 scheduled-batch) remain visible,
+                # and both accepted rows retain their project id for 去专项.
+                view_after = tw.view()
+                self.assertIsNotNone(view_after)
+                by_id = {p["id"]: p for p in view_after["proposals"]}
+                self.assertEqual(set(by_id.keys()), {rt_ok_id, rt_no_id, batch_ok_id, batch_no_id})
+                self.assertEqual((by_id[rt_ok_id]["state"], by_id[rt_ok_id]["project"]), ("done", rt_ok_proj))
+                self.assertEqual((by_id[rt_no_id]["state"], by_id[rt_no_id]["project"]), ("declined", ""))
+                self.assertEqual((by_id[batch_ok_id]["state"], by_id[batch_ok_id]["project"]), ("done", batch_ok_proj))
+                self.assertEqual((by_id[batch_no_id]["state"], by_id[batch_no_id]["project"]), ("declined", ""))
+
+                # Past 24h window: decided results expire cleanly
+                view_expired = tw.view(now=time.time() + (tidy_web.WEB_DECIDED_HOURS + 1) * 3600)
+                self.assertEqual(view_expired["proposals"], [])
 
 
 if __name__ == "__main__":

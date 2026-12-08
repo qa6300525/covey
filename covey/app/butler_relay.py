@@ -303,6 +303,10 @@ def after_turn(delivery, delivered, execution_status, *, messenger, profile, voi
             return None
         if outcome == WAITING and row.question_copy and mirror_questions(delivery, quiet=bool(row.conclusion or row.stop)):
             return "mirrored"  # Its questions are at the top level as cards, the output above them.
+        if placement.feishu_quiet(state_dir) and outcome == DONE and not placement.feishu_owner_turn(state_dir, job):
+            if log is not None:
+                log(f"feishu_quiet suppressed done relay job=#{job_field(job, 'job_id')}")
+            return None
         if not (row.conclusion or row.stop) and not (outcome in AWAITED and awaited_target(state_dir, job)):
             outcome = None
             return None  # The butler's answer went to the top level itself (app/worker.py); nothing to relay.

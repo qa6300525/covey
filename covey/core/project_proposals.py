@@ -288,7 +288,7 @@ def waiting(state_dir) -> list:
     for record in sorted(proposals(state_dir, (OPEN,)), key=lambda record: record.get("created_at") or 0, reverse=True):
         mine = frozenset(record.get("topics") or ())
         if (record.get("kind") != CREATE or len(mine) < MIN_CREATE
-                or not ((record.get("card") or {}).get("message_id") or record.get("held"))):
+                or not ((record.get("card") or {}).get("message_id") or record.get("held") or record.get("web_only"))):
             continue  # A row of an older 整理专项 card (of an older release) stays on that card.
         if any(mine <= other or other <= mine for other in seen):
             continue

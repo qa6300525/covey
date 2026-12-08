@@ -208,6 +208,10 @@ class Runs:
         return gone
 
     def send_tidy(self, ctx, chat, run, view) -> str:
+        from covey.core import placement
+        if placement.feishu_quiet(ctx.state_dir):
+            self.runtime.log(f"feishu_quiet suppressed tidy run card run={run}")
+            return ""
         sent = []
         self.messenger.send_message(ctx.profile, chat, "整理专项：正在整理", self.voice.safe_key(self.voice.key("tidy-run", run)),
                                     voice=self.voice, card=cards.tidy_card(view), on_card=sent.append)

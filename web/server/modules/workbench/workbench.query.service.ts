@@ -1669,6 +1669,9 @@ export class WorkbenchQueryService {
       if (payload.tz !== undefined && (typeof payload.tz !== 'string' || payload.tz.trim().length > 80)) {
         throw new BadRequestException('lane_quiet 的 tz 格式不合法');
       }
+      if (payload.feishu_response_only !== undefined && typeof payload.feishu_response_only !== 'boolean') {
+        throw new BadRequestException('lane_quiet 的 feishu_response_only 必须是布尔值');
+      }
     }
   }
 

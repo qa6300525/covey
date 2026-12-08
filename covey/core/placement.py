@@ -26,9 +26,19 @@ from covey.core.butler import Traits
 FEISHU_QUIET_ENV = "COVEY_FEISHU_QUIET"  # 1: strict actionable-only Feishu mode (questions, terminal stops, Feishu-initiated replies, approvals).
 
 
-def feishu_quiet() -> bool:
-    """Whether actionable-only Feishu quiet mode (COVEY_FEISHU_QUIET=1) is enabled."""
+def feishu_quiet_env() -> bool:
+    """Whether ``COVEY_FEISHU_QUIET=1`` is set in the environment."""
     return str(cenv.get(FEISHU_QUIET_ENV, "")).strip() == "1"
+
+
+def feishu_quiet(state_dir=None) -> bool:
+    """Whether actionable-only Feishu quiet mode is enabled (runtime ``lane-quiet.json`` override or ``COVEY_FEISHU_QUIET=1``)."""
+    from covey.core import lanes
+
+    override = lanes.feishu_response_only_override(state_dir)
+    if override is not None:
+        return override
+    return feishu_quiet_env()
 
 TOP, THREAD, CARD, NONE = "top", "thread", "card", ""
 AREA, TOPICS = "area", "topics"  # The layouts.
