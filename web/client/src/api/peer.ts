@@ -77,7 +77,7 @@ export function topicNodeInfo(
     isPeer: true,
     nodeId,
     peerUrl: targetUrl,
-    label: matched?.label || `数据机 ${nodeId}`,
+    label: matched?.label || fallbackPeerInfo(targetUrl).label,
   };
 }
 
@@ -98,6 +98,14 @@ export function displayWorkspaceForNode(
 export function peerNodeId(url: string): string {
   const m = /^node:(.+)$/u.exec(url.trim());
   return m ? m[1] : url.trim();
+}
+
+/** 未知或尚未刷新进节点清单时的统一默认副节点描述（首次与后续轮询口径严格一致） */
+export function fallbackPeerInfo(urlOrNode: string): PeerInfo {
+  const trimmed = urlOrNode.trim();
+  const nodeId = peerNodeId(trimmed);
+  const url = trimmed.startsWith('node:') ? trimmed : `node:${nodeId}`;
+  return { label: nodeId ? `数据机 ${nodeId}` : '数据机', url };
 }
 
 /** 为多个副节点按 url 去重并在展示名冲突时追加唯一节点标识（幂等），避免同名吞节点与错投 */

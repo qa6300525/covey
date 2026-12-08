@@ -7,7 +7,9 @@ import assert from 'node:assert/strict';
 import {
   disambiguatePeers,
   displayWorkspaceForNode,
+  fallbackPeerInfo,
   getPeerByUrl,
+  getPeerInfo,
   getPeerInfos,
   isPeerTopic,
   isPeerWorkspace,
@@ -1149,4 +1151,238 @@ test('T244 复核回归 4：直达新节点会话在快照缺行时兜底使用 
   const mobHead = findHeadProps(mod.default());
   assert.ok(mobHead, '手机端应渲染 Head');
   assert.ok(String(mobHead.sub ?? '').includes('数据机 new-peer'), `手机端 sub 应含机名，实际: ${mobHead.sub}`);
+});
+
+test('T244 #4648 回归 1：副节点从无配置恢复同步后自动回填默认工作区，保留用户选定的机器/模型/预算并成功开题', () => {
+  resetPeerRegistry();
+  const webRoot = path.resolve(import.meta.dirname, '..');
+  const ts = createRequire(path.join(webRoot, 'package.json'))('typescript');
+  const src = fs.readFileSync(path.join(webRoot, 'client/src/cv/launch.ts'), 'utf8');
+  const js = ts.transpileModule(src, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText;
+  const nowIso = new Date().toISOString();
+  const peers = [
+    { url: 'node:win-pc', label: '数据机 win-pc', last_sync: nowIso },
+    { url: 'node:rubrics', label: '数据机 rubrics', last_sync: nowIso },
+  ];
+  const models = [
+    {
+      key: 'm1',
+      label: 'Model 1',
+      harness: 'codex',
+      harness_title: 'Codex',
+      provider: 'p',
+      provider_title: 'P',
+      work_modes: [],
+      budgets: [{ value: 'medium', text: '中' }, { value: 'high', text: '高' }],
+      start_budget: 'medium',
+      redaction: false,
+    },
+    {
+      key: 'm2',
+      label: 'Model 2',
+      harness: 'codex',
+      harness_title: 'Codex',
+      provider: 'p',
+      provider_title: 'P',
+      work_modes: [],
+      budgets: [{ value: 'medium', text: '中' }, { value: 'high', text: '高' }],
+      start_budget: 'medium',
+      redaction: false,
+    },
+  ];
+  const mkLaunch = (wsName) => ({
+    data: {
+      launch: {
+        models,
+        preselect: { workspace: wsName, model: 'm1', effort: 'medium', work_mode: '', redaction: 'off', run_mode: 'direct' },
+        workspaces: [{ name: wsName, device: '', harnesses: ['codex'] }],
+        run_modes: [{ value: 'direct', text: '原目录' }],
+      },
+    },
+  });
+  const peerSettings = {
+    'node:win-pc': mkLaunch('windows-qa'),
+    'node:rubrics': null, // 初始无配置
+  };
+  const states = [];
+  let hookIdx = 0;
+  const calls = [];
+  const deps = {
+    react: {
+      useState: (init) => {
+        const i = hookIdx++;
+        if (!(i in states)) states[i] = typeof init === 'function' ? init() : init;
+        return [states[i], (v) => { states[i] = typeof v === 'function' ? v(states[i]) : v; }];
+      },
+      useEffect: () => {},
+      useRef: (v) => ({ current: v }),
+      useSyncExternalStore: (_, get) => get(),
+    },
+    'react-router-dom': { useNavigate: () => () => {} },
+    '@tanstack/react-query': { useQueryClient: () => ({}) },
+    '@client/src/api/peer': {
+      disambiguatePeers,
+      displayWorkspaceForNode,
+      LOCAL_NODE_LABEL,
+      LOCAL_NODE_PICKER_LABEL,
+      mergeLaunchWorkspacesMulti,
+      nodeSyncStatus,
+      normalizePeerLaunchData,
+      peerForWorkspace,
+      peerLastSync,
+      peerUrlForTopic,
+      rawPeerWorkspace,
+    },
+    '@client/src/hooks/use-workbench': {
+      usePeers: () => peers,
+      useSettings: () => ({ data: mkLaunch('covey') }),
+      useSnapshot: () => ({ data: { synced_at: nowIso, local_synced_at: nowIso } }),
+      useAllPeerSettings: () => ({ data: peerSettings }),
+      newOpId: () => `op-recover-${calls.length + 1}`,
+    },
+    './lib': { pref: (_, v) => v },
+    './opWords': {},
+    './sendOp': {
+      sendOp: (body, _a, _b, _c, url) => {
+        calls.push({ target: url ?? 'main', workspace: body.payload.workspace, model: body.payload.model, effort: body.payload.effort });
+        return new Promise(() => {});
+      },
+    },
+  };
+  const mod = {};
+  new Function('exports', 'require', js)(mod, (k) => deps[k]);
+  const render = () => {
+    hookIdx = 0;
+    return mod.useLaunchBox();
+  };
+
+  let box = render();
+  box.selectNode('node:win-pc');
+  box = render();
+  box.selectNode('node:rubrics');
+  box = render();
+  // 在无配置阶段切模型 m2 与预算 high
+  box.edit((d, s) => mod.pickModel(d, s, 'm2'));
+  box = render();
+  box.edit((_d, s) => ({ ...s, effort: 'high' }));
+  box = render();
+  assert.equal(box.selectedNodeKey, 'node:rubrics');
+  assert.equal(box.sel.workspace, '');
+  box.send('blocked-before-recover', () => {});
+  assert.equal(calls.length, 0);
+
+  // rubrics 恢复同步配置（唯一默认工作区 rubrics-qa）
+  peerSettings['node:rubrics'] = mkLaunch('rubrics-qa');
+  box = render();
+  assert.equal(box.selectedNodeKey, 'node:rubrics');
+  assert.equal(box.sel.workspace, '数据机 rubrics / rubrics-qa');
+  assert.equal(box.sel.model, 'm2');
+  assert.equal(box.sel.effort, 'high');
+
+  box.send('launch-after-recover', () => {});
+  assert.deepEqual(calls, [{ target: 'node:rubrics', workspace: 'rubrics-qa', model: 'm2', effort: 'high' }]);
+});
+
+test('T244 #4648 回归 2：同标签页直达新节点刷新 /api/me 拿到配置机名，且默认名场景下首次与二次轮询工作区严格一致', async () => {
+  resetPeerRegistry();
+  const webRoot = path.resolve(import.meta.dirname, '..');
+  const ts = createRequire(path.join(webRoot, 'package.json'))('typescript');
+  const src = fs.readFileSync(path.join(webRoot, 'client/src/api/workbench.ts'), 'utf8');
+  const js = ts.transpileModule(src, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText;
+
+  let mePayload = { name: 'owner', peers: [{ label: '数据机 win-pc', url: 'node:win-pc' }] };
+  let meCalls = 0;
+  const axiosForBackend = async (cfg) => {
+    if (cfg.url === '/api/me') {
+      meCalls += 1;
+      return { data: mePayload };
+    }
+    if (cfg.url === '/api/topics/np-1/turns') {
+      return {
+        data: {
+          topic: { key: 'np-1', kind: 'topic', title: '新节点', state: '做完', node: 'new-peer', workspace: 'late-ws', round: 1 },
+          turns: [{ key: 't1', seq: 1, role: 'agent', status: 'done', body: 'ok' }],
+          question: null,
+          outbox: [],
+        },
+      };
+    }
+    if (cfg.url === '/api/topics/up-1/turns') {
+      return {
+        data: {
+          topic: { key: 'up-1', kind: 'topic', title: '未知节点', state: '做完', node: 'unknown-peer', workspace: 'late-ws', round: 1 },
+          turns: [{ key: 't1', seq: 1, role: 'agent', status: 'done', body: 'ok' }],
+          question: null,
+          outbox: [],
+        },
+      };
+    }
+    throw new Error(`unexpected url: ${cfg.url}`);
+  };
+
+  const wb = {};
+  new Function('exports', 'require', js)(wb, (k) => ({
+    '@lark-apaas/client-toolkit/utils/getAxiosForBackend': { axiosForBackend },
+    './peer': {
+      fallbackPeerInfo,
+      getPeerByUrl,
+      getPeerInfo,
+      getPeerInfos,
+      mergeSearchHitsMulti,
+      mergeSnapshotsMulti,
+      mergeStatsMulti,
+      peersOfMe,
+      peerUrlForImage,
+      peerUrlForOp: () => undefined,
+      peerUrlForSubagent,
+      peerUrlForTopic,
+      peerUrlForUpload: () => undefined,
+      registerPeerOp: () => {},
+      registerPeerSnapshot,
+      registerPeerSubagent,
+      registerPeerTopic,
+      registerPeerTurns,
+      registerPeerUpload: () => {},
+      setPeerInfos,
+    },
+    '@client/src/cv/webBuild': { buildHeader: () => ({}), noteServed: () => {} },
+  }[k]));
+
+  // 1) 标签页先加载旧节点清单
+  await wb.fetchMe();
+  assert.equal(meCalls, 1);
+
+  // 2) 后端新接入 new-peer（带配置名「新接入评测机」），同标签页直达 np-1
+  mePayload = {
+    name: 'owner',
+    peers: [
+      { label: '新接入评测机', url: 'node:new-peer' },
+      { label: '数据机 win-pc', url: 'node:win-pc' },
+    ],
+  };
+  const firstNamed = await wb.fetchTurns('np-1', null);
+  assert.equal(meCalls, 2);
+  assert.equal(wb.getLatestMe().peers[0].label, '新接入评测机');
+  assert.equal(firstNamed.topic.workspace, '新接入评测机 / late-ws');
+  const nodeA = topicNodeInfo(firstNamed.topic);
+  assert.equal(nodeA.label, '新接入评测机');
+  assert.equal(displayWorkspaceForNode(firstNamed.topic.workspace, nodeA), 'late-ws');
+
+  // 二次轮询 np-1：名称与工作区完全一致
+  const secondNamed = await wb.fetchTurns('np-1', 1);
+  assert.equal(secondNamed.topic.workspace, '新接入评测机 / late-ws');
+  assert.equal(displayWorkspaceForNode(secondNamed.topic.workspace, topicNodeInfo(secondNamed.topic)), 'late-ws');
+
+  // 3) 服务端 /api/me 暂未包含 unknown-peer（默认名场景）：首次与二次轮询均使用「数据机 unknown-peer」，不出现「数据机 / late-ws」
+  const firstFallback = await wb.fetchTurns('up-1', null);
+  assert.equal(firstFallback.topic.workspace, '数据机 unknown-peer / late-ws');
+  assert.equal(displayWorkspaceForNode(firstFallback.topic.workspace, topicNodeInfo(firstFallback.topic)), 'late-ws');
+
+  const secondFallback = await wb.fetchTurns('up-1', 1);
+  assert.equal(secondFallback.topic.workspace, '数据机 unknown-peer / late-ws');
+  assert.equal(displayWorkspaceForNode(secondFallback.topic.workspace, topicNodeInfo(secondFallback.topic)), 'late-ws');
 });

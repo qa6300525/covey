@@ -19,7 +19,7 @@ import type {
   TurnView,
   TurnsResponse,
 } from '@shared/api.interface';
-import { fetchAllPeerSettings, fetchMe, fetchReport, fetchRoom, fetchSearch, fetchSettings, fetchStats, fetchSubagent, fetchTidy, fetchSnapshot, fetchTurns, fetchUsage, isActionBurstWindow, postOutbox, postTopicArchive, postTopicTitle, ROOM_FIRST } from '@client/src/api/workbench';
+import { fetchAllPeerSettings, fetchMe, fetchReport, fetchRoom, fetchSearch, fetchSettings, fetchStats, fetchSubagent, fetchTidy, fetchSnapshot, fetchTurns, fetchUsage, getLatestMe, isActionBurstWindow, postOutbox, postTopicArchive, postTopicTitle, ROOM_FIRST, type WorkbenchMe } from '@client/src/api/workbench';
 import { isPeerTopic, peersOfMe, peerUrlForTopic, type PeerInfo } from '@client/src/api/peer';
 import { mergeCollabs } from '@client/src/cv/collab';
 import { ASIDE_TURNS_MS, subagentPollMs, type TurnsUse } from '@client/src/cv/pollPlan';
@@ -35,6 +35,7 @@ export const FAST_ROOM_MS = 800;
 export const FAST_SNAPSHOT_MS = 1000;
 const KEEP_MS = 30 * 60 * 1000;
 
+export const ME_KEY = ['me'] as const;
 export const SNAPSHOT_KEY = ['snapshot'] as const;
 
 /** 取快照：刚在网页上收进专项、Covey 新数据还没到的话题先挂到专项下（cv/joinPlan.ts），不闪回原处 */
@@ -44,7 +45,7 @@ export const turnsKey = (key: string): readonly unknown[] => ['turns', key];
 
 /** 当前登录的人（头像用）；取不到就是 null，页面画中性图标 */
 export const useMe = () =>
-  useQuery({ queryKey: ['me'], queryFn: fetchMe, staleTime: Infinity, gcTime: Infinity, retry: 1 });
+  useQuery({ queryKey: ME_KEY, queryFn: fetchMe, staleTime: Infinity, gcTime: Infinity, retry: 1 });
 
 export const useSnapshot = () =>
   useQuery<SnapshotResponse>({
@@ -122,6 +123,13 @@ export async function fetchMerged(qc: QueryClient, key: string): Promise<TurnsRe
   const after: number | null = afterOf(prev);
   // since：排在在跑那一轮前面、后来才补全的行（你那一行的图后传上来）也要换新的；只按 after 取，它们要刷新页面才看得到（2026-11-28 T932）
   const res: TurnsResponse = await fetchTurns(key, after, prev?.cursor ?? null);
+  // 若 fetchTurns 遇到新接入节点刷新了 /api/me，同步最新节点清单进 React Query 缓存，驱动页头与配置栏立即显示配置机名
+  const latestMe = getLatestMe();
+  const cachedMe = qc.getQueryData<WorkbenchMe>(ME_KEY);
+  if (latestMe && latestMe !== cachedMe) {
+    qc.setQueryData<WorkbenchMe>(ME_KEY, latestMe);
+    void qc.invalidateQueries({ queryKey: PEER_SETTINGS_KEY });
+  }
   if (!prev || after === null) return res;
   // 若服务端轮数回退（edit_resend / 回退），整份重拉，不保留已被删掉的旧轮次
   if (res.topic.round < prev.topic.round) {

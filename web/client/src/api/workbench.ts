@@ -23,6 +23,7 @@ import type {
   UsageResponse,
 } from '@shared/api.interface';
 import {
+  fallbackPeerInfo,
   getPeerByUrl,
   getPeerInfo,
   getPeerInfos,
@@ -54,7 +55,14 @@ export interface WorkbenchMe {
 
 let meLoaded = false;
 let meInflight: Promise<WorkbenchMe> | null = null;
+let latestMe: WorkbenchMe | null = null;
+const missingNodeRefreshAt = new Map<string, number>();
+const MISSING_NODE_REFRESH_COOLDOWN_MS = 5000;
 const lastPeerSnaps = new Map<string, SnapshotResponse>();
+
+export function getLatestMe(): WorkbenchMe | null {
+  return latestMe;
+}
 
 export async function fetchMe(): Promise<WorkbenchMe> {
   if (meInflight) return meInflight;
@@ -62,6 +70,7 @@ export async function fetchMe(): Promise<WorkbenchMe> {
     .then((res) => {
       const data = res.data as WorkbenchMe;
       meLoaded = true;
+      latestMe = data;
       setPeerInfos(peersOfMe(data));
       return data;
     })
@@ -79,6 +88,25 @@ export async function ensurePeers(): Promise<PeerInfo[]> {
   } catch {
     return getPeerInfos();
   }
+}
+
+/** 按 node URL 解析副节点信息；遇到当前清单里没有的新接入节点时刷新一次 /api/me 同步真实配置名，否则统一走 fallbackPeerInfo */
+async function resolvePeer(targetUrl: string): Promise<PeerInfo> {
+  const existing = getPeerByUrl(targetUrl);
+  if (existing) return existing;
+  const now = Date.now();
+  const lastTry = missingNodeRefreshAt.get(targetUrl) ?? 0;
+  if (!meLoaded || now - lastTry >= MISSING_NODE_REFRESH_COOLDOWN_MS) {
+    missingNodeRefreshAt.set(targetUrl, now);
+    try {
+      const me = await fetchMe();
+      const found = peersOfMe(me).find((p) => p.url === targetUrl);
+      if (found) return found;
+    } catch {
+      // 刷新失败时保持统一默认名，不中断详情读取
+    }
+  }
+  return getPeerByUrl(targetUrl) ?? fallbackPeerInfo(targetUrl);
 }
 
 export async function ensurePeer(): Promise<PeerInfo | null> {
@@ -148,15 +176,17 @@ async function fetchRawTurns(key: string, after: number | null, since: string | 
 export async function fetchTurns(key: string, after: number | null, since: string | null = null): Promise<TurnsResponse> {
   const knownPeerUrl = peerUrlForTopic(key);
   if (knownPeerUrl) {
-    const peer = getPeerByUrl(knownPeerUrl) ?? { label: '数据机', url: knownPeerUrl };
-    return registerPeerTurns(await fetchRawTurns(key, after, since, knownPeerUrl), peer);
+    const [raw, peer] = await Promise.all([
+      fetchRawTurns(key, after, since, knownPeerUrl),
+      resolvePeer(knownPeerUrl),
+    ]);
+    return registerPeerTurns(raw, peer);
   }
   // 同一个后端：主节点的请求也读得到别的机器的话题，服务端在 topic.node 上标明归属，照它登记，之后的操作带上机器名
   const res: TurnsResponse = await fetchRawTurns(key, after, since);
   if (res.topic?.node) {
     const targetUrl = `node:${res.topic.node}`;
-    const peers = await ensurePeers();
-    const peer = peers.find((p) => p.url === targetUrl) ?? { label: `数据机 ${res.topic.node}`, url: targetUrl };
+    const peer = await resolvePeer(targetUrl);
     return registerPeerTurns(res, peer);
   }
   return res;
@@ -178,12 +208,9 @@ export async function fetchSubagent(threadId: string): Promise<SubagentDetailRes
     const res = await fetchRawSubagent(threadId);
     if (res.parent?.node) {
       const targetUrl = `node:${res.parent.node}`;
-      const peers = await ensurePeers();
-      const peer = peers.find((p) => p.url === targetUrl);
-      if (peer) {
-        registerPeerSubagent(threadId, peer.url);
-        registerPeerTopic(res.parent.key, peer.url);
-      }
+      const peer = await resolvePeer(targetUrl);
+      registerPeerSubagent(threadId, peer.url);
+      registerPeerTopic(res.parent.key, peer.url);
     }
     return res;
   } catch (err) {

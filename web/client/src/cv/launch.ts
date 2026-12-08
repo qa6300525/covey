@@ -285,14 +285,28 @@ export function useLaunchBox(): LaunchBox | null {
     ? activeEntry.normalized
     : (localLaunch ?? firstPeerEntry!.normalized);
   const data: LaunchData = { ...activeBase, workspaces: allWorkspaces };
+  const activeWorkspaces: LaunchWorkspace[] = boundPeerUrl
+    ? (activeEntry?.normalized.workspaces ?? [])
+    : (localLaunch?.workspaces ?? []);
+  const activeWsNames = new Set(activeWorkspaces.map((w) => w.name));
+  const fallbackWs: string =
+    (data.preselect.workspace && activeWsNames.has(data.preselect.workspace)
+      ? data.preselect.workspace
+      : activeWorkspaces[0]?.name) ?? data.preselect.workspace;
+  const nodeReady: boolean = !targetUnavailable && !targetLocalUnavailable && !ambiguousWorkspace;
   const kept: Sel | null = st.touched && modelOf(data, st.touched.model) ? st.touched : null;
-  const sel: Sel =
+  const rawSel: Sel =
     kept ??
     (st.touched && touchedPeerUrl === boundPeerUrl
       ? { ...data.preselect, workspace: st.touched.workspace }
       : (targetUnavailable || ambiguousWorkspace) && st.touched
         ? st.touched
         : data.preselect);
+  // 节点配置可用后，若工作区为空或不属于当前节点有效工作区（如从“离线无配置”恢复同步），自动回填该节点默认工作区并保留用户选定的模型/预算
+  const sel: Sel =
+    nodeReady && fallbackWs && (!rawSel.workspace || (activeWsNames.size > 0 && !activeWsNames.has(rawSel.workspace)))
+      ? pickWorkspace(data, { ...rawSel, workspace: fallbackWs }, fallbackWs)
+      : rawSel;
   const peerUrl: string | undefined = boundPeerUrl ?? undefined;
   const selectedNodeKey: string = boundPeerUrl ?? 'local';
   const peerAvailable = new Set<string>(peerEntries.map((e) => e.peer.url));
@@ -308,9 +322,6 @@ export function useLaunchBox(): LaunchBox | null {
   });
   const selectedNode: LaunchNodeOption | undefined = nodes.find((n) => n.key === selectedNodeKey);
   const selectedNodeLabel: string = selectedNode?.shortLabel ?? (boundPeer?.label || LOCAL_NODE_LABEL);
-  const activeWorkspaces: LaunchWorkspace[] = boundPeerUrl
-    ? (activeEntry?.normalized.workspaces ?? [])
-    : (localLaunch?.workspaces ?? []);
   const nodeHint: string | undefined = targetUnavailable
     ? `${boundPeer?.label ?? boundPeerUrl} 当前暂无可用开题配置（可能已离线或未同步），暂无法直接发送`
     : targetLocalUnavailable
