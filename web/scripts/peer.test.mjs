@@ -672,8 +672,20 @@ test('markSeenSent 按版本去重：同轮不重复发，新一轮 updated_at �
   assert.equal(convStore.markSeenSent('win-t1', 200), false);
   convStore.resetSeenSent();
 
-  // 确认 Conversation.tsx 上报 seen 时携带页面看到的 seen_at 版本，且乐观清点仅清 updated_at <= seenAt
+  // 确认 Conversation.tsx 等待详情载入后按详情 updated_at 上报 seen_at，且乐观清点仅清 updated_at <= seenAt
   const convSrc = fs.readFileSync(new URL('../client/src/cv/Conversation.tsx', import.meta.url), 'utf8');
+  assert.match(convSrc, /loaded && tq\.data\?\.topic\?\.key === topicKey/, 'Conversation.tsx 必须等待当前话题详情载入后再上报 seen');
+  assert.match(convSrc, /detailUpdatedAt/, 'Conversation.tsx 必须使用已载入详情的 updated_at 作为 seen_at');
   assert.match(convSrc, /kind:\s*'seen'[\s\S]{0,120}seen_at:\s*seenAt/, 'Conversation.tsx 发送 seen 必须携带 seen_at');
   assert.match(convSrc, /t\.key === topicKey && t\.updated_at <= seenAt/, '乐观清点必须按 updated_at <= seenAt 防误清新一轮');
+
+  // 确认 Board.tsx「记为看过」携带卡片当前显示的 seen_at，且 opTrack 乐观更新按 seen_at 护栏
+  const boardSrc = fs.readFileSync(new URL('../client/src/cv/Board.tsx', import.meta.url), 'utf8');
+  assert.match(boardSrc, /kind:\s*'seen'[\s\S]{0,120}seen_at:\s*seenAt/, 'Board.tsx 记为看过必须携带当前显示的 seen_at');
+  const { optimisticTopic } = await import('../client/src/cv/opTrack.ts');
+  const v200 = { key: 't1', kind: 'topic', unseen: true, tone: 'result', updated_at: 200 };
+  assert.equal(optimisticTopic({ kind: 'seen', payload: { seen_at: 100 } }, v200), null, '旧 seen_at 乐观更新不得误清 V200');
+  const cleared = optimisticTopic({ kind: 'seen', payload: { seen_at: 200 } }, v200);
+  assert.equal(cleared?.unseen, false);
+  assert.equal(cleared?.tone, 'done');
 });

@@ -251,9 +251,16 @@ export const Conversation: React.FC<{
   const input = useRef<ComposerHandle>(null);
   const form = useQuestionForm(topicKey, question, roomAsk ? roomAsk.ops : outbox, butler);
 
+  const detailTopic: SnapshotTopic | undefined =
+    loaded && tq.data?.topic?.key === topicKey ? (tq.data.topic as SnapshotTopic) : undefined;
+  const detailKind = detailTopic?.kind;
+  const detailUnseen = detailTopic?.unseen;
+  const detailTone = detailTopic?.tone;
+  const detailUpdatedAt: number = detailTopic?.updated_at ?? 0;
+
   useEffect(() => {
-    if (butler || (!topic?.unseen && topic?.tone !== 'result') || topic.kind !== 'topic') return;
-    const seenAt: number = topic.updated_at || 0;
+    if (butler || detailKind !== 'topic' || (!detailUnseen && detailTone !== 'result')) return;
+    const seenAt: number = detailUpdatedAt;
     if (!markSeenSent(topicKey, seenAt)) return;
     qc.setQueryData<SnapshotResponse>(SNAPSHOT_KEY, (prev) =>
       prev
@@ -273,7 +280,7 @@ export const Conversation: React.FC<{
       topic_key: topicKey,
       payload: seenAt > 0 ? { seen_at: seenAt } : {},
     });
-  }, [butler, topic?.unseen, topic?.tone, topic?.kind, topic?.updated_at, topicKey, qc]);
+  }, [butler, detailKind, detailUnseen, detailTone, detailUpdatedAt, topicKey, qc]);
 
   useEffect(() => {
     if (!pending.length || !loaded) return;

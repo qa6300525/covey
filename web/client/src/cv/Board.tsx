@@ -248,8 +248,14 @@ const ResultRow: React.FC<{ t: SnapshotTopic }> = ({ t }) => {
             onClick={(e: React.MouseEvent) => {
               e.stopPropagation();
               setSeen(true);
-              // 没记上就改回来并说一声（以前失败了也显示已记为看过）
-              postOutbox({ op_id: newOpId(), kind: 'seen', topic_key: t.key, payload: {} }).catch((err: unknown) => {
+              const seenAt: number = t.updated_at || 0;
+              // 没记上就改回来并说一声（以前失败了也显示已记为看过）；携带卡片当前显示的 seen_at 防误清新一轮
+              postOutbox({
+                op_id: newOpId(),
+                kind: 'seen',
+                topic_key: t.key,
+                payload: seenAt > 0 ? { seen_at: seenAt } : {},
+              }).catch((err: unknown) => {
                 setSeen(false);
                 toast.error(`没记上：${errorText(err)}`);
               });

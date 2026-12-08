@@ -155,6 +155,8 @@ export function optimisticTopic(
 ): SnapshotTopic | null {
   if (body.kind === 'seen') {
     if (!t.unseen && t.tone !== 'result') return null;
+    const seenAt: unknown = (body.payload as Record<string, unknown> | undefined)?.seen_at;
+    if (typeof seenAt === 'number' && Number.isFinite(seenAt) && seenAt > 0 && t.updated_at > seenAt) return null;
     return { ...t, unseen: false, ...(t.tone === 'result' ? { tone: 'done' } : {}) };
   }
   if (body.kind === 'dismiss') {

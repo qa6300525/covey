@@ -456,6 +456,22 @@ test('多台机器：数据机推的话题、问题、设置记在它名下，�
   assert.equal(afterStaleTurns.topic.unseen, true, '旧 seen 晚到不应吞掉 turns 的 unseen');
   assert.equal(afterStaleTurns.topic.tone, 'result', '旧 seen 晚到不应吞掉 turns 的 result 绿点');
 
+  // 旧客户端空载荷回归（副节点）：不带 seen_at 的 seen 不得用数据库最新版补写网页水位，避免吞掉新结果
+  const emptyPeerSeen = await api('/api/outbox', {
+    method: 'POST',
+    cookie,
+    headers: winHeaders,
+    body: { op_id: 'win-seen-empty', kind: 'seen', topic_key: 'w-seen', payload: {} },
+  });
+  assert.equal(emptyPeerSeen.status < 300, true, await emptyPeerSeen.clone().text());
+  const afterEmptyPeerSnap = await (await api('/api/snapshot', { cookie, headers: winHeaders })).json();
+  const afterEmptyPeerTopic = afterEmptyPeerSnap.topics.find((t) => t.key === 'w-seen');
+  assert.equal(afterEmptyPeerTopic?.unseen, true, '空载荷 seen 不得用库中最新版误清副节点 unseen');
+  assert.equal(afterEmptyPeerTopic?.tone, 'result', '空载荷 seen 不得用库中最新版误清副节点 result 绿点');
+  const afterEmptyPeerTurns = await (await api('/api/topics/w-seen/turns', { cookie })).json();
+  assert.equal(afterEmptyPeerTurns.topic.unseen, true, '空载荷 seen 不得误清副节点 turns unseen');
+  assert.equal(afterEmptyPeerTurns.topic.tone, 'result', '空载荷 seen 不得误清副节点 turns result');
+
   // 随后看到新一轮版本上报 seen（副节点回执 failed）：立即清点；之后再晚到更旧 seen 也不回退水位
   const seenPost2 = await api('/api/outbox', {
     method: 'POST',
@@ -521,6 +537,18 @@ test('多台机器：数据机推的话题、问题、设置记在它名下，�
   const mainTopicAfterStale = mainSnapAfterStale.topics.find((t) => t.key === 'm-seen');
   assert.equal(mainTopicAfterStale?.unseen, true, '主节点旧 seen 不应吞掉新一轮 unseen');
   assert.equal(mainTopicAfterStale?.tone, 'result', '主节点旧 seen 不应吞掉新一轮 result 绿点');
+
+  // 旧客户端空载荷回归（主节点）：不带 seen_at 的 seen 不得用数据库最新版补写网页水位
+  const emptyMainSeen = await api('/api/outbox', {
+    method: 'POST',
+    cookie,
+    body: { op_id: 'main-seen-empty', kind: 'seen', topic_key: 'm-seen', payload: {} },
+  });
+  assert.equal(emptyMainSeen.status < 300, true, await emptyMainSeen.clone().text());
+  const mainSnapAfterEmpty = await (await api('/api/snapshot', { cookie })).json();
+  const mainTopicAfterEmpty = mainSnapAfterEmpty.topics.find((t) => t.key === 'm-seen');
+  assert.equal(mainTopicAfterEmpty?.unseen, true, '空载荷 seen 不得用库中最新版误清主节点 unseen');
+  assert.equal(mainTopicAfterEmpty?.tone, 'result', '空载荷 seen 不得用库中最新版误清主节点 result 绿点');
 
   const freshMainSeen = await api('/api/outbox', {
     method: 'POST',

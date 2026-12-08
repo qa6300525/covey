@@ -1467,15 +1467,13 @@ export class WorkbenchQueryService {
     if (req.kind === 'seen' && topicKey) {
       const rawSeenAt: unknown = payload.seen_at;
       const clientSeenAt: number | null = typeof rawSeenAt === 'number' && Number.isFinite(rawSeenAt) && rawSeenAt > 0 ? rawSeenAt : null;
-      const topicRow = asRows<{ updated_at: number | string | null }>(
-        await this.db.execute(sql`select updated_at from topics where key = ${topicKey} limit 1`),
-      )[0];
-      const currentUpdatedAt: number = num(topicRow?.updated_at);
       if (clientSeenAt !== null) {
+        const topicRow = asRows<{ updated_at: number | string | null }>(
+          await this.db.execute(sql`select updated_at from topics where key = ${topicKey} limit 1`),
+        )[0];
+        const currentUpdatedAt: number = num(topicRow?.updated_at);
         effectiveSeenAt = clientSeenAt;
         staleSeen = currentUpdatedAt > clientSeenAt;
-      } else {
-        effectiveSeenAt = currentUpdatedAt > 0 ? currentUpdatedAt : Date.now() / 1000;
       }
     }
     const initState: string = staleSeen ? 'done' : 'new';
