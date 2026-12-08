@@ -710,7 +710,7 @@ const LaneQuietSection: React.FC<{ cfg: SettingsLaneQuiet; ops: Ops }> = ({ cfg,
         />
       </div>
       <div style={{ marginTop: 4, marginBottom: 10, fontSize: 12, color: 'var(--t3)' }}>
-        全天生效（主线+副线）：仅待答问题/暂停拍板、终态失败/被拒与飞书直聊回复弹飞书；其余完成汇报、图片、整理提议与汇总仅落盘到网页工作台。
+        全天生效（主线+副线）：仅待答问题/暂停拍板、含待决定记忆建议的晚间卡、终态失败/被拒与飞书直聊回复弹飞书；普通完成汇报、图片与整理提议仅留网页工作台，纯信息早晚汇总与节点告警静默不发。
       </div>
       <div className="mc-opts-row" style={{ alignItems: 'center', justifyContent: 'space-between' }}>
         <span className="mc-opts-label">启用副线静默</span>

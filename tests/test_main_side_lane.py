@@ -1012,13 +1012,45 @@ class FeishuResponseOnlyModeTest(unittest.TestCase):
             self.assertEqual(len(sent_calls), 2)
             sent_calls.clear()
 
-            # 2. digest.send: suppressed and pending cleared
+            # 2. digest.send: pure informational digest suppressed; evening digest with OPEN memory candidates delivered
             dg = digest.Digest(runtime=runtime, messenger=messenger, voice=voice)
             saved_slots: list[dict] = []
             dg.save = lambda _ctx, **kw: saved_slots.append(kw)
-            dg.send(ctx, 100.0, {"chat_id": "oc_1", "text": "汇总", "key": "k", "card": {}, "tries": 0}, 100.0)
+            dg.send(
+                ctx,
+                100.0,
+                {"chat_id": "oc_1", "text": "汇总", "key": "k", "view": {"done": [{"title": "x"}]}, "card": {}, "tries": 0},
+                100.0,
+            )
             self.assertEqual(sent_calls, [])
             self.assertTrue(saved_slots and saved_slots[-1].get("pending") is None)
+
+            # Evening digest containing an OPEN memory candidate (with 记下 / 不用 buttons) MUST be delivered
+            import json
+            from covey.app import memory_candidates
+            remember_view = {
+                "slot": 200.0,
+                "since": 100.0,
+                "waiting": [],
+                "stale": [],
+                "running": [],
+                "done": [],
+                "remember": [
+                    {"id": "cand-1", "text": "部署前先跑全量", "state": memory_candidates.OPEN},
+                ],
+            }
+            remember_card = digest.digest_card(remember_view)
+            dg.send(
+                ctx,
+                200.0,
+                {"chat_id": "oc_1", "text": "晚间汇总", "key": "k2", "view": remember_view, "card": remember_card, "tries": 0},
+                200.0,
+            )
+            self.assertEqual(len(sent_calls), 1)
+            sent_card_json = json.dumps(sent_calls[0][2].get("card") or {}, ensure_ascii=False)
+            self.assertIn("记下", sent_card_json)
+            self.assertIn("不用", sent_card_json)
+            sent_calls.clear()
 
             # 3. tidy_proposals.send_proposal & tidy_run.send_tidy: suppressed
             tp = tidy_proposals.ProposalCards(runtime, messenger, voice, SimpleNamespace(), SimpleNamespace(), SimpleNamespace())
