@@ -118,6 +118,10 @@ class Steering(SteerForms, SteerReceiptFlow, SteerInterrupt):
         # No card to say it on: the line says where the message goes as well.
         if placement.feishu_quiet() and not str(mid or "").startswith("om_"):
             return
+        if not str(getattr(ctx, "reply_to_message_id", "") or "").startswith("om_"):
+            from covey.app import lane_routing
+            if lane_routing.should_suppress_dm(ctx.state_dir, queued):
+                return
         self.messenger.reply(ctx, chat, notice + (f"；{line}" if line else "") + "。", self.voice.key("queued-notice", mid),
                              voice=self.voice)
 

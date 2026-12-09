@@ -864,6 +864,143 @@ class AcceptanceCriteriaRoutingTest(unittest.TestCase):
                     finally:
                         butler._state = old_state
 
+    def test_side_web_handover_long_turn_cards_reveal_and_silent_partial_finish_no_top_card(self):
+        """Regression for T244 #4810 P1: a long-running side-lane web handover turn on butler root
+        (past CARD_AFTER, COVEY_FEISHU_QUIET=0) must NOT reveal a top-level progress card via Cards.reveal,
+        and TurnDelivery.finish_card under self.silent=True must not claim '已送达'; non-silent controls
+        (butler Feishu direct chat / outside quiet window) still reveal normally."""
+        import time
+        from covey.app.cards import Cards, held_due
+        from covey.app.turn_delivery import TurnDelivery
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            chat = "oc_owner"
+            butler_tid = butler.butler_topic_id(chat)
+            side_tid = "t_side_long_ho"
+            _make_project(state, "projlong1", "副线长轮次", lane="side", threads=[side_tid])
+            _write_topic(state, side_tid, project={"id": "projlong1", "role": projects.MEMBER}, lane="side")
+
+            def _make_cards():
+                created = []
+                stream = SimpleNamespace(
+                    create=lambda _p, j, content, **_kw: (
+                        created.append((j.message_id, content)),
+                        SimpleNamespace(card_id="c_1", message_id="om_card_1", outcome=""),
+                    )[1]
+                )
+                cards = SimpleNamespace(
+                    streaming=True,
+                    stream=stream,
+                    runtime=SimpleNamespace(log=lambda *_a, **_kw: None),
+                    card_facts=lambda *_a, **_kw: None,
+                    speaker_facts=lambda *_a, **_kw: None,
+                    create_streaming_reply=None,
+                    _send_held=None,
+                )
+                cards.create_streaming_reply = lambda c, j, ic, **kw: Cards.create_streaming_reply(cards, c, j, ic, **kw)
+                cards._send_held = lambda c, j, ic, why="": Cards._send_held(cards, c, j, ic, why=why)
+                return cards, created
+
+            def _make_job(mid, *, handover=True):
+                ts = (
+                    turn_source.make(
+                        turn_source.HANDOVER,
+                        asserted_by=turn_source.PARTY_OWNER,
+                        origin={"topic": side_tid, "message_id": f"{web_sync.PREFIX}op-long", "chat": chat},
+                    )
+                    if handover else ""
+                )
+                return SimpleNamespace(
+                    job_id=95,
+                    topic_id=butler_tid,
+                    chat_id=chat,
+                    message_id=mid,
+                    sender_id="ou_owner",
+                    reply_to_message_id="",
+                    card_deferred=True,
+                    card_missing=False,
+                    card_after=0.0,
+                    timings={"backend_requested": time.time() - (butler.CARD_AFTER + 10)},
+                    cancel_requested_at=0.0,
+                    answer_finalized=False,
+                    progress=None,
+                    turn_source=ts,
+                    reaction_message="",
+                    last_card_error="",
+                )
+
+            ctx = _FakeCtx(state_dir=state, profile=mock.Mock(), topic_id=butler_tid, reply_to_message_id="")
+            env_vars = {"COVEY_PROJECTS": "1", "COVEY_BUTLER": "1", "COVEY_SIDE_QUIET": "1", "COVEY_FEISHU_QUIET": "0"}
+            with mock.patch.dict(os.environ, env_vars, clear=False):
+                old_state = butler._state
+                butler.configure_state(state)
+                try:
+                    # 1) Side-lane web handover in quiet window with COVEY_FEISHU_QUIET=0 -> 0 top progress cards
+                    with mock.patch("covey.core.lanes.in_quiet_window", return_value=True):
+                        cards_q, created_q = _make_cards()
+                        job_q = _make_job(f"{web_sync.PREFIX}handover-long1", handover=True)
+                        self.assertTrue(held_due(job_q))
+                        self.assertFalse(Cards.reveal(cards_q, ctx, job_q, "执行中"))
+                        self.assertEqual(created_q, [])
+                        self.assertIsNone(job_q.progress)
+                        self.assertFalse(job_q.card_deferred)
+                        # Direct create_streaming_reply also suppressed
+                        self.assertIsNone(Cards.create_streaming_reply(cards_q, ctx, job_q, "执行中"))
+                        self.assertEqual(created_q, [])
+                        self.assertFalse(job_q.card_missing)
+
+                        # Control A: direct Feishu butler turn in quiet window -> reveals normally (1 card)
+                        cards_dm, created_dm = _make_cards()
+                        job_dm = _make_job("om_butler_long_dm", handover=False)
+                        self.assertTrue(Cards.reveal(cards_dm, ctx, job_dm, "执行中"))
+                        self.assertEqual(len(created_dm), 1)
+                        self.assertIsNotNone(job_dm.progress)
+
+                    # Control B: side-lane web handover OUTSIDE quiet window -> reveals normally (1 card)
+                    with mock.patch("covey.core.lanes.in_quiet_window", return_value=False):
+                        cards_out, created_out = _make_cards()
+                        job_out = _make_job(f"{web_sync.PREFIX}handover-long2", handover=True)
+                        self.assertTrue(Cards.reveal(cards_out, ctx, job_out, "执行中"))
+                        self.assertEqual(len(created_out), 1)
+
+                    # 2) TurnDelivery.finish_card with self.silent=True and partial failed result must not say '已送达'
+                    painted_texts = []
+                    job_p = _make_job(f"{web_sync.PREFIX}handover-long3", handover=True)
+                    job_p.progress = SimpleNamespace(card_id="c_p", message_id="om_p", outcome="")
+                    td_stub = SimpleNamespace(
+                        job=job_p,
+                        ctx=ctx,
+                        turn=SimpleNamespace(status="failed", status_message="未全部完成", final_text="部分正文"),
+                        prefix="codex",
+                        cards=SimpleNamespace(
+                            render_stream_final=lambda _j, txt, **_kw: (painted_texts.append(txt), {"body": txt})[1],
+                            exceeds_stream_card_limit=lambda _c: False,
+                            finish_result_controls=lambda *_a, **_kw: None,
+                        ),
+                        runtime=SimpleNamespace(log=lambda *_a, **_kw: None),
+                        record_job_state=lambda *_a, **_kw: None,
+                        send_text=lambda *_a, **_kw: False,
+                        in_place=False,
+                        silent=True,
+                        cut=False,
+                        listed=False,
+                        retry=None,
+                        bare=lambda: False,
+                        refused=lambda: False,
+                        _paint=lambda *_a, **_kw: True,
+                    )
+                    with mock.patch("covey.app.turn_delivery.butler_reply.show_dropped", return_value=False), \
+                         mock.patch("covey.app.turn_delivery.butler_reply.say_outcome"), \
+                         mock.patch("covey.app.turn_delivery.close_streaming_reply_async"), \
+                         mock.patch("covey.core.lanes.in_quiet_window", return_value=True):
+                        TurnDelivery.finish_card(td_stub, True, "failed", {"body": "部分正文"}, True, False)
+                    self.assertEqual(len(painted_texts), 1)
+                    self.assertNotIn("已送达", painted_texts[0])
+                    self.assertIn("仅留存在网页工作台", painted_texts[0])
+                finally:
+                    butler._state = old_state
+
     def test_side_lead_background_image_suppressed_from_dm_top(self):
         """Regression for blocker 1: side-lane lead wake-up images (urgent=False) must NOT leak to DM top level."""
         with tempfile.TemporaryDirectory() as tmp:

@@ -79,6 +79,15 @@ def held_due(job) -> bool:
     return time.time() - begun >= job.card_after or held_steps(job)
 
 
+def _suppress_top_card(ctx: BridgeContext, job: ReplyJob) -> bool:
+    """Whether creating/revealing a task card for ``job`` would push a top-level Feishu card during side-lane quiet hours."""
+    reply_to = str(getattr(ctx, "reply_to_message_id", "") or getattr(job, "reply_to_message_id", "") or "")
+    if reply_to.startswith("om_"):
+        return False
+    from covey.app import lane_routing
+    return lane_routing.should_suppress_dm(ctx.state_dir, job)
+
+
 class Cards:
     """One Harness's card writes.
 
@@ -119,6 +128,9 @@ class Cards:
         """``job``'s task card, its body ``initial_content``; ``status``: its status line, when not 等待处理 (a queued
         card's, app/submission.py queued_line)."""
         if not self.streaming:
+            return None
+        if _suppress_top_card(ctx, job):
+            job.card_missing = False
             return None
         self.card_facts(ctx, job)
         self.speaker_facts(ctx, job)
@@ -328,6 +340,9 @@ class Cards:
             return False
         if placement.cardless(ctx.state_dir, job):
             return False  # A lead's turn, whoever started it (core/placement.py Row.task_card): its 专项卡 says what it does.
+        if _suppress_top_card(ctx, job):
+            job.card_deferred = False
+            return False
         return self._send_held(ctx, job, content)
 
     def reveal_held(self, ctx: BridgeContext, job: ReplyJob, why: str) -> bool:
@@ -336,6 +351,9 @@ class Cards:
         its answer did not go out ("undelivered", app/turn_delivery.py), and what follows is said on it as on any task
         card. Never for a butler turn's (its own way, app/quiet_delivery.py). Whether it went out; never raises."""
         if not quick_held(job):
+            return False
+        if _suppress_top_card(ctx, job):
+            job.card_deferred = False
             return False
         try:
             return self._send_held(ctx, job, "", why=why)
@@ -378,6 +396,9 @@ class Cards:
         address as ``reveal`` gives it. Not for a task stopping or delivering, nor one whose card was given up for
         text (StreamingCard.replace_card)."""
         if not getattr(job, "card_missing", False) or job.cancel_requested_at or job.answer_finalized:
+            return False
+        if _suppress_top_card(ctx, job):
+            job.card_missing = False
             return False
         now = time.monotonic()
         if job.card_resends >= CARD_RESENDS or now < job.card_resend_after:

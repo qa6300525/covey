@@ -451,7 +451,7 @@ class TurnDelivery(AnswerParts, QuietDelivery):
         if not delivered and turn.status == "failed" and self.bare():
             self.undelivered_notice(execution_status)
         if job.progress and delivered and (standalone_verified or standalone_question) and turn.status != "failed" \
-                and not self.in_place:
+                and not self.in_place and not self.silent:
             # Only a confirmed delivery (including question controls) may say sent.
             note, lead = self.delivered_note(ASKED_ELSEWHERE if turn.status == "waiting_user" else DELIVERED_ELSEWHERE)
             if self.answer_message and turn.status != "waiting_user" and \
@@ -467,10 +467,13 @@ class TurnDelivery(AnswerParts, QuietDelivery):
             if lead and job.progress:
                 self.show_lead(lead, shown is True)
         elif job.progress and delivered and standalone_verified and execution_status == "failed":
+            partial_note = (
+                "本轮未全部完成；已保存的主任务回复仅留存在网页工作台，原生会话不可续接。"
+                if self.silent else
+                "本轮未全部完成；已保存的主任务回复已送达，原生会话不可续接。"
+            )
             try:
-                self._paint(cards.render_stream_final(job,
-                        "本轮未全部完成；已保存的主任务回复已送达，原生会话不可续接。",
-                        status="failed"), "result-delivered")
+                self._paint(cards.render_stream_final(job, partial_note, status="failed"), "result-delivered")
             except Exception as exc:
                 runtime.log("partial delivery receipt update failed: " + type(exc).__name__)
         # A quiet butler turn's refusal is said at the top level as its failure is (D1).
