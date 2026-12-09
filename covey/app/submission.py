@@ -412,6 +412,11 @@ class Submission:
             return  # The queued card says all of it and changes with the message; no second notice.
         if steering:
             return  # What became of it is said next (Steering.steer_queued_job), not that it is queued.
+        reply_to = str(getattr(ctx, "reply_to_message_id", "") or getattr(job, "reply_to_message_id", "") or "")
+        if not reply_to.startswith("om_"):
+            from covey.app import lane_routing
+            if lane_routing.should_suppress_dm(ctx.state_dir, job):
+                return
         if card_notice:
             # The card should exist: say it is missing and what that costs, not just "queued".
             notice = card_notice

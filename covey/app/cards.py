@@ -321,6 +321,8 @@ class Cards:
                     return True
                 self.update_job_streaming_reply(ctx, job, " ", force=True, allow_replacement=True,
                                                 idempotency_prefix=f"{self.harness.spec.idempotency_prefix}-progress")
+                if not job.progress:
+                    return False
             self.relabel_steer(ctx, job)  # The answer came before the first line (_start_top relabels it then).
             return self.stream.update_activity(ctx.profile, job.progress, content)
 
@@ -328,8 +330,8 @@ class Cards:
         """The batch action that gives a queued card's 现在补给 #N (StreamingReply.steer_label) back its 补充, once its own
         task runs: a click supplements that task now. None for every other card. The caller holds the card lock."""
         progress = job.progress
-        if (not getattr(progress, "steer_label", "") or not job.execution_started or job.action_controls_removed
-                or progress.disabled):
+        if (not progress or not getattr(progress, "steer_label", "") or not job.execution_started
+                or job.action_controls_removed or progress.disabled):
             return None
         return update(steer_button(job))
 

@@ -1206,6 +1206,203 @@ class AcceptanceCriteriaRoutingTest(unittest.TestCase):
                 finally:
                     butler._state = old_state
 
+    def test_side_quiet_transition_boundaries_and_synthetic_root_submission(self):
+        """Regression for T244 #4838 (4 items):
+        1) StreamingCard.create re-checks _suppress_top AFTER create_card returns (crossing into quiet window).
+        2) StreamingCard._send_elsewhere re-checks _suppress_top AFTER 'again' fails before trying 'top'.
+        3) Cards.update_card_activity handles job.progress cleared to None by silent replace_card without AttributeError.
+        4) Submissions.publish_submission suppresses top-level missing-card/queued text for synthetic-root
+           quiet-topic-web-* side-lane turns during quiet hours, while still sending outside quiet hours."""
+        from covey.app.cards import Cards
+        from covey.app.submission import Submission
+        from covey.app.task_card import StreamingReply
+        from covey.core.jobs import BridgeReplyJob
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            chat = "oc_owner"
+            butler_tid = butler.butler_topic_id(chat)
+            side_tid = "quiet-topic-web-1"
+            _make_project(state, "projedge1", "副线边界回归", lane="side", threads=[side_tid])
+            _write_topic(state, side_tid, project={"id": "projedge1", "role": projects.MEMBER}, lane="side")
+
+            env_vars = {"COVEY_PROJECTS": "1", "COVEY_BUTLER": "1", "COVEY_SIDE_QUIET": "1", "COVEY_FEISHU_QUIET": "0"}
+            with mock.patch.dict(os.environ, env_vars, clear=False):
+                old_state = butler._state
+                butler.configure_state(state)
+                try:
+                    # --- 1) Crossing into quiet window during CardKit create_card ---
+                    quiet_flag = {"on": False}
+                    sent_1 = []
+
+                    def _create_flips_quiet(_profile, _card):
+                        quiet_flag["on"] = True
+                        return {"data": {"card_id": "c_cross_1"}}
+
+                    def _send_1(_p, _c, cid, key, *, reply_to_message_id="", voice=None):
+                        sent_1.append((cid, key, reply_to_message_id))
+                        return (f"om_{cid}", False)
+
+                    harness = SimpleNamespace(
+                        name="codex",
+                        backend=SimpleNamespace(),
+                        spec=SimpleNamespace(idempotency_prefix="codex-lark", title="Codex"),
+                        voice=SimpleNamespace(safe_key=lambda k: k, key=lambda kind, mid: f"{kind}-{mid}"),
+                    )
+                    runtime = SimpleNamespace(state_dir=state, log=lambda *_a, **_kw: None)
+                    cards_1 = Cards(
+                        harness,
+                        runtime=runtime,
+                        messenger=SimpleNamespace(
+                            create_card=_create_flips_quiet,
+                            send_card=_send_1,
+                            send_message=lambda *_a, **_kw: True,
+                        ),
+                        record_job_state=lambda *_a, **_kw: None,
+                    )
+                    job_1 = BridgeReplyJob(
+                        job_id=101, user_text="跨窗口创建", chat_id=chat,
+                        message_id=f"{web_sync.PREFIX}handover-cross-1", timeout=60,
+                        topic_id=butler_tid, sender_id="ou_owner", reply_to_message_id="",
+                    )
+                    job_1.turn_source = turn_source.make(
+                        turn_source.HANDOVER,
+                        asserted_by=turn_source.PARTY_OWNER,
+                        origin={"topic": side_tid, "message_id": f"{web_sync.PREFIX}op-c1", "chat": chat},
+                    )
+                    with mock.patch("covey.core.lanes.in_quiet_window", side_effect=lambda *_a, **_kw: quiet_flag["on"]):
+                        self.assertIsNone(cards_1.stream.create(None, job_1, "开始执行"))
+                    self.assertEqual(sent_1, [])
+
+                    # --- 2) Crossing into quiet window during _send_elsewhere 'again' retry ---
+                    quiet_flag_2 = {"on": False}
+                    sent_2 = []
+                    refusal_2200 = SimpleNamespace(
+                        code="2200", category="bad_request", detail="Something went wrong",
+                        ambiguous=False, retryable=False,
+                    )
+
+                    def _send_2(_p, _c, cid, key, *, reply_to_message_id="", voice=None):
+                        sent_2.append((cid, key, reply_to_message_id))
+                        if key.endswith("-again"):
+                            quiet_flag_2["on"] = True
+                            return ("", False)
+                        if reply_to_message_id:
+                            return ("", False)
+                        return (f"om_top_{cid}", False)
+
+                    cards_2 = Cards(
+                        harness,
+                        runtime=runtime,
+                        messenger=SimpleNamespace(
+                            create_card=lambda _p, _c: {"data": {"card_id": "c_cross_2"}},
+                            send_card=_send_2,
+                            send_message=lambda *_a, **_kw: True,
+                        ),
+                        record_job_state=lambda *_a, **_kw: None,
+                    )
+                    job_2 = BridgeReplyJob(
+                        job_id=102, user_text="跨窗口重试", chat_id=chat,
+                        message_id=f"{web_sync.PREFIX}op-cross-2", timeout=60,
+                        topic_id=side_tid, sender_id="ou_owner", reply_to_message_id="om_thread_root_2",
+                    )
+                    with mock.patch("covey.app.task_card.last_failure", return_value=refusal_2200), \
+                         mock.patch("covey.core.lanes.in_quiet_window", side_effect=lambda *_a, **_kw: quiet_flag_2["on"]):
+                        self.assertIsNone(cards_2.stream.create(None, job_2, "开始执行"))
+                    self.assertEqual([item for item in sent_2 if not item[2]], [])
+                    self.assertEqual(len([item for item in sent_2 if item[2] == "om_thread_root_2"]), 2)
+
+                    # --- 3) Real Cards.update_card_activity when silent replace_card clears job.progress ---
+                    sent_3_cards = []
+                    sent_3_texts = []
+                    cards_3 = Cards(
+                        harness,
+                        runtime=runtime,
+                        messenger=SimpleNamespace(
+                            create_card=lambda _p, _c: {"data": {"card_id": "c_never"}},
+                            send_card=lambda *a, **kw: (sent_3_cards.append(a), ("om_never", False))[1],
+                            send_message=lambda *a, **kw: (sent_3_texts.append(a), True)[1],
+                            patch_card=lambda *_a, **_kw: None,
+                        ),
+                        record_job_state=lambda *_a, **_kw: None,
+                    )
+                    job_3 = BridgeReplyJob(
+                        job_id=103, user_text="进度刷新", chat_id=chat,
+                        message_id=f"{web_sync.PREFIX}handover-act-1", timeout=60,
+                        topic_id=butler_tid, sender_id="ou_owner", reply_to_message_id="",
+                        progress=StreamingReply(card_id="c_old_3", message_id="om_old_3"),
+                    )
+                    job_3.body_clear_pending = True
+                    job_3.turn_source = turn_source.make(
+                        turn_source.HANDOVER,
+                        asserted_by=turn_source.PARTY_OWNER,
+                        origin={"topic": side_tid, "message_id": f"{web_sync.PREFIX}op-c3", "chat": chat},
+                    )
+                    ctx_3 = _FakeCtx(state_dir=state, profile=None, topic_id=butler_tid, reply_to_message_id="")
+
+                    def _fail_update(_self, _p, prog, _content, force=False):
+                        prog.update_failures += 1
+                        return False
+
+                    with mock.patch("covey.core.lanes.in_quiet_window", return_value=True), \
+                         mock.patch.object(cards_3, "_start_top", return_value=False), \
+                         mock.patch("covey.app.task_card.StreamingCard.update", autospec=True, side_effect=_fail_update):
+                        self.assertFalse(cards_3.update_card_activity(ctx_3, job_3, "执行中"))
+                    self.assertIsNone(job_3.progress)
+                    self.assertIsNone(cards_3.steer_relabel(job_3))
+                    self.assertEqual(sent_3_cards, [])
+                    self.assertEqual(sent_3_texts, [])
+
+                    # --- 4) Submission.publish_submission on synthetic-root quiet-topic-web-* ---
+                    def _run_publish(*, in_quiet: bool):
+                        replies = []
+                        sub = Submission.__new__(Submission)
+                        sub.harness = harness
+                        sub.voice = harness.voice
+                        sub.runtime = SimpleNamespace(
+                            state_dir=state,
+                            log=lambda *_a, **_kw: None,
+                            enqueue_reply_job=lambda *_a, **_kw: None,
+                            unregister_reply_job=lambda *_a, **_kw: None,
+                            jobs=SimpleNamespace(queue=SimpleNamespace(qsize=lambda: 0), register=lambda *_a, **_kw: None),
+                        )
+                        sub.messenger = SimpleNamespace(
+                            reply=lambda _ctx, _chat, text, key, **_kw: replies.append((text, key)),
+                        )
+                        sub.cards = Cards(
+                            harness,
+                            runtime=sub.runtime,
+                            messenger=SimpleNamespace(
+                                create_card=lambda *_a, **_kw: None,
+                                send_card=lambda *_a, **_kw: ("", False),
+                                send_message=lambda *_a, **_kw: True,
+                            ),
+                            record_job_state=lambda *_a, **_kw: None,
+                        )
+                        sub.controls = SimpleNamespace(
+                            prepare_waiting_answer=lambda *_a, **_kw: None,
+                            confirm_waiting_answer=lambda *_a, **_kw: None,
+                            not_queued=lambda *_a, **_kw: None,
+                        )
+                        sub.record_job_state = lambda *_a, **_kw: None
+                        job_4 = BridgeReplyJob(
+                            job_id=104, user_text="网页发一句话", chat_id=chat,
+                            message_id=f"{web_sync.PREFIX}op-sub-{'q' if in_quiet else 'o'}", timeout=60,
+                            topic_id=side_tid, sender_id="ou_owner", reply_to_message_id="",
+                        )
+                        ctx_4 = _FakeCtx(state_dir=state, profile=None, topic_id=side_tid, reply_to_message_id="")
+                        plan = {"ahead": 0, "jobs_ahead": [], "capacity_full": False, "steer": False, "follow_up": False}
+                        with mock.patch("covey.core.lanes.in_quiet_window", return_value=in_quiet), \
+                             mock.patch("covey.app.submission.prestart_runner"), \
+                             mock.patch("covey.core.placement.quiet", return_value=False):
+                            sub.publish_submission(ctx_4, job_4, plan)
+                        return replies
+
+                    self.assertEqual(_run_publish(in_quiet=True), [])
+                    self.assertEqual(len(_run_publish(in_quiet=False)), 1)
+                finally:
+                    butler._state = old_state
+
     def test_side_lead_background_image_suppressed_from_dm_top(self):
         """Regression for blocker 1: side-lane lead wake-up images (urgent=False) must NOT leak to DM top level."""
         with tempfile.TemporaryDirectory() as tmp:

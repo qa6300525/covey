@@ -364,6 +364,8 @@ class StreamingCard:
                 self.log(f"task card rejected job=#{job.job_id}; retrying with only the stop control")
                 essential = True
                 continue
+            if self._suppress_top(job):
+                return None
             key = f"{self.idempotency_prefix}-stream-card-{job.message_id}-{attempt}"
             message_id, retry_invalid_card = self.send_card(
                 profile,
@@ -390,10 +392,10 @@ class StreamingCard:
             job.last_card_error = card_error(failure, "")
             return ""
         refused = card_error(failure, "")
-        targets = (("again", job.reply_to_message_id, "回复重发"),)
-        if not self._suppress_top(job, target=""):
-            targets += (("top", "", "改发到会话顶层"),)
-        for suffix, target, where in targets:
+        for suffix, target, where in (("again", job.reply_to_message_id, "回复重发"),
+                                      ("top", "", "改发到会话顶层")):
+            if suffix == "top" and self._suppress_top(job, target=""):
+                break
             message_id, _ = self.send_card(profile, job.chat_id, card_id, f"{key}-{suffix}",
                                            reply_to_message_id=target)
             if message_id:
