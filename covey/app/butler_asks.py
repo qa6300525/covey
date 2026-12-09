@@ -273,18 +273,29 @@ def hand_on(gateway, job, ctx, record, ask) -> None:
         if app is None:
             outcome = "no_butler"
         else:
-            stage = "uncertain"
-            message = gateway.messenger.send_text(base.profile, chat, text,
-                                                  gateway.voice.safe_key(f"butler-ask-{path.stem[:24]}"))
-            if not message:
-                failure = last_failure()
-                outcome = "failed" if failure is not None and not failure.ambiguous else "uncertain"
-            else:
-                stage, mine = "not_queued", {**mine, "message_id": message, "sent_at": time.time()}
+            from covey.app import lane_routing
+            suppress_dm = lane_routing.should_suppress_dm(state, record, topic_id=topic)
+            if suppress_dm:
+                stage = "not_queued"
+                message = f"{WEB_PREFIX}handover-{path.stem[:24]}"
+                mine = {**mine, "message_id": message, "sent_at": time.time(), "dm_suppressed": True}
                 write_json(path, {**mine, "state": "sent"}, ensure_ascii=False, indent=2)
                 queued = queue_turn(gateway, base, app, chat, message, text, owner, topic,
                                     str(record.get("message_id") or ""), prompt=prompt)
                 outcome = "" if queued is not None else "not_queued"
+            else:
+                stage = "uncertain"
+                message = gateway.messenger.send_text(base.profile, chat, text,
+                                                      gateway.voice.safe_key(f"butler-ask-{path.stem[:24]}"))
+                if not message:
+                    failure = last_failure()
+                    outcome = "failed" if failure is not None and not failure.ambiguous else "uncertain"
+                else:
+                    stage, mine = "not_queued", {**mine, "message_id": message, "sent_at": time.time()}
+                    write_json(path, {**mine, "state": "sent"}, ensure_ascii=False, indent=2)
+                    queued = queue_turn(gateway, base, app, chat, message, text, owner, topic,
+                                        str(record.get("message_id") or ""), prompt=prompt)
+                    outcome = "" if queued is not None else "not_queued"
     except Exception as exc:  # noqa: BLE001 - said in the topic as what became of it
         gateway.runtime.log(f"butler ask raised job=#{record.get('job_id')} as {stage}: "
                             f"{type(exc).__name__}: {str(exc)[:200]}")

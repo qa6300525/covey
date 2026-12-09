@@ -8,7 +8,8 @@ from covey.core.jobs import find_job_record, job_field
 from covey.core.state import read_object
 from covey.core.topics import set_topic_lane, topic_lane
 
-_OWNER_INTERACTIVE_PREFIXES = ("note-", "ask-", "triage-fix-", "edit-", "requeue-")
+_OWNER_INTERACTIVE_PREFIXES = ("note-", "ask-", "triage-fix-", "edit-", "requeue-", "feishu-recover-")
+_NON_FEISHU_ANSWER_PREFIXES = ("web-", "main-", "lead-")
 _BACKGROUND_PREFIXES = (projects.WAKE_PREFIX, revisits.PREFIX, "collab-")
 
 
@@ -60,17 +61,21 @@ def sync_project_topics_lane(state_dir, record: dict | None, lane: str) -> int:
 def _is_feishu_owner_answer(state_dir: Path, token: str) -> bool:
     """Whether ``answer-<token>`` came from a direct Feishu owner interaction (card click / reply).
 
-    Triage-answered questions and web/synthetic (``web-`` / ``main-``) submissions return False so they stay
-    quiet in Feishu during the side-lane quiet window.
+    Triage-answered/in-flight-lead questions and non-Feishu (``web-`` / ``main-`` / ``lead-``) submissions
+    return False immediately based on persisted ``answer_event`` / triage state so they stay quiet in
+    Feishu during the side-lane quiet window.
     """
     if not token:
         return False
     question = read_object(state_dir / "questions" / f"{token}.json")
     triage = question.get("triage")
-    if isinstance(triage, dict) and str(triage.get("state") or "") == "answered":
-        return False
+    if isinstance(triage, dict):
+        if str(triage.get("state") or "") == "answered":
+            return False
+        if triage.get("answering"):
+            return False
     answer_event = str(question.get("answer_event") or "")
-    if answer_event.startswith(("web-", "main-")):
+    if answer_event.startswith(_NON_FEISHU_ANSWER_PREFIXES):
         return False
     return True
 

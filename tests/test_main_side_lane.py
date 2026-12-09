@@ -456,6 +456,157 @@ class AcceptanceCriteriaRoutingTest(unittest.TestCase):
                     self.assertTrue(lane_routing.owner_initiated_turn(state, job), label)
                     self.assertFalse(lane_routing.should_suppress_dm(state, job, now=MON_QUIET), label)
 
+    def test_web_handover_ask_butler_skips_feishu_top_send_under_side_quiet(self):
+        """Regression for T244 #4789 P1: side-lane web turn ask_butler hand_on must skip Feishu top-level
+        send_text during quiet window while preserving handover record, butler history (web visibility), and turn."""
+        from covey.app import butler_asks
+        from covey.core.state import read_object
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            chat = "oc_owner"
+            topic = "t_side_ho_web"
+            butler_tid = butler.butler_topic_id(chat)
+            _make_project(state, "projho1", "副线交接", lane="side", threads=[topic])
+            _write_topic(state, topic, project={"id": "projho1", "role": projects.MEMBER}, lane="side")
+            butler_hist = state / "topics" / butler_tid / "history.jsonl"
+            butler_hist.parent.mkdir(parents=True, exist_ok=True)
+
+            queued_jobs = []
+            fake_submission = SimpleNamespace(
+                event_context=lambda _base, ev: SimpleNamespace(
+                    topic_id=butler_tid, history_path=butler_hist, state_dir=state, profile="p"
+                ),
+                enqueue_chat_job=lambda target, text, c, mid, **kw: (
+                    queued_jobs.append((mid, text, kw.get("source"))),
+                    SimpleNamespace(message_id=mid, job_id=77),
+                )[1],
+            )
+            fake_app = SimpleNamespace(
+                harness=SimpleNamespace(context=SimpleNamespace(state_dir=state, profile="p")),
+                submission=fake_submission,
+            )
+            send_text = mock.Mock(return_value="om_handover_sent")
+            access = SimpleNamespace(
+                spaces=SimpleNamespace(personal_groups=()),
+                owner_turn=lambda *_a, **_kw: True,
+                agent_chat=lambda *_a, **_kw: True,
+                notify_chat=lambda: chat,
+                owner_chat=lambda: chat,
+                is_owner=lambda *_a, **_kw: True,
+            )
+            gateway = SimpleNamespace(
+                runtime=SimpleNamespace(log=lambda *_a, **_kw: None, owner_open_id="ou_owner", access=access),
+                topics=SimpleNamespace(default="codex", apps={"codex": fake_app}),
+                butler=SimpleNamespace(app_for=lambda *_a, **_kw: fake_app, keep_topic=lambda *_a, **_kw: "codex"),
+                messenger=SimpleNamespace(send_text=send_text, send_message=mock.Mock()),
+                voice=SimpleNamespace(safe_key=lambda k: k, key=lambda *a: "-".join(str(x) for x in a)),
+            )
+            ctx = SimpleNamespace(state_dir=state, profile="p")
+            ask = {"ask": "帮我把这个副线收尾交给管家", "why": "网页触发"}
+
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1", "COVEY_BUTLER": "1", "COVEY_FEISHU_QUIET": "0"}), \
+                 mock.patch("covey.core.lanes.in_quiet_window", return_value=True):
+                # 1) Web-initiated side-lane turn -> 0 Feishu send_text, record & web history & butler turn preserved
+                web_rec = {
+                    "key": "web-ho-1#10", "job_id": 10, "topic_id": topic,
+                    "chat_id": chat, "message_id": f"{web_sync.PREFIX}ho-1", "status": "done",
+                    "verified_reply_authorized": True,
+                }
+                butler_asks.hand_on(gateway, SimpleNamespace(job_id=10), ctx, web_rec, ask)
+                self.assertEqual(send_text.call_count, 0)
+                saved = read_object(butler_asks.record_path(state, web_rec["key"]))
+                self.assertEqual(saved.get("state"), "sent")
+                self.assertTrue(saved.get("dm_suppressed"))
+                self.assertTrue(str(saved.get("butler_job") or ""))
+                self.assertEqual(len(queued_jobs), 1)
+                self.assertIn("帮我把这个副线收尾交给管家", butler_hist.read_text(encoding="utf-8"))
+
+                # 2) Control: direct Feishu turn on same side topic -> Feishu send_text called once
+                om_rec = {
+                    "key": "om_ho_2#11", "job_id": 11, "topic_id": topic,
+                    "chat_id": chat, "message_id": "om_ho_2", "sender_id": "ou_owner", "status": "done",
+                    "verified_reply_authorized": True,
+                }
+                ask2 = {"ask": "飞书直聊转给管家另一件事", "why": "飞书触发"}
+                butler_asks.hand_on(gateway, SimpleNamespace(job_id=11), ctx, om_rec, ask2)
+                self.assertEqual(send_text.call_count, 1)
+
+    def test_feishu_recovery_card_click_allowed_while_web_recover_suppressed(self):
+        """Regression for T244 #4789 P2: Feishu recovery card click (task_action) must preserve Feishu origin
+        and be allowed during side quiet window, while web recover- stays suppressed."""
+        from covey.app.task_controls import TaskControls
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            topic = "t_side_recover"
+            _make_project(state, "projrec1", "副线恢复", lane="side", threads=[topic])
+            _write_topic(state, topic, project={"id": "projrec1", "role": projects.MEMBER}, lane="side")
+
+            captured_mids = []
+            controls = SimpleNamespace(
+                retry_topic=lambda _ctx, _chat, mid, job_id=None: (captured_mids.append(mid), "已重新入队")[1],
+                messenger=SimpleNamespace(reply=mock.Mock()),
+                voice=SimpleNamespace(key=lambda *a: "-".join(str(x) for x in a)),
+            )
+            ctx = SimpleNamespace(topic_id=topic)
+            event = {
+                "chat_id": "oc_owner",
+                "event_id": "evt_feishu_retry_99",
+                "action_value": {"kind": "bridge_job_retry", "topic_id": topic, "job_id": 42},
+            }
+            with mock.patch("covey.app.task_controls.after_ack", lambda fn: fn()):
+                TaskControls.task_action(controls, ctx, event)
+            self.assertEqual(len(captured_mids), 1)
+            feishu_retry_job = {"topic_id": topic, "chat_id": "oc_owner", "message_id": captured_mids[0]}
+            web_recover_job = {"topic_id": topic, "chat_id": "oc_owner", "message_id": "recover-op99"}
+
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1", "COVEY_FEISHU_QUIET": "0"}):
+                self.assertTrue(lane_routing.owner_initiated_turn(state, feishu_retry_job))
+                self.assertFalse(lane_routing.should_suppress_dm(state, feishu_retry_job, now=MON_QUIET))
+                self.assertFalse(lane_routing.owner_initiated_turn(state, web_recover_job))
+                self.assertTrue(lane_routing.should_suppress_dm(state, web_recover_job, now=MON_QUIET))
+
+    def test_lead_answer_in_flight_intermediate_state_suppressed_before_triage_settled(self):
+        """Regression for T244 #4789 P2: project lead triage answer (lead-<id>) must be suppressed immediately
+        in the submitting/held intermediate window before triage.state transitions to answered."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            topic = "t_side_lead_ans"
+            _make_project(state, "projlans1", "副线代答", lane="side", threads=[topic])
+            _write_topic(state, topic, project={"id": "projlans1", "role": projects.MEMBER}, lane="side")
+            q_dir = state / "questions"
+            q_dir.mkdir(parents=True, exist_ok=True)
+            # Intermediate window: status=submitting, triage.state still held, answer_event=lead-...
+            write_json(q_dir / "q_lead_mid.json", {
+                "token": "q_lead_mid", "status": "submitting", "answer_event": "lead-req-42",
+                "triage": {"state": "held", "answering": 1700000000.0},
+            })
+            # Pure lead- answer_event without answering timestamp
+            write_json(q_dir / "q_lead_evt.json", {
+                "token": "q_lead_evt", "status": "submitting", "answer_event": "lead-req-43",
+                "triage": {"state": "held"},
+            })
+            # Butler synthetic answer_event (main-...)
+            write_json(q_dir / "q_main_evt.json", {
+                "token": "q_main_evt", "status": "submitting", "answer_event": "main-req-44",
+                "triage": {"state": "shown"},
+            })
+            # Control: direct Feishu card click
+            write_json(q_dir / "q_feishu_ok.json", {
+                "token": "q_feishu_ok", "status": "submitting", "answer_event": "evt_feishu_45",
+                "triage": {"state": "shown"},
+            })
+
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1", "COVEY_FEISHU_QUIET": "0"}):
+                for tok in ("q_lead_mid", "q_lead_evt", "q_main_evt"):
+                    job = {"topic_id": topic, "chat_id": "oc_owner", "message_id": f"answer-{tok}"}
+                    self.assertFalse(lane_routing.owner_initiated_turn(state, job), tok)
+                    self.assertTrue(lane_routing.should_suppress_dm(state, job, now=MON_QUIET), tok)
+                feishu_job = {"topic_id": topic, "chat_id": "oc_owner", "message_id": "answer-q_feishu_ok"}
+                self.assertTrue(lane_routing.owner_initiated_turn(state, feishu_job))
+                self.assertFalse(lane_routing.should_suppress_dm(state, feishu_job, now=MON_QUIET))
+
     def test_side_lead_background_image_suppressed_from_dm_top(self):
         """Regression for blocker 1: side-lane lead wake-up images (urgent=False) must NOT leak to DM top level."""
         with tempfile.TemporaryDirectory() as tmp:

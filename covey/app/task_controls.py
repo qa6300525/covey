@@ -244,6 +244,8 @@ class TaskControls(Redelivery):
             return True
         chat_id = str(event.get("chat_id") or "")
         event_id = str(event.get("event_id") or event.get("message_id") or "")
+        retry_mid = (f"feishu-recover-{event_id}"
+                     if event_id and not event_id.startswith(("feishu-recover-", "om_")) else event_id)
         try:
             job_id = int(raw.get("job_id") or 0)
         except (ValueError, TypeError):
@@ -257,12 +259,12 @@ class TaskControls(Redelivery):
         elif raw.get(relay_stops.RELAY):
             # Its card says what came of it from the records (the retry's task number, or why none): no task number here.
             after_ack(lambda: relay_stops.clicked(self, ctx, event, raw, lambda: (
-                self.retry_topic(ctx, chat_id, event_id, job_id=job_id), None)))
+                self.retry_topic(ctx, chat_id, retry_mid, job_id=job_id), None)))
         else:
             # The new task's card, the old card's update and the reply took 3.5 s in the click, over
             # Feishu's 3 s: all after the acknowledgement. A repeated click's follow-up
             # comes after this one and finds the task queued.
-            after_ack(lambda: reply(self.retry_topic(ctx, chat_id, event_id, job_id=job_id)))
+            after_ack(lambda: reply(self.retry_topic(ctx, chat_id, retry_mid, job_id=job_id)))
         return True
 
     def retired_action(self, ctx, event):
