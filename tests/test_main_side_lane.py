@@ -718,6 +718,152 @@ class AcceptanceCriteriaRoutingTest(unittest.TestCase):
                     self.assertEqual(messenger.send_message.call_count, 0)
                     self.assertEqual(messenger.send_text.call_count, 0)
 
+    def test_side_web_handover_turn_delivery_suppresses_verified_and_partial_failed_top_sends(self):
+        """Regression for T244 #4804 P1: TurnDelivery.deliver / AnswerParts._answer_apart must suppress
+        top-level Feishu sends for side-lane web handover butler turns (both status=done and status=failed
+        with verified_delivery partial reply, under COVEY_FEISHU_QUIET=0 and 1), preserving history for web
+        and delivery_ok=True without triggering redelivery; non-silent controls deliver normally."""
+        from covey.app.turn_delivery import TurnDelivery
+
+        cases = [
+            # (name, origin_lane, origin_mid, turn_status, feishu_quiet, in_quiet, expected_sends)
+            ("side_web_done_fq0", "side", f"{web_sync.PREFIX}op-1", "done", "0", True, 0),
+            ("side_web_done_fq1", "side", f"{web_sync.PREFIX}op-2", "done", "1", True, 0),
+            ("side_web_failed_partial_fq0", "side", f"{web_sync.PREFIX}op-3", "failed", "0", True, 0),
+            ("side_web_failed_partial_fq1", "side", f"{web_sync.PREFIX}op-4", "failed", "1", True, 0),
+            ("butler_feishu_direct", None, "om_direct_1", "done", "0", True, 1),
+            ("main_web_handover", "main", f"{web_sync.PREFIX}op-m1", "done", "0", True, 1),
+            ("side_feishu_handover", "side", "om_side_ho_1", "done", "0", True, 1),
+            ("side_web_outside_quiet", "side", f"{web_sync.PREFIX}op-5", "done", "0", False, 1),
+        ]
+
+        for idx, (name, origin_lane, origin_mid, turn_status, fq_env, in_quiet, expected_sends) in enumerate(cases, 1):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp)
+                chat = "oc_owner"
+                butler_tid = butler.butler_topic_id(chat)
+                origin_tid = f"t_{name}_origin"
+                if origin_lane is not None:
+                    pid = f"projho{idx:02d}"
+                    _make_project(state, pid, f"专项-{name}", lane=origin_lane, threads=[origin_tid])
+                    _write_topic(state, origin_tid, project={"id": pid, "role": projects.MEMBER}, lane=origin_lane)
+                history_path = state / "topics" / butler_tid / "history.jsonl"
+                history_path.parent.mkdir(parents=True, exist_ok=True)
+
+                is_handover = origin_lane is not None
+                job_mid = (f"{web_sync.PREFIX}handover-{name}" if is_handover and origin_mid.startswith(web_sync.PREFIX)
+                           else origin_mid)
+                ts_val = (
+                    turn_source.make(
+                        turn_source.HANDOVER,
+                        asserted_by=turn_source.PARTY_OWNER,
+                        origin={"topic": origin_tid, "message_id": origin_mid, "chat": chat},
+                    )
+                    if is_handover else ""
+                )
+                body = f"已授权结果正文-{name}"
+                verified = SimpleNamespace(
+                    text=body,
+                    fingerprint=f"fp-{name}",
+                    kind="final_answer",
+                    source="test",
+                    authoritative=True,
+                )
+                job = SimpleNamespace(
+                    job_id=90,
+                    topic_id=butler_tid,
+                    chat_id=chat,
+                    message_id=job_mid,
+                    sender_id="ou_owner",
+                    reply_to_message_id="",
+                    user_text="交接任务",
+                    progress=None,
+                    answer_finalized=False,
+                    checkpoint_path="",
+                    checkpoint_question_deferred=False,
+                    checkpoint_question_error="",
+                    checkpoint_question_registration_pending=False,
+                    paused_question_delivery=None,
+                    turn_source=ts_val,
+                    reaction_message="",
+                    top_message="",
+                    card_deferred=False,
+                    tool_trace=None,
+                )
+                ctx = _FakeCtx(
+                    state_dir=state,
+                    profile=mock.Mock(),
+                    topic_id=butler_tid,
+                    reply_to_message_id="",
+                    history_path=history_path,
+                )
+                turn = SimpleNamespace(
+                    status=turn_status,
+                    status_message="未全部完成" if turn_status == "failed" else "已完成",
+                    final_text=body,
+                    allow_resume=False,
+                    verified_delivery=verified,
+                    verified_outcome=SimpleNamespace(
+                        status="failed" if turn_status == "failed" else "completed",
+                        notice=lambda **_kw: ("本轮未全部完成" if turn_status == "failed" else ""),
+                    ),
+                    outcome=SimpleNamespace(error_code="partial" if turn_status == "failed" else "", policy_event=None),
+                )
+
+                recorded = []
+                def fake_record_job_state(_ctx, _job, status, msg, **kw):
+                    recorded.append((status, msg, kw))
+
+                sent_calls = []
+                def fake_send_text(_ctx, _chat, text, key, **_kw):
+                    sent_calls.append((key, text))
+                    return True
+
+                cards = SimpleNamespace(
+                    render_stream_final=lambda _j, txt, **_kw: {"body": txt},
+                    exceeds_stream_card_limit=lambda _c: False,
+                    body_cut=lambda _j: False,
+                    harness=None,
+                )
+                logs = []
+                runtime = SimpleNamespace(log=logs.append)
+                artifacts = SimpleNamespace(
+                    voice=SimpleNamespace(key=lambda *a: "-".join(str(x) for x in a), safe_key=lambda k: k),
+                    send_result_file=lambda *_a, **_kw: False,
+                )
+                questions = SimpleNamespace(deliver_checkpoint_questions=lambda *_a, **_kw: True)
+                steering = SimpleNamespace(close_task_controls=lambda *_a, **_kw: None)
+
+                env_vars = {
+                    "COVEY_PROJECTS": "1",
+                    "COVEY_BUTLER": "1",
+                    "COVEY_SIDE_QUIET": "1",
+                    "COVEY_FEISHU_QUIET": fq_env,
+                }
+                with mock.patch.dict(os.environ, env_vars, clear=False):
+                    old_state = butler._state
+                    butler.configure_state(state)
+                    try:
+                        with mock.patch("covey.core.lanes.in_quiet_window", return_value=in_quiet), \
+                             mock.patch("covey.app.answer_delivery.saved_send.send_saved",
+                                        side_effect=lambda *_a, **_kw: (sent_calls.append(("saved", body)), (True, "om_ans"))[1]):
+                            td = TurnDelivery(
+                                job, ctx, turn, prefix="codex", cards=cards, runtime=runtime,
+                                artifacts=artifacts, questions=questions, steering=steering,
+                                record_job_state=fake_record_job_state, send_text=fake_send_text,
+                            )
+                            td.deliver(None)
+
+                            self.assertEqual(len(sent_calls), expected_sends, f"{name}: sent={sent_calls} logs={logs}")
+                            # History always preserves the authorized body for web visibility
+                            self.assertTrue(history_path.exists())
+                            self.assertIn(body, history_path.read_text(encoding="utf-8"))
+                            # Final recorded state marks delivery_ok=True so no spurious redelivery is triggered
+                            self.assertTrue(recorded)
+                            self.assertTrue(recorded[-1][2].get("delivery_ok"), f"{name}: recorded={recorded[-1]} logs={logs}")
+                    finally:
+                        butler._state = old_state
+
     def test_side_lead_background_image_suppressed_from_dm_top(self):
         """Regression for blocker 1: side-lane lead wake-up images (urgent=False) must NOT leak to DM top level."""
         with tempfile.TemporaryDirectory() as tmp:

@@ -39,6 +39,12 @@ class AnswerParts:
         # answer goes to the top level as a message of its own, a "你问" link to that message above it.
         row = placement.plan(ctx.state_dir, job).row
         top = row.answer == placement.TOP or not str(getattr(ctx, "reply_to_message_id", "") or "").startswith("om_")
+        if top:
+            from covey.app import lane_routing
+            if lane_routing.should_suppress_dm(ctx.state_dir, job):
+                self.runtime.log(f"side-lane quiet suppressed top-level answer job=#{job.job_id}")
+                sent.delivered = True
+                return
         # In a 话题区's thread it leads with the turn's status, T number and title instead.
         headed = not top and self.headed(row)
         head = saved_send.heads(top, headed, self.ask_block, self.answer_head)
