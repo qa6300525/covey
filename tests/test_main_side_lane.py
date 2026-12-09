@@ -1001,6 +1001,211 @@ class AcceptanceCriteriaRoutingTest(unittest.TestCase):
                 finally:
                     butler._state = old_state
 
+    def test_side_quiet_streaming_card_replace_and_thread_2200_fallback_no_top_leak(self):
+        """Regression for T244 #4822 P1-1 & P1-2:
+        1) replace_card (normal & replacement_limit & failed create) on a side-lane web handover butler turn
+           with no om_ reply anchor must NOT create a new top-level card or send top-level fallback text
+           during quiet hours; controls (outside quiet window / Feishu direct DM) still replace & fallback.
+        2) _send_elsewhere on a side-lane web turn targeting an om_ thread root whose send_card is refused
+           outright (2200) must NOT fall back to ('top', '', '改发到会话顶层') during quiet hours; controls
+           (Feishu direct DM / outside quiet window) still fall back to top level."""
+        from covey.app.cards import Cards
+        from covey.app.task_card import StreamingReply
+        from covey.core.jobs import BridgeReplyJob
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            chat = "oc_owner"
+            butler_tid = butler.butler_topic_id(chat)
+            side_tid = "t_side_card_p1"
+            _make_project(state, "projcard1", "副线卡片兜底", lane="side", threads=[side_tid])
+            _write_topic(state, side_tid, project={"id": "projcard1", "role": projects.MEMBER}, lane="side")
+
+            def _build_cards(*, send_card_fn):
+                created_cards = []
+                sent_cards = []
+                sent_texts = []
+
+                def _create_card(_profile, _card):
+                    cid = f"c_{len(created_cards) + 1}"
+                    created_cards.append(cid)
+                    return {"data": {"card_id": cid}}
+
+                def _send_card(profile, chat_id, card_id, key, *, reply_to_message_id="", voice=None):
+                    sent_cards.append((card_id, key, reply_to_message_id))
+                    return send_card_fn(card_id, key, reply_to_message_id)
+
+                def _send_message(profile, chat_id, text, key, *, reply_to_message_id="", voice=None):
+                    sent_texts.append((text, reply_to_message_id))
+                    return True
+
+                harness = SimpleNamespace(
+                    spec=SimpleNamespace(idempotency_prefix="codex-lark", title="Codex"),
+                    voice=SimpleNamespace(safe_key=lambda k: k),
+                )
+                runtime = SimpleNamespace(state_dir=state, log=lambda *_a, **_kw: None)
+                messenger = SimpleNamespace(
+                    create_card=_create_card,
+                    send_card=_send_card,
+                    send_message=_send_message,
+                )
+                cards = Cards(harness, runtime=runtime, messenger=messenger, record_job_state=lambda *_a, **_kw: None)
+                return cards, created_cards, sent_cards, sent_texts
+
+            def _handover_job(mid, *, replacements=0):
+                job = BridgeReplyJob(
+                    job_id=96,
+                    user_text="继续处理",
+                    chat_id=chat,
+                    message_id=mid,
+                    timeout=60,
+                    topic_id=butler_tid,
+                    sender_id="ou_owner",
+                    reply_to_message_id="",
+                    progress=StreamingReply(card_id="c_old", message_id="om_old"),
+                    stream_replacements=replacements,
+                )
+                job.turn_source = turn_source.make(
+                    turn_source.HANDOVER,
+                    asserted_by=turn_source.PARTY_OWNER,
+                    origin={"topic": side_tid, "message_id": f"{web_sync.PREFIX}op-p1", "chat": chat},
+                )
+                return job
+
+            def _dm_butler_job(mid, *, replacements=0):
+                return BridgeReplyJob(
+                    job_id=97,
+                    user_text="主人直聊",
+                    chat_id=chat,
+                    message_id=mid,
+                    timeout=60,
+                    topic_id=butler_tid,
+                    sender_id="ou_owner",
+                    reply_to_message_id="",
+                    progress=StreamingReply(card_id="c_old_dm", message_id="om_old_dm"),
+                    stream_replacements=replacements,
+                )
+
+            def _side_thread_job(mid):
+                return BridgeReplyJob(
+                    job_id=98,
+                    user_text="网页触发副线",
+                    chat_id=chat,
+                    message_id=mid,
+                    timeout=60,
+                    topic_id=side_tid,
+                    sender_id="ou_owner",
+                    reply_to_message_id="om_thread_root_1",
+                )
+
+            env_vars = {"COVEY_PROJECTS": "1", "COVEY_BUTLER": "1", "COVEY_SIDE_QUIET": "1", "COVEY_FEISHU_QUIET": "0"}
+            with mock.patch.dict(os.environ, env_vars, clear=False):
+                old_state = butler._state
+                butler.configure_state(state)
+                try:
+                    # --- P1-1: replace_card in quiet window ---
+                    with mock.patch("covey.core.lanes.in_quiet_window", return_value=True):
+                        # (a) Normal replace_card on silent side handover -> disables old card, 0 new card, 0 text
+                        cards_r, created_r, sent_r, texts_r = _build_cards(
+                            send_card_fn=lambda cid, _k, _rt: (f"om_{cid}", False)
+                        )
+                        job_r = _handover_job(f"{web_sync.PREFIX}handover-r1", replacements=0)
+                        old_prog = job_r.progress
+                        self.assertFalse(
+                            cards_r.stream.replace_card(None, job_r, "更新中", "原卡更新失败", "codex-lark")
+                        )
+                        self.assertTrue(old_prog.disabled)
+                        self.assertIsNone(job_r.progress)
+                        self.assertEqual(created_r, [])
+                        self.assertEqual(sent_r, [])
+                        self.assertEqual(texts_r, [])
+
+                        # (b) Replacement limit reached on silent side handover -> 0 fallback text
+                        cards_lim, _, _, texts_lim = _build_cards(
+                            send_card_fn=lambda cid, _k, _rt: (f"om_{cid}", False)
+                        )
+                        job_lim = _handover_job(f"{web_sync.PREFIX}handover-r2", replacements=cards_lim.stream.replacement_limit)
+                        old_prog_lim = job_lim.progress
+                        self.assertFalse(
+                            cards_lim.stream.replace_card(None, job_lim, "更新中", "原卡更新失败", "codex-lark")
+                        )
+                        self.assertTrue(old_prog_lim.disabled)
+                        self.assertIsNone(job_lim.progress)
+                        self.assertEqual(texts_lim, [])
+
+                        # (c) Control: Feishu direct DM butler turn in quiet window -> replaces card normally (1 card)
+                        cards_dm, created_dm, sent_dm, texts_dm = _build_cards(
+                            send_card_fn=lambda cid, _k, _rt: (f"om_{cid}", False)
+                        )
+                        job_dm = _dm_butler_job("om_dm_replace_1", replacements=0)
+                        self.assertTrue(
+                            cards_dm.stream.replace_card(None, job_dm, "更新中", "原卡更新失败", "codex-lark")
+                        )
+                        self.assertEqual(len(created_dm), 1)
+                        self.assertEqual(len(sent_dm), 1)
+                        self.assertEqual(texts_dm, [])
+
+                    # (d) Control: side handover OUTSIDE quiet window -> replaces card & limit fallback works
+                    with mock.patch("covey.core.lanes.in_quiet_window", return_value=False):
+                        cards_out, created_out, sent_out, texts_out = _build_cards(
+                            send_card_fn=lambda cid, _k, _rt: (f"om_{cid}", False)
+                        )
+                        job_out = _handover_job(f"{web_sync.PREFIX}handover-r3", replacements=0)
+                        self.assertTrue(
+                            cards_out.stream.replace_card(None, job_out, "更新中", "原卡更新失败", "codex-lark")
+                        )
+                        self.assertEqual(len(created_out), 1)
+                        self.assertEqual(len(sent_out), 1)
+                        self.assertEqual(texts_out, [])
+
+                        # At limit outside quiet window -> sends 1 fallback text
+                        job_out_lim = _handover_job(
+                            f"{web_sync.PREFIX}handover-r4", replacements=cards_out.stream.replacement_limit
+                        )
+                        self.assertFalse(
+                            cards_out.stream.replace_card(None, job_out_lim, "更新中", "原卡更新失败", "codex-lark")
+                        )
+                        self.assertEqual(len(texts_out), 1)
+
+                    # --- P1-2: _send_elsewhere after 2200 outright refusal in thread ---
+                    refusal_2200 = SimpleNamespace(
+                        code="2200", category="bad_request", detail="Something went wrong",
+                        ambiguous=False, retryable=False,
+                    )
+
+                    def _refuse_thread_allow_top(cid, _key, reply_to):
+                        if reply_to:
+                            return ("", False)
+                        return (f"om_top_{cid}", False)
+
+                    with mock.patch("covey.app.task_card.last_failure", return_value=refusal_2200):
+                        # (a) Side-lane web turn in quiet window: thread send + 'again' fail with 2200 -> NO top fallback
+                        with mock.patch("covey.core.lanes.in_quiet_window", return_value=True):
+                            cards_t, _, sent_t, _ = _build_cards(send_card_fn=_refuse_thread_allow_top)
+                            job_t = _side_thread_job(f"{web_sync.PREFIX}op-thread-1")
+                            self.assertIsNone(cards_t.stream.create(None, job_t, "开始执行"))
+                            top_sends = [item for item in sent_t if not item[2]]
+                            thread_sends = [item for item in sent_t if item[2] == "om_thread_root_1"]
+                            self.assertEqual(top_sends, [])
+                            self.assertEqual(len(thread_sends), 2)  # initial + 'again' retry in thread only
+
+                            # (b) Control: Feishu direct turn in same side topic in quiet window -> falls back to top
+                            cards_tdm, _, sent_tdm, _ = _build_cards(send_card_fn=_refuse_thread_allow_top)
+                            job_tdm = _side_thread_job("om_owner_thread_dm")
+                            res_tdm = cards_tdm.stream.create(None, job_tdm, "开始执行")
+                            self.assertIsNotNone(res_tdm)
+                            self.assertEqual(len([item for item in sent_tdm if not item[2]]), 1)
+
+                        # (c) Control: side-lane web turn OUTSIDE quiet window -> falls back to top
+                        with mock.patch("covey.core.lanes.in_quiet_window", return_value=False):
+                            cards_tout, _, sent_tout, _ = _build_cards(send_card_fn=_refuse_thread_allow_top)
+                            job_tout = _side_thread_job(f"{web_sync.PREFIX}op-thread-2")
+                            res_tout = cards_tout.stream.create(None, job_tout, "开始执行")
+                            self.assertIsNotNone(res_tout)
+                            self.assertEqual(len([item for item in sent_tout if not item[2]]), 1)
+                finally:
+                    butler._state = old_state
+
     def test_side_lead_background_image_suppressed_from_dm_top(self):
         """Regression for blocker 1: side-lane lead wake-up images (urgent=False) must NOT leak to DM top level."""
         with tempfile.TemporaryDirectory() as tmp:

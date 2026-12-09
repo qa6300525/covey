@@ -18,6 +18,7 @@ from __future__ import annotations
 import copy
 import datetime as _dt
 import functools
+from pathlib import Path
 import time
 
 from covey.app.task_card import (StreamingCard, StreamingReply, bind_record, body_anchor, bottom_anchor,
@@ -106,6 +107,7 @@ class Cards:
         self.voice = harness.voice
         self.record_job_state = record_job_state
         self.topics = topics
+        self._state_dir: Path | None = getattr(runtime, "state_dir", None)
         # Off only in tests: a job then goes on without a card, as one whose card was not created does.
         self.streaming = True
         self.stream = StreamingCard(
@@ -119,14 +121,28 @@ class Cards:
             compact_text=compact_text,
             messenger=messenger,
             send_card=functools.partial(messenger.send_card, voice=self.voice),
+            suppress_top=self._suppress_top_for_job,
         )
         self.details = TaskDetails(self)
         self.records = RecordCards(self)
+
+    def _suppress_top_for_job(self, job: ReplyJob) -> bool:
+        state_dir = (
+            getattr(self.runtime, "state_dir", None)
+            or self._state_dir
+            or getattr(getattr(job, "progress", None), "record_dir", "")
+        )
+        if not state_dir:
+            return False
+        from covey.app import lane_routing
+        return lane_routing.should_suppress_dm(Path(state_dir), job)
 
     def create_streaming_reply(self, ctx: BridgeContext, job: ReplyJob, initial_content: str, *,
                                status: str = "") -> StreamingReply | None:
         """``job``'s task card, its body ``initial_content``; ``status``: its status line, when not 等待处理 (a queued
         card's, app/submission.py queued_line)."""
+        if ctx.state_dir is not None:
+            self._state_dir = ctx.state_dir
         if not self.streaming:
             return None
         if _suppress_top_card(ctx, job):
@@ -263,6 +279,8 @@ class Cards:
         idempotency_prefix: str | None = None,
         allow_replacement: bool = True,
     ) -> bool:
+        if ctx.state_dir is not None:
+            self._state_dir = ctx.state_dir
         def record_replacement(updated_job, reason):
             self.record_job_state(ctx, updated_job, "running", reason,
                                   card_replaced_at=_dt.datetime.now(_dt.timezone.utc).isoformat(),

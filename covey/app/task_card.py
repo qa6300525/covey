@@ -317,14 +317,27 @@ class StreamingCard:
     update_interval: float = 1.0  # Seconds between two unforced body writes.
     replacement_limit: int = 1  # Replacement cards a job may get before it goes on in text.
     overflow_suffix: str = "\n\n[内容较长，卡片内已截断；完整内容会以 Markdown 文件发到本话题，文件发送失败时改为分段消息。]"
+    suppress_top: Callable[[Any], bool] | None = None  # Side-lane quiet: skip top-level card / fallback text.
 
     def look(self, job: Any) -> CardLook:
         """``job``'s card_look; a job recorded without capabilities steers when this is Codex's ("codex-lark")."""
         return card_look(job, self.idempotency_prefix == "codex-lark")
 
+    def _suppress_top(self, job: Any, target: str | None = None) -> bool:
+        """Whether sending to ``target`` (default ``job.reply_to_message_id``) would push a top-level Feishu
+        card or fallback notice during side-lane quiet hours."""
+        if self.suppress_top is None:
+            return False
+        reply_to = str(getattr(job, "reply_to_message_id", "") or "") if target is None else str(target or "")
+        if reply_to.startswith("om_"):
+            return False
+        return bool(self.suppress_top(job))
+
     def create(self, profile: str | None, job: Any, initial_content: str, *,
                include_stop_action: bool = True, status: str = "") -> Any | None:
         """``job``'s task card, its body ``initial_content`` and its status line ``status`` (build_stream_card)."""
+        if self._suppress_top(job):
+            return None
         essential = False
         for attempt in range(1, 4):
             card = build_stream_card(
@@ -377,8 +390,10 @@ class StreamingCard:
             job.last_card_error = card_error(failure, "")
             return ""
         refused = card_error(failure, "")
-        for suffix, target, where in (("again", job.reply_to_message_id, "回复重发"),
-                                      ("top", "", "改发到会话顶层")):
+        targets = (("again", job.reply_to_message_id, "回复重发"),)
+        if not self._suppress_top(job, target=""):
+            targets += (("top", "", "改发到会话顶层"),)
+        for suffix, target, where in targets:
             message_id, _ = self.send_card(profile, job.chat_id, card_id, f"{key}-{suffix}",
                                            reply_to_message_id=target)
             if message_id:
@@ -563,21 +578,28 @@ class StreamingCard:
     ) -> bool:
         job.last_card_error = reason
         if job.stream_replacements >= self.replacement_limit:
+            if job.progress:
+                with card_lock(job.progress):
+                    job.progress.disabled, job.progress.failed_off = True, False
             job.progress = None
-            self.send_text_message(
-                profile,
-                job.chat_id,
-                f"{reason}；已达到替换卡上限，后续改用普通消息兜底。任务仍在后台继续执行，完成后会直接发送结果。",
-                f"{idempotency_prefix}-card-fallback-limit-{job.message_id}-{int(time.time() * 1000)}",
-                **({"reply_to_message_id": job.reply_to_message_id} if job.reply_to_message_id else {}),
-            )
+            if not self._suppress_top(job):
+                self.send_text_message(
+                    profile,
+                    job.chat_id,
+                    f"{reason}；已达到替换卡上限，后续改用普通消息兜底。任务仍在后台继续执行，完成后会直接发送结果。",
+                    f"{idempotency_prefix}-card-fallback-limit-{job.message_id}-{int(time.time() * 1000)}",
+                    **({"reply_to_message_id": job.reply_to_message_id} if job.reply_to_message_id else {}),
+                )
             return False
         if job.progress:
             with card_lock(job.progress):
                 job.progress.disabled, job.progress.failed_off = True, False
+        if self._suppress_top(job):
+            job.progress = None
+            return False
         replacement_job = dataclasses.replace(job, message_id=f"{job.message_id}-replacement-{int(time.time() * 1000)}")
         # replace() leaves init=False fields at their defaults and drops attributes set on the job.
-        for name in CARD_FACTS:
+        for name in (*CARD_FACTS, "turn_source"):
             if hasattr(job, name):
                 setattr(replacement_job, name, getattr(job, name))
         replacement = self.create(profile, replacement_job, content)
@@ -590,13 +612,14 @@ class StreamingCard:
                 record_replacement(job, reason)
             return True
         job.progress = None
-        self.send_text_message(
-            profile,
-            job.chat_id,
-            f"{reason}；创建替换卡失败，已切换为普通消息兜底。任务仍在后台继续执行，完成后会直接发送结果。",
-            f"{idempotency_prefix}-card-fallback-{job.message_id}-{int(time.time() * 1000)}",
-            **({"reply_to_message_id": job.reply_to_message_id} if job.reply_to_message_id else {}),
-        )
+        if not self._suppress_top(job):
+            self.send_text_message(
+                profile,
+                job.chat_id,
+                f"{reason}；创建替换卡失败，已切换为普通消息兜底。任务仍在后台继续执行，完成后会直接发送结果。",
+                f"{idempotency_prefix}-card-fallback-{job.message_id}-{int(time.time() * 1000)}",
+                **({"reply_to_message_id": job.reply_to_message_id} if job.reply_to_message_id else {}),
+            )
         return False
 
     def update_job(
