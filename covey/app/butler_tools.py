@@ -162,11 +162,19 @@ class ButlerTools:
             self.env.runtime.log(f"main tool name={request.tool} ok=uncertain job={request.job_key[-12:]}")
 
     def tick(self):
+        from covey.core.butler_tool_specs import PEER_NAMES
         for request in butler_requests.pending(self.env.state_dir):
             # Only pure reads can overtake an opening. In particular mutating project tools keep their order.
-            if self.opening and self.opening.is_alive() and request.tool not in ('topic_read', 'topics_list', 'workspaces_list'):
+            if (self.opening and self.opening.is_alive()
+                    and request.tool not in ('topic_read', 'topics_list', 'workspaces_list', *PEER_NAMES)):
                 continue
             if not butler_requests.claim(self.env.state_dir, request.id):
+                continue
+            # Remote read-only peer queries run on their own daemon thread so a slow HTTP request never blocks
+            # local tools on the main-tools loop (nor occupies the single opening slot).
+            if request.tool in PEER_NAMES and request.tool in self.handlers:
+                threading.Thread(target=self._finish_opening, args=(request,),
+                                 name=f'main-tools-{request.tool}', daemon=True).start()
                 continue
             opens = request.tool in ('topic_start', 'project_topic_start', 'project_branch') or (
                 request.tool == 'models_health' and request.args.get('probe'))

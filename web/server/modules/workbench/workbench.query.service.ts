@@ -478,10 +478,16 @@ export class WorkbenchQueryService {
     };
   }
 
-  private async syncedAt(node = ''): Promise<string | null> {
+  async syncedAt(node = ''): Promise<string | null> {
     const res = await this.db.execute(sql`select value from sync_state where name = ${nodeStateName('last_sync', node)}`);
     const row = asRows<{ value: Record<string, unknown> }>(res)[0];
     return row ? str(row.value?.at) || null : null;
+  }
+
+  async countTurns(key: string): Promise<number> {
+    const res = await this.db.execute(sql`select count(*)::int as n from turns where topic_key = ${key}`);
+    const row = asRows<{ n: number }>(res)[0];
+    return Number(row?.n ?? 0) || 0;
   }
 
   private async outboxFor(column: 'topic_key' | 'project_key', key: string, n: number): Promise<OutboxView[]> {

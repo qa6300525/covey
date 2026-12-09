@@ -27,6 +27,7 @@ class ButlerEnv:
     tidy: Any = None  # app/project_tidy.py ProjectTidy (COVEY_PROJECT_TIDY): projects_tidy and the web page's ``tidy``.
     collab: Any = None  # app/collab_flow.py Collaboration (COVEY_COLLAB): what the web page's ``say`` and ``stop`` start and stop (app/web_ops.py).
     web_archive: Any = None  # app/web_archive.py WebArchive: idle-topic archiving on the web workbench.
+    web_client: Any = None  # app/web_push_client.py Client: primary-node read-only peer queries (app/butler_peer.py).
     revisits: Any = None  # app/revisits.py Revisits (COVEY_REVISIT=1): woken by web_ops ``revisit_now``.
 
     def chat(self) -> str:

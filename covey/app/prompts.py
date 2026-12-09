@@ -650,10 +650,19 @@ QUICKSTART = Path(__file__).resolve().parents[2] / "docs" / "quickstart.md"
 USAGE_RULE = f"- 主人问 Covey 本身怎么用、能做什么（看板在哪、怎么开记忆、有什么特别的这类），先读 {QUICKSTART} 再答，不要凭印象说。"
 
 
+PEER_READ_RULE = ("- 主人问其他机器/副节点（如 win-pc）上的话题进展或轮次内容时，用 peer_nodes、peer_topics、peer_topic_read、"
+                  "peer_search 只读查询（回复带同步时间）；当前仅支持只读，不能向副节点发消息或停任务。")
+
+
+def peer_rules() -> tuple:
+    from covey.core import web_sync
+    return (PEER_READ_RULE,) if web_sync.primary_configured() else ()
+
+
 def butler_rules() -> str:
     """The butler's rules."""
-    return "\n".join(("[管家规则]", *AREA_OPENING, *shared_rules(), *knowledge_rules(), USAGE_RULE, *project_rules(),
-                      area_rule()))
+    return "\n".join(("[管家规则]", *AREA_OPENING, *shared_rules(), *knowledge_rules(), USAGE_RULE, *peer_rules(),
+                      *project_rules(), area_rule()))
 
 
 BUTLER_RULES_TEXT = butler_rules()

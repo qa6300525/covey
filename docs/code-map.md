@@ -29,6 +29,7 @@
 | `app/butler_knowledge.py` | The butler's knowledge-entry tools and history_search, the one that asks the history command … |
 | `app/butler_model_choice.py` | What Harness, model and thinking budget a topic the butler opens runs with |
 | `app/butler_panel.py` | The 管家 settings card: the owner changes the butler's settings in the private chat |
+| `app/butler_peer.py` | Read-only peer-node query tools for the primary node's butler and project leads |
 | `app/butler_projects.py` | 管家的专项工具: `projects_list`, `project_send` and `projects_tidy`, handlers as app/butler_env.py describes them |
 | `app/butler_reactions.py` | Reactions on the message a turn answers when its card is not under it |
 | `app/butler_relay.py` | A topic turn's outcome back at the private chat's top level, only with the butler on |

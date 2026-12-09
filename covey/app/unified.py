@@ -200,7 +200,7 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
         from covey.app.group_manager import GroupManager
         from covey.app.group_menu import GroupMenu
         from covey.app.harness_switch import HarnessSwitch
-        from covey.app import butler_knowledge, butler_search, butler_panel, butler_tools, butler_topics
+        from covey.app import butler_knowledge, butler_peer, butler_search, butler_panel, butler_tools, butler_topics
         from covey.app.butler_env import ButlerEnv
         from covey.app.butler_panel import ButlerPanel
         from covey.app.butler_tools import ButlerTools
@@ -252,7 +252,8 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             # Every tool core/butler_tool_specs.py names, by the module that runs it.
             self.butler_tools = ButlerTools(self.butler_env, handlers={**butler_tools.TOOLS, **butler_search.TOOLS,
                                                                  **butler_topics.TOOLS, **butler_panel.TOOLS,
-                                                                 **butler_knowledge.TOOLS, **PROJECT_BUTLER_TOOLS})
+                                                                 **butler_knowledge.TOOLS, **butler_peer.TOOLS,
+                                                                 **PROJECT_BUTLER_TOOLS})
             self.butler_search = butler_search.ButlerSearch(self.butler_env)  # Reads the checkpoints topics_search looks into.
             # 独立复核 on an answer card (app/review.py, COVEY_REVIEW=1): a read-only topic opened as the butler opens one.
             from covey.app.review import Review
@@ -305,6 +306,7 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             self.web_login = WebLogin(self.runtime, self.messenger, self.voice,
                                       lambda *args, **kwargs: self.web_sync.client.request(*args, **kwargs))
             self.web_sync = WebSync(self.runtime, self.butler_env, self.web_message, login=self.web_login)
+            self.butler_env.web_client = self.web_sync.client
             self.butler_env.web_archive = WebArchive(self.runtime, self.topics, on_touch=self.web_sync._touch_topic)
             self.digest.archiver = self.butler_env.web_archive
             # The owner's recalled or edited messages (app/source_watch.py): one thread unless COVEY_SOURCE_WATCH=0.

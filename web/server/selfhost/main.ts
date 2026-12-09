@@ -9,7 +9,7 @@ import type { Server as SecureServer } from 'node:tls';
 import { NestFactory } from '@nestjs/core';
 import { Logger } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
-import { loadConfig, KeySource } from './config';
+import { loadConfig, KeySource, NodeKeySource } from './config';
 import { openDb } from './db';
 import { OWNER_ID } from './auth.logic';
 import { AuthService } from './auth.service';
@@ -23,6 +23,7 @@ async function bootstrap(): Promise<void> {
   const log = new Logger('Selfhost');
   const cfg = loadConfig();
   const keys = new KeySource();
+  const nodeKeys = new NodeKeySource();
   // 自托管下主人是固定的一个人（会话有效就是主人），workbench 控制器里的 mustBeOwner 照旧比这个值
   process.env.COVEY_OWNER_USER_ID = OWNER_ID;
   const db = await openDb(cfg);
@@ -37,7 +38,7 @@ async function bootstrap(): Promise<void> {
   app.use(stripPlatformHeaders);
   app.use(publicGuard);
   app.use(healthHandler(health));
-  app.use(openapiGuard(keys, cfg.allowRemoteOpenapi));
+  app.use(openapiGuard(keys, cfg.allowRemoteOpenapi, nodeKeys));
   app.use(backupHandler(db, cfg.backupMaxBytes));
   app.useBodyParser('json', { limit: '2mb' });
   app.useBodyParser('urlencoded', { extended: true, limit: '2mb' });

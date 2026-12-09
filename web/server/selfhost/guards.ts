@@ -1,7 +1,7 @@
 /** 自托管服务最前面的几道 express 中间件：丢掉平台头、校验开放接口密钥、校验会话和 CSRF */
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import type { AuthService } from './auth.service';
-import type { KeySource } from './config';
+import type { KeySource, NodeKeySource } from './config';
 import { CSRF_HEADER, OWNER_ID, SESSION_COOKIE, bearerOk, isLoopback, parseCookies } from './auth.logic';
 
 function deny(res: Response, status: number, code: string, message: string): void {
@@ -45,16 +45,34 @@ export const stripPlatformHeaders: RequestHandler = (req: Request, _res: Respons
 export const isOpenapiPath = (path: string): boolean => /^\/openapi(\/|$)/iu.test(path);
 export const isApiPath = (path: string): boolean => /^\/api(\/|$)/iu.test(path);
 
-/** /openapi/*：Bearer 密钥（定长比较）+ 只收回环来源（有转发头的也算非回环，除非 allowRemote） */
-export function openapiGuard(keys: KeySource, allowRemote: boolean): RequestHandler {
+/** /openapi/node/<node>/sync(/*) 中的副节点机器名（不分大小写，统一转小写）；不匹配返回 null */
+export function openapiNodeOfPath(path: string): string | null {
+  const m = /^\/openapi\/node\/([^/]+)\/sync(\/|$)/iu.exec(path);
+  return m ? m[1].toLowerCase() : null;
+}
+
+/** /openapi/*：Bearer 密钥（定长比较）+ 只收回环来源（有转发头的也算非回环，除非 allowRemote）。
+ * 若配置了副节点专属密钥（NodeKeySource），命中副节点密钥时仅放行对应 /openapi/node/<node>/sync/*，
+ * 禁止访问主节点 /openapi/sync/*、其他副节点或 /openapi/selfhost/*（返回 403）。 */
+export function openapiGuard(keys: KeySource, allowRemote: boolean, nodeKeys?: NodeKeySource): RequestHandler {
   return (req: Request, res: Response, next: NextFunction) => {
     if (!isOpenapiPath(req.path)) return next();
     if (!allowRemote) {
       const forwarded: boolean = Boolean(req.headers['x-forwarded-for'] || req.headers['forwarded'] || req.headers['x-real-ip']);
       if (!isLoopback(req.socket.remoteAddress) || forwarded) return deny(res, 403, 'FORBIDDEN', '开放接口只收本机来源');
     }
-    if (!bearerOk(req.headers.authorization, keys.current())) return deny(res, 401, 'UNAUTHORIZED', '密钥不对');
-    next();
+    const auth: string | undefined = req.headers.authorization;
+    if (bearerOk(auth, keys.current())) return next();
+    if (nodeKeys) {
+      for (const [node, secret] of nodeKeys.entries()) {
+        if (bearerOk(auth, secret)) {
+          const pathNode: string | null = openapiNodeOfPath(req.path);
+          if (pathNode === node) return next();
+          return deny(res, 403, 'FORBIDDEN', `该密钥仅限副节点 ${node} 同步使用`);
+        }
+      }
+    }
+    return deny(res, 401, 'UNAUTHORIZED', '密钥不对');
   };
 }
 

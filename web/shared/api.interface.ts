@@ -900,6 +900,40 @@ export interface SearchHit {
   artifact_link?: string;
 }
 
+/** 主节点 OpenAPI 只读查询副节点（GET /openapi/sync/nodes 与 /openapi/sync/peers/*） */
+export interface OpenPeerNode {
+  node: string;
+  label: string;
+  at: string;
+}
+
+export interface OpenPeerNodesResponse {
+  nodes: OpenPeerNode[];
+}
+
+export interface OpenPeerTopicsResponse {
+  node: string;
+  synced_at: string | null;
+  total: number;
+  truncated: boolean;
+  topics: SnapshotTopic[];
+  questions: QuestionView[];
+}
+
+export interface OpenPeerTurnsResponse extends TurnsResponse {
+  node: string;
+  synced_at: string | null;
+  total_turns: number;
+  turns_truncated: boolean;
+}
+
+export interface OpenPeerSearchResponse {
+  node: string;
+  synced_at: string | null;
+  q: string;
+  hits: SearchHit[];
+}
+
 export interface SemanticSearchHit {
   topic_key: string;
   number: number | null;

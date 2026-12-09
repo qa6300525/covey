@@ -52,9 +52,30 @@ def is_web_message(message_id) -> bool:
     return isinstance(message_id, str) and message_id.startswith(PREFIX)
 
 
-def enabled() -> bool:
+def enabled(environ=None) -> bool:
     """Whether COVEY_WEB=1 (read on every call)."""
-    return str(cenv.get(ENV, "")).strip() == "1"
+    return str(cenv.get(ENV, "", environ)).strip() == "1"
+
+
+def is_peer_url(url) -> bool:
+    """Whether ``url`` is a peer node's sync URL (``.../openapi/node/<name>``), not the primary node's."""
+    text = str(url or "").strip().lower()
+    return "/openapi/node/" in text or text.endswith("/openapi/node")
+
+
+def primary_configured(environ=None) -> bool:
+    """Whether COVEY_WEB=1 and COVEY_WEB_CONFIG loads a valid primary-node web.json (readable non-empty key_file,
+    not a peer node's URL). Aligns with ``load_config`` and never raises."""
+    if not enabled(environ):
+        return False
+    path = str(cenv.get(CONFIG_ENV, "", environ) or "").strip()
+    if not path:
+        return False
+    try:
+        cfg = load_config(path)
+    except (OSError, ValueError, TypeError):
+        return False
+    return not is_peer_url(cfg.base_url)
 
 
 @dataclasses.dataclass(frozen=True)
