@@ -327,20 +327,37 @@ class AcceptanceCriteriaRoutingTest(unittest.TestCase):
                 self.assertTrue(lane_routing.owner_initiated_turn(state, owner_dm))
                 self.assertFalse(lane_routing.should_suppress_dm(state, owner_dm, now=MON_QUIET))
 
-                # 2) Owner web message -> allowed
+                # 2) Owner web message & web recover -> suppressed in Feishu during quiet window
                 web_msg = {"topic_id": "t_side_owner", "chat_id": "oc_owner", "message_id": f"{web_sync.PREFIX}op123"}
-                self.assertTrue(lane_routing.owner_initiated_turn(state, web_msg))
-                self.assertFalse(lane_routing.should_suppress_dm(state, web_msg, now=MON_QUIET))
+                self.assertFalse(lane_routing.owner_initiated_turn(state, web_msg))
+                self.assertTrue(lane_routing.should_suppress_dm(state, web_msg, now=MON_QUIET))
+                web_recover = {"topic_id": "t_side_owner", "chat_id": "oc_owner", "message_id": "recover-op123"}
+                self.assertFalse(lane_routing.owner_initiated_turn(state, web_recover))
+                self.assertTrue(lane_routing.should_suppress_dm(state, web_recover, now=MON_QUIET))
 
-                # 3) Owner answered question card -> allowed; triage-answered by lead -> suppressed
+                # 3) Owner answered question card: Feishu card click -> allowed; web answer & triage-answered -> suppressed
                 q_dir = state / "questions"
                 q_dir.mkdir(parents=True, exist_ok=True)
-                write_json(q_dir / "q_owner.json", {"token": "q_owner", "triage": {"state": "shown"}})
+                write_json(q_dir / "q_owner.json", {"token": "q_owner", "answer_event": "evt_feishu_1", "triage": {"state": "shown"}})
+                write_json(q_dir / "q_web.json", {"token": "q_web", "answer_event": f"{web_sync.PREFIX}op456", "triage": {"state": "shown"}})
                 write_json(q_dir / "q_lead.json", {"token": "q_lead", "triage": {"state": "answered"}})
                 ans_owner = {"topic_id": "t_side_owner", "chat_id": "oc_owner", "message_id": "answer-q_owner"}
+                ans_web = {"topic_id": "t_side_owner", "chat_id": "oc_owner", "message_id": "answer-q_web"}
                 ans_lead = {"topic_id": "t_side_owner", "chat_id": "oc_owner", "message_id": "answer-q_lead"}
                 self.assertFalse(lane_routing.should_suppress_dm(state, ans_owner, now=MON_QUIET))
+                self.assertTrue(lane_routing.should_suppress_dm(state, ans_web, now=MON_QUIET))
                 self.assertTrue(lane_routing.should_suppress_dm(state, ans_lead, now=MON_QUIET))
+
+                # 3b) Handover & Feishu interactive prefixes: Feishu allowed, web handover suppressed
+                ho_feishu = {"topic_id": "t_side_owner", "chat_id": "oc_owner", "message_id": "ho_1",
+                             "turn_source": {"kind": turn_source.HANDOVER, "origin": {"message_id": "om_ho_1"}}}
+                ho_web = {"topic_id": "t_side_owner", "chat_id": "oc_owner", "message_id": "ho_2",
+                          "turn_source": {"kind": turn_source.HANDOVER, "origin": {"message_id": f"{web_sync.PREFIX}ho2"}}}
+                self.assertFalse(lane_routing.should_suppress_dm(state, ho_feishu, now=MON_QUIET))
+                self.assertTrue(lane_routing.should_suppress_dm(state, ho_web, now=MON_QUIET))
+                for prefix in ("note-1", "ask-1", "triage-fix-1", "edit-om_1-1", "requeue-1"):
+                    feishu_inter = {"topic_id": "t_side_owner", "chat_id": "oc_owner", "message_id": prefix}
+                    self.assertFalse(lane_routing.should_suppress_dm(state, feishu_inter, now=MON_QUIET), prefix)
 
                 # 4) Subsequent background revisit / collab turn -> quiet again
                 bg_next = {"topic_id": "t_side_owner", "chat_id": "oc_owner", "message_id": f"{revisits.PREFIX}t_side_owner-2-1"}
@@ -348,6 +365,96 @@ class AcceptanceCriteriaRoutingTest(unittest.TestCase):
                 collab_turn = {"topic_id": "t_side_owner", "chat_id": "oc_owner", "message_id": "om_x",
                                "turn_source": {"kind": turn_source.ASK}}
                 self.assertTrue(lane_routing.should_suppress_dm(state, collab_turn, now=MON_QUIET))
+
+    def test_side_quiet_suppresses_web_and_lead_dispatched_subtopics_but_allows_feishu_direct(self):
+        """Regression for T255 / 12-09 tightening: during weekday quiet window, side-lane subtopics dispatched
+        by a project lead (whether triggered from web, Feishu, or wake-up) and butler web dispatches are all
+        suppressed in Feishu; only direct Feishu chat and Feishu-DM butler dispatches are allowed."""
+        from covey.core import butler_opened
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            lead_tid = projects.lead_topic_id("oc_owner", "projt255")
+            child_tid = "t_side_child_255"
+            butler_tid = butler.butler_topic_id("oc_owner")
+            _make_project(state, "projt255", "副线T255", lane="side", threads=[child_tid])
+            _write_topic(state, lead_tid, project={"id": "projt255", "role": projects.LEAD}, lane="side")
+            _write_topic(state, child_tid, project={"id": "projt255", "role": projects.MEMBER}, lane="side")
+
+            jobs_dir = state / "jobs"
+            jobs_dir.mkdir(parents=True, exist_ok=True)
+
+            def _save_dispatch(req_id: str, parent_mid: str, parent_job_id: int, parent_tid: str):
+                from covey.core.jobs import find_job_record, job_path
+
+                p_path = job_path(state, parent_mid)
+                p_path.parent.mkdir(parents=True, exist_ok=True)
+                write_json(
+                    p_path,
+                    {
+                        "key": parent_mid,
+                        "job_id": parent_job_id,
+                        "message_id": parent_mid,
+                        "chat_id": "oc_owner",
+                        "topic_id": parent_tid,
+                        "sender_id": "ou_owner",
+                    },
+                )
+                self.assertIsNotNone(find_job_record(state, parent_mid))
+                req = SimpleNamespace(id=req_id)
+                tok = butler_opened.request_token(req)
+                butler_opened.save(
+                    butler_opened.record_path(state, req),
+                    {
+                        "token": tok,
+                        "kind": butler_opened.START,
+                        "job_key": f"{parent_mid}#{parent_job_id}",
+                        "topic_id": child_tid,
+                    },
+                )
+                self.assertEqual(butler_opened.by_token(state, tok).get("job_key"), f"{parent_mid}#{parent_job_id}")
+                return {
+                    "job_id": parent_job_id + 100,
+                    "message_id": f"main-{tok}",
+                    "chat_id": "oc_owner",
+                    "topic_id": child_tid,
+                }
+
+            # 1) Exact T255 incident: owner triggers side project lead on web -> lead dispatches child topic (main-...)
+            child_from_lead_web = _save_dispatch("tok_lead_web", f"{web_sync.PREFIX}op_lead_1", 10, lead_tid)
+            # 2) Owner messages side project lead on Feishu -> lead dispatches child topic (still quiet!)
+            child_from_lead_feishu = _save_dispatch("tok_lead_om", "om_lead_direct_1", 11, lead_tid)
+            # 3) Side project lead wakes in background -> lead dispatches child topic (quiet)
+            child_from_lead_wake = _save_dispatch("tok_lead_wake", f"{projects.WAKE_PREFIX}projt255-1", 12, lead_tid)
+            # 4) Butler root triggered from web -> dispatches child topic (quiet)
+            child_from_butler_web = _save_dispatch("tok_butler_web", f"{web_sync.PREFIX}op_butler_1", 13, butler_tid)
+            # 5) Butler root triggered from Feishu DM -> dispatches child topic (allowed: direct Feishu DM to butler)
+            child_from_butler_feishu = _save_dispatch("tok_butler_om", "om_butler_direct_1", 14, butler_tid)
+            # 6) Direct Feishu message in the side child topic (allowed)
+            direct_feishu_child = {
+                "job_id": 200,
+                "message_id": "om_child_direct_1",
+                "chat_id": "oc_owner",
+                "topic_id": child_tid,
+                "sender_id": "ou_owner",
+            }
+
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1", "COVEY_FEISHU_QUIET": "0"}):
+                for label, job in (
+                    ("lead_web", child_from_lead_web),
+                    ("lead_feishu", child_from_lead_feishu),
+                    ("lead_wake", child_from_lead_wake),
+                    ("butler_web", child_from_butler_web),
+                ):
+                    self.assertFalse(lane_routing.owner_initiated_turn(state, job), label)
+                    self.assertTrue(lane_routing.should_suppress_dm(state, job, now=MON_QUIET), label)
+
+                for label, job in (
+                    ("butler_feishu", child_from_butler_feishu),
+                    ("direct_feishu", direct_feishu_child),
+                ):
+                    self.assertTrue(lane_routing.owner_initiated_turn(state, job), label)
+                    self.assertFalse(lane_routing.should_suppress_dm(state, job, now=MON_QUIET), label)
 
     def test_side_lead_background_image_suppressed_from_dm_top(self):
         """Regression for blocker 1: side-lane lead wake-up images (urgent=False) must NOT leak to DM top level."""

@@ -8,7 +8,7 @@ from covey.core.jobs import find_job_record, job_field
 from covey.core.state import read_object
 from covey.core.topics import set_topic_lane, topic_lane
 
-_OWNER_INTERACTIVE_PREFIXES = ("note-", "ask-", "triage-fix-", "edit-", "recover-", "requeue-")
+_OWNER_INTERACTIVE_PREFIXES = ("note-", "ask-", "triage-fix-", "edit-", "requeue-")
 _BACKGROUND_PREFIXES = (projects.WAKE_PREFIX, revisits.PREFIX, "collab-")
 
 
@@ -57,14 +57,22 @@ def sync_project_topics_lane(state_dir, record: dict | None, lane: str) -> int:
     return updated
 
 
-def _is_triage_answered(state_dir: Path, token: str) -> bool:
+def _is_feishu_owner_answer(state_dir: Path, token: str) -> bool:
+    """Whether ``answer-<token>`` came from a direct Feishu owner interaction (card click / reply).
+
+    Triage-answered questions and web/synthetic (``web-`` / ``main-``) submissions return False so they stay
+    quiet in Feishu during the side-lane quiet window.
+    """
     if not token:
         return False
     question = read_object(state_dir / "questions" / f"{token}.json")
     triage = question.get("triage")
     if isinstance(triage, dict) and str(triage.get("state") or "") == "answered":
-        return True
-    return False
+        return False
+    answer_event = str(question.get("answer_event") or "")
+    if answer_event.startswith(("web-", "main-")):
+        return False
+    return True
 
 
 def _origin_message(state_dir: Path, job) -> str:
@@ -87,10 +95,11 @@ def _parent_job_by_key(state_dir: Path, job_key: str):
 
 
 def owner_initiated_turn(state_dir, job, *, access=None, _depth: int = 0) -> bool:
-    """Whether ``job`` was actively initiated by the owner in this turn (Feishu DM/topic message, web send,
-    owner question answer, interactive follow-up, or an owner-present butler/lead dispatch).
+    """Whether ``job`` was actively initiated by the owner directly in Feishu in this turn (Feishu DM/topic
+    message, Feishu card answer/interactive follow-up, Feishu handover, or a Feishu-DM butler dispatch).
 
-    Background/scheduled/lead-wake/collab/council turns return False.
+    Web-initiated turns (``web-``, ``recover-``, web answers/handovers), project-lead dispatched subtopics
+    (``main-`` from non-butler-root parents), and background/scheduled/lead-wake/collab/council turns return False.
     """
     if job is None or _depth > 3:
         return False
@@ -101,7 +110,7 @@ def owner_initiated_turn(state_dir, job, *, access=None, _depth: int = 0) -> boo
     if source == turn_source.HANDOVER:
         origin = turn_source.origin(job)
         origin_mid = str((origin or {}).get("message_id") or "")
-        return origin_mid.startswith(("om_", "web-"))
+        return origin_mid.startswith("om_")
 
     mid = _origin_message(state, job)
     if not mid:
@@ -115,11 +124,9 @@ def owner_initiated_turn(state_dir, job, *, access=None, _depth: int = 0) -> boo
         if access is not None:
             return bool(access.owner_turn(chat_id, sender_id))
         return True
-    if mid.startswith("web-"):
-        return True
     if mid.startswith("answer-"):
         token = mid[len("answer-"):]
-        return not _is_triage_answered(state, token)
+        return _is_feishu_owner_answer(state, token)
     if mid.startswith(_OWNER_INTERACTIVE_PREFIXES):
         return True
     if mid.startswith("main-"):
@@ -130,6 +137,12 @@ def owner_initiated_turn(state_dir, job, *, access=None, _depth: int = 0) -> boo
             return False
         parent = _parent_job_by_key(state, parent_key)
         if not parent:
+            return False
+        parent_topic = str(job_field(parent, "topic_id") or "")
+        parent_chat = str(job_field(parent, "chat_id") or chat_id)
+        # Project-lead dispatched subtopics are always quiet; only a direct Feishu DM to the butler root
+        # propagates owner-initiated status to its immediate dispatch.
+        if not butler.is_butler_root(parent_topic, parent_chat):
             return False
         return owner_initiated_turn(state, parent, access=access, _depth=_depth + 1)
     return False
@@ -185,5 +198,5 @@ def turn_lane_note(state_dir, topic_id: str, *, chat_id: str = "") -> str:
     return (
         f"\n\n当前话题赛道：副线（{lanes.SIDE}）。"
         f"请遵守单步收尾、不主动催促拍板、不自动连续扩跑多轮；"
-        f"工作日静默时段（{window}）内非主人主动触发的完成与提问仅在话题内落盘静默等待，不外推私聊打扰。"
+        f"工作日静默时段（{window}）内仅飞书直聊本轮放行，网页操作、负责人派出的子话题及后台完成/提问仅在话题内落盘静默等待，不外推私聊打扰。"
     )

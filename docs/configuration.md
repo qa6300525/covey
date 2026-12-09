@@ -571,7 +571,7 @@ python3 -B bin/covey_service.py set --state-dir "$STATE_DIR" \
 | `COVEY_OWNER_SEND` | `app/owner_send.py`（`enabled`） | 开（有代答发送器时）：话题以主人身份发消息走代发草稿卡；`0` 关，见[代发](proxy.md#代发) | 否 |
 | `COVEY_APP_CHECK` | `app/app_setup.py` | 开：检查飞书应用、缺了发卡；`0` 关 | 否 |
 | `COVEY_FEISHU_QUIET` | `core/placement.py`（`feishu_quiet`） | 关；`1` 开：飞书私聊话题中度精简模式（省去话题内每轮流式任务卡、最终结论复制卡和网页换配置/停止的私聊回执，仅保留提问与失败/停止顶层提醒，执行过程与结论在网页工作台查看；新建专项时不发专项卡，这一步直接算完成，成员和负责人的开工回执照常） | 否 |
-| `COVEY_SIDE_QUIET` | `core/lanes.py`（`enabled`）、`core/butler.py`（`mcp_config`） | 空或 `0`：关（默认关闭，不改已有行为）；`1` 开：启用主线/副线工作日白天免打扰。静默时段内副线（`side`）后台完成、提问或 urgent 通知仅在话题内落盘不外推私聊；主线（`main`）照常送达；主人白天主动发消息放行本轮；并在每轮上下文注入当前话题赛道，开启管家/负责人 `project_lane` 切换与新开专项数量口头提醒 | 否 |
+| `COVEY_SIDE_QUIET` | `core/lanes.py`（`enabled`）、`core/butler.py`（`mcp_config`） | 空或 `0`：关（默认关闭，不改已有行为）；`1` 开：启用主线/副线工作日白天免打扰。静默时段内副线（`side`）仅飞书直聊与飞书卡片本轮直接交互放行，网页操作、负责人派出的子话题及后台完成/提问/urgent 通知均仅在话题内落盘不外推私聊；主线（`main`）照常送达；并在每轮上下文注入当前话题赛道，开启管家/负责人 `project_lane` 切换与新开专项数量口头提醒 | 否 |
 | `COVEY_SIDE_QUIET_HOURS` | `core/lanes.py`（`quiet_hours`） | `09:30-18:30`：副线静默时段（`HH:MM-HH:MM`，兼容 `09:30–18:30`），仅在 `COVEY_SIDE_QUIET=1` 时生效 | 否 |
 | `COVEY_SIDE_QUIET_TZ` | `core/lanes.py`（`quiet_tz`） | `Asia/Shanghai`：副线静默窗口判断使用的时区（IANA 时区名），仅在 `COVEY_SIDE_QUIET=1` 时生效 | 否 |
 | `COVEY_SIDE_QUIET_DAYS` | `core/lanes.py`（`quiet_days`） | `mon-fri`：副线静默生效的星期范围（支持 `mon-fri`、`1-5` 或逗号分隔），仅在 `COVEY_SIDE_QUIET=1` 时生效 | 否 |
