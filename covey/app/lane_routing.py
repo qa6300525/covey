@@ -158,8 +158,9 @@ def should_suppress_dm(state_dir, job=None, *, topic_id: str = "", access=None, 
 
     Returns True only when ALL hold:
     1. ``COVEY_SIDE_QUIET`` is enabled and ``now`` is inside the configured weekday quiet window;
-    2. the target topic is not the butler root topic and its effective lane is ``'side'``;
-    3. the turn was NOT actively initiated by the owner in this turn.
+    2. the target topic's effective lane is ``'side'`` (the butler root topic itself is exempt, except when
+       running a ``turn_source.HANDOVER`` turn, which follows its origin topic's effective lane);
+    3. the turn was NOT actively initiated by the owner directly in Feishu in this turn.
     """
     if not lanes.in_quiet_window(now, state_dir=state_dir):
         return False
@@ -167,9 +168,16 @@ def should_suppress_dm(state_dir, job=None, *, topic_id: str = "", access=None, 
     if not tid:
         return False
     chat_id = str(job_field(job, "chat_id") if job is not None else "")
+    lane_tid = tid
     if butler.is_butler_root(tid, chat_id):
-        return False
-    if effective_topic_lane(state_dir, tid) == lanes.MAIN:
+        if job is None or turn_source.kind(job) != turn_source.HANDOVER:
+            return False
+        origin = turn_source.origin(job)
+        origin_tid = str((origin or {}).get("topic") or (origin or {}).get("topic_id") or "")
+        if not origin_tid:
+            return False
+        lane_tid = origin_tid
+    if effective_topic_lane(state_dir, lane_tid) == lanes.MAIN:
         return False
     if job is not None and owner_initiated_turn(state_dir, job, access=access):
         return False

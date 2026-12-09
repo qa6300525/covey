@@ -607,6 +607,117 @@ class AcceptanceCriteriaRoutingTest(unittest.TestCase):
                 self.assertTrue(lane_routing.owner_initiated_turn(state, feishu_job))
                 self.assertFalse(lane_routing.should_suppress_dm(state, feishu_job, now=MON_QUIET))
 
+    def test_side_web_handover_butler_turn_suppressed_for_questions_and_failures(self):
+        """Regression for T244 #4799 P1: a butler root HANDOVER turn originating from a side-lane web turn
+        (web-handover-...) must be suppressed during weekday quiet window (0 Feishu top-level sends for
+        questions and terminal failures), while direct butler chat, side Feishu handover, and main web handover
+        remain allowed."""
+        from covey.app import quiet_delivery, question_display
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            chat = "oc_owner"
+            butler_tid = butler.butler_topic_id(chat)
+            side_tid = "t_side_ho_origin"
+            main_tid = "t_main_ho_origin"
+            _make_project(state, "projhoside", "副线交接源", lane="side", threads=[side_tid])
+            _make_project(state, "projhomain", "主线交接源", lane="main", threads=[main_tid])
+            _write_topic(state, side_tid, project={"id": "projhoside", "role": projects.MEMBER}, lane="side")
+            _write_topic(state, main_tid, project={"id": "projhomain", "role": projects.MEMBER}, lane="main")
+
+            side_web_handover = SimpleNamespace(
+                job_id=80,
+                topic_id=butler_tid,
+                chat_id=chat,
+                message_id=f"{web_sync.PREFIX}handover-abc123",
+                sender_id="ou_owner",
+                turn_source=turn_source.make(
+                    turn_source.HANDOVER,
+                    asserted_by=turn_source.PARTY_OWNER,
+                    origin={"topic": side_tid, "message_id": f"{web_sync.PREFIX}op-side-1", "chat": chat},
+                ),
+            )
+            side_feishu_handover = SimpleNamespace(
+                job_id=81,
+                topic_id=butler_tid,
+                chat_id=chat,
+                message_id="om_handover_feishu_1",
+                sender_id="ou_owner",
+                turn_source=turn_source.make(
+                    turn_source.HANDOVER,
+                    asserted_by=turn_source.PARTY_OWNER,
+                    origin={"topic": side_tid, "message_id": "om_side_direct_1", "chat": chat},
+                ),
+            )
+            main_web_handover = SimpleNamespace(
+                job_id=82,
+                topic_id=butler_tid,
+                chat_id=chat,
+                message_id=f"{web_sync.PREFIX}handover-main1",
+                sender_id="ou_owner",
+                turn_source=turn_source.make(
+                    turn_source.HANDOVER,
+                    asserted_by=turn_source.PARTY_OWNER,
+                    origin={"topic": main_tid, "message_id": f"{web_sync.PREFIX}op-main-1", "chat": chat},
+                ),
+            )
+            direct_butler_dm = SimpleNamespace(
+                job_id=83,
+                topic_id=butler_tid,
+                chat_id=chat,
+                message_id="om_butler_dm_1",
+                sender_id="ou_owner",
+                turn_source="",
+            )
+
+            with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1", "COVEY_BUTLER": "1", "COVEY_FEISHU_QUIET": "0"}):
+                # 1) Core gate assertions
+                self.assertTrue(lane_routing.should_suppress_dm(state, side_web_handover, now=MON_QUIET))
+                self.assertFalse(lane_routing.should_suppress_dm(state, side_feishu_handover, now=MON_QUIET))
+                self.assertFalse(lane_routing.should_suppress_dm(state, main_web_handover, now=MON_QUIET))
+                self.assertFalse(lane_routing.should_suppress_dm(state, direct_butler_dm, now=MON_QUIET))
+
+                # 2) Question display & terminal failure delivery under quiet window -> 0 Feishu sends
+                from covey.core.jobs import job_path
+                jp = job_path(state, side_web_handover.message_id)
+                jp.parent.mkdir(parents=True, exist_ok=True)
+                write_json(jp, {
+                    "key": side_web_handover.message_id,
+                    "job_id": side_web_handover.job_id,
+                    "topic_id": butler_tid,
+                    "chat_id": chat,
+                    "message_id": side_web_handover.message_id,
+                    "sender_id": "ou_owner",
+                    "turn_source": side_web_handover.turn_source,
+                })
+                with mock.patch("covey.core.lanes.in_quiet_window", return_value=True):
+                    messenger = mock.Mock()
+                    q_ctx = _FakeCtx(state_dir=state, profile=mock.Mock(), topic_id=butler_tid, reply_to_message_id="")
+                    q_record = {
+                        "token": "q_ho_1",
+                        "job_id": 80,
+                        "job_key": f"{side_web_handover.message_id}#80",
+                        "topic_id": butler_tid,
+                        "chat_id": chat,
+                        "status": "pending",
+                        "questions": [{"id": "q1", "question": "确认吗？"}],
+                    }
+                    self.assertTrue(
+                        question_display.QuestionDisplay._suppressed_top_publish(
+                            SimpleNamespace(), q_ctx, q_record, True
+                        )
+                    )
+                    qd = SimpleNamespace(
+                        ctx=q_ctx,
+                        job=side_web_handover,
+                        messenger=messenger,
+                        voice=SimpleNamespace(key=lambda *a: "-".join(str(x) for x in a)),
+                        runtime=SimpleNamespace(log=lambda *_a, **_kw: None),
+                    )
+                    quiet_delivery.QuietDelivery.undelivered_notice(qd, "failed")
+                    self.assertEqual(messenger.send_message.call_count, 0)
+                    self.assertEqual(messenger.send_text.call_count, 0)
+
     def test_side_lead_background_image_suppressed_from_dm_top(self):
         """Regression for blocker 1: side-lane lead wake-up images (urgent=False) must NOT leak to DM top level."""
         with tempfile.TemporaryDirectory() as tmp:

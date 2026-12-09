@@ -1306,6 +1306,8 @@ class InterruptedTurnTests(UnifiedCase):
                 self.assertIn("本话题任务已重新入队", self.said()[-1])
                 again = self.app.runtime.jobs.queue.get_nowait()
                 self.assertEqual((again.user_text, again.recovery_context["previous_status"]), ("initial", "interrupted"))
+                self.app.runtime.unregister_reply_job(again)
+                self.claude.record_job_state(self.topic_ctx, again, "done", "subtest cleanup")
         self.assertFalse(any("已停止" in text for text in self.said()))
 
     def test_a_sigterm_after_claude_finished_leaves_its_answer_to_be_delivered(self):
