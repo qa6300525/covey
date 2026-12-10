@@ -78,6 +78,12 @@ if scenario == "logged-out" or spent == "logged-out":
     sys.exit(1)
 if scenario == "garbage":
     print("not json", flush=True); sys.exit(0)
+if scenario in ("catalog-miss", "model-denied"):
+    model = args[args.index("--model") + 1]
+    reason = (f"model {model} is not recognized as a known model or custom model in settings"
+              if scenario == "catalog-miss" else "model not found for this account")
+    print(f'error: invalid model selection (--model "{model}" --effort ""): {reason}', file=sys.stderr)
+    sys.exit(1)
 if scenario == "empty-cid-once":
     marker = os.environ["FAKE_AGY_RECORD"] + ".empty_once"
     if not os.path.exists(marker):

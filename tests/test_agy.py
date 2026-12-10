@@ -336,6 +336,17 @@ class AntigravityTests(unittest.TestCase):
                     failure = [d for k, d in events if k == "backend_failure"][-1]
                     self.assertFalse([line for line in failure["stderr"] if "oauth2" in line])
 
+        from covey.app.launch_models import refresh_catalog
+        refresh_catalog(self.app.apps["agy"], self.ctx)
+        known = dataclasses.replace(self.ctx, model="gemini-4-neon", effort="high")
+        for scenario, ctx, expected in (("catalog-miss", known, "server_fault"),
+                                        ("catalog-miss", self.ctx, "model_unavailable"),
+                                        ("model-denied", known, "model_unavailable")):
+            with self.subTest(scenario=scenario, model=ctx.model):
+                result, _events, replies, _sessions, _record = self.run_agy(scenario, ctx=ctx)
+                self.assertEqual(result.outcome.error_code, expected)
+                self.assertFalse(replies)
+
     def test_empty_conversation_id_on_first_launch_retries_in_turn_without_stopping(self):
         from covey.backends.agy import bridge
         with mock.patch.object(bridge, "STARTUP_DELAYS", (0.01, 0.01, 0.01)):
@@ -554,6 +565,11 @@ class AntigravityTests(unittest.TestCase):
         from covey.app.launch_models import refresh_catalog
         os.environ["FAKE_AGY_SCENARIO"] = "ok"
         refresh_catalog(self.app.apps["agy"], self.ctx)
+        # The nonempty menu lacks this bound model. Only the native selector can refuse it.
+        absent = dataclasses.replace(self.ctx, model="gemini-4-carbon", effort="medium")
+        self.assertIsNone(self.backend.start_refusal(absent))
+        result, *_ = self.run_agy("ok", ctx=absent)
+        self.assertFalse(result.is_error)
         with self.assertRaisesRegex(ValueError, "不支持所选推理档位"):
             self.backend.run(RunRequest(dataclasses.replace(self.ctx, model="gemini-4-neon", effort="medium"), "x"))
         self.assertFalse((self.root / "record.json").exists())

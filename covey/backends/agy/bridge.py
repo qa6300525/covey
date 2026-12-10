@@ -900,7 +900,7 @@ class AntigravityBackend(BackendRuntime):
     def start_refusal(self, ctx):
         """(error code, words, reset, {"group"}) when a turn on ``ctx.model`` would only fail, refused before it starts
         (app/runs.py): its group's quota held (accounts.holding on single-account machines, accounts.refusal when
-        multi-account is configured), or a model the saved list (``model_catalog``) no longer has. None otherwise."""
+        multi-account is configured). A model missing from the periodic menu can still run."""
         if not ctx.model or device_of(ctx):
             return None
         try:
@@ -915,10 +915,6 @@ class AntigravityBackend(BackendRuntime):
                 if found is not None:
                     return ("quota_exhausted", failure_words(ctx, "quota_exhausted", "", found["reset_at"], now),
                             float(found["reset_at"]), {"group": accounts.group_of(ctx.state_dir, ctx.model)})
-            catalog = self.model_catalog(ctx)
-            if catalog and ctx.model not in catalog:
-                return ("model_unavailable", f"Antigravity 的模型列表里已经没有 {ctx.model}（账号没有它的权限，或它已下线），"
-                        "这一轮没有开始；换个模型接着做", 0.0)
         except Exception:  # noqa: BLE001 - a check that fails never stops a turn
             logging.getLogger(__name__).warning("agy start check failed", exc_info=True)
         return None
@@ -975,6 +971,11 @@ class AntigravityBackend(BackendRuntime):
         return None if row is None else [level["effort"] for level in row["supported_reasoning_levels"]]
 
     def argv(self, ctx, session_id, *, allow_slash=False):
+        argv, _ = self._command(ctx, session_id, allow_slash=allow_slash)
+        return argv
+
+    def _command(self, ctx, session_id, *, allow_slash):
+        """Return the command and the exact native model name verified by the catalog used to build it."""
         # A model the catalog lists without budgets takes no --effort (agy refuses one).
         # For models whose budgets came from ``agy models``' ``<base>-<effort>`` slugs (e.g. gemini-4-neon-high),
         # pass the native combined slug directly without ``--effort`` so agy does not reject ``--effort`` when
@@ -993,7 +994,7 @@ class AntigravityBackend(BackendRuntime):
                 *(["--conversation", session_id] if session_id and not is_consult and not is_council else []),
                 *(["--model", model] if model else []),
                 *(["--effort", effort] if effort else []),
-                *settings_args(ctx)]
+                *settings_args(ctx)], model if levels is not None and (not effort or effort in levels) else ""
 
     def run(self, request):
         request.check_cancelled()
@@ -1008,11 +1009,12 @@ class AntigravityBackend(BackendRuntime):
         rules, message = split_turn(request, CONTEXT_FILE)
         prompt_text, has_slash = _hoist_slash_command(message)
         stdin = json.dumps({"event": "user", "message": {"content": prompt_text}}, ensure_ascii=False) + "\n"
-        argv, env = self.argv(ctx, request.session_id, allow_slash=has_slash), self.environment(ctx)
+        argv, listed_model = self._command(ctx, request.session_id, allow_slash=has_slash)
+        env = self.environment(ctx)
         homes = Homes(ctx, rules, request.session_id)
         try:
             with extension_turn(ctx, env, run_id=request.inputs.run_id) as (env, switch):
-                result = run_stream(request, argv, stdin, homes.env(env),
+                result = run_stream(request, argv, stdin, homes.env(env), listed_model=listed_model,
                                     switch=None if switch is None else lambda failure: homes.switched(switch(failure)))
                 homes.check(result.session_id)
                 settle = getattr(switch, "settle", None)
@@ -1698,7 +1700,7 @@ def error_words(rows, stderr) -> str:
     return "\n".join([str((rows.result or {}).get("error") or ""), *lines[-STDERR_LINES:]]).strip()
 
 
-def outcome(rows, rc, stderr, cancel_event):
+def outcome(rows, rc, stderr, cancel_event, listed_model=""):
     """``stream_outcome``, with a process that ended before its conversation for want of a login said as one, and one
     that said nothing of its own whose stderr names a safety block or a model the account cannot use said as that."""
     status, code = stream_outcome(rows, rc, cancel_event, stderr=stderr)
@@ -1707,6 +1709,13 @@ def outcome(rows, rc, stderr, cancel_event):
     elif status == "failed" and code in UNSAID:
         said = error_code(error_words(rows, stderr))
         code = said if said in ("policy_refusal", "model_unavailable", "region_blocked") else code
+    if code == "model_unavailable" and rows.sid is None and listed_model:
+        # agy's startup selector can temporarily omit a slug that its own 'models' command supplied.
+        miss = f"model {listed_model} is not recognized as a known model or custom model in settings"
+        if miss in error_words(rows, stderr):
+            if cancel_event is not None and cancel_event.is_set():
+                return "cancelled", "cancelled"
+            code = "server_fault"
     return status, code
 
 
@@ -1777,7 +1786,7 @@ def _can_startup_retry(rows, adapter, status, code, stderr) -> bool:
     )
 
 
-def run_stream(request, argv, stdin, env, switch=None):
+def run_stream(request, argv, stdin, env, switch=None, *, listed_model=""):
     """One job's turn: agy processes, the first with the prompt, each next one resuming the same conversation with
     the supplements that stopped the one before (AgyControl), or, after one that failed as SWITCHED, in the environment
     ``switch`` gives for the failure (the agy_turn hook's ``(env, note)``; None: the turn fails as it did)."""
@@ -1843,7 +1852,7 @@ def run_stream(request, argv, stdin, env, switch=None):
                 for event_id in event_ids:
                     control.emit("steer_read", {"event_id": event_id})
                 continue
-            status, code = outcome(rows, rc, stderr, cancel_event)
+            status, code = outcome(rows, rc, stderr, cancel_event, listed_model)
             switched_env = False
             if switch is not None and switches < MAX_SWITCHES and status == "failed" and code in SWITCHED:
                 try:
@@ -1888,7 +1897,7 @@ def run_stream(request, argv, stdin, env, switch=None):
                                   resumed=rows.resumed or rows.sid is not None)
                 continue
             break
-        status, code = outcome(rows, rc, stderr, cancel_event)
+        status, code = outcome(rows, rc, stderr, cancel_event, listed_model)
         if hung and status != "completed" and not cancel_event.is_set():
             status, code = "failed", "server_fault"  # app/auto_retry.py tries again later.
         if status == "completed":
