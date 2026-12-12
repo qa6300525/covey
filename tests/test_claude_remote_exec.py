@@ -571,5 +571,334 @@ class ClaudeRemoteGuardHookTest(unittest.TestCase):
         self.assertEqual(bad_json.returncode, 2)
 
 
+class ReworkRegressionTests(unittest.TestCase):
+    """Targeted regression tests for T293 P1/P2 findings."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.placeholder = self.root / "remote-target"
+        self.placeholder.mkdir()
+        self.key_file = self.root / "secret.key"
+        self.key_file.write_text("k-test", encoding="utf-8")
+        self.config_path = self.root / "exec_targets.json"
+        self.topic_dir = self.root / "topic"
+        self.topic_dir.mkdir()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _write_cfg(self, entry_extra: dict) -> dict[str, str]:
+        cfg = {
+            "targets": {
+                "demo": {
+                    "workdir": str(self.placeholder),
+                    "node": "demo-node",
+                    "relay_url": "http://127.0.0.1:1",
+                    "key_file": str(self.key_file),
+                    "remote_root": "/srv/demo",
+                    **entry_extra,
+                }
+            }
+        }
+        self.config_path.write_text(json.dumps(cfg), encoding="utf-8")
+        return {"COVEY_EXEC_TARGETS": str(self.config_path)}
+
+    def _ctx(self) -> BridgeContext:
+        return _make_ctx(self.root, self.placeholder)
+
+    def test_p1_invalid_or_empty_harnesses_fail_closed(self) -> None:
+        for bad_harnesses in ("agy", [], [123], [""], ["codex"], ["codex", "unknown"]):
+            env = self._write_cfg({"harnesses": bad_harnesses})
+            with mock.patch.dict(os.environ, env, clear=False):
+                loaded = exec_targets.load_result()
+                target = loaded.targets["demo"]
+                self.assertNotEqual(target.config_error, "", f"must set config_error for {bad_harnesses!r}")
+                self.assertEqual(exec_targets.supported_harnesses(target), ())
+                resolved, err = exec_targets.resolve(self.placeholder)
+                self.assertIsNotNone(resolved)
+                self.assertNotEqual(err, "")
+                with self.assertRaises(ValueError):
+                    app_launch.check_execution_target(self.placeholder, "claude", "direct")
+                with self.assertRaises(ValueError):
+                    app_launch.check_execution_target(self.placeholder, "agy", "direct")
+
+    def test_p1_claude_and_agy_backends_reject_unsupported_declared_harness(self) -> None:
+        from covey.backends.agy import bridge as agy_bridge
+
+        # 1) Target declares only ["agy"] -> ClaudeBackend must refuse start AND RemoteTurnFiles must raise
+        env_agy_only = self._write_cfg({"harnesses": ["agy"]})
+        with mock.patch.dict(os.environ, env_agy_only, clear=False):
+            ctx = self._ctx()
+            refusal = claude_bridge.ClaudeBackend().start_refusal(ctx)
+            self.assertIsNotNone(refusal)
+            self.assertEqual(refusal[0], "workdir_missing")
+            self.assertIn("仅允许使用 Antigravity", refusal[1])
+            self.assertIn("Claude Code", refusal[1])
+            target, err = exec_targets.resolve(self.placeholder)
+            self.assertEqual(err, "")
+            with self.assertRaises(claude_argv.RemoteConfigError):
+                with claude_argv.RemoteTurnFiles(ctx, target, read_only=False):
+                    pass
+
+        # 2) Target declares only ["claude"] -> AntigravityBackend must refuse start AND Homes.remote_env must raise
+        env_claude_only = self._write_cfg({"harnesses": ["claude"]})
+        with mock.patch.dict(os.environ, env_claude_only, clear=False):
+            ctx = self._ctx()
+            refusal = agy_bridge.AntigravityBackend().start_refusal(ctx)
+            self.assertIsNotNone(refusal)
+            self.assertEqual(refusal[0], "workdir_missing")
+            self.assertIn("仅允许使用 Claude Code", refusal[1])
+            self.assertIn("Antigravity", refusal[1])
+            target, err = exec_targets.resolve(self.placeholder)
+            self.assertEqual(err, "")
+            homes = agy_bridge.Homes(ctx)
+            with self.assertRaises(RuntimeError):
+                homes.remote_env({"HOME": str(self.root)}, target)
+
+    def test_p1_model_picker_fit_device_does_not_fall_through_on_empty_exec_harnesses(self) -> None:
+        from covey.app.model_picker import LaunchModelPicker
+
+        record = {
+            "models": {
+                "codex:gpt": {"harness": "codex"},
+                "claude:opus": {"harness": "claude"},
+            },
+            "selected_model": "codex:gpt",
+            "selected_effort": "high",
+        }
+        ctx = self._ctx()
+        with mock.patch("covey.app.model_picker.load_config", return_value={"workspaces": {"demo": str(self.placeholder)}}), \
+             mock.patch("covey.app.model_picker.execution_harnesses", return_value={"demo": ()}), \
+             mock.patch("covey.app.model_picker.device_harnesses", return_value={"demo": ("claude",)}):
+            LaunchModelPicker.fit_device(ctx, record, "demo")
+        # Empty execution_harnesses must NOT fall through to device_harnesses
+        self.assertEqual(record["selected_model"], "codex:gpt")
+
+    def test_p1_handoff_closes_process_before_remote_temp_cleanup(self) -> None:
+        import contextlib
+        from covey.backends.claude import handoff as claude_handoff
+
+        for raise_in_send in (False, True):
+            events: list[str] = []
+
+            @contextlib.contextmanager
+            def fake_remote_turn_files(_ctx, *, read_only=False):
+                self.assertTrue(read_only)
+                try:
+                    yield None, None
+                finally:
+                    events.append("remote_cleanup")
+
+            class FakeProcess:
+                def __init__(self, *_a, **_kw):
+                    pass
+
+                def initialize(self):
+                    pass
+
+                def send(self, *_a, **_kw):
+                    if raise_in_send:
+                        raise RuntimeError("boom")
+
+                def receive(self):
+                    return {"type": "result", "subtype": "success", "is_error": False, "result": "summary-text"}
+
+                def close(self):
+                    events.append("process_close")
+
+            backend = claude_bridge.ClaudeBackend()
+            ctx = self._ctx()
+            with mock.patch.object(claude_handoff, "remote_turn_files", fake_remote_turn_files), \
+                 mock.patch.object(claude_handoff, "ClaudeProcess", FakeProcess), \
+                 mock.patch.object(claude_handoff, "drop_fork"):
+                text, outcome = claude_handoff.summarize(backend, ctx, "sid-1", "prompt", {})
+            if raise_in_send:
+                self.assertEqual(text, "")
+                self.assertIn("RuntimeError", outcome)
+            else:
+                self.assertEqual(text, "summary-text")
+                self.assertEqual(outcome, "写好了")
+            self.assertEqual(events, ["process_close", "remote_cleanup"], f"raise_in_send={raise_in_send}")
+
+    def test_p2_remote_settings_enable_hooks_and_write_0600_no_double_close(self) -> None:
+        env = self._write_cfg({"harnesses": ["claude"]})
+        with mock.patch.dict(os.environ, env, clear=False):
+            backend = claude_bridge.ClaudeBackend()
+            ctx = self._ctx()
+            target, err = exec_targets.resolve(self.placeholder)
+            self.assertEqual(err, "")
+            with claude_argv.RemoteTurnFiles(ctx, target, read_only=False) as rf:
+                argv = claude_argv.stream_argv(backend, ctx, remote_files=rf)
+                idx = argv.index("--settings")
+                settings = json.loads(argv[idx + 1])
+                self.assertIs(settings.get("disableAllHooks"), False)
+
+        # Verify _write_mode_0600 does not double-close fd when write() raises after os.fdopen()
+        close_calls: list[int] = []
+        real_close = os.close
+
+        class FailingFile:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def write(self, _text):
+                raise OSError("disk full")
+
+        def spy_close(fd):
+            close_calls.append(fd)
+            return real_close(fd)
+
+        dest = self.root / "secret.json"
+        opened_fd: list[int] = []
+        real_open = os.open
+
+        def spy_open(*args, **kwargs):
+            fd = real_open(*args, **kwargs)
+            opened_fd.append(fd)
+            return fd
+
+        try:
+            with mock.patch("covey.backends.claude.argv.os.open", side_effect=spy_open), \
+                 mock.patch("covey.backends.claude.argv.os.fdopen", return_value=FailingFile()), \
+                 mock.patch("covey.backends.claude.argv.os.close", side_effect=spy_close):
+                with self.assertRaises(OSError):
+                    claude_argv._write_mode_0600(dest, "{}")
+            self.assertEqual(close_calls, [])
+        finally:
+            for fd in opened_fd:
+                try:
+                    real_close(fd)
+                except OSError:
+                    pass
+
+    def test_p2_feishu_switch_filters_remote_harnesses_and_notes_no_rewind(self) -> None:
+        from types import SimpleNamespace
+        from covey.app.harness_switch import HarnessSwitch, other_harness_key
+        from covey.cards import switch_form
+
+        choices = {
+            "codex:gpt": {"harness": "codex", "title": "Codex", "provider": "", "provider_title": "自带",
+                          "label": "Codex · gpt", "levels": ["high"], "default": "high"},
+            "claude:opus": {"harness": "claude", "title": "Claude Code", "provider": "", "provider_title": "自带",
+                            "label": "Claude · opus", "levels": ["high"], "default": "high"},
+            "agy:gemini": {"harness": "agy", "title": "Antigravity", "provider": "", "provider_title": "自带",
+                           "label": "AGY · gemini", "levels": ["high"], "default": "high"},
+        }
+        sel = SimpleNamespace(redacting=False, choices=choices)
+        topics = SimpleNamespace(runtime=SimpleNamespace())
+        with mock.patch("covey.app.availability.usable", return_value=True):
+            # Without allowed_harnesses: picks codex first
+            self.assertEqual(other_harness_key(topics, self.root, sel, {"harness_id": "agy"}), "codex:gpt")
+            # With remote allowed_harnesses=["agy", "claude"]: skips codex and picks claude
+            self.assertEqual(
+                other_harness_key(topics, self.root, sel, {"harness_id": "agy"}, allowed_harnesses=["agy", "claude"]),
+                "claude:opus",
+            )
+            # With empty allowed_harnesses=[]: fail-closed returns ""
+            self.assertEqual(
+                other_harness_key(topics, self.root, sel, {"harness_id": "agy"}, allowed_harnesses=[]),
+                "",
+            )
+
+        base_form = {
+            "token": "tok123456",
+            "config_revision": 1,
+            "models": choices,
+            "selected_model": "claude:opus",
+            "selected_effort": "high",
+            "selected_work_mode": "",
+            "selected_workspace": "demo",
+            "selected_run_mode": "direct",
+            "selected_redaction": "off",
+            "workspaces": ["local-ws", "demo"],
+            "workspace": "demo",
+            "remote": {"demo": "demo-node"},
+            "remote_harnesses": {"demo": ["agy", "claude"]},
+            "current": {
+                "key": "claude:opus",
+                "label": "Claude · opus",
+                "effort": "high",
+                "budget": "high",
+                "work_mode": "",
+                "workspace": "demo",
+                "run_mode": "direct",
+                "redaction": False,
+            },
+        }
+        offered = switch_form.offered(base_form)
+        self.assertEqual(set(offered), {"claude:opus", "agy:gemini"})
+        self.assertNotIn("codex:gpt", offered)
+
+        # Empty remote_harnesses -> fail-closed {}
+        empty_form = {**base_form, "remote_harnesses": {"demo": []}}
+        self.assertEqual(switch_form.offered(empty_form), {})
+
+        # Remote workspace omits run_mode row and labels remote workspace; card includes REMOTE_REWIND_NOTE
+        settings = switch_form.switch_settings(base_form)
+        keys = [s.key for s in settings]
+        self.assertNotIn("run_mode", keys)
+        card_json = json.dumps(switch_form.build_switch_card(base_form), ensure_ascii=False)
+        self.assertIn(switch_form.REMOTE_REWIND_NOTE, card_json)
+
+        # Switching workspace to remote forces selected_run_mode = "direct"
+        rec = {**base_form, "selected_workspace": "local-ws", "selected_run_mode": "worktree"}
+        self.assertTrue(HarnessSwitch.record_choice(rec, switch_form.WORKSPACE, "demo"))
+        self.assertEqual(rec["selected_run_mode"], "direct")
+
+    def test_p2_butler_plan_start_enforces_execution_target_gate(self) -> None:
+        from types import SimpleNamespace
+        from covey.app import butler_topics
+        from covey.core.butler_settings import TopicDefaults
+
+        env = self._write_cfg({"harnesses": ["agy", "claude"]})
+        ws_cfg = {"workspaces": {"demo": str(self.placeholder)}, "default": "demo", "recent": {}}
+        fake_env = SimpleNamespace(
+            state_dir=self.root,
+            profile="test-bot",
+            topics=SimpleNamespace(apps={}),
+            chat=lambda: "oc_test",
+        )
+        base_ctx = SimpleNamespace(default_workdir=self.root, work_mode="")
+
+        def fake_resolve(harness_name: str):
+            app = SimpleNamespace(spec=SimpleNamespace(title=harness_name), backend=SimpleNamespace())
+            return {
+                "harness": harness_name,
+                "model": "m1",
+                "model_key": f"{harness_name}:m1",
+                "effort": "",
+                "app": app,
+                "base": base_ctx,
+            }
+
+        with mock.patch.dict(os.environ, env, clear=False), \
+             mock.patch.object(butler_topics, "load_config", return_value=ws_cfg), \
+             mock.patch.object(butler_topics, "backend_capabilities", return_value=SimpleNamespace(redaction=False)):
+            # Codex on remote workspace -> rejected with Chinese reason string
+            settings = SimpleNamespace(topic_defaults=TopicDefaults(workspace="demo", run_mode="direct"))
+            with mock.patch.object(butler_topics, "resolve", return_value=fake_resolve("codex")):
+                res = butler_topics.plan_start(fake_env, {"workspace": "demo"}, settings)
+            self.assertIsInstance(res, str)
+            self.assertIn("demo-node", res)
+
+            # Claude + worktree on remote workspace -> rejected
+            settings_wt = SimpleNamespace(topic_defaults=TopicDefaults(workspace="demo", run_mode="worktree"))
+            with mock.patch.object(butler_topics, "resolve", return_value=fake_resolve("claude")):
+                res_wt = butler_topics.plan_start(fake_env, {"workspace": "demo"}, settings_wt)
+            self.assertIsInstance(res_wt, str)
+            self.assertIn("原目录", res_wt)
+
+            # Claude + direct on remote workspace -> allowed
+            with mock.patch.object(butler_topics, "resolve", return_value=fake_resolve("claude")):
+                res_ok = butler_topics.plan_start(fake_env, {"workspace": "demo"}, settings)
+            self.assertIsInstance(res_ok, dict)
+            self.assertEqual(res_ok["harness"], "claude")
+            self.assertEqual(res_ok["run_mode"], "direct")
+
+
 if __name__ == "__main__":
     unittest.main()

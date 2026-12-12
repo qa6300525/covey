@@ -907,6 +907,9 @@ class AntigravityBackend(BackendRuntime):
         if config_error:
             return ("workdir_missing", config_error, 0.0)
         if target is not None:
+            refused = exec_targets.harness_refusal(target, "agy")
+            if refused:
+                return ("workdir_missing", refused, 0.0)
             ok, reason = exec_targets.probe_online(target)
             if not ok:
                 return ("workdir_missing", reason, 0.0)
@@ -1194,8 +1197,9 @@ class Homes:
 
     def remote_env(self, env, target):
         """PrivateHome for a remote-execution workspace: isolated win_exec MCP + fail-closed PreToolUse guard."""
-        if target.config_error:
-            raise RuntimeError(target.config_error)
+        refused = exec_targets.harness_refusal(target, "agy")
+        if refused:
+            raise RuntimeError(refused)
         read_only = remote_read_only(self.ctx)
         key = str(getattr(self.ctx, "topic_id", "") or "")
         real_home = Path(env.get("HOME") or Path.home())

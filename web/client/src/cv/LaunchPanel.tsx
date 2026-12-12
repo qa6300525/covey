@@ -15,6 +15,7 @@ import {
   pickProvider,
   pickWorkspace,
   providerOptions,
+  remoteHarnessesOf,
   summaryTags,
   type LaunchBox,
   type LaunchNodeOption,
@@ -104,6 +105,10 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
   const workspaceList: LaunchWorkspace[] = box.activeWorkspaces ?? data.workspaces;
   const remote = workspaceList.filter((w) => w.exec_node);
   const current = workspaceList.find((w) => w.name === sel.workspace);
+  const allowedRemote = current?.exec_node ? remoteHarnessesOf(current) : [];
+  const unsupportedHarnesses = current?.exec_node
+    ? harnesses.filter((h) => !allowedRemote.includes(h.value)).map((h) => h.text)
+    : [];
   const local = workspaceList.filter((w) => !w.exec_node);
   const localDefault = local.find((w) => w.name === data.preselect.workspace) ?? local[0];
   const chooseWorkspace = (name: string) => box.edit((d, s) => pickWorkspace(d, s, name));
@@ -238,6 +243,11 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
             {current?.exec_node && (
               <div className="mp-exec-note" role="status">
                 模型在{selectedNode?.shortLabel ?? '主节点'}，文件读写和命令在 <strong>{current.exec_node}</strong>。
+                {!allowedRemote.length
+                  ? '当前没有可用的 Harness（请检查 exec_targets.json 配置）。'
+                  : unsupportedHarnesses.length > 0
+                    ? `当前暂不支持 ${unsupportedHarnesses.join(' / ')}。`
+                    : ''}
                 {harness === 'claude' ? '远端执行暂不支持 Claude Code「回退一步」（文件快照仅追踪本机改动）。' : ''}
               </div>
             )}
@@ -255,9 +265,7 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
                 {harnesses.map((h: SettingsOption) => {
                   const hHealth = bestHealth(data.models.filter((x) => x.harness === h.value));
                   const on = h.value === harness;
-                  const remoteAllowed = !current?.exec_node || (
-                    current.harnesses?.length ? current.harnesses.includes(h.value) : (h.value === 'agy' || h.value === 'claude')
-                  );
+                  const remoteAllowed = !current?.exec_node || allowedRemote.includes(h.value);
                   return (
                     <button
                       key={h.value}

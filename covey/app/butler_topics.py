@@ -413,10 +413,17 @@ def plan_start(env, args, settings, *, ask=False, probe=None):
         run_mode = asked_mode if asked_mode in RUN_MODES else "direct"
     else:
         run_mode = defaults.run_mode if defaults.run_mode in RUN_MODES else "direct"
+    workdir = binding.value if binding else str(Path(value).expanduser().resolve())
+    effective_run_mode = "direct" if binding else run_mode
+    if binding is None:
+        from covey.app.launch import check_execution_target
+        try:
+            check_execution_target(workdir, found["harness"], effective_run_mode)
+        except ValueError as exc:
+            return str(exc)
     plan = {"harness": found["harness"], "model": found["model"], "model_key": found["model_key"],
             "effort": found["effort"], "work_mode": getattr(base, "work_mode", "") or "", "workspace": workspace,
-            "workdir": binding.value if binding else str(Path(value).expanduser().resolve()),
-            "run_mode": "direct" if binding else run_mode, "redaction": bool(wanted and redacts)}
+            "workdir": workdir, "run_mode": effective_run_mode, "redaction": bool(wanted and redacts)}
     if found.get("fallback_from"):
         plan["fallback_from"] = found["fallback_from"]
     if binding is not None:

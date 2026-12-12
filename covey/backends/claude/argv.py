@@ -83,14 +83,12 @@ def remote_read_only(ctx) -> bool:
 def _write_mode_0600(path: Path, text: str) -> None:
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        fh = os.fdopen(fd, "w", encoding="utf-8")
     except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        os.close(fd)
         raise
+    with fh:
+        fh.write(text)
 
 
 class RemoteConfigError(RuntimeError):
@@ -110,8 +108,9 @@ class RemoteTurnFiles:
         self.guard_cfg_path: Path | None = None
 
     def __enter__(self) -> RemoteTurnFiles:
-        if self.target.config_error:
-            raise RemoteConfigError(self.target.config_error)
+        refused = exec_targets.harness_refusal(self.target, "claude")
+        if refused:
+            raise RemoteConfigError(refused)
         state_dir = Path(self.ctx.state_dir)
         key = str(getattr(self.ctx, "topic_id", "") or "")
         pull_dir = state_dir / "tmp" / "remote-pull" / (key or "turn")
@@ -271,6 +270,8 @@ def stream_argv(backend, ctx, session_id=None, *, catalog=False, instructions=""
                 "--tools", ",".join(REMOTE_READ_ONLY_TOOLS if remote_files.read_only else REMOTE_TOOLS),
             ]
             settings = redaction.settings(ctx)
+            # Explicitly keep hooks enabled so host ~/.claude/settings.json cannot disable PreToolUse guard.
+            settings["disableAllHooks"] = False
             settings["hooks"] = remote_files.hooks_settings()
             argv += ["--settings", json.dumps(settings, ensure_ascii=False)]
         else:

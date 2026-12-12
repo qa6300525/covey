@@ -74,19 +74,24 @@ LEAD_NEXT = ("负责人下一轮起由新会话接着做：它重新读一遍专
 NO_LEAD_MODEL = "现在没有能当负责人的模型：要能接 Bridge 工具的 Harness（设置卡「配置」里管家一段能选的那些），在 harnesses.json 里启用一个。"
 
 
-def other_harness_key(topics, state_dir, sel, topic) -> str:
+def other_harness_key(topics, state_dir, sel, topic, *, allowed_harnesses=None) -> str:
     """The menu entry 换个 Harness preselects (#36): the first in the card's order (the chat's recent ones first,
     app/preselection.py switch_selection) on another Harness than the topic's that can take a task now
-    (app/availability.py usable); '' for none, and for a topic that redacts. The owner still confirms the switch."""
+    (app/availability.py usable); '' for none, and for a topic that redacts. ``allowed_harnesses`` (not None):
+    only Harnesses in that set (e.g. a remote execution target's supported Harnesses). The owner still confirms
+    the switch."""
     from covey.app import availability
     from covey.core.menu_choice import harness_of
 
     if sel.redacting:
         return ""
+    allowed = None if allowed_harnesses is None else set(allowed_harnesses)
     usable = {}
     for key, entry in sel.choices.items():
         name = harness_of(key, entry)
         if name == topic.get("harness_id"):
+            continue
+        if allowed is not None and name not in allowed:
             continue
         if name not in usable:
             usable[name] = availability.usable(topics.runtime, state_dir, name)
@@ -226,6 +231,14 @@ class HarnessSwitch(CardActionQueue):
                     if not self.record_choice(record, kind, option) and not page:
                         return
                     key = record["selected_model"]
+                    if kind == WORKSPACE:
+                        remote_h = record.get("remote_harnesses") or {}
+                        if option in remote_h:
+                            from covey.app.preselection import device_fit
+                            fitted = device_fit(record["models"], key, remote_h[option])
+                            if fitted != key:
+                                key = fitted
+                                self.follow_redaction(record, key)
                 else:
                     if kind == REDACTION:
                         if option in ("on", "off") and option != record.get("selected_redaction"):
@@ -271,6 +284,8 @@ class HarnessSwitch(CardActionQueue):
             record["selected_effort"] = budget
         elif kind == WORKSPACE and option in (record.get("workspaces") or ()):
             record["selected_workspace"] = option
+            if option in (record.get("remote") or {}):
+                record["selected_run_mode"] = "direct"
         elif kind == RUN_MODE and option in RUN_MODES:
             record["selected_run_mode"] = option
         else:
@@ -351,6 +366,7 @@ class HarnessSwitch(CardActionQueue):
             if not choices:
                 self.tell(app, target, chat, "模型目录准备中，请稍后再点换配置。", "catalog", click, top)
                 return
+            remote_nodes, remote_harnesses = {}, {}
             if project:  # Only the models a lead can run on; the workspace it reads in stays.
                 choices = lead_harness.lead_choices(choices)
                 if not choices:
@@ -363,13 +379,17 @@ class HarnessSwitch(CardActionQueue):
                     # A device's workspaces only where its ``spaces`` say (app/access.py allows_device).
                     config = visible_workspaces(config, lambda alias: self.topics.runtime.access.allows_device(chat, alias))
                     names = sorted(config["workspaces"], key=lambda name: -config.get("recent", {}).get(name, 0))
+                    from covey.app.launch import execution_harnesses, execution_nodes
+                    remote_nodes = execution_nodes(config)
+                    remote_harnesses = {name: list(allowed) for name, allowed in execution_harnesses(config).items()}
                 except (OSError, ValueError):
                     names = []
             sel = switch_selection(choices, model_usage.recent(ctx.state_dir, chat), topic, names)
             # 换个 Harness on a limit's failure (cards/recovery.py OTHER_HARNESS, #36), and a 停住了 relay's 换个模型
             # (PREFER_OTHER), which opens on the topic's own model when no other Harness can take it now.
+            allowed = remote_harnesses.get(sel.workspace) if sel.workspace in remote_harnesses else None
             if raw.get("other") or raw.get(PREFER_OTHER):
-                picked = other_harness_key(self.topics, ctx.state_dir, sel, topic)
+                picked = other_harness_key(self.topics, ctx.state_dir, sel, topic, allowed_harnesses=allowed)
                 if not picked and raw.get("other"):
                     self.tell(app, target, chat, NO_OTHER_HARNESS, "no-other", click, top)
                     return
@@ -389,9 +409,12 @@ class HarnessSwitch(CardActionQueue):
                                   "workdir": str(topic.get("workdir") or "")},
                       # The topic's mode is preselected while the select shows; "" is the default's.
                       "selected_work_mode": mode, "workspaces": sel.names, "selected_workspace": sel.workspace,
-                      "selected_run_mode": run_mode, "selected_redaction": "on" if sel.redacting else "off",
+                      "selected_run_mode": "direct" if sel.workspace in remote_nodes else run_mode,
+                      "selected_redaction": "on" if sel.redacting else "off",
                       "workspace": sel.workspace, "topic": topic_label(ctx.state_dir, target.topic_id),
                       "active_task": active_task(self.topics, ctx.state_dir, target.topic_id),
+                      **({"remote": remote_nodes} if remote_nodes else {}),
+                      **({"remote_harnesses": remote_harnesses} if remote_harnesses else {}),
                       # Opened from a relay card at the top level: it goes there, and so does what it answers.
                       **({"top_level": True} if top else {}),
                       # Opened from a 专项卡: the project's lead (no workspace rows; its words name the project).

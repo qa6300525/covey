@@ -70,14 +70,21 @@ export function pickModel(d: LaunchData, sel: Sel, key: string): Sel {
   const m: LaunchModel | undefined = modelOf(d, key);
   return m && m.key !== sel.model ? withModel(m, sel) : sel;
 }
+/** 远端执行目标支持的 Harness 列表：显式数组原样返回（含空数组，fail-closed），仅旧快照缺失字段时回退默认 */
+export function remoteHarnessesOf(ws: LaunchWorkspace | undefined): string[] {
+  if (!ws?.exec_node) return [];
+  return Array.isArray(ws.harnesses) ? ws.harnesses : ['agy', 'claude'];
+}
+
 /** 规则 4：换工作区 */
 export function pickWorkspace(d: LaunchData, sel: Sel, name: string): Sel {
   const ws: LaunchWorkspace | undefined = workspaceOf(d, name);
   let next: Sel = { ...sel, workspace: name };
   if (!ws) return next;
   const cur: LaunchModel | undefined = modelOf(d, sel.model);
-  if (ws.harnesses.length && cur && !ws.harnesses.includes(cur.harness)) {
-    const m: LaunchModel | undefined = d.models.find((x: LaunchModel) => ws.harnesses.includes(x.harness));
+  const allowed: string[] = ws.exec_node ? remoteHarnessesOf(ws) : (ws.harnesses ?? []);
+  if (allowed.length && cur && !allowed.includes(cur.harness)) {
+    const m: LaunchModel | undefined = d.models.find((x: LaunchModel) => allowed.includes(x.harness));
     if (m) next = withModel(m, next);
   }
   if (ws.device || ws.exec_node) next = { ...next, run_mode: 'direct' };
@@ -404,8 +411,13 @@ export function useLaunchBox(): LaunchBox | null {
   const send = (text: string, onDone: () => void, files: SayFile[] = []): void => {
     const value: string = text.trim();
     if (!value || phase === 'sending' || executionBlocked) return;
-    const allowedRemote = workspace?.harnesses?.length ? workspace.harnesses : ['agy', 'claude'];
+    const allowedRemote = remoteHarnessesOf(workspace);
     if (execNode && !allowedRemote.includes(modelOf(data, sel.model)?.harness ?? '')) {
+      if (!allowedRemote.length) {
+        setPhase('failed');
+        setMessage(`远端执行 ${execNode} 当前没有可用的 Harness（请检查 exec_targets.json 配置）`);
+        return;
+      }
       const names = allowedRemote
         .map((h) => data.models.find((m) => m.harness === h)?.harness_title ?? h)
         .join(' / ');

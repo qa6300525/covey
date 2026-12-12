@@ -139,13 +139,16 @@ class ClaudeBackend(BackendRuntime):
         return env
 
     def start_refusal(self, ctx: BridgeContext):
-        """Refuse a remote-execution turn before Claude Code starts when its config is broken or node is offline."""
+        """Refuse a remote-execution turn before Claude Code starts when config is broken, harness is disallowed, or node is offline."""
         if device_of(ctx):
             return None
         target, config_error = remote_resolution(ctx)
         if config_error:
             return ("workdir_missing", config_error, 0.0)
         if target is not None:
+            refused = exec_targets.harness_refusal(target, "claude")
+            if refused:
+                return ("workdir_missing", refused, 0.0)
             ok, reason = exec_targets.probe_online(target)
             if not ok:
                 return ("workdir_missing", reason, 0.0)

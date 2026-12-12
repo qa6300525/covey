@@ -95,3 +95,25 @@ test('modelFamily 剥离 claude: 路由前缀后与 codex/agy 一致分组排序
   const sorted = sortModels(items, (x) => x.key, (x) => x.label, () => undefined);
   assert.deepEqual(sorted.map((x) => x.family.label), ['Claude', 'GPT', 'Gemini', '自动路由']);
 });
+
+test('远端执行工作区换配置按 harnesses 门禁拦截（含空数组 fail-closed）', () => {
+  const remoteData = {
+    ...D,
+    workspaces: [
+      { name: 'covey', device: '', harnesses: [] },
+      { name: 'rubrics', device: '', exec_node: 'rubrics', harnesses: ['agy', 'claude'] },
+      { name: 'broken', device: '', exec_node: 'broken', harnesses: [] },
+      { name: 'legacy', device: '', exec_node: 'legacy' },
+    ],
+  };
+  const base = S.fromConfig(remoteData, C);
+  // 合法远端目标：允许 claude，拦 codex
+  assert.equal(S.switchBlock(remoteData, base, { ...base, workspace: 'rubrics', model: 'claude:opus' }, false), '');
+  assert.match(S.switchBlock(remoteData, base, { ...base, workspace: 'rubrics', model: 'codex:gpt' }, false), /暂不支持/u);
+  // 配置非法导致 harnesses=[]：所有 Harness 均 fail-closed 拦截
+  assert.match(S.switchBlock(remoteData, base, { ...base, workspace: 'broken', model: 'claude:opus' }, false), /没有可用的 Harness/u);
+  assert.match(S.switchBlock(remoteData, base, { ...base, workspace: 'broken', model: 'codex:gpt' }, false), /没有可用的 Harness/u);
+  // 旧快照未带 harnesses 字段：沿用默认 ['agy', 'claude']
+  assert.equal(S.switchBlock(remoteData, base, { ...base, workspace: 'legacy', model: 'claude:opus' }, false), '');
+  assert.match(S.switchBlock(remoteData, base, { ...base, workspace: 'legacy', model: 'codex:gpt' }, false), /暂不支持/u);
+});

@@ -44,8 +44,15 @@ class ExecTarget:
 
 
 def supported_harnesses(target: ExecTarget | None = None) -> tuple[str, ...]:
-    """Harnesses supported for ``target`` (global support intersected with optional per-target ``harnesses``)."""
-    if target is None or not target.harnesses:
+    """Harnesses supported for ``target`` (global support intersected with optional per-target ``harnesses``).
+
+    Fails closed (returns ``()``) whenever ``target.config_error`` is non-empty.
+    """
+    if target is None:
+        return SUPPORTED_HARNESSES
+    if target.config_error:
+        return ()
+    if not target.harnesses:
         return SUPPORTED_HARNESSES
     return tuple(h for h in target.harnesses if h in SUPPORTED_HARNESSES)
 
@@ -53,6 +60,56 @@ def supported_harnesses(target: ExecTarget | None = None) -> tuple[str, ...]:
 def harness_titles(harnesses) -> str:
     """Human-readable display names for a sequence of harness ids."""
     return " / ".join(HARNESS_TITLES.get(h, h) for h in harnesses)
+
+
+def harness_refusal(target: ExecTarget, harness: str) -> str:
+    """Return a Chinese refusal reason when ``harness`` cannot start on ``target``, or '' when allowed."""
+    if target.config_error:
+        return target.config_error
+    allowed = supported_harnesses(target)
+    if harness in allowed:
+        return ""
+    if allowed:
+        who = HARNESS_TITLES.get(harness, harness)
+        return (
+            f"远端执行目标 {target.node} 仅允许使用 {harness_titles(allowed)}（当前后端：{who}），"
+            "这一轮没有开始；不会回退到本机执行。"
+        )
+    return (
+        f"远端执行目标 {target.node} 没有可用的远端后端，"
+        "这一轮没有开始；不会回退到本机执行，请检查 exec_targets.json 后重试。"
+    )
+
+
+def _parse_harnesses(entry: dict, label: str) -> tuple[tuple[str, ...], str]:
+    """Parse optional ``entry['harnesses']`` with strict fail-closed validation."""
+    if "harnesses" not in entry or entry["harnesses"] is None:
+        return (), ""
+    raw = entry["harnesses"]
+    if not isinstance(raw, list) or not raw:
+        return (), (
+            f"远端执行目标 {label} 的 harnesses 配置无效（必须为非空字符串列表），"
+            "这一轮没有开始；不会回退到本机执行，请修正 exec_targets.json 后重试。"
+        )
+    seen: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            return (), (
+                f"远端执行目标 {label} 的 harnesses 配置包含非字符串或空项，"
+                "这一轮没有开始；不会回退到本机执行，请修正 exec_targets.json 后重试。"
+            )
+        h = item.strip().lower()
+        if h not in seen:
+            seen.append(h)
+    harnesses = tuple(seen)
+    supported = tuple(h for h in harnesses if h in SUPPORTED_HARNESSES)
+    if not supported:
+        return harnesses, (
+            f"远端执行目标 {label} 配置的 harnesses（{', '.join(harnesses)}）"
+            f"与当前支持远端执行的后端（{harness_titles(SUPPORTED_HARNESSES)}）无交集，"
+            "这一轮没有开始；不会回退到本机执行，请修正 exec_targets.json 后重试。"
+        )
+    return harnesses, ""
 
 
 def enabled(environ=None) -> bool:
@@ -187,16 +244,7 @@ def load_result(environ=None) -> LoadResult:
             timeout_s = max(60, int(entry.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)))
         except (TypeError, ValueError):
             timeout_s = DEFAULT_TIMEOUT_SECONDS
-        raw_harnesses = entry.get("harnesses")
-        harnesses: tuple[str, ...] = ()
-        if isinstance(raw_harnesses, list):
-            seen: list[str] = []
-            for item in raw_harnesses:
-                if isinstance(item, str):
-                    h = item.strip().lower()
-                    if h and h not in seen:
-                        seen.append(h)
-            harnesses = tuple(seen)
+        harnesses, harness_err = _parse_harnesses(entry, node or clean_name)
         if not node:
             found[clean_name] = ExecTarget(
                 name=clean_name, workdir=workdir, node="", relay_url="", key_file=Path(),
@@ -205,7 +253,7 @@ def load_result(environ=None) -> LoadResult:
                 harnesses=harnesses,
             )
             continue
-        relay_url, key_file, err = _resolve_relay(entry, path.parent, node)
+        relay_url, key_file, relay_err = _resolve_relay(entry, path.parent, node)
         found[clean_name] = ExecTarget(
             name=clean_name,
             workdir=workdir,
@@ -215,7 +263,7 @@ def load_result(environ=None) -> LoadResult:
             remote_root=remote_root,
             direct_relay=direct,
             timeout_seconds=timeout_s,
-            config_error=err,
+            config_error=harness_err or relay_err,
             harnesses=harnesses,
         )
     return LoadResult(found, "")

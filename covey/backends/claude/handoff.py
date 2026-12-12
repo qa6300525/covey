@@ -11,6 +11,7 @@ gives ``(text, outcome)``, ``text`` empty unless it succeeded.
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import subprocess
 import uuid
@@ -34,35 +35,36 @@ def summarize(backend, ctx, session_id, prompt, env, *, cancel=None, seconds=SUM
     ctx = dataclasses.replace(ctx, timeout=seconds, skip_permissions=False,
                               options={**options, "fork_session": session_id})
     fork, process = "", None
+    remote_stack = contextlib.ExitStack()
     try:
-        with remote_turn_files(ctx, read_only=True) as (target, remote_files):
-            process = ClaudeProcess(
-                stream_argv(backend, ctx, None, remote_files=remote_files),
-                ctx, turn_env(ctx, env, remote_target=target), cancel=cancel,
-            )
-            process.initialize()
-            process.send({"type": "user", "uuid": str(uuid.uuid4()), "session_id": "default", "parent_tool_use_id": None,
-                          "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}})
-            while True:
-                row = process.receive()
-                if row is None:
-                    continue
-                kind = row.get("type")
-                if kind in {"bridge_error", "bridge_eof"}:
-                    return "", "Claude Code 进程提前结束"
-                if isinstance(row.get("session_id"), str) and row["session_id"] != session_id:
-                    fork = fork or row["session_id"]
-                if kind == "control_request" and isinstance(row.get("request_id"), str):
-                    process.send({"type": "control_response", "response": {
-                        "subtype": "success", "request_id": row["request_id"],
-                        "response": {"behavior": "deny", "message": DENIED}}})
-                    continue
-                if kind != "result" or row.get("parent_tool_use_id") is not None:
-                    continue
-                text = row.get("result") if isinstance(row.get("result"), str) else ""
-                if row.get("is_error") or row.get("subtype") != "success":
-                    return "", "Claude Code 报告失败"
-                return (text.strip(), "写好了") if text.strip() else ("", "回答为空")
+        target, remote_files = remote_stack.enter_context(remote_turn_files(ctx, read_only=True))
+        process = ClaudeProcess(
+            stream_argv(backend, ctx, None, remote_files=remote_files),
+            ctx, turn_env(ctx, env, remote_target=target), cancel=cancel,
+        )
+        process.initialize()
+        process.send({"type": "user", "uuid": str(uuid.uuid4()), "session_id": "default", "parent_tool_use_id": None,
+                      "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}})
+        while True:
+            row = process.receive()
+            if row is None:
+                continue
+            kind = row.get("type")
+            if kind in {"bridge_error", "bridge_eof"}:
+                return "", "Claude Code 进程提前结束"
+            if isinstance(row.get("session_id"), str) and row["session_id"] != session_id:
+                fork = fork or row["session_id"]
+            if kind == "control_request" and isinstance(row.get("request_id"), str):
+                process.send({"type": "control_response", "response": {
+                    "subtype": "success", "request_id": row["request_id"],
+                    "response": {"behavior": "deny", "message": DENIED}}})
+                continue
+            if kind != "result" or row.get("parent_tool_use_id") is not None:
+                continue
+            text = row.get("result") if isinstance(row.get("result"), str) else ""
+            if row.get("is_error") or row.get("subtype") != "success":
+                return "", "Claude Code 报告失败"
+            return (text.strip(), "写好了") if text.strip() else ("", "回答为空")
     except JobCancelled:
         return "", "已停止"
     except subprocess.TimeoutExpired:
@@ -70,8 +72,12 @@ def summarize(backend, ctx, session_id, prompt, env, *, cancel=None, seconds=SUM
     except (OSError, RuntimeError, ValueError) as exc:
         return "", f"出错（{type(exc).__name__}）"
     finally:
-        if process is not None:
-            process.close()
+        # Close the Claude subprocess BEFORE deleting temp remote-exec/remote-guard files.
+        try:
+            if process is not None:
+                process.close()
+        finally:
+            remote_stack.close()
         drop_fork(ctx, env, fork, session_id)
 
 

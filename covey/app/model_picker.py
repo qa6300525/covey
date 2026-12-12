@@ -154,7 +154,8 @@ class LaunchModelPicker(CardActionQueue):
         workspace leaves the selection alone; one the owner then chooses by hand is refused at 开始任务."""
         try:
             config = load_config(ctx.state_dir, ctx.default_workdir)
-            declared = execution_harnesses(config).get(workspace) or device_harnesses(config).get(workspace)
+            exec_h = execution_harnesses(config)
+            declared = exec_h[workspace] if workspace in exec_h else device_harnesses(config).get(workspace)
         except (OSError, ValueError):
             return
         fitted = device_fit(record['models'], record['selected_model'], declared)

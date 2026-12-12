@@ -55,13 +55,23 @@ AUTO_OFF_NOTE = "所选模型不能脱敏：确认更换后本话题关闭敏感
 TOP_SUBTITLE = "确认后回复这张卡接着做"
 OFF_TITLE = "关闭敏感词脱敏？"
 OFF_TEXT = "关闭后，之后各轮会把原文发给模型服务；之前各轮不受影响。"
+REMOTE_REWIND_NOTE = "远端执行暂不支持 Claude Code「回退一步」（文件快照仅追踪本机改动）。"
 
 
 def offered(form):
-    """The models the card offers: all of them, each naming its Harness (a record from before the Harness select: its
-    route key's). One that cannot redact turns a chosen 脱敏 off (app/harness_switch.py, AUTO_OFF_NOTE); older
-    releases offered a redacting topic only those that redact."""
-    return {key: {"harness": key.partition(":")[0], **entry} for key, entry in form["models"].items()}
+    """The models the card offers: all of them (filtered to a remote workspace's supported Harnesses when selected),
+    each naming its Harness (a record from before the Harness select: its route key's). One that cannot redact turns a
+    chosen 脱敏 off (app/harness_switch.py, AUTO_OFF_NOTE); older releases offered a redacting topic only those that
+    redact."""
+    models = {key: {"harness": key.partition(":")[0], **entry} for key, entry in form["models"].items()}
+    if form.get("lead"):
+        return models
+    workspace = form.get("selected_workspace") or form.get("workspace") or ""
+    remote_h = form.get("remote_harnesses") or {}
+    if workspace in remote_h:
+        allowed = set(remote_h[workspace] or ())
+        return {key: entry for key, entry in models.items() if entry["harness"] in allowed}
+    return models
 
 
 def choice_redacts(form):
@@ -122,8 +132,11 @@ def switch_settings(form, limit=None):
     names = form.get("workspaces") or [workspace]
     if form.get("lead"):
         return settings  # A project's lead stays where it reads.
-    settings += [workspace_setting("workspace", WORKSPACE, workspace, names),
-                 run_mode_setting("run_mode", RUN_MODE, form.get("selected_run_mode") or "direct")]
+    remote = form.get("remote") or {}
+    labels = {name: f"远端执行 {node}" + (f" / {name}" if name != node else "") for name, node in remote.items()}
+    settings.append(workspace_setting("workspace", WORKSPACE, workspace, names, labels=labels))
+    if workspace not in remote:
+        settings.append(run_mode_setting("run_mode", RUN_MODE, form.get("selected_run_mode") or "direct"))
     return settings
 
 
@@ -146,13 +159,20 @@ def switch_card(form, settings, total):
                 else (f"话题 {form['topic']} · " if form.get("topic") else "") + (
                     TOP_SUBTITLE if form.get("top_level") else "下一条消息起生效"))
     elements = [note(current_line(form))]
+    workspace = form.get("selected_workspace") or form.get("workspace") or ""
+    remote = form.get("remote") or {}
     if not choices or model not in choices:
-        elements.append(md("模型目录准备中，请稍后重新打开换配置。"))
+        if not lead and workspace in remote and not choices:
+            elements.append(md(f"远端执行 {remote[workspace]} 当前没有可用的 Harness（请检查 exec_targets.json 配置）。"))
+        else:
+            elements.append(md("模型目录准备中，请稍后重新打开换配置。"))
     # Its token stays the same across redraws: the revision makes each redraw's rows new, so a chosen row closes.
     stamp = f"r{form['config_revision'] % 10000}"
     elements.append(settings_block(cut_rows(settings, [setting_row(setting, token=token, open_key=form.get("page") or "",
                                                                    changed=setting.label in changed, stamp=stamp)
                                                        for setting in settings], total)))
+    if not lead and workspace in remote and harness_of(model, form["models"].get(model) or {}) == "claude":
+        elements.append(note(REMOTE_REWIND_NOTE))
     if form["current"].get("redaction") and form.get("selected_redaction") == "off" and not choice_redacts(form):
         elements.append(note(AUTO_OFF_NOTE))
     if form.get("active_task"):

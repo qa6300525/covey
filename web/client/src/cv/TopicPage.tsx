@@ -65,7 +65,7 @@ export const TopicHead: React.FC<{
   const nodeInfo = topicNodeInfo({ key: t.key, node: node || t.node }, peers);
   const remoteWs = !nodeInfo.isPeer ? settings?.data?.launch?.workspaces.find((w) => w.name === workspace) : undefined;
   const remoteAllowed = !!remoteWs?.exec_node && (
-    remoteWs.harnesses?.length ? remoteWs.harnesses.includes(t.harness ?? '') : (t.harness === 'agy' || t.harness === 'claude')
+    Array.isArray(remoteWs.harnesses) ? remoteWs.harnesses.includes(t.harness ?? '') : (t.harness === 'agy' || t.harness === 'claude')
   );
   const remote = remoteAllowed ? remoteWs?.exec_node : undefined;
   const location = remote ? `模型在${nodeInfo.label} · 远端执行 ${remote}` : nodeInfo.label;
