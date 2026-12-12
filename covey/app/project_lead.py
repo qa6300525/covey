@@ -329,17 +329,20 @@ def inbox_dir(state_dir, project_id) -> Path:
 
 
 def add_receipt(state_dir, project_id, kind, text, thread="", at=None, relayed=False, outcome="",
-                owner_stopped=False) -> dict:
+                owner_stopped=False, checklist_affected=()) -> dict:
     """One receipt in the inbox (what a member's turn did, a question held, what the owner said in a member topic): a file of
     its own, named in the order they came, so writers never share one. ``relayed``: the member turn's result went to the
     owner already (app/project_loop.py after_runner), kept only when true. ``outcome``: optional terminal status of ``thread_end``.
-    ``owner_stopped``: true when the owner manually stopped a member turn (never auto-wakes the lead)."""
+    ``owner_stopped``: true when the owner manually stopped a member turn (never auto-wakes the lead).
+    ``checklist_affected``: unmet checklist item ids whose delivering topic moved away (kept only when non-empty)."""
     stamp = now_of(at)
+    affected = [str(x)[:16] for x in checklist_affected if x]
     item = {"id": f"{int(stamp * 1000):013d}-{secrets.token_hex(2)}", "kind": str(kind)[:20], "thread": str(thread or ""),
             "text": " ".join(str(text or "").split())[:500], "at": stamp, "taken_by": "",
             **({"relayed": True} if relayed else {}),
             **({"outcome": str(outcome)[:20]} if outcome else {}),
-            **({"owner_stopped": True} if owner_stopped else {})}
+            **({"owner_stopped": True} if owner_stopped else {}),
+            **({"checklist_affected": affected} if affected else {})}
     write_json(inbox_dir(state_dir, project_id) / (item["id"] + ".json"), item, ensure_ascii=False, indent=1)
     return item
 
@@ -562,6 +565,10 @@ def checklist_block(state_dir, record, rows, detail=False) -> str:
             if item["state"] not in project_checklist.MET and row and row["ended"]:
                 out.append(f"⚠️ {row['label']} 已经结束（{row['status']}），它交付的 {item['id']} 还没满足："
                            "对照这条标准核对它的交付和证据，缺什么就让它返工。")
+            elif item["state"] not in project_checklist.MET and topic and row is None:
+                lbl = topic_label(state_dir, topic) or topic[:8]
+                out.append(f"⚠️ {lbl} 已不在本专项里，它交付的 {item['id']} 还没满足："
+                           "请改派其他话题或开新话题补齐，若不再需要请先问主人再标 dropped。")
     else:
         out.append(CHECKLIST_EMPTY)
     open_gaps = project_checklist.gaps(record, inbox_items(state_dir, record["id"]))
@@ -582,7 +589,7 @@ def inbox_block(state_dir, receipts, record) -> str:
         return head + "\n" + "\n".join(map(receipt_line, receipts))
     named = [{**item, "label": topic_label(state_dir, item["thread"]) or ""} if item.get("thread") and not item.get("label")
              else item for item in receipts]
-    first = [item for item in named if item.get("kind") in FIRST_KINDS]
+    first = [item for item in named if item.get("kind") in FIRST_KINDS or item.get("checklist_affected")]
     ends = [item for item in named if item.get("kind") == "thread_end"]
     consults = [item for item in named if item.get("kind") == collab.RECEIPT_ANSWERED]
     rest = [item for item in named if item not in first and item not in ends and item not in consults]

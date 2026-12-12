@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ChevronRight, Sparkles } from 'lucide-react';
 import type { SnapshotProject, SnapshotTopic } from '@shared/api.interface';
+import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { useSnapshot, useTidy } from '@client/src/hooks/use-workbench';
 import { Head } from './Head';
 import { Dot, Pill, useTick } from './ui';
@@ -10,7 +11,11 @@ import { byRecent, fmtDur, isRunningTone, isWaiting, pref, setPref, shortWhen, t
 import { isStopped, listTone } from './topicText';
 import { byProjectStart, isHalted, isMainLaneProject, isPinnedProject, leadOf, projectNote, projectPill, toneCounts, withProjectLaneIntents, withProjectPinIntents } from './projectData';
 import { ProjectLaneButton, ProjectPinButton, useCanPinProject, useCanSwitchProjectLane, useProjectLaneIntents, useProjectPinIntents } from './PinBits';
+import { movable } from './joinPlan';
+import { topicDragProps, useJoinDrop } from './ProjectJoin';
 import { TopicBadge } from './RoleAvatar';
+import { canDo } from './v34';
+import { useOps } from './V34Bits';
 import './projects.css';
 
 /** 专项一览（/projects）：手机底部「专项」标签打开的就是这一页（以前是侧栏抽屉，只有屏幕六成宽、和最近话题混在一起）。
@@ -45,7 +50,15 @@ interface View {
   rank: number;
 }
 
-const ProjectCard: React.FC<{ x: View; now: number; canPin: boolean; canSwitchLane: boolean }> = ({ x, now, canPin, canSwitchLane }) => {
+const ProjectCard: React.FC<{
+  x: View;
+  all: readonly SnapshotProject[];
+  butlerKey?: string | null;
+  now: number;
+  canPin: boolean;
+  canSwitchLane: boolean;
+  canMove: boolean;
+}> = ({ x, all, butlerKey, now, canPin, canSwitchLane, canMove }) => {
   const { p, lead } = x;
   const base: string = `/projects/${encodeURIComponent(p.key)}`;
   const tones: ToneKey[] = x.topics.map((t: SnapshotTopic) => x.tones.get(t.key) ?? listTone(t));
@@ -56,8 +69,10 @@ const ProjectCard: React.FC<{ x: View; now: number; canPin: boolean; canSwitchLa
   const shown: SnapshotTopic[] = x.hot.slice(0, HOT_SHOWN);
   const more: number = x.hot.length - shown.length;
   const pinned: boolean = isPinnedProject(p);
+  // 侧栏或专项一览页里拖来的话题放在这张卡上：普通话题收进，专项话题确认后跨专项移动
+  const drop = useJoinDrop(p, all);
   return (
-    <section className={`pl-card${pinned ? ' pinned' : ''}`}>
+    <section className={`pl-card${pinned ? ' pinned' : ''}${drop.cls}`} {...drop.props}>
       <Link to={base} className="pl-head">
         <div className="pl-l1">
           <b className="pl-name">{p.title}</b>
@@ -75,6 +90,7 @@ const ProjectCard: React.FC<{ x: View; now: number; canPin: boolean; canSwitchLa
           <span className="pl-when short">{shortWhen(x.last, now)}</span>
         </div>
       </Link>
+      {drop.hint}
       {leadWaits || shown.length ? (
         <div className="pl-hot">
           {leadWaits && lead ? (
@@ -88,7 +104,12 @@ const ProjectCard: React.FC<{ x: View; now: number; canPin: boolean; canSwitchLa
             const k: ToneKey = x.tones.get(t.key) ?? listTone(t);
             const sec: number | null = isRunningTone(k) && t.running?.started_at ? now - t.running.started_at : null;
             return (
-              <Link key={t.key} to={`/topics/${encodeURIComponent(t.key)}`} className="pl-row">
+              <Link
+                key={t.key}
+                to={`/topics/${encodeURIComponent(t.key)}`}
+                className="pl-row"
+                {...(canMove && movable(t, butlerKey, all) ? topicDragProps(t) : {})}
+              >
                 <Dot tone={k} />
                 <TopicBadge number={t.number} />
                 <span className="pl-tt">{t.title}</span>
@@ -107,9 +128,33 @@ const ProjectCard: React.FC<{ x: View; now: number; canPin: boolean; canSwitchLa
   );
 };
 
+const OldProjectRow: React.FC<{
+  x: View;
+  all: readonly SnapshotProject[];
+  now: number;
+  canPin: boolean;
+  canSwitchLane: boolean;
+}> = ({ x, all, now, canPin, canSwitchLane }) => {
+  const drop = useJoinDrop(x.p, all);
+  return (
+    <Link to={`/projects/${encodeURIComponent(x.p.key)}`} className={`pl-orow${drop.cls}`} {...drop.props}>
+      <span className="pl-orow-main">
+        <span className="pl-tt">{x.p.title}</span>
+        <span className="pl-om">{x.topics.length} 个话题 · {x.p.status || '安静'} · {shortWhen(x.last, now)}</span>
+        {drop.hint}
+      </span>
+      {canSwitchLane ? <ProjectLaneButton p={x.p} className="pl-laneb" /> : null}
+      {canPin ? <ProjectPinButton p={x.p} className="pl-pinb" /> : null}
+    </Link>
+  );
+};
+
 const ProjectsPage: React.FC = () => {
   const { data: snap } = useSnapshot();
   const tidyOn: boolean = !!useTidy().data;
+  const desktop: boolean = useIsDesktop();
+  const ops = useOps();
+  const canMove: boolean = desktop && canDo(ops, 'project_move');
   const projectIntents = useProjectPinIntents();
   const projectLaneIntents = useProjectLaneIntents();
   const canPinProject: boolean = useCanPinProject();
@@ -174,7 +219,7 @@ const ProjectsPage: React.FC = () => {
                 </div>
                 {live.filter((x: View) => isMainLaneProject(x.p)).length ? (
                   live.filter((x: View) => isMainLaneProject(x.p)).map((x: View) => (
-                    <ProjectCard key={x.p.key} x={x} now={now} canPin={canPinProject} canSwitchLane={canSwitchLane} />
+                    <ProjectCard key={x.p.key} x={x} all={projects} butlerKey={snap.butler_key} now={now} canPin={canPinProject} canSwitchLane={canSwitchLane} canMove={canMove} />
                   ))
                 ) : (
                   <p className="pl-lane-empty">暂无主线专项，可点下方任意副线专项上的「副线」按钮切为主线。</p>
@@ -188,7 +233,7 @@ const ProjectsPage: React.FC = () => {
                 </div>
                 {live.filter((x: View) => !isMainLaneProject(x.p)).length ? (
                   live.filter((x: View) => !isMainLaneProject(x.p)).map((x: View) => (
-                    <ProjectCard key={x.p.key} x={x} now={now} canPin={canPinProject} canSwitchLane={canSwitchLane} />
+                    <ProjectCard key={x.p.key} x={x} all={projects} butlerKey={snap.butler_key} now={now} canPin={canPinProject} canSwitchLane={canSwitchLane} canMove={canMove} />
                   ))
                 ) : (
                   <p className="pl-lane-empty">暂无副线专项。</p>
@@ -196,7 +241,7 @@ const ProjectsPage: React.FC = () => {
               </section>
             </>
           ) : (
-            live.map((x: View) => <ProjectCard key={x.p.key} x={x} now={now} canPin={canPinProject} canSwitchLane={canSwitchLane} />)
+            live.map((x: View) => <ProjectCard key={x.p.key} x={x} all={projects} butlerKey={snap.butler_key} now={now} canPin={canPinProject} canSwitchLane={canSwitchLane} canMove={canMove} />)
           )}
           {old.length ? (
             <section className={`pl-old${oldOpen ? ' open' : ''}`}>
@@ -207,14 +252,7 @@ const ProjectsPage: React.FC = () => {
               </button>
               {oldOpen
                 ? old.map((x: View) => (
-                    <Link key={x.p.key} to={`/projects/${encodeURIComponent(x.p.key)}`} className="pl-orow">
-                      <span className="pl-orow-main">
-                        <span className="pl-tt">{x.p.title}</span>
-                        <span className="pl-om">{x.topics.length} 个话题 · {x.p.status || '安静'} · {shortWhen(x.last, now)}</span>
-                      </span>
-                      {canSwitchLane ? <ProjectLaneButton p={x.p} className="pl-laneb" /> : null}
-                      {canPinProject ? <ProjectPinButton p={x.p} className="pl-pinb" /> : null}
-                    </Link>
+                    <OldProjectRow key={x.p.key} x={x} all={projects} now={now} canPin={canPinProject} canSwitchLane={canSwitchLane} />
                   ))
                 : null}
             </section>

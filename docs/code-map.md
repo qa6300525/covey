@@ -117,7 +117,7 @@
 | `app/project_facts.py` | What a project's card says, read from the records |
 | `app/project_lead.py` | The lead's runs: what a project's lead topic (the 负责人) reads and how its session lives |
 | `app/project_loop.py` | Continuing runs and guards of a project |
-| `app/project_members.py` | 话题加入和移出专项: an ordinary topic becomes a member of a project that is there (`join_topic`) and a member an … |
+| `app/project_members.py` | 话题加入、移出和跨专项移动: an ordinary topic becomes a member of a project that is there (`join_topic`), a member moves … |
 | `app/project_sorter.py` | 整理专项's judging: what the small model reads and what it may say |
 | `app/project_tidy.py` | 整理专项: projects grow out of the topics by a mechanism, not by the one look the butler takes when it opens a … |
 | `app/project_tools.py` | The tools of a project's lead, handlers as app/butler_env.py describes them |

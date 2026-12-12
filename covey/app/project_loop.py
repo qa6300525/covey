@@ -1265,7 +1265,7 @@ def others_running(state_dir, record, besides) -> bool:
 
 def rousing(state_dir, record, pending) -> list:
     """话题优先: receipts of ``pending`` that may wake the lead."""
-    return [item for item in pending if item.get("kind") not in QUIET_KINDS and not (
+    return [item for item in pending if (item.get("kind") not in QUIET_KINDS or item.get("checklist_affected")) and not (
         item.get("kind") == "owner_said" and not others_running(state_dir, record, {str(item.get("thread") or "")}))]
 
 

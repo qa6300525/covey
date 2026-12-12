@@ -157,8 +157,9 @@ def join_lines(state_dir, record) -> tuple:
         title = words(topic_title(Path(state_dir), topic), 20)
         name = (topic_label(Path(state_dir), topic) or topic[:6]) + (f"「{title}」" if title else "")
         gone = bool(row.get("left_at")) or topic not in threads
+        left_tag = (words(row.get("left_why") or "", 60) or "已移出") if gone else ""
         parts = [clock(row.get("at")) if isinstance(row.get("at"), (int, float)) else "", name,
-                 JOIN_WORDS.get(row.get("by"), JOIN_WORDS["tidy"]), words(row.get("why") or "", 60), "已移出" if gone else ""]
+                 JOIN_WORDS.get(row.get("by"), JOIN_WORDS["tidy"]), words(row.get("why") or "", 60), left_tag]
         lines.append((" · ".join(part for part in parts if part), topic if tidy and not gone else ""))
     return tuple(lines)
 

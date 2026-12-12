@@ -60,7 +60,7 @@ import { WAKE_FALLBACK_MS } from './workbench.wake.logic';
 import { collabOf, turnCollabOf } from '@shared/collab';
 import { arr, asRows, missingTable, nodeName, nodeStateName, num, obj, oneLine, str, unescapeHtml } from './workbench.util';
 import {
-  answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectLaneShape, projectOpShape, projectPinShape, recoverShape, revisitCancelShape, revisitNowShape, revisitOf, sessionOf, topicArchiveShape, topicPinShape,
+  answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectLaneShape, projectMoveShape, projectOpShape, projectPinShape, recoverShape, revisitCancelShape, revisitNowShape, revisitOf, sessionOf, topicArchiveShape, topicPinShape,
 } from './workbench.v4';
 
 interface ProjectRow {
@@ -1999,6 +1999,14 @@ export class WorkbenchQueryService {
       const bad: string | null = projectJoinShape(payload, str(req.topic_key), str(req.project_key));
       if (bad) throw new BadRequestException(bad);
       payload.project_key = str(req.project_key);
+      return;
+    }
+    if (kind === 'project_move') {
+      // 跨专项移动会话：由 Covey 在话题锁内原子切换专项归属并处理检查表与分流副作用
+      const bad: string | null = projectMoveShape(payload, str(req.topic_key), str(req.project_key));
+      if (bad) throw new BadRequestException(bad);
+      payload.project_key = str(req.project_key);
+      if (typeof payload.from_project === 'string') payload.from_project = payload.from_project.trim();
       return;
     }
     if (kind === 'memory_undo') {

@@ -269,12 +269,26 @@ def log_join(state_dir, project_id, topic_id, by, why="", now=None) -> dict:
     return update(state_dir, project_id, change)
 
 
-def log_leave(state_dir, project_id, topic_id, now=None) -> dict:
-    """The 归入记录 line of ``topic_id`` marked 已移出 (it stays on the card)."""
+def log_leave(state_dir, project_id, topic_id, now=None, *, went="", by="owner") -> dict:
+    """The 归入记录 line of ``topic_id`` marked 已移出 (it stays on the card). ``went`` (optional): where it moved
+    (e.g. ``已移去专项「B」``); when no prior join row exists (a topic started inside the project) and ``went`` is given,
+    a row with both ``at`` and ``left_at`` is appended so the project's 归入记录 still records where it went."""
+    stamp = round(time.time() if now is None else now, 3)
+    note = " ".join(str(went or "").split())[:120]
+
     def change(record):
+        matched = False
         for item in record.get("joins") or ():
             if isinstance(item, dict) and item.get("topic") == topic_id and not item.get("left_at"):
-                item["left_at"] = round(time.time() if now is None else now, 3)
+                item["left_at"] = stamp
+                if note:
+                    item["left_why"] = note
+                matched = True
+        if not matched and note:
+            joins = [item for item in record.get("joins") or () if isinstance(item, dict)]
+            joins.append({"topic": topic_id, "by": by if by in JOIN_BY else "owner", "why": "", "at": stamp,
+                          "left_at": stamp, "left_why": note})
+            record["joins"] = joins[-JOINS_KEPT:]
     return update(state_dir, project_id, change)
 
 

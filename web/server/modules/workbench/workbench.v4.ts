@@ -328,6 +328,19 @@ export function projectJoinShape(payload: Record<string, unknown>, topicKey: str
   return null;
 }
 
+/** 跨专项移动会话（侧栏、专项一览页、看板或手机面板）：topic_key 和目标 project_key 都要，payload 可选带 from_project（来源专项 CAS 校验） */
+export function projectMoveShape(payload: Record<string, unknown>, topicKey: string, projectKey: string): string | null {
+  if (!topicKey || !projectKey) return 'project_move 要 topic_key 和 project_key';
+  const extra: string[] = Object.keys(payload).filter((k: string) => k !== 'project_key' && k !== 'from_project');
+  if (extra.length) return `project_move 不认识 ${extra[0]}`;
+  if (payload.from_project !== undefined) {
+    if (typeof payload.from_project !== 'string' || !payload.from_project.trim()) {
+      return 'project_move 的 from_project 要是非空字符串';
+    }
+  }
+  return null;
+}
+
 /** v34：撤销刚记下的一条记忆（同答案卡上的「不对」）：要 topic_key，payload 是 job_id（任务号）和 entry_id */
 export function memoryUndoShape(payload: Record<string, unknown>, topicKey: string, projectKey: string): { job_id: string; entry_id: string } | { error: string } {
   if (!topicKey || projectKey) return { error: 'memory_undo 要 topic_key、不带 project_key' };

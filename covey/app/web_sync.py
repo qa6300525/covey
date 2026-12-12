@@ -1134,6 +1134,8 @@ class WebSync:
                 if kind_name in ("project_pin", "project_lane") and state == "done" and row.get("project_key"):
                     self.collector.mark("projects")
                     self.patch_project(str(row["project_key"]))
+                if kind_name in ("project_join", "project_move") and state == "done":
+                    self.collector.mark("projects")
                 if kind_name in PATCHES and state == "done" and row.get("topic_key"):
                     self.patch_topic(str(row["topic_key"]), kind_name)  # 看过, 不管了, 置顶: the topic's flag on the page with the ack.
             elif known.get("state") == "received":

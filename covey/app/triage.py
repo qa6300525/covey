@@ -310,12 +310,17 @@ def sweep(env, now=None) -> None:
                 escalate(env, record, "问题分流已关闭", by="switch")
             elif answering:
                 escalate(env, record, "负责人的回答没有送到", by="error")
-            elif projects.read_record(state, found.get("project") or "").get("state") != projects.ACTIVE:
-                escalate(env, record, "专项现在没有在做", by="project")
-            elif triage.expired(record, now):
-                escalate(env, record, "3 分钟没人处理", by="timeout")
-            elif not found.get("receipt"):
-                receipt(state, projects.read_record(state, found.get("project") or ""), record, now)
+            else:
+                held_pid = found.get("project") or ""
+                cur_proj = projects.topic_project(state, str(record.get("topic_id") or ""))
+                if cur_proj is None or cur_proj.role != projects.MEMBER or cur_proj.id != held_pid:
+                    escalate(env, record, "话题已不在原专项里", by="project")
+                elif projects.read_record(state, held_pid).get("state") != projects.ACTIVE:
+                    escalate(env, record, "专项现在没有在做", by="project")
+                elif triage.expired(record, now):
+                    escalate(env, record, "3 分钟没人处理", by="timeout")
+                elif not found.get("receipt"):
+                    receipt(state, projects.read_record(state, held_pid), record, now)
         except Exception as exc:  # noqa: BLE001 - the others are looked at all the same
             env.runtime.log(f"question triage sweep failed token={str(record.get('token'))[:8]}: {type(exc).__name__}")
     for _, record in directory_store(state / "questions").query(status="pending"):
@@ -328,6 +333,26 @@ def settle_closed(env) -> None:
     only with COVEY_PROJECTS=1, and the questions' directory is not a thing to scan every few seconds)."""
     if not triage.enabled():
         sweep(env)
+
+
+def escalate_moved(env, topic_id, from_pid, from_name="", to_name="") -> int:
+    """Escalate any question of ``topic_id`` still held for ``from_pid``'s lead to the owner after a cross-project move.
+    Skips a question whose lead answer is already in flight (within ``triage.ANSWERING`` seconds). Returns how many escalated."""
+    if not getattr(env, "state_dir", None) or not triage.enabled():
+        return 0
+    state, now, count = Path(env.state_dir), time.time(), 0
+    why = f"话题已从专项「{from_name or '原专项'}」移到「{to_name or '目标专项'}」"
+    for _, record in held_questions(state, {topic_id}):
+        found = triage.of(record)
+        if found.get("project") != from_pid:
+            continue
+        answering = float(found.get("answering") or 0)
+        if answering and now - answering < triage.ANSWERING:
+            continue
+        escalate(env, record, why, by="project")
+        if triage.state(read_object(question_path(state, record["token"]))) == triage.ESCALATED:
+            count += 1
+    return count
 
 
 def owner_spoke(env, topic, chat) -> None:
@@ -470,7 +495,7 @@ def answer(env, app, ctx, chat, project, answers, event_id, found=()) -> dict:
     (``ground_note`` when it stands on grounds, ``found``: ``grounds``'s, also kept on its 分流记录 row). ValueError says what
     does not fit (the answer is not sent then, and the question stays held)."""
     state = Path(env.state_dir)
-    rows = held_questions(state, {ctx.topic_id})
+    rows = [item for item in held_questions(state, {ctx.topic_id}) if triage.of(item[1]).get("project") == project["id"]]
     if not rows:
         raise ValueError("这个话题现在没有交给你的问题（可能已经转给主人，或超过 3 分钟了）。")
     path, record = rows[-1]

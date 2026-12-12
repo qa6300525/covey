@@ -161,6 +161,7 @@ class Ops:
                        "council": self.council, "council_say": self.council_say, "council_decide": self.council_decide, "council_stop": self.council_stop,
                        "queue_edit": self.queue_edit, "queue_remove": self.queue_remove, "queue_steer": self.queue_steer,
                        "quota_refresh": self.quota_refresh, "quota_config": self.quota_config, "project_join": self.project_join,
+                       "project_move": self.project_move,
                        "project_pin": self.project_pin, "project_lane": self.project_lane, "topic_pin": self.topic_pin, "topic_archive": self.topic_archive}.get(kind)
             if handler is None:
                 raise ValueError(f"不认识的操作：{kind[:20]}")
@@ -1216,6 +1217,60 @@ class Ops:
             tidy.show_joined(topic, pid)
         self.runtime.log(f"web project_join topic={topic[-8:]} project={pid[:8]}")
         return f"已收进专项「{name}」，负责人会看到"
+
+    def project_move(self, state, chat, row, payload) -> str:
+        """主人把话题从一个专项移到另一个专项 from the page: ``topic_key`` moved atomically from its current project to
+        ``project_key`` via app/project_members.py ``move_topic`` (no intermediate unassigned state, no 整理专项 ``never_auto``).
+        Optional ``payload.from_project`` checks the topic has not moved elsewhere meanwhile. Held triage questions for the
+        source project are escalated to the owner immediately; Feishu cards are redrawn for the new project."""
+        record = self.owned_project(state, chat, row, "把话题移入")
+        to_pid, to_name = str(record["id"]), str(record.get("name") or "专项")[:30]
+        topic = str(row.get("topic_key") or "")
+        if not TOPIC_ID.fullmatch(topic):
+            raise ValueError("没有话题编号")
+        if record.get("state") not in (projects.ACTIVE, projects.PAUSED):
+            raise ValueError(f"专项「{to_name}」已经{'做完' if record.get('state') == projects.DONE else '取消'}了，不能移入话题")
+        found = projects.topic_project(state, topic)
+        other = str((projects.read_record(state, found.id) or {}).get("name") or "原专项")[:30] if found is not None else ""
+        if found is not None and found.role == projects.LEAD:
+            raise ValueError(f"这是专项「{other}」的负责人话题，不能移动")
+        if is_butler_topic(topic, chat):
+            raise ValueError("管家的对话不能移动")
+        self.topic(state, chat, topic)  # The owner's, known, not retired (refuses peer topics too).
+        if read_object(topic_file(state, topic)).get("proxy"):
+            raise ValueError("代答话题不能移动")
+        if found is None:
+            raise ValueError("这个话题现在不在任何专项里，请直接拖进专项")
+        if found.id == to_pid:
+            return f"这个话题已经在专项「{to_name}」里了"
+        wanted_from = str(payload.get("from_project") or "").strip()
+        if wanted_from and wanted_from != found.id:
+            raise ValueError(f"这个话题已经不在原专项里了（现在在专项「{other}」），请刷新后再试")
+        src = projects.read_record(state, found.id)
+        if not src or src.get("chat_id") != chat:
+            raise ValueError("原专项记录不存在或不属于当前会话")
+        from_name = str(src.get("name") or "原专项")[:30]
+        if src.get("state") not in (projects.ACTIVE, projects.PAUSED):
+            raise ValueError(f"来源专项「{from_name}」已经{'做完' if src.get('state') == projects.DONE else '取消'}了，不能移出话题")
+        from covey.app import triage as triage_flow
+        from covey.app.project_members import move_topic
+
+        moved = move_topic(state, found.id, to_pid, topic, by="owner", log=self.runtime.log)
+        escalated = triage_flow.escalate_moved(self.env, topic, found.id, from_name, to_name)
+        tidy = getattr(self.env, "tidy", None)
+        if tidy is not None:
+            tidy.show_joined(topic, to_pid)
+        self.runtime.log(
+            f"web project_move topic={topic[-8:]} from={found.id[:8]} to={to_pid[:8]} "
+            f"checklist={len(moved.affected_checklist)} escalated={escalated}"
+        )
+        msg = f"已从专项「{from_name}」移到「{to_name}」，两边负责人都会看到"
+        if moved.affected_checklist:
+            ids = "、".join(it["id"] for it in moved.affected_checklist)
+            msg += f"；原专项检查表条目 {ids} 需改派"
+        if escalated:
+            msg += "；原专项分流中的问题已转给你处理"
+        return msg
 
     # -- 记忆的「不对」 (data contract v34) ------------------------------------------------------------------------------------
 

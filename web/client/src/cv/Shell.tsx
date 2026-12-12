@@ -26,8 +26,8 @@ import { notePath } from './navBack';
 import { BADGE_STYLES, computeThemePopLayout, PALETTES, paletteMeta, type ThemePopLayout } from './palettes';
 import { listTone } from './topicText';
 import { askNumbers, asks, askSum, byProjectStart, haltWords, isEarlierProject, isHalted, isMainLaneProject, isPinnedProject, QUIET_DAYS, stoppedSet, withProjectLaneIntents, withProjectPinIntents, type Asks, type ProjectLaneIntent, type ProjectPinIntent } from './projectData';
-import { TopicDragOn, topicDragProps, useJoinDrop } from './ProjectJoin';
-import { joinable } from './joinPlan';
+import { ProjectMoveConfirm, TopicDragOn, TopicMoveOn, topicDragProps, useJoinDrop } from './ProjectJoin';
+import { isEndedProject, joinable, movable } from './joinPlan';
 import { canDo } from './v34';
 import { RevisitRowBadge } from './V34Bits';
 import { useStaleReload } from './staleReload';
@@ -61,15 +61,16 @@ const LogoSpace: React.FC = () => <span className="a-tlogo a-tspace" aria-hidden
 /** 侧栏里一个话题：一行一条。最近话题能有几百行、快照两秒一刷：没变的话题（快照里同一个对象）不重画 */
 /** pin：行尾悬停（或键盘停到）露出图钉，置顶、取消置顶（v59，PinBits.tsx）；bright：置顶区里的行，静着、做完的也不发灰（长期话题静着是常态） */
 const TopicRow = React.memo(function TopicRow({
-  t, active, stopped, mini, pin, bright, onArchive, onRename,
+  t, active, stopped, mini, pin, bright, dragMove = true, onArchive, onRename,
 }: {
-  t: SnapshotTopic; active: boolean; stopped?: boolean; mini?: boolean; pin?: boolean; bright?: boolean;
+  t: SnapshotTopic; active: boolean; stopped?: boolean; mini?: boolean; pin?: boolean; bright?: boolean; dragMove?: boolean;
   onArchive?: (t: SnapshotTopic, archived: boolean) => void;
   onRename?: (t: SnapshotTopic, title: string) => void;
 }) {
   const qc = useQueryClient();
   const loc = useLocation();
   const dragOn: boolean = React.useContext(TopicDragOn);
+  const moveOn: boolean = React.useContext(TopicMoveOn);
   const tn: ToneKey = stopped ? 'stopped' : listTone(t);
   const name: string = `${t.number ? `T${t.number} ` : ''}${t.title}`;
   const subs = t.subagents ?? [];
@@ -146,7 +147,7 @@ const TopicRow = React.memo(function TopicRow({
               aria-label={t.unseen ? `${name}（做完还没看）` : name}
               onMouseEnter={() => prefetchTurns(qc, t.key)}
               onTouchStart={() => prefetchTurns(qc, t.key)}
-              {...(dragOn && joinable(t) ? topicDragProps(t) : {})}
+              {...((dragOn && joinable(t)) || (moveOn && dragMove && movable(t)) ? topicDragProps(t) : {})}
             >
               {/* 夜航 v2：一行一条不折行；T645：行首是话题头像（彩色 T 号，状态点在它右下角），标题左对齐成一条线，行尾不再写 T 号 */}
               <TopicLogo n={t.number} tone={tn} />
@@ -223,7 +224,8 @@ const PinnedGroup: React.FC<{
   isOn: (t: SnapshotTopic) => boolean;
   stoppedKeys: ReadonlySet<string>;
   canPinFor: (t: SnapshotTopic) => boolean;
-}> = ({ pins, isOn, stoppedKeys, canPinFor }) => {
+  endedProjects: ReadonlySet<string>;
+}> = ({ pins, isOn, stoppedKeys, canPinFor, endedProjects }) => {
   const [open, setOpen] = useState<boolean>(() => pref('grp.pinned', '0') === '1');
   const n: number = pinsShown(pins.length, open);
   const toggle = (): void => {
@@ -237,7 +239,7 @@ const PinnedGroup: React.FC<{
         <b>{pins.length}</b>
       </div>
       {pins.slice(0, n).map((t: SnapshotTopic) => (
-        <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} pin={canPinFor(t) || isPinned(t)} bright />
+        <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} pin={canPinFor(t) || isPinned(t)} bright dragMove={!t.project_key || !endedProjects.has(t.project_key)} />
       ))}
       {pins.length > n ? (
         <button type="button" className="ss-more" aria-expanded={false} onClick={toggle}>
@@ -472,7 +474,7 @@ const ProjectGroup: React.FC<{
       {show ? (
         <div className="a-grpb">
           {list.map((t: SnapshotTopic) => (
-            <TopicRow key={t.key} t={t} active={t === activeTopic} stopped={stoppedKeys.has(t.key)} pin={canPinFor(t) || isPinned(t)} onArchive={onArchive} onRename={onRename} />
+            <TopicRow key={t.key} t={t} active={t === activeTopic} stopped={stoppedKeys.has(t.key)} pin={canPinFor(t) || isPinned(t)} dragMove={!isEndedProject(p)} onArchive={onArchive} onRename={onRename} />
           ))}
           {ordered.length > list.length || all ? (
             <button type="button" className="a-more" onClick={() => setAll(!all)}>
@@ -596,8 +598,13 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
   const canSwitchProjectLane: boolean = canDo(localOps, 'project_lane');
   const canAutoArchive: boolean = canDo(localOps, 'topic_archive');
   const [scanningArch, setScanningArch] = useState<boolean>(false);
-  // 桌面上展开的侧栏里，普通话题能拖到专项上（v38，Covey 认 project_join 才开）；手机抽屉不开，不和滑动、侧栏手势抢
+  // 桌面上展开的侧栏里，普通话题能拖进专项（v38 project_join），专项下话题能跨专项拖动（project_move）；手机抽屉不开，不和滑动、侧栏手势抢
   const dragOn: boolean = !mini && !drawer && canDo(settingsQuery.data?.data?.ops, 'project_join');
+  const moveOn: boolean = !mini && !drawer && canDo(settingsQuery.data?.data?.ops, 'project_move');
+  const endedProjects: ReadonlySet<string> = useMemo(
+    () => new Set<string>(data.projects.filter(isEndedProject).map((p: SnapshotProject) => p.key)),
+    [data.projects],
+  );
   const launchData = settingsQuery.data?.data?.launch;
   const peerLaunchEntries = useMemo(
     () => peers.map((peer) => ({ peer, launch: peerSettingsMap?.[peer.url]?.data?.launch })),
@@ -824,6 +831,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
   };
   return (
     <TopicDragOn.Provider value={dragOn}>
+    <TopicMoveOn.Provider value={moveOn}>
     <aside
       className={`side a-side${mini ? ' mini' : ''}${drawer ? ` drawer-side${open ? ' open' : ''}` : ''}${resizing ? ' resizing' : ''}`}
       aria-hidden={drawer && !open ? true : undefined}
@@ -881,7 +889,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
             <MiniTopics hotOnes={topics.filter((t: SnapshotTopic) => !t.archived && hot(t)).slice(0, 12)} pins={pins} isOn={isOn} stoppedKeys={stoppedKeys} />
           ) : (
             <>
-              {pins.length ? <PinnedGroup pins={pins} isOn={isOn} stoppedKeys={stoppedKeys} canPinFor={canPinFor} /> : null}
+              {pins.length ? <PinnedGroup pins={pins} isOn={isOn} stoppedKeys={stoppedKeys} canPinFor={canPinFor} endedProjects={endedProjects} /> : null}
               {groups.length ? (
                 <div className="sec" id="side-projects">
                   <span>专项</span>
@@ -1078,6 +1086,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
         />
       ) : null}
     </aside>
+    </TopicMoveOn.Provider>
     </TopicDragOn.Provider>
   );
 });
@@ -1585,6 +1594,7 @@ const Shell: React.FC = () => {
       </div>
       <QuotaOrb />
       <FilePreviewDrawer />
+      <ProjectMoveConfirm />
       {searchOpen ? <SearchDialog onClose={() => setSearchOpen(false)} /> : null}
     </div>
   );
