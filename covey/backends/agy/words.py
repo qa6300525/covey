@@ -15,11 +15,13 @@ BETWEEN_RESUMED = ("用户补充（上一步做完后停下来读这条补充，
                    f"先看补充，再决定怎么接着做。{WHOLE_REPLY}）：\n")
 SWITCH_RESUMED = f"（刚才的执行因为模型额度或登录的问题停下了，已经做完的仍然有效；接着完成上面的要求。{WHOLE_REPLY}）"
 SWITCH_NOTE = "换个环境接着做"  # The line in 执行过程 when the hook gives none.
-# One model request of the conversation answered NOT_FOUND (code 404) by Antigravity's server (backends/agy/errors.py
-# lost_midway): the conversation and its steps are whole, so it goes on once in the same conversation.
-LOST_RESUMED = ("（刚才那次模型请求被 Antigravity 的服务端回了 NOT_FOUND（404），只丢了这一次请求，Bridge 在同一个会话里接着做："
+# One model request of the conversation answered NOT_FOUND (code 404), or INVALID_ARGUMENT (code 400) with no reason, by
+# Antigravity's server (backends/agy/errors.py lost_midway, LOST_WHAT says which): the conversation and its steps are
+# whole, so it goes on once in the same conversation.
+LOST_WHAT = {"not_found": "NOT_FOUND（404）", "bare_400": "INVALID_ARGUMENT（400，没说原因）"}
+LOST_RESUMED = ("（刚才那次模型请求被 Antigravity 的服务端回了 {what}，只丢了这一次请求，Bridge 在同一个会话里接着做："
                 f"已经做完的仍然有效，没有命令被打断；上一条回复如果已经写完，把它完整地再写一遍。{WHOLE_REPLY}）")
-LOST_NOTE = "Antigravity 服务端对一次模型请求回了 NOT_FOUND（404），在同一个会话里接着做"
+LOST_NOTE = "Antigravity 服务端对一次模型请求回了 {what}，在同一个会话里接着做"
 # agy missed its model mapping once (backends/agy/errors.py is_transient_model_map) after it had taken the words in.
 MAP_RESUMED = ("（刚才那次模型请求 Antigravity 偶发没找到模型映射，Bridge 在同一个会话里接着做：已经做完的仍然有效，"
                f"没有命令被打断；上一条回复如果已经写完，把它完整地再写一遍。{WHOLE_REPLY}）")

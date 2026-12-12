@@ -267,6 +267,7 @@ class DeferredPostWriteTests(unittest.TestCase):
                                         tags=["a"])
 
         self.assertEqual(lock_states, {"file_cache": False, "live_channel": False, "note_change": False})
+        self.assertTrue(store_module.flush_notes())  # Appended by this process's journal thread.
         self.assertEqual((jobs_dir / ".journal").read_text().splitlines(), ["k1.json"])
         self.assertEqual(len(applied), 1)
         written["tags"].append("mutated_after")

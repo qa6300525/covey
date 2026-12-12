@@ -16,6 +16,9 @@ import { isOrdinaryTopic, selectIsLiveTopic, selectRoleActivity, selectTopicView
 export const GROUP_CALM_DEFAULT = 3;
 /** 原地渐进展开步长（无硬上限） */
 export const GROUP_EXPAND_STEP = 25;
+/** 侧栏 FLIP 追踪的互斥叶级行集合：覆盖小节头、置顶、分组标题、话题行、展开分割线、静默/更多组尾、历史/群聊折叠头及搜索/空态行，避免后台同步时组头与子行错拍撕裂 */
+export const SIDEBAR_FLIP_SELECTOR =
+  '.ss-h, .ss-more, .sec, .a-grph, .a-tpw, .a-grpb > .a-tp, .a-pins > .a-tp, .ui-glide > .a-tp, .a-exp-div, .a-gfoot, .a-loadmore, .a-archive-toggle, .s1-fullsearch, .s1-tree-empty';
 /** 侧栏已看失败话题签名的本机持久化键（最多留最近 200 条，防止无界增长） */
 export const SIDE_STOPPED_SEEN_KEY = 'covey.sideStoppedSeen.v1';
 const MAX_STOPPED_SEEN_ENTRIES = 200;
@@ -42,10 +45,100 @@ export interface SelectGroupTopicsInput {
   ordered: readonly SnapshotTopic[];
   hotKeys: ReadonlySet<string>;
   activeKey?: string;
+  /** 鼠标停在侧栏内时暂留不隐藏的话题键集合（含刚离开的静默话题与待切入的未看失败话题） */
+  retainKeys?: ReadonlySet<string>;
   extraShown?: number;
   activeOnly?: boolean;
   calmDefault?: number;
   expandStep?: number;
+}
+
+const EMPTY_RETAIN_SET: ReadonlySet<string> = new Set<string>();
+const PENDING_RETAIN_TTL_MS = 500;
+
+export interface RetainController {
+  /** 渲染期同步读取当前应暂留不隐藏的话题键集合：悬停期内切走旧话题时当场纳入暂留，零闪退零额外渲染 */
+  sync: (activeKey: string, holding: boolean, now?: number) => ReadonlySet<string>;
+  /** 读取当前暂留快照（不改变内部状态，供单测或外部只读核对） */
+  current: () => ReadonlySet<string>;
+  /** 导航前临时保住刚点击的话题（如未看失败话题触发 markStoppedTopicSeen，防止两阶段路由落地前先删后建） */
+  pinPending: (key: string, now?: number) => void;
+  /** 指针移出侧栏或空闲超时后释放全部暂留，仅在确实有暂留项时回调 onFlush */
+  release: () => void;
+  /** 用户主动切换筛选/隐藏静默/收起时清空暂留并返回是否实际清空了条目（不回调 onFlush，由调用方按需触发重绘） */
+  clearSilent: () => boolean;
+}
+
+/** 侧栏静默话题悬停暂留状态机：与 useHeld 同源遵循“鼠标在侧栏内时不挪动底下条目”，移出侧栏后再平滑收起 */
+export function createRetainController(onFlush: () => void): RetainController {
+  let lastActive = '';
+  const hoverRetained = new Set<string>();
+  let pending: { key: string; until: number } | null = null;
+  let snapshot: ReadonlySet<string> = EMPTY_RETAIN_SET;
+
+  const rebuildSnapshot = (): void => {
+    const next = new Set<string>(hoverRetained);
+    if (pending && pending.key) next.add(pending.key);
+    snapshot = next.size > 0 ? next : EMPTY_RETAIN_SET;
+  };
+
+  return {
+    sync(activeKey: string, holding: boolean, now?: number): ReadonlySet<string> {
+      const t: number = now ?? (typeof performance !== 'undefined' ? performance.now() : 0);
+      let changed = false;
+      if (pending && (pending.key === activeKey || (t > 0 && t > pending.until))) {
+        pending = null;
+        changed = true;
+      }
+      if (activeKey !== lastActive) {
+        if (holding && lastActive) {
+          if (!hoverRetained.has(lastActive)) {
+            hoverRetained.add(lastActive);
+            changed = true;
+          }
+        }
+        if (activeKey && hoverRetained.delete(activeKey)) {
+          changed = true;
+        }
+        if (pending && pending.key !== activeKey && activeKey !== '') {
+          // 路由切往了别的键，放弃旧待切入暂留
+          pending = null;
+          changed = true;
+        }
+        lastActive = activeKey;
+      }
+      if (!holding && hoverRetained.size > 0) {
+        hoverRetained.clear();
+        changed = true;
+      }
+      if (changed) rebuildSnapshot();
+      return snapshot;
+    },
+    current(): ReadonlySet<string> {
+      return snapshot;
+    },
+    pinPending(key: string, now?: number): void {
+      if (!key || key === lastActive) return;
+      const t: number = now ?? (typeof performance !== 'undefined' ? performance.now() : 0);
+      pending = { key, until: t + PENDING_RETAIN_TTL_MS };
+      rebuildSnapshot();
+    },
+    release(): void {
+      const had: boolean = hoverRetained.size > 0 || pending !== null;
+      if (!had) return;
+      hoverRetained.clear();
+      pending = null;
+      snapshot = EMPTY_RETAIN_SET;
+      onFlush();
+    },
+    clearSilent(): boolean {
+      if (hoverRetained.size === 0 && pending === null) return false;
+      hoverRetained.clear();
+      pending = null;
+      snapshot = EMPTY_RETAIN_SET;
+      return true;
+    },
+  };
 }
 
 export interface ProjectGroupCounts {
@@ -278,16 +371,17 @@ export function sortHotTopics(
 
 /** 从已排好序的分组话题里选出应画条目与原地展开状态（管家、全部专项、群聊共用） */
 export function selectGroupTopics(input: SelectGroupTopicsInput): GroupTopicsSelection {
-  const { ordered, hotKeys } = input;
+  const { ordered, hotKeys, retainKeys } = input;
   const activeKey: string = input.activeKey ?? '';
   const activeOnly: boolean = Boolean(input.activeOnly);
   const calmDefault: number = Math.max(0, input.calmDefault ?? GROUP_CALM_DEFAULT);
   const expandStep: number = Math.max(1, input.expandStep ?? GROUP_EXPAND_STEP);
   const extra: number = Math.max(0, input.extraShown ?? 0);
+  const isKept = (key: string): boolean => (activeKey !== '' && key === activeKey) || Boolean(retainKeys?.has(key));
 
   if (activeOnly) {
     const shown: SnapshotTopic[] = ordered.filter(
-      (t: SnapshotTopic) => hotKeys.has(t.key) || (activeKey !== '' && t.key === activeKey),
+      (t: SnapshotTopic) => hotKeys.has(t.key) || isKept(t.key),
     );
     return {
       shown,
@@ -302,31 +396,32 @@ export function selectGroupTopics(input: SelectGroupTopicsInput): GroupTopicsSel
   }
 
   const calmList: SnapshotTopic[] = ordered.filter((t: SnapshotTopic) => !hotKeys.has(t.key));
-  const activeCalmIdx: number = activeKey ? calmList.findIndex((t: SnapshotTopic) => t.key === activeKey) : -1;
+  const countTailKept = (quota: number): number => {
+    let n = 0;
+    for (let i = quota; i < calmList.length; i += 1) {
+      if (isKept(calmList[i].key)) n += 1;
+    }
+    return n;
+  };
 
   // 先算默认折叠态下实际会露出多少条已完结话题（含「绝不折 1 条」吸收）
   let baseSeq: number = Math.min(calmList.length, calmDefault);
-  const baseActiveTail: boolean = activeCalmIdx >= baseSeq;
-  if (calmList.length - baseSeq - (baseActiveTail ? 1 : 0) === 1) {
+  if (calmList.length - baseSeq - countTailKept(baseSeq) === 1) {
     baseSeq = calmList.length;
   }
 
   // 再算叠加上 extra 后的目标已完结条数（同样遵守「绝不折 1 条」）
   let seqQuota: number = Math.min(calmList.length, Math.max(baseSeq, calmDefault + extra));
-  const activeTail: boolean = activeCalmIdx >= seqQuota;
-  if (calmList.length - seqQuota - (activeTail ? 1 : 0) === 1) {
+  if (calmList.length - seqQuota - countTailKept(seqQuota) === 1) {
     seqQuota = calmList.length;
   }
 
   const basePicked = new Set<string>();
   for (const t of ordered) {
-    if (hotKeys.has(t.key)) basePicked.add(t.key);
+    if (hotKeys.has(t.key) || isKept(t.key)) basePicked.add(t.key);
   }
   for (let i = 0; i < baseSeq; i += 1) {
     basePicked.add(calmList[i].key);
-  }
-  if (activeKey && ordered.some((t: SnapshotTopic) => t.key === activeKey)) {
-    basePicked.add(activeKey);
   }
 
   const picked = new Set<string>(basePicked);

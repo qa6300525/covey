@@ -19,7 +19,7 @@ from covey.core.menu_choice import (budget_effort, butler_harnesses, default_ent
                                     model_provider, models_of, plain_budget, tiers)
 from covey.app.butler.butler_model_choice import resolve
 from covey.cards.settings_rows import (ASSIST, ASSIST_EFFORT, ASSIST_MODEL, ASSIST_PROVIDER, AUTO_CAP, AUTO_UPGRADE,
-                                       AUTONOMY_KINDS, AUTONOMY_MODE, BUSY_WAIT,
+                                       AUTONOMY_KINDS, AUTONOMY_MODE, BUSY_WAIT, WAIT_REMIND,
                                        BACKUP_EFFORT, BACKUP_HARNESS, BACKUP_MODEL, BACKUP_OFF, BACKUP_PROVIDER,
                                        COMPACT, DIGEST_TIMES, EFFORT, HARNESS, MODE_KINDS, MODEL, NIGHT_AUTO_ADVANCE,
                                        MODEL_FOLLOW, NOTE_LENGTH, PROVIDER, QUIET_HOURS,
@@ -27,9 +27,9 @@ from covey.cards.settings_rows import (ASSIST, ASSIST_EFFORT, ASSIST_MODEL, ASSI
                                        TOPIC_EFFORT, TOPIC_HARNESS, TOPIC_MODEL, TOPIC_PROVIDER,
                                        CLAUDE, follow_text, LEAD_KINDS)
 from covey.cards.launch_config import effort_choices
-from covey.core import butler, butler_settings, night_auto_advance, projects
+from covey.core import butler, butler_settings, night_auto_advance, projects, wait_remind
 from covey.core.providers import provider_of
-from covey.core.butler_settings import FallbackChoice, REPLY_DOCS, SUBAGENTS as SUBAGENT_MODES
+from covey.core.butler_settings import FallbackChoice, SUBAGENTS as SUBAGENT_MODES
 from covey.core.state import read_object
 from covey.core.workspaces import config_path
 
@@ -57,26 +57,28 @@ SAVED_BACKUP = '已保存：管家与负责人备用已更新，仅在管家和�
 # 子 Agent is bot-wide: every Claude Code turn's claude reads it when it starts (backends/claude/subagents.py), a lead's too
 # with COVEY_PROJECTS=1; a turn on another Harness has none.
 WHEN_SUBAGENTS = '用 Claude Code 的话题和管家下一轮起生效'
-WHEN_REPLY_DOC = '下一条回答起生效'
-SAVED_REPLY_DOC = '已保存：下一条回答起照这个来。'
 WHEN_DIGEST_TIMES = '立即生效，按北京时间到点发早晚汇总'
 SAVED_DIGEST_TIMES = '已保存：早晚汇总时间已更新，立即生效。'
 WHEN_QUIET_HOURS = '立即生效，夜间非紧急提醒会攒到白天再发'
 SAVED_QUIET_HOURS = '已保存：夜间免打扰时段已更新，立即生效。'
 WHEN_AUTO_UPGRADE = '立即生效，按北京时间每天空闲时检查并自动升级'
-# 夜间自动推进 (core/night_auto_advance.py): only cards asked after the change are stamped; turned off, the stamped ones stop too.
-WHEN_NIGHT_AUTO = '之后夜间免打扰时段里新发的问题卡生效；关掉立即生效'
-SAVED_NIGHT_AUTO = '已保存：夜间自动推进已更新，之后夜里新发的问题卡照这个来。'
+# 夜间自动推进 (core/night_auto_advance.py): the cards waiting in a 托管时段 are stamped (one already waiting when it opens, with its
+# whole wait from then: ``retroactive_stamp``); turned off, the stamped ones stop too.
+WHEN_NIGHT_AUTO = '托管时段里等你回的问题卡生效，开窗前就在等的从开窗起算；关掉立即生效'
+SAVED_NIGHT_AUTO = '已保存：夜间自动推进已更新，托管时段里等你回的问题卡照这个来。'
 SAVED_AUTO_UPGRADE = '已保存：定时自动升级时间已更新，立即生效。'
-# 托管模式 (core/night_auto_advance.py): a mode stamps the cards asked after the change; one turned off or over stops the stamped
-# ones too. Its wait and its cap count from the next card.
-WHEN_AUTONOMY = '之后新发的问题卡照新模式；回到严格手动立即生效，忙碌托管到点自动回到开启前的模式'
-SAVED_AUTONOMY = '已保存：托管模式已更新，之后新发的问题卡照这个来。'
-WHEN_AUTONOMY_ROW = '之后新发的问题卡生效'
-SAVED_AUTONOMY_ROW = '已保存：之后新发的问题卡照这个来。'
+# 托管模式 (core/night_auto_advance.py): a mode turned on stamps the cards waiting for the owner, their whole wait from then; one
+# turned off or over stops the stamped ones too. A new wait counts again from the change (MOVED), a new cap at the next answer.
+WHEN_AUTONOMY = '等你回的问题卡从开启起算等待；回到严格手动立即生效，忙碌托管到点自动回到开启前的模式'
+SAVED_AUTONOMY = '已保存：托管模式已更新，等你回的问题卡从现在起算等待。'
+WHEN_AUTONOMY_ROW = '立即生效：已打上自动推进的卡按新设置重算'
+SAVED_AUTONOMY_ROW = '已保存：已打上自动推进的卡按新设置重算。'
 # 夜间自动推进's own row while 忙碌托管 is on: it changes only the mode 忙碌托管 returns to (night_auto_advance.py night_switch).
 WHEN_NIGHT_AUTO_BUSY = '忙碌托管开着：这里只改它到点后回到的档'
 SAVED_NIGHT_AUTO_BUSY = '已保存：忙碌托管到点后照这个来，忙碌托管开着时不变。'
+# 超时提醒 (core/wait_remind.py): turned on, only cards that run over the wait from now on are told of, each once.
+WHEN_WAIT_REMIND = '立即生效：之后超时没回的问题卡各提醒一次，开启前已经超时的不补提醒；免打扰时段里攒到白天'
+SAVED_WAIT_REMIND = '已保存：超时提醒已更新，立即生效。'
 WHEN_SUBAGENTS_ROLES = '用 Claude Code 的话题、管家和负责人下一轮起生效'
 SAVED_SUBAGENTS = '已保存：用 Claude Code 的话题和管家下一轮起照这个来。'
 SAVED_SUBAGENTS_ROLES = '已保存：用 Claude Code 的话题、管家和负责人下一轮起照这个来。'
@@ -185,8 +187,6 @@ def takes_effect(kind):
     leads follow too with COVEY_PROJECTS=1, as saved_notice does."""
     if kind == SUBAGENTS:
         return WHEN_SUBAGENTS_ROLES if projects.enabled() else WHEN_SUBAGENTS
-    if kind == REPLY_DOC:
-        return WHEN_REPLY_DOC
     if kind == DIGEST_TIMES:
         return WHEN_DIGEST_TIMES
     if kind == QUIET_HOURS:
@@ -197,6 +197,8 @@ def takes_effect(kind):
         return WHEN_NIGHT_AUTO
     if kind in AUTONOMY_KINDS:
         return WHEN_AUTONOMY if kind == AUTONOMY_MODE else WHEN_AUTONOMY_ROW
+    if kind == WAIT_REMIND:
+        return WHEN_WAIT_REMIND
     if kind in (ASSIST, ASSIST_PROVIDER, ASSIST_MODEL, ASSIST_EFFORT):
         return WHEN_ASSIST
     if kind in (BACKUP_HARNESS, BACKUP_PROVIDER, BACKUP_MODEL, BACKUP_EFFORT):
@@ -215,8 +217,6 @@ def saved_notice(kind):
     rows say the leads follow too with COVEY_PROJECTS=1 (SAVED_ROLES)."""
     if kind == SUBAGENTS:
         return SAVED_SUBAGENTS_ROLES if projects.enabled() else SAVED_SUBAGENTS
-    if kind == REPLY_DOC:
-        return SAVED_REPLY_DOC
     if kind == DIGEST_TIMES:
         return SAVED_DIGEST_TIMES
     if kind == QUIET_HOURS:
@@ -227,6 +227,8 @@ def saved_notice(kind):
         return SAVED_NIGHT_AUTO
     if kind in AUTONOMY_KINDS:
         return SAVED_AUTONOMY if kind == AUTONOMY_MODE else SAVED_AUTONOMY_ROW
+    if kind == WAIT_REMIND:
+        return SAVED_WAIT_REMIND
     if kind in (BACKUP_HARNESS, BACKUP_PROVIDER, BACKUP_MODEL, BACKUP_EFFORT):
         return SAVED_BACKUP
     scope = ROW_CHANGES.get(kind, (None,))[0]
@@ -249,8 +251,6 @@ ROW_CHANGES = {
     # 子 Agent: bot-wide (backends/claude/subagents.py), not a new topic's default, though on that page.
     SUBAGENTS: (TOPIC, lambda rows, choices, option, state_dir: (
         {'subagents': option} if option in SUBAGENT_MODES else None)),
-    # 长回答: bot-wide (app/turns/reply_docs.py), on the same page.
-    REPLY_DOC: (TOPIC, lambda rows, choices, option, state_dir: ({'reply_doc': option} if option in REPLY_DOCS else None)),
     DIGEST_TIMES: (TOPIC, lambda rows, choices, option, state_dir: (
         {'digest_times': val} if (val := butler_settings.parse_digest_times(option)) is not None else None)),
     QUIET_HOURS: (TOPIC, lambda rows, choices, option, state_dir: (
@@ -264,21 +264,33 @@ ROW_CHANGES = {
 }
 
 
+# The older page's 托管模式 rows as core/night_auto_advance.py ``from_v1`` names them.
+OLDER_ROWS = {AUTONOMY_MODE: "mode", NIGHT_AUTO_ADVANCE: "night", BUSY_WAIT: "busy_wait", AUTO_CAP: "cap"}
+
+
 def autonomy_changes(saved, kind, option, now):
-    """The settings fields a choice on 托管模式's rows or 夜间自动推进's own (its minutes) sets at ``now``, from the settings
-    ``saved``: what they set depends on the mode now (core/night_auto_advance.py ``switch``, ``night_switch``), so the page's
+    """The settings fields a choice on 托管模式's rows, 夜间自动推进's own (its minutes) or 超时提醒's sets at ``now``, from the settings
+    ``saved``: what they set depends on the mode now (core/night_auto_advance.py ``switch``, ``night_switch``) or on whether 超时提醒
+    was on (core/wait_remind.py ``switch``: when it was turned on), so the page's
     write works them out under the settings' lock from the file as it is then (app/web/web_settings.py ``apply_autonomy``),
-    never from a read that 忙碌托管's end (the watcher's write) went past. {} for none, None for a choice not offered."""
-    if kind == AUTONOMY_MODE:
-        return night_auto_advance.switch(saved, option, now)
-    if kind == NIGHT_AUTO_ADVANCE:
-        minutes = butler_settings.parse_night_auto_advance(option)
-        return None if minutes is None else night_auto_advance.night_switch(saved, minutes, now)
-    field, parse = {BUSY_WAIT: ('busy_wait_minutes', butler_settings.parse_busy_wait),
-                    AUTO_CAP: ('max_per_topic', butler_settings.parse_max_per_topic)}[kind]
-    value = parse(option)
+    never from a read that 忙碌托管's end (the watcher's write) went past. Once ``autonomy_v2`` is written, what the 托管模式 rows
+    say is made on it as the owner meant it, and the fields written from it (core/night_auto_advance.py ``from_v1``; ValueError
+    when it cannot be). {} for none, None for a choice not offered."""
+    if kind == WAIT_REMIND:
+        minutes = butler_settings.parse_wait_remind(option)
+        return None if minutes is None else wait_remind.switch(saved, minutes, now)
+    value = option if kind == AUTONOMY_MODE else {NIGHT_AUTO_ADVANCE: butler_settings.parse_night_auto_advance,
+                                                  BUSY_WAIT: butler_settings.parse_busy_wait,
+                                                  AUTO_CAP: butler_settings.parse_max_per_topic}[kind](option)
     if value is None:
         return None
+    if saved.autonomy_v2 is not None:  # compat: the 托管模式 rows of a page before contract 101, until it is gone
+        return night_auto_advance.from_v1(saved, OLDER_ROWS[kind], value, now)
+    if kind == AUTONOMY_MODE:
+        return night_auto_advance.switch(saved, value, now)
+    if kind == NIGHT_AUTO_ADVANCE:
+        return night_auto_advance.night_switch(saved, value, now)
+    field = {BUSY_WAIT: 'busy_wait_minutes', AUTO_CAP: 'max_per_topic'}[kind]
     return {} if getattr(saved, field) == value else {field: value}
 
 
@@ -390,8 +402,8 @@ class SettingsRules:
         settings = butler_harness.drawn(saved, self.topics.apps)
         defaults = settings.topic_defaults
         kind, option = value['kind'], value.get('option')
-        if kind in RETIRED_KINDS or kind in MODE_KINDS or kind in LEAD_KINDS:
-            # 直接开工, 私聊顶层的消息 and 专项负责人's own rows are gone: a page drawn before that names one changes nothing.
+        if kind in RETIRED_KINDS or kind in MODE_KINDS or kind in LEAD_KINDS or kind == REPLY_DOC:
+            # 直接开工, 私聊顶层的消息, 专项负责人's own rows and 长回答 are gone: a page drawn before that names one changes nothing.
             return {}
         if not isinstance(option, str):
             return None

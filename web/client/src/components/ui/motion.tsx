@@ -46,6 +46,14 @@ export function GlideMenu({ className, markClassName, children, onPointerOver, o
     const h: number = row.offsetHeight;
     setMark((was) => (was.on && was.y === top && was.h === h ? was : { y: top, h, on: true, jump: !was.on }));
   };
+  const isKeyboardFocused = (node: EventTarget | null): boolean => {
+    if (!(node instanceof Element)) return false;
+    try {
+      return node.matches(':focus-visible');
+    } catch {
+      return false;
+    }
+  };
   const hide = (): void => {
     atRow.current = null;
     setMark((was) => (was.on ? { ...was, on: false } : was));
@@ -69,11 +77,13 @@ export function GlideMenu({ className, markClassName, children, onPointerOver, o
         onPointerOver?.(e);
       }}
       onPointerLeave={(e) => {
-        if (!box.current?.contains(document.activeElement)) hide();
+        const ae: Element | null = typeof document !== 'undefined' ? document.activeElement : null;
+        // 仅在键盘焦点停在容器内时保留高亮；鼠标点击留下的焦点在移出指针时立即收起，避免滑动底块粘在途经行上
+        if (!ae || !box.current?.contains(ae) || !isKeyboardFocused(ae)) hide();
         onPointerLeave?.(e);
       }}
       onFocus={(e) => {
-        moveTo(e.target);
+        if (isKeyboardFocused(e.target)) moveTo(e.target);
         onFocus?.(e);
       }}
       onBlur={(e) => {

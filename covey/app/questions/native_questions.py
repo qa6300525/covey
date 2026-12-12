@@ -221,15 +221,14 @@ class NativeQuestions:
         }
         if (any(isinstance(q, dict) and q.get(night_auto_advance.FLAG) is True for q in record["questions"])
                 and not butler.is_butler_topic(job.topic_id, job.chat_id)):
-            # 夜间自动推进: the settings read only for a card the asking turn allowed to go on by itself.
+            # 托管: the settings read only for a card the asking turn allowed to go on by itself, its topic's answered cards
+            # only inside a window (the cap and 信任's hours count them).
             loaded = butler_settings.load(ctx.state_dir)
-            active = night_auto_advance.window(loaded, record["created_at"])
-            window_count = 0
-            if active is not None:
+            past = []
+            if night_auto_advance.window(loaded, record["created_at"]) is not None:
                 past = [row for _, row in directory_store(ctx.state_dir / "questions").query(
                     topic_id=job.topic_id, status="answered", readonly=True)]
-                window_count = night_auto_advance.topic_window_count(past, job.topic_id, active.start, active.end)
-            record.update(night_auto_advance.stamp(record, loaded, record["created_at"], window_count=window_count))
+            record.update(night_auto_advance.stamp(record, loaded, record["created_at"], past))
         pause_question = (not defer_question and record["blocking"] and rpc is not None
             and not getattr(rpc, "native_blocking_questions", False)
             and bool(job.bridge_run_id))

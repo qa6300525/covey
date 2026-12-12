@@ -281,7 +281,8 @@ class TurnDelivery(AnswerParts, QuietDelivery):
             return {}  # Done, or stopped by the owner: no reason to give.
         code = str(getattr(outcome, "error_code", "") or "root_failed") if outcome is not None else "root_failed"
         return {"failure_code": code, "failure_detail": str(getattr(turn, "failure_detail", "") or ""),
-                **({"failure_said": turn.failure_said} if getattr(turn, "failure_said", "") else {})}
+                **({"failure_said": turn.failure_said} if getattr(turn, "failure_said", "") else {}),
+                **({"failure_error_id": turn.failure_error_id} if getattr(turn, "failure_error_id", "") else {})}
 
     def card_text(self, display_text):
         """The body of a failed task card: the reason and what comes next in one line (core/failure.py), its old
@@ -293,6 +294,7 @@ class TurnDelivery(AnswerParts, QuietDelivery):
             return display_text
         view = failure.failure_view({"status": turn.status, "topic_id": job.topic_id, "job_id": job.job_id,
                                      "status_message": turn.status_message, **self.failure_fields(),
+                                     "tool_step_count": getattr(job.tool_trace, "total", 0),
                                      **auto_retry.schedule_fields(self.retry),
                                      **auto_retry.capped_fields(getattr(self, "capped", 0))}, now=time.time())
         return failure.card_body(view) if view else display_text

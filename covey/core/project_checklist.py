@@ -30,14 +30,22 @@
 - ``unmet``: the items not met (open, blocked) and the gaps not closed, what project_finish refuses on; ``conflicts``: an
   item marked met while one it waits on is not.
 
-Not a project manager: no dates, no people but topics, no history but what the record keeps."""
+- The rework log (``REWORK_FILE`` beside the record, ``note_rework``): a line each time the lead hands a topic already at it
+  the same work again (project_topic_send's ``reuse``), never cut; ``rework_counts`` is how often each item came back, worked
+  out from it when asked, kept nowhere else.
+
+Not a project manager: no dates, no people but topics, no history but what the record keeps and the rework log."""
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import time
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
 
-from covey.core import collab, limits
+from covey.core import collab, lead_only, limits, projects
 
 FIELD = "checklist"
 OPEN, DONE, BLOCKED, DROPPED = "open", "done", "blocked", "dropped"
@@ -103,9 +111,6 @@ def _item(row) -> dict | None:
 NO_TITLE = f"新加的条目要写 title（不超过 {SHORT} 字的短标题，网页上就用它叫这一条）"
 
 
-ASK_LINE = "[Bridge] 这道题是用户本人答的：要据此把目标检查表的条目标 dropped，evidence 写 ask:{token}。"
-
-
 def ask_line(question) -> str:
     """The line after the owner's own answer to a lead's question (``question``, its record: origin ``project_ask``, his
     ``answer_by``) that names it as the ground of a drop (``BASIS``); '' for any other. app/questions/questions.py adds it with 协作 on."""
@@ -115,7 +120,7 @@ def ask_line(question) -> str:
     token = str(question.get("token") or "")
     if question.get("origin") != "project_ask" or by.get("party") != "owner" or not BASIS.fullmatch("ask:" + token):
         return ""
-    return ASK_LINE.format(token=token)
+    return lead_only.CHECKLIST_DROP.format(token=token)
 
 
 PAUSE_REF = "ask:pause-"  # + when the pause was put to the owner: his 收尾 on the pause card (``pause_ref``).
@@ -404,3 +409,62 @@ def apply(record, rows=(), close=(), *, receipts=(), job="", now=None, bases=Non
                      "closed": dict(sorted(done.items(), key=lambda pair: pair[1].get("at") or 0)[-CLOSED_KEPT:]),
                      "next": f"c{number + 1}", "at": stamp, "job": clean(job, 120)}
     return [*dict.fromkeys(touched), *(gap for gap, _ in shut)]
+
+
+# The rework log ------------------------------------------------------------------------------------------------------
+
+REWORK_FILE = "rework.jsonl"  # projects/<id>/rework.jsonl, beside the record: one line a hand-on the lead marked as rework.
+
+
+@dataclass(frozen=True)
+class Rework:
+    """One hand-on of the lead's to a topic already at it that it said is the same work again (project_topic_send's
+    ``reuse``: rework, fix or same_change): when, the topic, the items it is for (the one the call named, else those the
+    topic is on), the reason and the lead's job."""
+    at: float
+    topic: str
+    items: tuple
+    reuse: str
+    job: str
+
+
+def rework_path(state_dir, project_id) -> Path:
+    if not projects.valid_id(project_id):
+        raise ValueError(f"project id {project_id!r} is not 6 to 32 of 0-9a-z")
+    return projects.folder(state_dir) / project_id / REWORK_FILE
+
+
+def note_rework(state_dir, project_id, rework: Rework) -> None:
+    """``rework`` appended to the project's rework log: only ever appended, never cut (the record's ``acted`` keeps the
+    last turns alone), so how often a project's work came back stays countable (``reworks``, ``rework_counts``)."""
+    path = rework_path(state_dir, project_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    row = {"at": rework.at, "topic": rework.topic, "items": list(rework.items), "reuse": rework.reuse, "job": rework.job}
+    with open(path, "a", encoding="utf-8") as stream:
+        stream.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
+def reworks(state_dir, project_id, since=0.0) -> list:
+    """The project's rework log (``Rework`` each, oldest first) from ``since`` (epoch seconds) on; [] before the first.
+    A line that is not one (torn by a crash mid-write) is skipped."""
+    try:
+        text = rework_path(state_dir, project_id).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    found = []
+    for line in text.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or not isinstance(row.get("at"), (int, float)) or row["at"] < since:
+            continue
+        found.append(Rework(at=float(row["at"]), topic=str(row.get("topic") or ""),
+                            items=tuple(item for item in row.get("items") or () if isinstance(item, str)),
+                            reuse=str(row.get("reuse") or ""), job=str(row.get("job") or "")))
+    return found
+
+
+def rework_counts(rows) -> dict:
+    """Item id -> how many of ``rows`` (``reworks``) were for it, worked out from the log each time it is asked."""
+    return dict(Counter(item for row in rows for item in dict.fromkeys(row.items)))

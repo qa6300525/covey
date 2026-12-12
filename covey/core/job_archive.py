@@ -10,15 +10,18 @@ still open waits on, those whose result the outbox may still send, and a chain o
 Each move is a rename on the same disk under the record's lock (the writers' lock, core/jobs.py), its manifest line first:
 ``.manifest.jsonl`` of the month, ``in`` with the record's indexed fields, ``out`` when it comes back. A reader (core/jobs.py
 read_job_record, find_job_record, max_job_id; core/trace_store.py load_trace) looks here only when jobs/ has no such file;
-a writer (upsert_job_record and the others) puts an archived record back first (``restore``), and the first record of a new
-job of a topic brings back what jobs/ lacks of the topic's newest TURNS_KEPT (``revive_topic``), so the web page draws its turns
-whole again; a reader of a topic whose records all left reads them where they are (``topic_records``).
+a writer (upsert_job_record and the others) puts an archived record back first (``restore``). Nothing else moves a record
+back: a reader of a topic's earlier turns (the turn before a new one, the web page's drawing of a topic back after a month)
+reads them where they are (core/jobs.py topic_turns and topic_window, from ``topic_entries``). Bringing a topic's newest turns
+back for its new job made that job wait behind the move (13 s typical, up to 54 s), and the next daily maintenance moved them
+out again.
 A release without this module does not know these folders: scripts/deploy_bridge.sh refuses it while any record is here
 (``covey_maintenance.py --unarchive`` puts them all back)."""
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import threading
@@ -26,9 +29,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from covey.core import butler_tracks, file_cache
+from covey.core import file_cache
 from covey.core.locks import resource_lock
-from covey.core.state import read_object
 from covey.core.statuses import NOT_ENDED, OPEN_QUESTIONS
 
 ARCHIVE = "archive"  # jobs/archive/, traces/archive/
@@ -44,6 +46,7 @@ TOPIC_DAYS = 30
 TURNS_KEPT = 100
 BATCH = 500  # Records one maintenance run moves at most; the rest go the next day.
 CACHE_SECONDS = 10.0  # How long a process trusts what it read of the manifests; a miss looks in the month folders anyway.
+LOG = logging.getLogger(__name__)
 # Questions a job's record stays for: still waiting, or put aside (不处理, which goes back to pending on 撤销).
 WAITING_QUESTIONS = OPEN_QUESTIONS | {"set_aside"}
 # The record fields the manifest keeps of each record, for a find by number or by topic without reading it (core/store.py).
@@ -51,6 +54,9 @@ FIELDS = ("topic_id", "chat_id", "job_id", "status", "request_id", "updated_at",
 
 _cache: dict[str, tuple[float, object, dict, dict]] = {}  # key -> (checked_at, dir_stamp, {month: manifest_stamp}, index)
 _guard = threading.Lock()
+# key -> (the _index dict they were made from, topic id -> [(job number, name, month, fields)]): a topic's entries without a walk of
+# every archived record, made again only when _index read the manifests again.
+_topics: dict[str, tuple[dict, dict]] = {}
 
 
 def days(environ=None) -> int:
@@ -316,41 +322,42 @@ def restore(state, name) -> bool:
     return _restore_name(state, name)
 
 
-def revive_topic(state, topic_id) -> int:
-    """The topic ``topic_id`` has a new job, or the web page draws it again (fetched back or pinned, app/web/web_ops.py
-    topic_fetch, app/web/web_collect.py): bring back those of its archived records that are among its newest TURNS_KEPT, so
-    jobs/ holds them as the web page draws them, and no more. A topic with TURNS_KEPT records in jobs/ already reads no
-    manifest: what it has archived is older than those, and each such record brought back went out again at the next daily
-    maintenance while a new turn of the topic waited behind the move under its lock (13 s typical, up to 54 s). A 代答 topic
-    (not on the page) and the butler's own (in use, its newest turns never leave) bring back none. How many came back."""
-    if not topic_id or not folder(state).is_dir():
-        return 0
-    from covey.core.store import directory_store
-    data = read_object(Path(state) / "topics" / topic_id / "topic.json")  # core/topics.py topic_file; it imports core/jobs.py.
-    if data.get("proxy") or butler_tracks.track_of(topic_id, data.get("chat_id")) is not None:
-        return 0
-    hot = [int(value) for value in directory_store(Path(state) / "jobs").field_values("job_id", topic_id=topic_id)
-           if str(value).isdigit()]
-    if len(hot) >= TURNS_KEPT:
-        return 0
-    # What this process read of the manifests, CACHE_SECONDS at most since another's move: no topic's new job parses them whole.
-    archived = [(_number(fields), name, month) for name, (month, fields) in _index(state).items()
-                if fields.get("topic_id") == topic_id]
-    newest = sorted([*((number, "", "") for number in hot), *archived], key=lambda row: row[0], reverse=True)[:TURNS_KEPT]
-    back = [name for _, name, month in newest if name and _bring_back(state, name, month)]
-    _settled(state, back)
-    return len(back)
-
-
-def topic_records(state, topic_id) -> list[dict]:
-    """The newest TURNS_KEPT archived records of the topic ``topic_id``, newest first, read where they are: a reader of a topic
-    whose records left jobs/ (the butler's topic_read of a topic quiet for a month) sees its last turns, none moved back for
-    it. [] without any."""
+def topic_entries(state, topic_id, **filters) -> list[tuple[int, str, str]]:
+    """(job number, jobs/ file name, month) of every archived record of the topic ``topic_id`` whose manifest fields match
+    ``filters`` (chat_id, status, job_id: a value, or a set of them as core/store.py query takes), from the manifests alone
+    (nothing read)."""
     if not topic_id:
         return []
-    mine = sorted(((name, month, fields) for name, (month, fields) in _index(state).items() if fields.get("topic_id") == topic_id),
-                  key=lambda row: _number(row[2]), reverse=True)
-    return [found for name, month, _ in mine[:TURNS_KEPT] if (found := _read(folder(state) / month / name)) is not None]
+    index, key = _index(state), str(Path(state))
+    with _guard:
+        kept = _topics.get(key)
+    if kept is None or kept[0] is not index:
+        by_topic = {}
+        for name, (month, fields) in index.items():
+            by_topic.setdefault(fields.get("topic_id"), []).append((job_number(fields), name, month, fields))
+        kept = (index, by_topic)
+        with _guard:
+            _topics[key] = kept
+    wanted = {field: value if isinstance(value, (set, frozenset)) else {value} for field, value in filters.items()}
+    return [(number, name, month) for number, name, month, fields in kept[1].get(topic_id, ())
+            if all(fields.get(field) in values for field, values in wanted.items())]
+
+
+def read_entry(state, name, month) -> dict | None:
+    """The archived record ``name`` the manifests put in ``month``. One moved since they were read (back to jobs/ for a new
+    turn, or archived again in another month) is read where it is now; None, logged, when it is nowhere."""
+    found = _read(folder(state) / month / name)
+    if found is not None:
+        return found
+    found = _read(_hot(state, name))
+    if found is not None:
+        return found
+    _forget(state)
+    path = locate(state, name)
+    found = _read(path) if path is not None else None
+    if found is None:
+        LOG.warning("archived record %s (manifest month %s) is in neither jobs/ nor the archive", name, month)
+    return found
 
 
 def topics_of(state, chats) -> dict:
@@ -431,7 +438,7 @@ def _stamp(value) -> float | None:
         return None
 
 
-def _number(fields) -> int:
+def job_number(fields) -> int:
     value = fields.get("job_id")
     return int(value) if isinstance(value, int) or (isinstance(value, str) and value.isdigit()) else 0
 
@@ -466,7 +473,7 @@ def select(records, live, now, days_, questions, pinned=()) -> list[tuple[str, s
     kept = set()
     for topic_id, rows in by_topic.items():
         if topic_id in pinned_topics or any((changed_at(row) or now) >= recent for row in rows):
-            rows = sorted(rows, key=_number, reverse=True)
+            rows = sorted(rows, key=job_number, reverse=True)
             kept.update(row.get("key") for row in rows[:TURNS_KEPT])
 
     def goes(record):

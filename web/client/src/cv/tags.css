@@ -23,10 +23,12 @@
     .im-ro-pill, .im-time-tag, .im-mini-tag, .im-unread-cnt, .im-sec-cnt, .im-m-pill, .im-tpl-tag, .im-card-tag,
     .im-covey-topic-badge, .im-collab-pill, .im-fwd-new-tag, .im-filter-pill, .im-res-tag,
     .cv-flow-tag, .cv-tbl-badge, .cv-tbl-flt-pill,
-    .aut-cap-pill, .aut-pop-tag, .q-auto-tag,
+    .aut-cap-pill, .aut-pop-tag, .q-auto-tag, .q-auto-st-tag, .aut-state-tag, .aut-mode-tag, .aut-st-tag,
     .bt-conn-pill, .bt-kbd,
     .nb-dlv-tag, .nb-subh-alert, .m-del-tag, .m-layer-cnt, .tl-del-tag,
-    .mc-b-tag, .mc-target-pill
+    .mc-b-tag, .mc-target-pill,
+    .nb-lg-badge, .nb-lg-sub-tag, .nb-lg-row-name, .nb-lg-num, .nb-lg-link, .nb-lg-close, .nb-lg-retry, .nb-lg-old-num,
+    .twk-tag, .twk-cnt, .twk-meta-tag, .twk-head-badge, .twk-turn-tag
   ) {
     white-space: nowrap;
     flex-shrink: 0;

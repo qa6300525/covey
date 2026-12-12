@@ -14,12 +14,12 @@ import './webops.css';
 let stoppedBgMarks: ReadonlySet<string> = new Set<string>();
 const stopListeners = new Set<() => void>();
 
-function putStopped(mark: string): void {
+export function putStopped(mark: string): void {
   stoppedBgMarks = new Set<string>([...stoppedBgMarks, mark]);
   stopListeners.forEach((cb: () => void) => cb());
 }
 
-function useStoppedBg(): ReadonlySet<string> {
+export function useStoppedBg(): ReadonlySet<string> {
   return useSyncExternalStore(
     (cb: () => void) => {
       stopListeners.add(cb);
@@ -31,7 +31,7 @@ function useStoppedBg(): ReadonlySet<string> {
 
 type BgTopic = Pick<SnapshotTopic, 'key' | 'bg_commands'>;
 
-const visibleBg = (t: BgTopic, gone: ReadonlySet<string>): TopicBgCommand[] =>
+export const visibleBg = (t: BgTopic, gone: ReadonlySet<string>): TopicBgCommand[] =>
   (t.bg_commands ?? []).filter((c: TopicBgCommand) => !gone.has(bgMark(t.key, c.id)));
 
 /** 话题是否仍有活跃且未停掉的本机长命令（与 BgCommandList 保持同一状态源） */

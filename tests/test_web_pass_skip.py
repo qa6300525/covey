@@ -24,6 +24,7 @@ from covey.app.butler.relay_send import RELAYS
 from covey.app.web.web_collect import Collector
 from covey.app.web.web_sync import WebSync
 from covey.core import collab_records, http_upstream, owner_send as owner_send_records, project_proposals, projects, revisits, topic_gist
+from covey.core.store import JsonDirectoryStore
 from covey.core.history_storage import append_history
 from covey.core.jobs import job_key, topic_job_records
 from covey.core.state import write_json
@@ -507,11 +508,16 @@ class QuickLookCostTest(SkipCase):
 
     def test_a_build_reads_its_job_records_as_the_store_keeps_them(self):
         self.topic(status="running", lines=(("user", "做一下"),))
-        with mock.patch.object(app_collect, "topic_job_records", wraps=app_collect.topic_job_records) as read:
+        real, asked = JsonDirectoryStore.query, []
+
+        def query(store, *args, **kwargs):
+            asked.append(kwargs)
+            return real(store, *args, **kwargs)
+        with mock.patch.object(JsonDirectoryStore, "query", query):
             self.sync.push_once(T0)
-        mine = [call for call in read.call_args_list if call.args[1] == TOPIC]
+        mine = [kwargs for kwargs in asked if kwargs.get("topic_id") == TOPIC]
         self.assertTrue(mine)
-        self.assertTrue(all(call.kwargs.get("readonly") is True for call in mine))
+        self.assertTrue(all(kwargs.get("readonly") is True for kwargs in mine))
         self.assertIn(TOPIC, [item["key"] for item in self.web.items("topic")])
 
     def test_a_project_record_is_hashed_again_only_once_its_file_changed(self):

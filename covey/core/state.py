@@ -25,11 +25,14 @@ PRIVATE_FILE_MODE = 0o600
 
 
 def ensure_private_dir(path: Path) -> None:
-    path.mkdir(mode=PRIVATE_DIR_MODE, parents=True, exist_ok=True)
-    try:
-        path.chmod(PRIVATE_DIR_MODE)
-    except OSError:
-        pass
+    """``path`` made, private (0700). Watched (core/storage_watch.py): on NFS the chmod waits for the folder's lock, which a
+    listing of a big folder holds, and a mkdir for its parent's."""
+    with storage_watch.watched("建目录 " + storage_watch.named(path)):
+        path.mkdir(mode=PRIVATE_DIR_MODE, parents=True, exist_ok=True)
+        try:
+            path.chmod(PRIVATE_DIR_MODE)
+        except OSError:
+            pass
 
 
 def _umask():

@@ -70,7 +70,8 @@ BAND_EXEMPT = {"digest.asked_folded": "再点一次菜单的看板，原来那�
 
 
 SETTINGS_PARTS = ("Settings.tsx", "settingsNav.ts", "settings/parts.tsx", "settings/ModelPicker.tsx",
-                  "settings/GeneralTab.tsx", "settings/ConfigTab.tsx", "settings/ExtensionCard.tsx",
+                  "settings/GeneralTab.tsx", "settings/AutonomyTab.tsx", "settings/AutonomyBoundaryPopover.tsx",
+                  "settings/ConfigTab.tsx", "settings/ExtensionCard.tsx",
                   "settings/LegacyTabs.tsx", "settings/ProxyTab.tsx", "settings/SearchResults.tsx",
                   "settings/PluginsTab.tsx", "settings/PluginDetail.tsx", "settings/PluginModals.tsx",
                   "settings/PluginLogsDrawer.tsx")
@@ -453,10 +454,11 @@ class TidyFailedTest(unittest.TestCase):
 
 class WebSettingsLayoutTest(unittest.TestCase):
     """U14/U16 (Scheme A): the web page's 设置 uses a single-level grouped left sidebar (back to workspace + search + 3 groups:
-    常规与偏好 [通用、模型、代答] / 环境与记忆 [工作空间、记忆] / 运行与系统 [用量、账号额度、更新与关于]) and a 760px single-column
-    content pane with uniform page headings; single-layer 8px cards, visible concise descriptions under labels; 「通用」 holds appearance,
-    topic sort, reminders/auto-upgrade, reply_doc and selfhost sessions; 「模型」 holds models only; 「代答」 holds switch, login, reply_check,
-    proxy model, query/group whitelist add, and shared-login extensions; 「能做什么」 folds into 更新与关于."""
+    常规与偏好 [通用、模型、托管与等待、代答] / 环境与记忆 [工作空间、记忆、插件] / 运行与系统 [用量、账号额度、更新与关于]) and a
+    single-column content pane with uniform page headings; visible concise descriptions under labels; 「通用」 holds appearance,
+    topic sort, reply_doc, auto-upgrade and selfhost sessions; 「托管与等待」 holds the focus quick-start console, recent auto-advance
+    audit bar, night steady rules and folded wait/remind params; 「模型」 holds models and failover only; 「代答」 holds switch, login,
+    reply_check, proxy model, query/group whitelist add, and shared-login extensions; 「能做什么」 folds into 更新与关于."""
 
     def setUp(self):
         cv = REPO / "web" / "client" / "src" / "cv"
@@ -472,7 +474,8 @@ class WebSettingsLayoutTest(unittest.TestCase):
         self.assertIn('<div className="st-in st-flat">', self.tsx)
         for group_label in ("'常规与偏好'", "'环境与记忆'", "'运行与系统'"):
             self.assertIn(group_label, self.tsx)
-        for heading in ("{WORKSPACE_TAB.label}", "{MEMORY_TAB.label}", "{PLUGINS_TAB.label}", "{USAGE_TAB.label}", "{QUOTA_TAB.label}", "更新与关于", "{pageTitle}"):
+        for heading in ("{AUTONOMY_TAB.label}", "{WORKSPACE_TAB.label}", "{MEMORY_TAB.label}", "{PLUGINS_TAB.label}",
+                        "{USAGE_TAB.label}", "{QUOTA_TAB.label}", "更新与关于", "{pageTitle}"):
             with self.subTest(heading=heading):
                 self.assertIn(f'<h2 className="st-ph">{heading}</h2>', self.tsx)
         self.assertNotIn("' wide'", self.tsx)
@@ -494,7 +497,7 @@ class WebSettingsLayoutTest(unittest.TestCase):
     def test_cards_with_a_row_a_setting_and_model_buttons(self):
         self.assertIn('<h3 className="st-h">白名单</h3>', self.tsx)
         self.assertIn('<h3 className="st-h">外观与浏览</h3>', self.tsx)
-        self.assertIn('<h3 className="st-h">提醒与定时</h3>', self.tsx)
+        self.assertIn('<h3 className="st-h">夜间托管与免打扰</h3>', self.tsx)
         self.assertNotIn("后台和子任务", self.tsx)
         self.assertIn("<RolesItems main={p.main} lead={p.lead} ops={ops} next={inPickerOf(p.next?.main)} />", self.tsx)
         self.assertEqual(self.tsx.count("<ModelPicker"), 8)  # 新话题, 管家和负责人, 管家与负责人备用, 负责人 (compat), 辅助模型, 扩展模型, 代答, 搜索命中
@@ -502,6 +505,47 @@ class WebSettingsLayoutTest(unittest.TestCase):
         self.assertRegex(self.css, r"\.cv \.st-item\{display:flex")
         self.assertNotIn("去飞书改", self.tsx.replace("「去飞书改」已下线", ""))
         self.assertNotIn("FeishuBtn", self.tsx)
+
+    def test_autonomy_tab_scheme_a_and_general_slim(self):
+        """U16 (方案 A): 「托管与等待」独立成页（/settings/autonomy），含放行边界浮层、专注速启台、可展开近期自动推进账本、
+        夜间托管与免打扰通纸区（夜间免打扰常驻折叠区外）与折叠等待/超时提醒参数区；通用页移出托管与早晚汇总/免打扰，话题页结算卡同步提供停下来与改选。"""
+        cv = REPO / "web" / "client" / "src" / "cv"
+        general = (cv / "settings" / "GeneralTab.tsx").read_text(encoding="utf-8")
+        autonomy = (cv / "settings" / "AutonomyTab.tsx").read_text(encoding="utf-8")
+        boundary = (cv / "settings" / "AutonomyBoundaryPopover.tsx").read_text(encoding="utf-8")
+        settings = (cv / "Settings.tsx").read_text(encoding="utf-8")
+        capsule = (cv / "AutonomyCapsule.tsx").read_text(encoding="utf-8")
+        question = (cv / "Question.tsx").read_text(encoding="utf-8")
+        for gone in ("resolveAutonomyState", "settings-autonomy-section", "digest_times", "quiet_hours"):
+            self.assertNotIn(gone, general)
+        for part in (
+            'data-testid="autonomy-focus-card"',
+            'data-testid="autonomy-busy-extend"',
+            'data-testid="autonomy-busy-stop"',
+            'data-testid="autonomy-audit-toggle"',
+            'data-testid="autonomy-night-switch"',
+            'data-testid="autonomy-quiet-warn"',
+            'data-testid="autonomy-quiet-row"',
+            'data-testid="autonomy-advanced-toggle"',
+            'data-testid="autonomy-wait-remind-switch"',
+            "<AutoControlActions",
+            "<TopicTag",
+        ):
+            with self.subTest(part=part):
+                self.assertIn(part, autonomy)
+        # 夜间免打扰须在夜间自动推进折叠区之外，严格手动下仍直接可见可改
+        fold_start = autonomy.index("<Collapsible open={shownNightOn}>")
+        fold_end = autonomy.index("</Collapsible>", fold_start)
+        quiet_pos = autonomy.index('data-testid="autonomy-quiet-row"')
+        self.assertGreater(quiet_pos, fold_end)
+        # 名称与名词表和后端行名一致
+        for retired_word in ("高危卡超时轻提醒", "夜间自动托管", "单话题连续上限", "到今晚结束", "夜间稳态"):
+            self.assertNotIn(retired_word, autonomy)
+        self.assertIn("超时提醒", autonomy)
+        self.assertIn("isErr(snap.data.config)", settings)
+        self.assertIn("<Popover>", boundary)
+        self.assertIn('to="/settings/autonomy"', capsule)
+        self.assertIn("<AutoControlActions", question)
 
     def test_model_two_zones_and_assist_fold(self):
         """U14 (方案 A): 模型页拆为「默认模型」与「受限自动备用」两区；辅助模型正常态折成行内 1 行轻胶囊，
@@ -668,7 +712,7 @@ class MemoryPathsTest(unittest.TestCase):
         # 侧栏左下角的「设置」固定进 /settings，待审核数通过角标提示（U18 方案 A）
         self.assertEqual(shell.count("settingsTo(pend.memory, pend.workspace, "), 1)
         self.assertIn('to="/settings"', shell)
-        self.assertIn("marks={{ pending, workspace: oldWorkspace ? 0 : wsPending, plugins: pluginsPending, upgrade: mark, quota: qMark }}", settings_tsx())
+        self.assertIn("marks={{ pending, workspace: oldWorkspace ? 0 : wsPending, plugins: pluginsPending, upgrade: mark, quota: qMark, autonomyBusy }}", settings_tsx())
         self.assertIn('data-testid="settings-plugins-pending"', settings_tsx())
         logic = self.read("pathsDevices.ts")
         self.assertIn("export const settingsTo = (_memory: number, _workspace: number, _upMark: string): string => '/settings';", logic)
@@ -1032,13 +1076,20 @@ class AppFeelTest(unittest.TestCase):
         self.assertNotIn("setCompact", page)
         self.assertNotIn("onUserScroll", page)
         self.assertNotIn('className="a-ovlead"', page)
-        # 顶部去掉“目标 + 最新结论 + 现在”大框卡，仅保留活跃长命令/回看/代发草稿无框轻提示带，无则零占位
+        # 顶部去掉“目标 + 最新结论 + 现在”大框卡，在跑长命令/到点与条件回看/最近交给这里的周期任务固定在输入框上方常驻紧凑条，无条目零占位
+        self.assertRegex(page, r'composerLead=\{!hold \? <TopicAutoWakeBar topic=\{t\} /> : undefined\}')
+        self.assertIn('<TopicWakeHeadChip topic={t} />', page)
         self.assertRegex(page, r'lead=\{\s*desktop && wide \? \(\s*<TopicOverview topicKey=\{key\} />')
         self.assertRegex(page, r'<TopicOverview topicKey=\{key\} mobile />\s*<MobileProgress topicKey=\{key\} />')
         ov = (self.WEB_CV / "TopicOverview.tsx").read_text(encoding="utf-8")
         self.assertNotIn("ov2-band", ov)
         self.assertIn('data-testid="topic-wait-strip"', ov)
         self.assertIn('data-testid="topic-drawer-goal"', ov)
+        wake_bar = (self.WEB_CV / "TopicAutoWakeBar.tsx").read_text(encoding="utf-8")
+        self.assertIn('data-testid="topic-auto-wake-bar"', wake_bar)
+        self.assertIn('data-testid="turn-auto-wake"', wake_bar)
+        self.assertIn("kind: 'revisit_cancel'", wake_bar)
+        self.assertIn("kind: 'bg_stop'", wake_bar)
 
     def test_a_topic_page_on_a_phone_has_no_tab_bar(self):
         shell = shell_tsx()
@@ -1183,7 +1234,9 @@ class PhoneNavTest(unittest.TestCase):
         tsx = settings_tsx()
         self.assertIn("if (!desktop && !tab) {", tsx)
         self.assertIn("<SettingsHome", tsx)
-        self.assertIn("<Head title={pageTitle} back={mobileBack} />", tsx)
+        self.assertIn("title={pageTitle}", tsx)
+        self.assertIn("back={mobileBack}", tsx)
+        self.assertIn("right={tab === AUTONOMY_TAB.key ? <AutonomyBoundaryPopover compact /> : undefined}", tsx)
         self.assertIn(
             "const mobileBack: string = tab === PLUGINS_TAB.key && sub && pageId",
             tsx,
@@ -1309,7 +1362,7 @@ class HallBriefTest(unittest.TestCase):
         turn = (self.WEB_CV / "chatTurn.tsx").read_text(encoding="utf-8")
         self.assertIn("if (!brief) return null;", turn)
         self.assertNotIn("answerBriefAuto", turn)
-        self.assertIn("return answerBrief(turn.body);", turn)
+        self.assertIn("return answerBrief(variant.activeBody);", turn)
         self.assertIn("展开剩余全文 · 约 {aboutChars(activeFold.rest)} 字", turn)
         self.assertIn('data-testid="reply-ref"', turn)
         self.assertIn('className="brief-fade"', turn)
@@ -1321,7 +1374,7 @@ class HallBriefTest(unittest.TestCase):
         room = (self.WEB_CV / "Conversation.tsx").read_text(encoding="utf-8")
         self.assertEqual(room.count("                          brief\n"), 1)  # The room's AgentTurn alone.
         self.assertIn("replyRefs(", room)
-        self.assertIn("<AgentTurn turn={agent} hl={hl === agent.seq} who={who} avatar={avatar} fail={fail} hideBody={hideBody} onEditResend={onEditResend} topicKey={topicKey} liveTopic={liveTopic} replyRef={replyRef} autoReport={autoReport} readOnly={readOnly} />",
+        self.assertIn("<AgentTurn turn={agent} hl={hl === agent.seq} who={who} avatar={avatar} fail={fail} hideBody={hideBody} onEditResend={onEditResend} topicKey={topicKey} liveTopic={liveTopic} replyRef={replyRef} autoReport={autoReport} wakeTrigger={wakeTrigger} readOnly={readOnly} />",
                       (self.WEB_CV / "chatTurn.tsx").read_text(encoding="utf-8"))  # A topic's page (ChatRound) never passes brief.
 
 class RoleRulesPageTest(unittest.TestCase):
@@ -2173,6 +2226,53 @@ class ShareDialogTest(unittest.TestCase):
         self.assertIsNone(re.search(r"#[0-9a-fA-F]{3,8}\b", body), "share.css 只读令牌，不写裸色值")
 
 
+class BoardLedgerTest(unittest.TestCase):
+    """U58: 网页看板「准数与编号总账」方案 A（结论带内嵌胶囊 + 原地展开）结构、样式层与五态防回退守卫。"""
+
+    WEB = REPO / "web"
+
+    def read_cv(self, name: str) -> str:
+        return (self.WEB / "client" / "src" / "cv" / name).read_text(encoding="utf-8")
+
+    def test_scheme_a_wiring_and_routes(self):
+        ui = self.read_cv("ui.tsx")
+        self.assertIn("labelRight?: React.ReactNode", ui)
+        self.assertIn("nb-l1-row", ui)
+        board = self.read_cv("Board.tsx")
+        self.assertIn("useLedger(", board)
+        self.assertIn("BoardLedgerTrigger", board)
+        self.assertIn("BoardLedgerDrawer", board)
+        self.assertIn("BoardLedgerMobileBlock", board)
+        logic = self.read_cv("boardLedger.ts")
+        self.assertIn("route: '/topics'", logic)
+        self.assertIn("route: '/search'", logic)
+        self.assertIn("ledgerOf(", logic)
+        comp = self.read_cv("BoardLedger.tsx")
+        self.assertIn("重新获取", comp)
+        self.assertIn("编号前老话题", comp)
+        self.assertIn("<Fold ", comp)
+        api = (self.WEB / "client" / "src" / "api" / "workbench.ts").read_text(encoding="utf-8")
+        self.assertIn("export async function fetchLedger(", api)
+        self.assertIn("'/api/ledger'", api)
+        self.assertIn("ledgerOf(res.data)", api)
+
+    def test_ledger_styles_layered_and_token_only(self):
+        board_css = self.read_cv("board-v4.css")
+        self.assertIn("@layer ui {", board_css)
+        self.assertIn(".cv .nb-lg-trig", board_css)
+        self.assertIn(".cv .nb-lg-drawer", board_css)
+        board_body = re.sub(r"/\*.*?\*/", "", board_css, flags=re.S)
+        self.assertIsNone(re.search(r"#[0-9a-fA-F]{3,8}\b", board_body), "board-v4.css 只读令牌，不写裸十六进制色值")
+        phone_css = self.read_cv("m/board-settings.css")
+        self.assertIn("@layer phone {", phone_css)
+        self.assertIn(".cv.m .nb-lg-trig", phone_css)
+        phone_body = re.sub(r"/\*.*?\*/", "", phone_css, flags=re.S)
+        self.assertIsNone(re.search(r"#[0-9a-fA-F]{3,8}\b", phone_body), "m/board-settings.css 只读令牌，不写裸十六进制色值")
+        tags_css = self.read_cv("tags.css")
+        for cls in (".nb-lg-badge", ".nb-lg-sub-tag", ".nb-lg-link", ".nb-lg-close", ".nb-lg-retry"):
+            self.assertIn(cls, tags_css)
+
+
 RULES = {"U1": "BandTest", "U2": "HeaderTest", "U3": "SpeakerRowTest", "U4": "QuestionButtonsTest", "U5": "ModelChoiceTest",
          "U6": "ButtonWordsTest", "U8": "WebColourRulesTest", "U11": "BoardBandTest", "U13": "TidyFailedTest",
          "U14": "WebSettingsLayoutTest", "U16": "WebSettingsLayoutTest", "U17": "IconsTest",
@@ -2185,7 +2285,7 @@ RULES = {"U1": "BandTest", "U2": "HeaderTest", "U3": "SpeakerRowTest", "U4": "Qu
          "U49": "ProjectBriefSchemeATest", "U52": "PluginsPageTest", "U53": "WorkbenchAppsChatTest",
          "U54": "PluginKindIconsTest",
          "U55": "PluginAccountAndLoginTest", "U56": "ShareDialogTest",
-         "U57": "WorkbenchAppsChatTest"}
+         "U57": "WorkbenchAppsChatTest", "U58": "BoardLedgerTest"}
 
 
 def decisions() -> list:

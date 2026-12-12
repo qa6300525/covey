@@ -139,7 +139,7 @@ const QuickSwitch: React.FC = () => (
 
 const dynamicSlotOf = (pathname: string): string | null => {
   const parsed: WorkTab | null = parseWorkRoute(pathname);
-  return parsed && parsed.type !== 'butler' && parsed.type !== 'activity' ? tabId(parsed) : null;
+  return parsed && parsed.type !== 'board' && parsed.type !== 'butler' && parsed.type !== 'activity' ? tabId(parsed) : null;
 };
 
 const renderDynamicSlot = (slotKey: string): React.ReactNode => {
@@ -589,6 +589,10 @@ const Shell: React.FC = () => {
       if (inTabBar(e.target) || inUnfocusedPane(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
       if (isEditableElement(e.target)) {
         if (e.key.length === 1) promoteActivePreview(loc.pathname);
+        return;
+      }
+      if (e.key === 'Enter' && e.target instanceof Element && e.target.closest('a[href], [role="link"]')) {
+        promoteActivePreview(loc.pathname);
         return;
       }
       if (keyDir(e.key, e.shiftKey)) markScrollInput(e.target);

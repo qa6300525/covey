@@ -169,7 +169,7 @@ class PinOpTest(WebCase):
         self.assertEqual(self.pin(1), ("done", "已置顶"))
         self.assertIn(TOPIC, topic_pins.read(self.state, CHAT))
 
-    def test_archived_pinned_topic_is_revived_by_full_pass(self):
+    def test_an_archived_pinned_topic_is_built_by_the_full_pass_from_where_its_records_are(self):
         from covey.core import job_archive
 
         self.topic()
@@ -185,8 +185,8 @@ class PinOpTest(WebCase):
         again.client.opener = http_upstream.opener(direct=True)
         for step in range(1, 5):
             again.push_once(T0 + step)
-        self.assertTrue(path.exists())
         self.assertIn(OTHER, {item["key"] for item in self.web.items("topic")})
+        self.assertFalse(path.exists(), "read in the archive, not moved back (core/jobs.py topic_window)")
 
     def test_pinning_beyond_ten_succeeds_without_limit(self):
         topics = [f"{n:02x}" + "f" * 30 for n in range(12)]

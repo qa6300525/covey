@@ -58,9 +58,9 @@ CEILINGS = {
     "assist.memory_learn": 2000,
     "assist.memory_repeat": 2000,
     "assist.memory_check": 2100,
-    # 2800 until the polish stopped holding every reply to fixed lengths and bracket quotas (its tier and the places a
-    # reply runs long go in the request instead: app/turns/reply_polish.py build_polish_payload).
-    "assist.reply_polish": 1700,
+    # 1700 until the polish became a one-screen digest: its shape in four lines, its length in the request
+    # (app/turns/reply_polish.py build_polish_payload).
+    "assist.reply_polish": 1550,
     "assist.track_judge": 800,
     # Lines the code tells a turn once, when it applies.
     "once.question_bounce": 900,

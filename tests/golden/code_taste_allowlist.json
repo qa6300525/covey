@@ -268,7 +268,6 @@
     "app/project/project_lead.py:_sourced",
     "app/questions/questions.py:_shown",
     "app/topic_links.py:_newest_card",
-    "app/turns/reply_docs.py:_owner",
     "app/turns/repos_turn.py:_rules_of",
     "app/turns/runner.py:_background",
     "app/turns/runner_spawn.py:_default",

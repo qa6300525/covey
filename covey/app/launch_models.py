@@ -10,8 +10,8 @@ from typing import NamedTuple
 
 from covey.core.harness import backend_capabilities
 from covey.core.model_names import readable_model
-from covey.core import budgets, gateways
-from covey.core.providers import RETIRED_PREFIXES, menu_name, missing_gateway, own_account, provider_of
+from covey.core import budgets, gateways, plugin_cache
+from covey.core.providers import RETIRED_PREFIXES, menu_name, missing_gateway, own_account, provider_of, providers
 from covey.core.roster import NAMES
 from covey.core.state import Unreadable, read_for_write, read_json, read_object, write_json
 
@@ -33,8 +33,9 @@ def readable_names(models):
 def gateway_names(harness, models):
     """Strip `` (<gateway.display>)`` from unified gateway entries for ``harness`` and humanize bare id names."""
     rows = {}
+    among = gateways.for_harness(harness)
     for model, row in models.items():
-        gateway = gateways.for_model(harness, model)
+        gateway = gateways.for_model(harness, model, among)
         bare = model.removeprefix(gateway.prefix) if gateway else model
         name = str(row.get('display_name') or bare)
         if gateway:
@@ -246,10 +247,29 @@ def refresh_catalog(app, ctx):
     return clean
 
 
+SLOW_MENU = 0.2  # Seconds past which a model menu's build says where its time went, one line.
+
+
 def available_models(topics, ctx):
     """Launchable models by route key in a fixed order: a block per Harness in MENU_ORDER, each in its
     catalog's order but the Harness's ``models_first`` (harnesses.json) ahead. The launch and 换配置 cards list
-    them by the chat's recent use first (app/model_usage.ranked); models nobody chose lately keep this order."""
+    them by the chat's recent use first (app/model_usage.ranked); models nobody chose lately keep this order.
+
+    A task card, the web page's settings and every model select build it. ``providers()`` is worked out once for it, not
+    for each entry: each asks the plugin cache for the gateways and the ACP agents (core/plugin_cache.py), and a menu of
+    eighty-odd entries asked it hundreds of times. A build past SLOW_MENU logs how many Harnesses and entries it went
+    through and what it asked of the plugin cache."""
+    started = time.monotonic()
+    with plugin_cache.tallied() as tally:
+        result = _menu(topics, ctx, providers())
+    spent = time.monotonic() - started
+    if spent >= SLOW_MENU:
+        topics.runtime.log(f'model menu built in {spent * 1000:.0f}ms: harnesses={len(topics.apps)} entries={len(result)} '
+                           f'plugin_uses={tally.uses} stats={tally.stats} reused={tally.reused}')
+    return result
+
+
+def _menu(topics, ctx, table):
     result = {}
     for name in sorted(list(topics.apps), key=harness_rank):
         app = topics.apps.get(name)
@@ -275,35 +295,38 @@ def available_models(topics, ctx):
             continue  # Only freshly verified native catalogs are launchable.
         for model, row in models.items():
             # The route is part of the model choice, never inferred from a name.
-            provider = provider_of(name, model)
+            provider = provider_of(name, model, table)
             source = {'source': provider.name} if provider and provider.name else {}
             # The 换配置 card's Harness and provider selects group the entries by these (cards/switch_form.py).
             route = {'title': app.spec.title, 'provider': provider.key if provider else '',
-                     'provider_title': menu_name(provider, app.spec.title)}
+                     'provider_title': menu_name(provider, app.spec.title, table)}
             result[name + ':' + model] = {**row, **source, 'harness': name, 'model': model,
                                           'label': model_label(app.spec.title, {**row, **source}), **route, **modes}
-    return fold_same_account(result)
+    return fold_same_account(result, table)
 
 
-def fold_same_account(result):
+def fold_same_account(result, table=None):
     """``result`` with each Harness's own login shown once when another provider of it is the same account
     (core/providers.py ``own_account``, T786): the own login's entries a folded gateway offers too (by name) leave the menu, the others are listed
     under the gateway, so the provider select has one entry for the account. Their ids are unchanged: they still run on the
-    Harness's own login, which is that account; a topic on one runs as before."""
+    Harness's own login, which is that account; a topic on one runs as before. ``table``: core/providers.py ``providers()``
+    as the menu worked it out."""
+    table = providers() if table is None else table
     for name in {entry['harness'] for entry in result.values()}:
-        names = own_account(name)
+        names = own_account(name, table=table)
         if not names:
             continue
         theirs = [entry for entry in result.values() if entry['harness'] == name and entry.get('provider') in names]
         if not theirs:
             continue
-        offered = {gateway_free(str(entry.get('display_name') or '')) for entry in theirs}
+        among = gateways.all_gateways()
+        offered = {gateway_free(str(entry.get('display_name') or ''), among) for entry in theirs}
         first = theirs[0]
         for key, entry in list(result.items()):
-            provider = provider_of(name, entry['model'])
+            provider = provider_of(name, entry['model'], table)
             if entry['harness'] != name or provider is None or provider.prefix:
                 continue  # Another Harness's, or a gateway's.
-            if gateway_free(str(entry.get('display_name') or '')) in offered:
+            if gateway_free(str(entry.get('display_name') or ''), among) in offered:
                 del result[key]
                 continue
             moved = {**entry, 'provider': first['provider'], 'provider_title': first['provider_title'],
@@ -331,10 +354,11 @@ def provider_name(choices, harness, model):
     return provider.name if provider else ''
 
 
-def gateway_free(name):
-    """``name`` without a gateway's " (display name)" suffix."""
-    return next((name.removesuffix(f' ({g.display})') for g in gateways.all_gateways() if name.endswith(f' ({g.display})')),
-                name)
+def gateway_free(name, among=None):
+    """``name`` without a gateway's " (display name)" suffix; ``among``: ``gateways.all_gateways()`` looked up once by a
+    caller freeing many names."""
+    return next((name.removesuffix(f' ({g.display})') for g in (gateways.all_gateways() if among is None else among)
+                 if name.endswith(f' ({g.display})')), name)
 
 
 def shown_model(state_dir, harness, model):

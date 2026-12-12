@@ -84,7 +84,7 @@ class FixedFailureNoticeTests(unittest.TestCase):
         self.assertNotIn("原生会话不可续接", reply)
         # Other failures keep their wording.
         self.assertEqual(ExecutionOutcome("failed", "root_failed").failure_reply(),
-                         "本轮任务未全部完成。主任务收尾时出错了。未取得可交付的已验证公开回复，原生会话不可续接。")
+                         "本轮任务未全部完成。主任务中途出错了。" + RECOVERY_DEFAULT)
         self.assertEqual(ExecutionOutcome("completed").failure_reply(), RECOVERY_DEFAULT)
 
     def test_a_background_wait_limit_says_what_was_stopped_and_how_to_go_on(self):

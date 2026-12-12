@@ -20,20 +20,21 @@ test('composeSettingsTabs 与 groupSettingsTabs：3 大组顺序固定，“能�
   ];
   const withUp = N.composeSettingsTabs({
     baseTabs: base,
+    autonomyTab: N.AUTONOMY_TAB,
     quotaTab: { key: 'quota', label: '账号额度' },
     upgradeTab: { key: 'upgrade', label: '更新' },
     aboutTab: { key: 'about', label: '关于' },
   });
-  assert.deepEqual(withUp.map((t) => t.key), ['general', 'config', 'workspace', 'memory', 'proxy', 'usage', 'quota', 'upgrade']);
+  assert.deepEqual(withUp.map((t) => t.key), ['general', 'config', 'autonomy', 'workspace', 'memory', 'proxy', 'usage', 'quota', 'upgrade']);
   const groups = N.groupSettingsTabs(withUp);
   assert.deepEqual(groups.map((g) => [g.label, g.tabs.map((t) => t.label)]), [
-    ['常规与偏好', ['通用', '模型', '代答']],
+    ['常规与偏好', ['通用', '模型', '托管与等待', '代答']],
     ['环境与记忆', ['工作空间', '记忆']],
     ['运行与系统', ['用量', '账号额度', '更新']],
   ]);
   for (const g of groups) {
     for (const t of g.tabs) {
-      assert.ok(Array.from(t.label).length >= 2 && Array.from(t.label).length <= 4, `菜单名长度应在 2–4 字：${t.label}`);
+      assert.ok(Array.from(t.label).length >= 2 && Array.from(t.label).length <= 5, `菜单名长度应在 2–5 字：${t.label}`);
     }
   }
   assert.equal(N.aboutTargetPath(true), '/settings/upgrade?at=about');
@@ -41,12 +42,14 @@ test('composeSettingsTabs 与 groupSettingsTabs：3 大组顺序固定，“能�
 
   const noUp = N.composeSettingsTabs({
     baseTabs: base,
+    autonomyTab: N.AUTONOMY_TAB,
     quotaTab: null,
     upgradeTab: null,
     aboutTab: { key: 'about', label: '关于' },
   });
   assert.ok(noUp.some((t) => t.key === 'about'));
   assert.equal(N.tabGroupOf('general'), 'prefs');
+  assert.equal(N.tabGroupOf('autonomy'), 'prefs');
   assert.equal(N.tabGroupOf('workspace'), 'work');
   assert.equal(N.tabGroupOf('quota'), 'system');
 });
@@ -56,6 +59,7 @@ test('设置搜索覆盖通用、扩展（任意会话 /agent）、记住的工�
   const tabs = [
     { key: 'general', label: '通用' },
     { key: 'config', label: '模型' },
+    { key: 'autonomy', label: '托管与等待' },
     { key: 'proxy', label: '代答' },
     { key: 'workspace', label: '工作空间' },
     { key: 'memory', label: '记忆' },
@@ -96,7 +100,8 @@ test('设置搜索覆盖通用、扩展（任意会话 /agent）、记住的工�
   const groups = S.searchGroups(data, tabs);
   assert.ok(S.filterGroups(groups, '外观').some((g) => g.tab === 'general'));
   assert.ok(S.filterGroups(groups, '话题排序').some((g) => g.tab === 'general'));
-  assert.ok(S.filterGroups(groups, '早晚汇总').some((g) => g.tab === 'general'));
+  assert.ok(S.filterGroups(groups, '早晚汇总').some((g) => g.tab === 'autonomy'));
+  assert.ok(S.filterGroups(groups, '夜间免打扰').some((g) => g.tab === 'autonomy'));
   assert.ok(S.filterGroups(groups, '定时自动升级').some((g) => g.tab === 'general'));
   assert.ok(S.filterGroups(groups, '长回答').some((g) => g.tab === 'general'));
   assert.ok(S.filterGroups(groups, '/agent').some((g) => g.tab === 'proxy' && g.look === 'ext'));
@@ -191,6 +196,9 @@ test('工作空间布局降噪与去 AI 味文案回归守卫', () => {
     'Upgrade.tsx',
     'Quota.tsx',
     'settings/GeneralTab.tsx',
+    'settings/AutonomyTab.tsx',
+    'settings/AutonomyBoundaryPopover.tsx',
+    'AutoControlActions.tsx',
     'settings/ConfigTab.tsx',
     'settings/ProxyTab.tsx',
     'settings/AboutTab.tsx',

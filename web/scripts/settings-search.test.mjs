@@ -222,14 +222,21 @@ test('缺省字段保护：config.topic、home.config、proxy.rows 或 contacts 
   assert.ok(ws.items.some((it) => it.key === 'workspace:cache' && it.value === '系统默认'), 'home.config 缺省时缓存回退系统默认');
 });
 
-test('三档托管模式搜索：托管模式、严格手动、夜间托管、忙碌托管、忙碌等待与单话题上限均能命中通用页分组', () => {
-  const tabs = [{ key: 'general', label: '通用' }, { key: 'config', label: '模型' }];
+test('托管与等待独立页搜索：托管、等待、夜间免打扰、早晚汇总与超时提醒均归入 autonomy 页签', () => {
+  const tabs = [
+    { key: 'general', label: '通用' },
+    { key: 'config', label: '模型' },
+    { key: 'autonomy', label: '托管与等待' },
+  ];
   const withAutonomy = {
     tabs,
     feishu: '',
     config: {
       ...DATA.config,
-      reminders: [row('quiet_hours', '夜间免打扰', '22:00–09:00')],
+      reminders: [
+        row('digest_times', '早晚汇总', '09:30,21:30'),
+        row('quiet_hours', '夜间免打扰', '22:00–09:00'),
+      ],
       night_auto_advance: row('night_auto_advance', '夜间自动推进', '关闭（默认）'),
       autonomy: {
         mode: 'busy',
@@ -245,25 +252,33 @@ test('三档托管模式搜索：托管模式、严格手动、夜间托管、�
           row('busy_wait', '忙碌托管等待', '10 分钟没人回就按推荐项继续（默认）', '之后新发的问题卡生效'),
           row('auto_cap', '单话题上限', '每个话题每段最多 2 次（默认）', '之后新发的问题卡生效'),
         ],
+        wait_remind: {
+          ...row('wait_remind', '超时提醒', '等你超过 30 分钟就提醒一次', '立即生效'),
+          minutes: 30,
+        },
       },
     },
   };
   const groups = S.searchGroups(withAutonomy, tabs);
-  const aut = groups.find((g) => g.id === 'general:autonomy');
-  assert.ok(aut, '有 config.autonomy 时应生成 general:autonomy 分组');
-  assert.deepEqual(aut.items.map((it) => it.key), ['autonomy', 'busy_wait', 'auto_cap']);
-  for (const term of ['托管模式', '严格手动', '夜间托管', '忙碌托管', '忙碌托管等待', '单话题上限', '自动推进']) {
+  const aut = groups.find((g) => g.id === 'autonomy:mode');
+  assert.ok(aut, '有 autonomy 页签与 config.autonomy 时应生成 autonomy:mode 分组');
+  assert.equal(aut.tab, 'autonomy');
+  assert.deepEqual(aut.items.map((it) => it.key), ['autonomy', 'busy_wait', 'auto_cap', 'night_auto_advance', 'wait_remind']);
+  for (const term of ['托管模式', '严格手动', '夜间托管', '忙碌托管', '忙碌托管等待', '单话题上限', '自动推进', '超时提醒', '等你回复']) {
     const found = S.filterGroups(groups, term);
-    assert.ok(found.some((g) => g.id === 'general:autonomy'), `搜「${term}」应命中 general:autonomy`);
+    assert.ok(found.some((g) => g.tab === 'autonomy'), `搜「${term}」应命中 autonomy 页签`);
   }
-  const rem = groups.find((g) => g.id === 'general:reminders');
-  assert.ok(rem && !rem.items.some((it) => it.key === 'night_auto_advance'), '启用三档托管后通用页提醒组不再重复列出旧的单一夜间自动推进项');
+  const rem = groups.find((g) => g.id === 'autonomy:reminders');
+  assert.ok(rem && rem.tab === 'autonomy', '早晚汇总与夜间免打扰应归入 autonomy:reminders');
+  assert.ok(S.filterGroups(groups, '早晚汇总').some((g) => g.id === 'autonomy:reminders'));
+  assert.ok(S.filterGroups(groups, '夜间免打扰').some((g) => g.id === 'autonomy:reminders'));
+  assert.equal(groups.some((g) => g.id === 'general:autonomy' || g.id === 'general:reminders'), false, '有独立托管页时通用页不重复索引托管与免打扰');
 
-  // 旧后端缺 config.autonomy 时仍能在提醒与定时搜到 night_auto_advance
+  // 旧后端缺 config.autonomy 时仍能在 autonomy 页签搜到 night_auto_advance
   const legacyGroups = S.searchGroups({
     tabs,
     feishu: '',
     config: { ...DATA.config, reminders: [], night_auto_advance: row('night_auto_advance', '夜间自动推进', '10 分钟') },
   }, tabs);
-  assert.ok(S.filterGroups(legacyGroups, '夜间自动推进').some((g) => g.id === 'general:reminders'));
+  assert.ok(S.filterGroups(legacyGroups, '夜间自动推进').some((g) => g.tab === 'autonomy'));
 });

@@ -8,6 +8,7 @@ import * as SL from '../client/src/cv/splitLayout.ts';
 import {
   AUTO_MINI_SIDE_MAX_W,
   BOARD_TAB_ID,
+  MAX_CLOSED_TABS,
   MAX_PANE_GROUPS,
   MAX_WORK_TABS,
   MIN_PANE_H,
@@ -27,6 +28,7 @@ import {
   closeOtherTabsInGroupPure,
   closeTabPure,
   closeTabsPure,
+  closeTabsToRightInGroupPure,
   collectFetchingTopicKeys,
   cornerOfGroup,
   createInitialPaneLayout,
@@ -38,6 +40,8 @@ import {
   focusGroupPure,
   focusedPaneOf,
   formatEvictedToast,
+  formatReopenEvictedToast,
+  hasReopenableClosedTab,
   hitTestTabBar,
   leafTargetOf,
   leavesOf,
@@ -61,11 +65,15 @@ import {
   paneTargetPath,
   paneTargetSearch,
   paneViewOf,
+  parseClosedTabHistory,
   parsePaneLayout,
   parsePaneTarget,
   parseTargetObj,
   promoteTabPure,
+  pruneClosedTabHistoryPure,
   pruneGroupTabsPure,
+  recordClosedTabsPure,
+  reopenClosedTabPure,
   resetSplitRatioPure,
   resolveDropPure,
   resolveDropZone,
@@ -74,16 +82,18 @@ import {
   rootSplitDirOf,
   serializePaneLayout,
   setSplitRatioPure,
+  setTabPinnedPure,
   shouldAutoMiniSideForSplit,
   splitActiveRightPure,
   splitRatioVar,
   targetToWorkTab,
   toggleMaximizeGroupPure,
+  toggleTabPinnedPure,
   visibleGroupsOf,
   visiblePanesOf,
   workTabToTarget,
 } from '../client/src/cv/splitLayout.ts';
-import { WORK_TABS_KEY, createPreviewScrollTracker, isInModalOverlay, matchTabShortcut, mightBeWorkBarShortcut, parseStoredTabs, parseWorkRoute, pruneTabs, tabId, tabPath } from '../client/src/cv/workTabs.ts';
+import { WORK_TABS_KEY, computeInlineTabDrag, computeTabStripFlip, createPreviewScrollTracker, isInModalOverlay, matchTabShortcut, mightBeWorkBarShortcut, parseStoredTabs, parseWorkRoute, pruneTabs, reorderTabs, tabId, tabPath } from '../client/src/cv/workTabs.ts';
 import { stripOneShotSearchParams } from '../client/src/cv/topicSlot.ts';
 import { shouldAdvanceReadCursor, shouldAutoFollowPull } from '../client/src/cv/scrollFollow.ts';
 import {
@@ -174,8 +184,12 @@ function assertInvariants(st, msg = '') {
   for (const l of leaves) {
     assert.ok(l.tabs.length <= 12, `${msg} 单组标签超上限`);
     assert.ok(l.tabs.filter((t) => t.preview).length <= 1, `${msg} 分组 ${l.id} 出现两个预览签`);
+    let seenUnpinned = false;
     for (const t of l.tabs) {
       assert.ok(!tabSeen.has(tabId(t)), `${msg} 标签 ${tabId(t)} 同时出现在两个分组`);
+      assert.ok(!(t.pinned && t.preview), `${msg} 标签 ${tabId(t)} 不能同时为锁定签和预览签`);
+      if (t.pinned) assert.ok(!seenUnpinned, `${msg} 分组 ${l.id} 锁定签须靠左归组`);
+      else seenUnpinned = true;
       tabSeen.add(tabId(t));
     }
     if (l.activeTabId === BOARD_TAB_ID) boards += 1;
@@ -266,19 +280,19 @@ test('路由解析与规范标识：看板、管家、话题（含 query）、�
 
 test('打开标签：已开的不复制第二份、在别组就切过去轻闪；每组只有一个预览签，别组的预览签不受影响', () => {
   let st = createInitialPaneLayout();
-  assert.equal(urlOf(st), '/', '没有标签时看看板');
+  assert.equal(urlOf(st), '/', '默认打开看板');
   st = openTabPure(st, T('a')).state;
   st = openTabPure(st, T('b'), { preview: true }).state;
   st = openTabPure(st, T('c'), { preview: true }).state;
-  assert.deepEqual(shape(st), [['g1', ['topic:a', 'topic:c'], 'topic:c']], '预览签原地顶替这一组唯一的预览签');
-  assert.equal(allTabsOf(st)[1].preview, true);
+  assert.deepEqual(shape(st), [['g1', ['board', 'topic:a', 'topic:c'], 'topic:c']], '看板保活且预览签原地顶替这一组唯一的预览签');
+  assert.equal(allTabsOf(st)[2].preview, true);
 
   // 从地址栏回到已有的预览签不会顺手转正（保持原样）；明确要常驻（双击侧栏）才转正
   const kept = openTabPure(st, T('c')).state;
-  assert.equal(allTabsOf(kept)[1].preview, true);
+  assert.equal(allTabsOf(kept)[2].preview, true);
   const promoted = openTabPure(st, T('c'), { preview: false }).state;
-  assert.equal(allTabsOf(promoted)[1].preview, undefined);
-  assert.equal(promoteTabPure(st, 'topic:c').root.tabs[1].preview, undefined, '双击标签、正文交互转正');
+  assert.equal(allTabsOf(promoted)[2].preview, undefined);
+  assert.equal(promoteTabPure(st, 'topic:c').root.tabs[2].preview, undefined, '双击标签、正文交互转正');
   assert.equal(promoteTabPure(promoted, 'topic:c'), promoted, '已是常驻签原样返回');
 
   // 两组各自有预览签：在 g2 再开预览签只顶替 g2 自己的
@@ -308,20 +322,22 @@ test('打开标签：已开的不复制第二份、在别组就切过去轻闪�
   let proj = openTargetPure(createInitialPaneLayout(), parsePaneTarget('/projects/p1/brief')).state;
   assert.equal(urlOf(proj), '/projects/p1/brief');
   proj = openTargetPure(proj, { kind: 'topic', key: 'z' }).state;
-  assert.equal(paneTargetPath(workTabToTarget(allTabsOf(proj)[0])), '/projects/p1/brief');
+  assert.equal(paneTargetPath(workTabToTarget(allTabsOf(proj)[1])), '/projects/p1/brief');
   proj = openTargetPure(proj, parsePaneTarget('/projects/p1')).state;
   assert.equal(urlOf(proj), '/projects/p1', '从地址栏进来以地址栏为准');
 
-  // 每组标签上限 12，超出挤掉最早打开、且不是当前的那张
+  // 每组标签上限 12，超出挤掉最早打开且未受保护的那张（看板签本身不挤掉）
   let many = createInitialPaneLayout();
   for (let i = 1; i <= 15; i += 1) many = openTabPure(many, T(`m${i}`)).state;
   assert.equal(allTabsOf(many).length, 12);
-  assert.equal(allTabsOf(many)[0].key, 'm4');
+  assert.equal(allTabsOf(many)[0].type, 'board', '满 12 张继续开签时看板签不被挤掉');
+  assert.equal(allTabsOf(many)[1].key, 'm5');
+  assert.equal(allTabsOf(many)[11].key, 'm15');
   assertInvariants(many);
 });
 
 test('单标签约束：只剩 1 张时不拆空格、拖到自己边缘不给落位预览；从侧栏拖入另一项才劈出第二格', () => {
-  const one = openTabPure(createInitialPaneLayout(), T('a')).state;
+  const one = createInitialPaneLayout(T('a'));
   assert.equal(canSplitActive(one), false, '仅 1 张时不显示「向右拆分」');
   assert.equal(splitActiveRightPure(one), one, '⌥\\ 原样返回，不凑数');
   for (const zone of EDGES) {
@@ -330,7 +346,7 @@ test('单标签约束：只剩 1 张时不拆空格、拖到自己边缘不给�
     assert.equal(dropOnGroupPure(one, T('a'), 'g1', zone), one, '松手无副作用');
   }
   assert.equal(resolveDropPure(one, T('a'), 'g1', 'center'), null, '拖回自己中央也不亮框');
-  assert.equal(resolveDropPure(one, null, 'g1', 'right'), null, '看板不是标签，拖不动');
+  assert.equal(resolveDropPure(one, null, 'g1', 'right'), null, '空目标拖不动');
 
   // 侧栏拖入另一项到右边缘：劈出第二格并聚焦新格
   assert.deepEqual(resolveDropPure(one, T('b'), 'g1', 'right'), { kind: 'split', zone: 'right' });
@@ -344,9 +360,9 @@ test('单标签约束：只剩 1 张时不拆空格、拖到自己边缘不给�
   assert.equal(top.root.dir, 'col');
   assert.equal(top.root.a.tabs[0].key, 'b');
 
-  // 0 标签（只看看板）也能从侧栏拖入劈出第二格：左看板、右新页
+  // 只看看板也能从侧栏拖入劈出第二格：左看板、右新页
   const board = dropOnGroupPure(createInitialPaneLayout(), T('b'), 'g1', 'right');
-  assert.deepEqual(shape(board), [['g1', [], BOARD_TAB_ID], ['g2', ['topic:b'], 'topic:b']]);
+  assert.deepEqual(shape(board), [['g1', ['board'], BOARD_TAB_ID], ['g2', ['topic:b'], 'topic:b']]);
   assertInvariants(board);
 
   // 至少 2 张时 ⌥\ 把当前标签拆到右边，原组保留其余标签
@@ -373,15 +389,15 @@ test('关标签与合拢：关掉某组最后一张就剪掉那一格、兄弟�
   const c3 = closeTabPure(st, 'topic:a');
   assert.equal(c3.root.type, 'split');
   assert.equal(c3.root.dir, 'col');
-  // 全部关光：回看板
+  // 全部关光：回看板（保留真实看板标签）
   const all = closeTabsPure(st, ['topic:a', 'topic:b', 'topic:c', 'topic:d']);
-  assert.deepEqual(shape(all), [[all.root.id, [], BOARD_TAB_ID]]);
+  assert.deepEqual(shape(all), [[all.root.id, ['board'], BOARD_TAB_ID]]);
   assert.equal(urlOf(all), '/');
   assert.equal(all.maximizedGroupId, null);
 
   // 这组正在看看板时关掉它的最后一张后台标签：保留只看看板的这一格，不剪掉用户正在看的看板
   const boardBg = layout(split('s1', 'row', leaf('g1', [T('a')], BOARD_TAB_ID), leaf('g2', [T('b')])), 'g1');
-  assert.deepEqual(shape(closeTabPure(boardBg, 'topic:a')), [['g1', [], BOARD_TAB_ID], ['g2', ['topic:b'], 'topic:b']]);
+  assert.deepEqual(shape(closeTabPure(boardBg, 'topic:a')), [['g1', ['board'], BOARD_TAB_ID], ['g2', ['topic:b'], 'topic:b']]);
   // 关掉这一格的看板视图：没有标签可切时剪掉这一格
   assert.deepEqual(shape(closeTabPure(closeTabPure(boardBg, 'topic:a'), BOARD_TAB_ID, 'g1')), [['g2', ['topic:b'], 'topic:b']]);
 
@@ -438,7 +454,7 @@ test('挪动与拖放：同组换位、跨组移签（拖动即转正，原组�
 });
 
 test('在旁边打开（⌥ 点击 / ⌘K ⌥回车）：已开就切过去，已分组就开在相邻组，只有一组就在右边劈出', () => {
-  const one = openTabPure(createInitialPaneLayout(), T('a')).state;
+  const one = createInitialPaneLayout(T('a'));
   const s2 = openBesidePure(one, { kind: 'topic', key: 'b' });
   assert.deepEqual(shape(s2), [['g1', ['topic:a'], 'topic:a'], ['g2', ['topic:b'], 'topic:b']]);
   assert.equal(s2.focusedGroupId, 'g2');
@@ -453,10 +469,10 @@ test('在旁边打开（⌥ 点击 / ⌘K ⌥回车）：已开就切过去，�
   assert.equal(allTabsOf(existing).length, 2);
   // 看着看板时 ⌥ 点开：左看板、右新页
   const fromBoard = openBesidePure(createInitialPaneLayout(), { kind: 'topic', key: 'x' });
-  assert.deepEqual(shape(fromBoard), [['g1', [], BOARD_TAB_ID], ['g2', ['topic:x'], 'topic:x']]);
-  // 看板 ⌥ 点开到旁边：单组时劈出只看看板的一格
+  assert.deepEqual(shape(fromBoard), [['g1', ['board'], BOARD_TAB_ID], ['g2', ['topic:x'], 'topic:x']]);
+  // 看板 ⌥ 点开到旁边：单组时劈出看看板的一格
   const boardBeside = openBesidePure(one, { kind: 'board' });
-  assert.deepEqual(shape(boardBeside), [['g1', ['topic:a'], 'topic:a'], ['g2', [], BOARD_TAB_ID]]);
+  assert.deepEqual(shape(boardBeside), [['g1', ['topic:a'], 'topic:a'], ['g2', ['board'], BOARD_TAB_ID]]);
   assertInvariants(boardBeside);
 });
 
@@ -571,11 +587,11 @@ test('快捷键：⌥⇧1..4 四格模板键下线，⌥\\ 拆到右边、⌥ �
   ];
   assert.equal(resolveShortcutActiveTabId({ pathname: '/topics/t1', inSplitView: false, visiblePanes: [], focusedPaneId: 'g1' }), 'topic:t1');
   assert.equal(resolveShortcutActiveTabId({ pathname: '/projects/proj1/brief', inSplitView: false, visiblePanes: [], focusedPaneId: 'g1' }), 'project:proj1');
-  assert.equal(resolveShortcutActiveTabId({ pathname: '/', inSplitView: false, visiblePanes: [], focusedPaneId: 'g1' }), '');
+  assert.equal(resolveShortcutActiveTabId({ pathname: '/', inSplitView: false, visiblePanes: [], focusedPaneId: 'g1' }), 'board');
   assert.equal(resolveShortcutActiveTabId({ pathname: '/settings/general', inSplitView: false, visiblePanes: [], focusedPaneId: 'g1' }), '');
   assert.equal(resolveShortcutActiveTabId({ pathname: '/topics/t1', inSplitView: true, visiblePanes: twoPanes, focusedPaneId: 'g2' }), 'project:proj1');
   assert.equal(resolveShortcutActiveTabId({ pathname: '/topics/t1', inSplitView: true, visiblePanes: twoPanes, focusedPaneId: 'g1', targetPaneId: 'g2' }), 'project:proj1', '焦点落在副窗格输入框时按副窗格关闭');
-  assert.equal(resolveShortcutActiveTabId({ pathname: '/topics/t1', inSplitView: true, visiblePanes: [{ id: 'g1', target: { kind: 'board' } }, twoPanes[0]], focusedPaneId: 'g1' }), '', '分屏聚焦看板窗格时不误关其他工作签');
+  assert.equal(resolveShortcutActiveTabId({ pathname: '/topics/t1', inSplitView: true, visiblePanes: [{ id: 'g1', target: { kind: 'board' } }, twoPanes[0]], focusedPaneId: 'g1' }), 'board', '分屏聚焦看板窗格时定位看板签，不误关其他窗格工作签');
 
   const barSrc = read('cv/PaneTabBar.tsx');
   assert.match(barSrc, /window\.addEventListener\('keydown',\s*onKey,\s*true\)/u, 'PaneShortcuts 必须在捕获阶段拦截 Option+W，防止输入框敲出 ∑');
@@ -627,10 +643,10 @@ test('保活池零卸载：分组只换位置不换父节点，标签换组时�
 
 test('v1 → v2 持久化迁移：五种旧模板换成等价二叉树，旧标签一张不丢；坏数据、空存储不抛异常', () => {
   const tabsV1 = JSON.stringify([T('a'), T('b', { preview: true }), { type: 'project', key: 'p' }, T('c'), { type: 'bad', key: 'x' }]);
-  // 只有旧标签、没有分屏会话：全部归进一组，看看板（地址栏随后会把当前页同步进来）
+  // 只有旧标签、没有分屏会话：全部归进一组，补入看板真实标签并停在看板（地址栏随后会把当前页同步进来）
   const onlyTabs = migratePaneLayoutV1(tabsV1, null);
-  assert.deepEqual(shape(onlyTabs), [['g1', ['topic:a', 'topic:b', 'project:p', 'topic:c'], BOARD_TAB_ID]]);
-  assert.equal(onlyTabs.root.tabs[1].preview, true, '预览态照搬');
+  assert.deepEqual(shape(onlyTabs), [['g1', ['board', 'topic:a', 'topic:b', 'project:p', 'topic:c'], BOARD_TAB_ID]]);
+  assert.equal(onlyTabs.root.tabs[2].preview, true, '预览态照搬');
   assertInvariants(onlyTabs);
 
   const sess = (mode, panes, extra = {}) => JSON.stringify({ mode, split2Dir: extra.split2Dir ?? 'row', panes, focusedPaneId: extra.focused ?? panes[0].id, maximizedPaneId: extra.max ?? null, ratios: extra.ratios ?? { col: 0.5, row: 0.5, rowR: 0.5, cols3: [1 / 3, 1 / 3] } });
@@ -647,7 +663,7 @@ test('v1 → v2 持久化迁移：五种旧模板换成等价二叉树，旧标�
   // 双开上下
   const col = migratePaneLayoutV1(null, sess('split-2', [P('p1', { kind: 'board' }), P('p2', { kind: 'topic', key: 'z' })], { split2Dir: 'col' }));
   assert.equal(col.root.dir, 'col');
-  assert.deepEqual(shape(col), [['g1', [], BOARD_TAB_ID], ['g2', ['topic:z'], 'topic:z']], '看板格变成只看看板的一组；旧会话里上屏的页即使不在标签栏也补成标签');
+  assert.deepEqual(shape(col), [['g1', ['board'], BOARD_TAB_ID], ['g2', ['topic:z'], 'topic:z']], '看板格补成真实看板签；旧会话里上屏的页即使不在标签栏也补成标签');
   // 主次 1+2：左通高，右侧上下
   const tri = migratePaneLayoutV1(tabsV1, sess('split-3', [P('p1', { kind: 'topic', key: 'a' }), P('p2', { kind: 'board' }), P('p3', { kind: 'project', key: 'p', sub: '/brief' })], { ratios: { col: 0.52, row: 0.5, rowR: 0.4, cols3: [0.33, 0.33] } }));
   assert.equal(tri.root.dir, 'row');
@@ -673,7 +689,7 @@ test('v1 → v2 持久化迁移：五种旧模板换成等价二叉树，旧标�
   assert.equal(migratePaneLayoutV1('[]', JSON.stringify({ mode: 'split-2', panes: [] })), null);
   assert.deepEqual(shape(migratePaneLayoutV1(tabsV1, '{bad')), shape(onlyTabs), '分屏会话坏了照样迁移标签');
   const dupTargets = migratePaneLayoutV1(null, sess('split-2', [P('p1', { kind: 'board' }), P('p2', { kind: 'board' })]));
-  assert.deepEqual(shape(dupTargets), [['g1', [], BOARD_TAB_ID]], '旧会话里重复的看板只留一格');
+  assert.deepEqual(shape(dupTargets), [['g1', ['board'], BOARD_TAB_ID]], '旧会话里重复的看板只留一格');
 });
 
 test('v2 持久化：读取顺序（会话存档 → 本地存档 → v1 升级 → 空白看板）、往返无损与坏数据收口', () => {
@@ -729,7 +745,7 @@ test('随机操作序列：每一步后不变量都成立（分组 1..4、标签
       const before = new Set(allTabsOf(st).map(tabId));
       const destLeaf = findLeaf(st.root, g);
       const homeLeaf = leaves.find((l) => l.tabs.some((t) => tabId(t) === `topic:${k}`));
-      const op = Math.floor(r() * 16);
+      const op = Math.floor(r() * 17);
       let next = st;
       let keepsTabs = false;
       switch (op) {
@@ -756,7 +772,8 @@ test('随机操作序列：每一步后不变量都成立（分组 1..4、标签
         case 12: next = openBoardPure(st, { groupId: g, preserveFocus: r() < 0.3 }).state; break;
         case 13: next = pruneGroupTabsPure(st, new Set(KEYS.filter(() => r() < 0.8)), new Set()); break;
         case 14: next = promoteTabPure(st, `topic:${k}`); keepsTabs = true; break;
-        default: next = closeTabPure(st, BOARD_TAB_ID, g); keepsTabs = true; break;
+        case 15: next = closeTabPure(st, BOARD_TAB_ID, g); break;
+        default: next = toggleTabPinnedPure(st, r() < 0.2 ? BOARD_TAB_ID : `topic:${k}`); keepsTabs = true; break;
       }
       ops += 1;
       const msg = `seed=${seed} step=${step} op=${op}`;
@@ -1091,11 +1108,11 @@ test('批量关闭标签同步分组（#16）与单屏最大化防卡死（#18�
   // 关闭右侧（关掉 t3、t4）：g3 合拢，剩双开
   const closeRight = closeTabsPure(st, ['topic:t3', 'topic:t4']);
   assert.deepEqual(shape(closeRight), [['g1', ['topic:t1'], 'topic:t1'], ['g2', ['topic:t2'], 'topic:t2']]);
-  // 关闭全部：退回单屏看板
+  // 关闭全部：退回单屏看板（保留真实看板标签）
   const closeAll = closeTabsPure(st, ['topic:t1', 'topic:t2', 'topic:t3', 'topic:t4']);
   assert.equal(urlOf(closeAll), '/');
   assert.equal(closeAll.maximizedGroupId, null);
-  assert.equal(allTabsOf(closeAll).length, 0);
+  assert.deepEqual(allTabsOf(closeAll).map(tabId), ['board']);
 
   // #18：快照清理与反序列化收缩为单屏时必须清除 maximizedGroupId
   const pruned = pruneGroupTabsPure(st, new Set(['t1']), new Set(), undefined, true);
@@ -1669,12 +1686,13 @@ test('B1–B8、B12、B14 回归：迁移保焦、同组拖转正、满栏插缝
     SL.openTargetInGroup({ kind: 'topic', key: 'b' }, { preview: false });
     const curState = SL.getPaneLayout();
     const gid = leavesOf(curState.root)[0].id;
+    const tabBoard = { dataset: { tabId: 'board' }, getBoundingClientRect: () => mkRect(180, 10, 80, 38) };
     const tabA = { dataset: { tabId: 'topic:a' }, getBoundingClientRect: () => mkRect(260, 10, 140, 38) };
     const tabB = { dataset: { tabId: 'topic:b' }, getBoundingClientRect: () => mkRect(400, 10, 140, 38) };
     const barEl = {
       dataset: { tabbarGroup: gid },
-      getBoundingClientRect: () => mkRect(260, 10, 800, 38),
-      querySelector: () => ({ querySelectorAll: () => [tabA, tabB] }),
+      getBoundingClientRect: () => mkRect(180, 10, 880, 38),
+      querySelector: () => ({ querySelectorAll: () => [tabBoard, tabA, tabB] }),
     };
     const bodyEl = { getBoundingClientRect: () => mkRect(260, 48, 800, 700) };
     const paneEl = {
@@ -1706,7 +1724,6 @@ test('B1–B8、B12、B14 回归：迁移保焦、同组拖转正、满栏插缝
   assert.match(moreSrc, /prefer:\s*'below'\s*\|\s*'above'/u, 'B1 下方放不下时优先向上翻');
   assert.match(barSrc, /pointerActivatedRef\.current = id;[\s\S]{0,120}activateTab\(paneTarget\)/u, 'B4 左键按下即切签防丢点击');
   assert.match(barSrc, /e\.pointerType !== 'touch'/u, '按下即切签仅限鼠标与触控笔，触屏仍等点击');
-  assert.match(barSrc, /e\.pointerType === 'touch'/u, '看板伪标签同样跳过触屏按下切签');
   assert.match(barSrc, /!nonSplitPage && activeTab && viewportAllowsSplit/u, 'B7 非分屏页隐藏/禁用拆分');
   assert.match(barSrc, /!nonSplitPage && ctxTab && viewportAllowsSplit/u, 'B7 非分屏页右键菜单禁用拆分');
   assert.match(chromeSrc, /只有这一张，不能再拆/u, 'B12 拖影提示改用大白话');
@@ -1740,6 +1757,322 @@ test('B1–B8、B12、B14 回归：迁移保焦、同组拖转正、满栏插缝
     formatEvictedToast([{ type: 'topic', key: 'missing' }, { type: 'doc', key: 'artifact:x' }], null),
     '目标窗格已满 12 张，已收起最早的 2 张',
   );
+});
+
+test('看板保活、标签锁定、满 12 张受保护挤签与 Ctrl+1..9 切页回归', () => {
+  // 1. 看板保活：看板视图点话题保留看板标签在同窗格，单窗格仅剩看板时不可误关
+  let st = createInitialPaneLayout();
+  assert.deepEqual(shape(st), [['g1', ['board'], 'board']]);
+  assert.equal(closeTabPure(st, 'board'), st, '单窗格仅剩看板签时不可关闭');
+  st = openTabPure(st, T('t1'), { preview: false }).state;
+  assert.deepEqual(shape(st), [['g1', ['board', 'topic:t1'], 'topic:t1']], '从看板点话题时保留看板标签');
+  st = openTabPure(st, { type: 'activity', key: 'activity' }, { preview: true }).state;
+  st = openTabPure(st, T('t2'), { preview: false }).state;
+  assert.deepEqual(shape(st), [['g1', ['board', 'topic:t1', 'activity:activity', 'topic:t2'], 'topic:t2']], '全部动态与看板同时保活');
+
+  // 2. 标签锁定：锁定自动转常驻并归组左侧；禁止关签、关闭其他、关闭右侧、关闭整组与 12 签挤出
+  let pinSt = layout(leaf('g1', [
+    { type: 'board', key: 'board' },
+    T('a'),
+    T('p', { preview: true }),
+    T('b'),
+  ], 'topic:p'), 'g1');
+  pinSt = setTabPinnedPure(pinSt, 'topic:p', true);
+  assert.deepEqual(findLeaf(pinSt.root, 'g1').tabs.map(tabId), ['topic:p', 'board', 'topic:a', 'topic:b'], '锁定后归组左侧');
+  assert.equal(findLeaf(pinSt.root, 'g1').tabs[0].pinned, true);
+  assert.equal(findLeaf(pinSt.root, 'g1').tabs[0].preview, undefined, '预览签锁定后自动转常驻');
+  pinSt = toggleTabPinnedPure(pinSt, 'board');
+  assert.deepEqual(findLeaf(pinSt.root, 'g1').tabs.map(tabId), ['topic:p', 'board', 'topic:a', 'topic:b']);
+  assert.equal(findLeaf(pinSt.root, 'g1').tabs[1].pinned, true);
+
+  // 分区拖拽排序：锁定签只能在锁定区内排，未锁定签不能跨进锁定区
+  assert.deepEqual(reorderTabs(findLeaf(pinSt.root, 'g1').tabs, 'board', 0).map(tabId), ['board', 'topic:p', 'topic:a', 'topic:b']);
+  assert.deepEqual(reorderTabs(findLeaf(pinSt.root, 'g1').tabs, 'topic:b', 0).map(tabId), ['topic:p', 'board', 'topic:b', 'topic:a']);
+
+  // 防误关：单个关闭、关闭其他、关闭右侧、关闭整组均不关锁定签；仅服务端失效裁剪 force:true 才清理
+  assert.equal(closeTabPure(pinSt, 'topic:p'), pinSt, '锁定签不可直接关闭');
+  const afterOthers = closeOtherTabsInGroupPure(pinSt, 'g1', 'topic:a');
+  assert.deepEqual(findLeaf(afterOthers.root, 'g1').tabs.map(tabId), ['topic:p', 'board', 'topic:a'], '关闭其他保留锁定签');
+  const afterRight = closeTabsToRightInGroupPure(pinSt, 'g1', 'topic:p');
+  assert.deepEqual(findLeaf(afterRight.root, 'g1').tabs.map(tabId), ['topic:p', 'board'], '关闭右侧保留右侧锁定签');
+  const afterGroup = closeGroupPure(pinSt, 'g1');
+  assert.deepEqual(findLeaf(afterGroup.root, 'g1').tabs.map(tabId), ['topic:p', 'board'], '关闭全部保留锁定签');
+  const afterPrune = pruneGroupTabsPure(pinSt, new Set(['a', 'b']), new Set());
+  assert.deepEqual(findLeaf(afterPrune.root, 'g1').tabs.map(tabId), ['board', 'topic:a', 'topic:b'], '服务端话题已删除时强制清理');
+
+  // 2b. 12 张上限保护：未锁定的看板、锁定签、请你接手网页签和当前签均不被挤掉；12 张全受保护时不删旧签
+  let boardCapSt = createInitialPaneLayout();
+  for (let i = 1; i <= 11; i += 1) boardCapSt = openTabPure(boardCapSt, T(`b${i}`), { preview: false }).state;
+  assert.equal(findLeaf(boardCapSt.root, 'g1').tabs.length, 12);
+  // 切回未锁定的看板再点第 13 张话题：看板留在索引 0，挤掉最早的普通话题 b1
+  boardCapSt = openBoardPure(boardCapSt).state;
+  assert.equal(findLeaf(boardCapSt.root, 'g1').activeTabId, 'board');
+  boardCapSt = openTabPure(boardCapSt, T('b12'), { preview: false }).state;
+  const boardCapIds = findLeaf(boardCapSt.root, 'g1').tabs.map(tabId);
+  assert.equal(boardCapIds.length, 12);
+  assert.equal(boardCapIds[0], 'board', '未锁定看板在满 12 张时从看板点开新话题也绝不被挤掉');
+  assert.equal(boardCapIds.includes('topic:b1'), false, '应挤掉最早的普通话题 b1');
+  assert.equal(boardCapIds[11], 'topic:b12');
+
+  // 12 张普通话题（无看板），当前正看最早的 cur0，新开第 13 张时优先保留当前签 cur0 而挤掉 cur1
+  const curKeep0 = layout(leaf('g1', Array.from({ length: 12 }, (_, i) => T(`cur${i}`)), 'topic:cur0'), 'g1');
+  const curKeep1 = openTabPure(curKeep0, T('cur12'), { preview: false }).state;
+  const curKeepIds = findLeaf(curKeep1.root, 'g1').tabs.map(tabId);
+  assert.equal(curKeepIds.includes('topic:cur0'), true, '优先跳过当前签 cur0');
+  assert.equal(curKeepIds.includes('topic:cur1'), false, '挤掉 cur0 之外最早的普通签 cur1');
+
+  // 11 张锁定 + 1 张未锁定：第 12 个普通槽位仍可替换打开新签
+  const elevenPinned = layout(leaf('g1', [
+    ...Array.from({ length: 11 }, (_, i) => T(`lp${i}`, { pinned: true })),
+    T('free-slot'),
+  ], 'topic:free-slot'), 'g1');
+  const elevenOpen = openTabPure(elevenPinned, T('next-slot'), { preview: false });
+  assert.equal(Boolean(elevenOpen.blocked), false);
+  assert.equal(findLeaf(elevenOpen.state.root, 'g1').tabs.some((t) => tabId(t) === 'topic:next-slot'), true);
+  assert.equal(findLeaf(elevenOpen.state.root, 'g1').tabs.filter((t) => t.pinned).length, 11);
+
+  // 12 张全部受保护（11 张锁定 + 看板；或 12 张全锁定；或含请你接手网页签）：绝不悄悄删受保护签，返回 blocked: true
+  const all12Board = layout(leaf('g1', [
+    ...Array.from({ length: 11 }, (_, i) => T(`p${i}`, { pinned: true })),
+    { type: 'board', key: 'board' },
+  ], 'board'), 'g1');
+  const blockedOpen = openTabPure(all12Board, T('extra'), { preview: false });
+  assert.equal(blockedOpen.blocked, true, '12 张全受保护时拒绝挤掉受保护签');
+  assert.equal(blockedOpen.state, all12Board);
+  assert.equal(dropOnTabBarPure(all12Board, T('extra'), 'g1', 12), all12Board, '拖放落入全受保护满格时原样保留');
+  const blockedReopen = reopenClosedTabPure(all12Board, [{ tab: T('closed-x'), groupId: 'g1', index: 11 }]);
+  assert.equal(blockedReopen.blocked, true);
+  assert.equal(blockedReopen.state, all12Board);
+  assert.equal(blockedReopen.history.length, 1, '被拒时不得丢掉关闭历史记录');
+
+  const all12LockedSplit = layout(split(
+    's1',
+    'row',
+    leaf('g1', Array.from({ length: 12 }, (_, i) => T(`lk${i}`, { pinned: true })), 'topic:lk0'),
+    leaf('g2', [T('from-g2')], 'topic:from-g2'),
+  ), 'g2');
+  assert.equal(moveTabPure(all12LockedSplit, 'topic:from-g2', 'g1', 12), all12LockedSplit, '跨组移入 12 张全锁定窗格时原样保留源签与锁定签');
+
+  // 持久化往返与旧版 v2 存档无损兼容（无 pinned 字段、activeTabId='board' 但 tabs 为空）
+  const round = parsePaneLayout(serializePaneLayout(pinSt));
+  assert.deepEqual(round.root, pinSt.root, 'pinned 持久化往返无损');
+  const legacyV2 = parsePaneLayout(JSON.stringify({
+    version: 2,
+    root: { type: 'leaf', id: 'g1', tabs: [{ type: 'topic', key: 'old' }], activeTabId: 'board' },
+    focusedGroupId: 'g1',
+    maximizedGroupId: null,
+  }));
+  assert.deepEqual(shape(legacyV2), [['g1', ['board', 'topic:old'], 'board']], '旧版 v2 存档自动补齐看板标签');
+
+  // 3. Ctrl+1..9 快捷键与锁定关闭保护（含 macOS / 非 macOS、组字期与模态框豁免）
+  const ten = Array.from({ length: 10 }, (_, i) => (i === 0 ? { type: 'board', key: 'board', pinned: true } : T(`k${i}`)));
+  for (const mac of [true, false]) {
+    assert.deepEqual(matchTabShortcut({ key: '1', code: 'Digit1', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }, ten, 'topic:k5', mac, true), { type: 'switch', tab: ten[0] });
+    assert.deepEqual(matchTabShortcut({ key: '4', code: 'Digit4', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }, ten, 'board', mac, false), { type: 'switch', tab: ten[3] });
+    assert.deepEqual(matchTabShortcut({ key: '9', code: 'Digit9', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }, ten, 'board', mac, false), { type: 'switch', tab: ten[9] });
+    assert.equal(matchTabShortcut({ key: 'Process', code: 'Digit2', keyCode: 229, isComposing: false, ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }, ten, 'board', mac, true)?.tab.key, 'k1');
+    assert.equal(matchTabShortcut({ key: '2', code: 'Digit2', isComposing: true, ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }, ten, 'board', mac, true), null);
+    assert.equal(matchTabShortcut({ key: '2', code: 'Digit2', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }, ten, 'board', mac, false, true), null);
+  }
+  assert.deepEqual(
+    matchTabShortcut({ key: 'w', code: 'KeyW', ctrlKey: false, metaKey: false, altKey: true, shiftKey: false }, ten, 'board', false, false),
+    { type: 'close-locked', tab: ten[0] },
+  );
+
+  // 4. 样式与交互源码守卫：短固定标签不截断、只读锁标记防双击误关、2px 清晰分隔线、细针指针关闭热区收敛、横向滚入不触发外层 scrollIntoView
+  const dCss = read('cv/desktop-v4.css');
+  const barSrc = read('cv/PaneTabBar.tsx');
+  assert.match(dCss, /\.wt-tab\.wt-tab-fixed\s*\{[^}]*flex:\s*0 0 auto;/u, '短固定标签不可被压扁成省略号');
+  assert.match(dCss, /@media\s*\(pointer:\s*fine\)\s*\{[\s\S]*?\.wt-x::after\s*\{[^}]*width:\s*100%;/u, '鼠标端关闭热区不得侵入标签文字');
+  assert.match(dCss, /\.wt-tab\.pin-boundary::after\s*\{[^}]*width:\s*2px;[^}]*background:\s*var\(--ui-ink-3\);/u, '锁定区与普通区须有高对比度 2px 分隔线');
+  assert.doesNotMatch(dCss, /\.wt-unlock-ic/u, '只读锁标记不切悬停解锁图标');
+  assert.match(barSrc, /data-testid="pane-tab-ctx-pin"/u, '右键菜单须提供锁定/解锁入口');
+  assert.match(barSrc, /if \(!el \|\| !barRef\.current\?\.contains\(el\)\) return;/u, '标签栏切焦与双击最大化须校验真实 DOM 归属，防 Portal 右键菜单点击冒泡误关菜单');
+  assert.match(barSrc, /<span\s+className="wt-lock"\s+data-testid="wt-tab-lock-badge"/u, '锁图标须为只读 span 标记，双击绝不解锁误关');
+  assert.doesNotMatch(barSrc, /data-testid="wt-tab-lock-btn"/u, '禁止在标签栏放单击解锁按钮');
+  assert.doesNotMatch(barSrc, /el\?\.scrollIntoView\(/u, '标签条自动横滚不得调 scrollIntoView 触发外层容器跳动');
+});
+
+test('撤销关闭标签：20 条历史栈、批量关闭原序恢复、跳过已开签、窗格编号不复用与快捷键守卫', () => {
+  // 1. 连关多页后按 LIFO 逐条恢复回原位，保留路由与标题，剥离临时预览态
+  let st = layout(leaf('g1', [
+    { type: 'board', key: 'board', pinned: true },
+    { type: 'project', key: 'p1', title: '专项一', route: { sub: '/brief', search: '?v=1', hash: '#sec' } },
+    T('a', { title: '话题 A' }),
+    T('b', { preview: true, title: '话题 B' }),
+  ], 'topic:b'), 'g1');
+  let hist = [];
+
+  // 尝试关闭锁定看板：未关闭，绝不计入历史栈
+  const tryClosePinned = closeTabPure(st, 'board');
+  hist = recordClosedTabsPure(hist, st, tryClosePinned);
+  assert.equal(hist.length, 0, '锁定标签不得误计入关闭历史栈');
+
+  // 网页签与「新话题」签关闭后不进恢复栈
+  const withTransient = layout(leaf('g1', [
+    { type: 'board', key: 'board' },
+    { type: 'new', key: 'new' },
+    { type: 'browser', key: 'br1', browser: { url: 'https://example.test', controlMode: 'human' } },
+  ], 'browser:br1'), 'g1');
+  const afterCloseTransient = closeTabsPure(withTransient, ['browser:br1', 'new:new']);
+  assert.deepEqual(recordClosedTabsPure([], withTransient, afterCloseTransient), [], '网页签与新话题签关闭后不记入恢复栈');
+  assert.deepEqual(
+    parseClosedTabHistory(JSON.stringify([
+      { tab: { type: 'browser', key: 'br1', browser: { url: 'https://example.test', controlMode: 'human' } }, groupId: 'g1', index: 1 },
+      { tab: { type: 'new', key: 'new' }, groupId: 'g1', index: 2 },
+      { tab: T('keep-ok'), groupId: 'g1', index: 1 },
+    ])).map((r) => tabId(r.tab)),
+    ['topic:keep-ok'],
+    '读取历史栈时自动滤掉网页签与新话题签',
+  );
+
+  // 依次关闭 b（索引 3）、p1（索引 1）
+  const afterCloseB = closeTabPure(st, 'topic:b');
+  hist = recordClosedTabsPure(hist, st, afterCloseB);
+  st = afterCloseB;
+  const afterCloseP1 = closeTabPure(st, 'project:p1');
+  hist = recordClosedTabsPure(hist, st, afterCloseP1);
+  st = afterCloseP1;
+  assert.deepEqual(hist.map((r) => tabId(r.tab)), ['topic:b', 'project:p1']);
+
+  // 第一次恢复：回到 p1 原索引 1 且保留完整子视图路由
+  const r1 = reopenClosedTabPure(st, hist);
+  assert.equal(tabId(r1.reopened.tab), 'project:p1');
+  assert.deepEqual(findLeaf(r1.state.root, 'g1').tabs.map(tabId), ['board', 'project:p1', 'topic:a']);
+  assert.equal(urlOf(r1.state), '/projects/p1/brief?v=1#sec');
+  assertInvariants(r1.state, '恢复 p1');
+
+  // 第二次恢复：回到 b 且自动转为常驻签（非 preview）
+  const r2 = reopenClosedTabPure(r1.state, r1.history);
+  assert.equal(tabId(r2.reopened.tab), 'topic:b');
+  assert.equal(r2.history.length, 0);
+  assert.deepEqual(findLeaf(r2.state.root, 'g1').tabs.map(tabId), ['board', 'project:p1', 'topic:a', 'topic:b']);
+  assert.equal(findLeaf(r2.state.root, 'g1').tabs[3].preview, undefined);
+  assertInvariants(r2.state, '恢复 b');
+
+  // 历史为空时原样返回
+  const rEmpty = reopenClosedTabPure(r2.state, []);
+  assert.equal(rEmpty.reopened, null);
+  assert.equal(rEmpty.state, r2.state);
+
+  // 1b. 批量关闭（关闭右侧 4 张签）按倒序压栈，连按 4 次撤销关闭严格还原原顺序
+  const batch0 = layout(leaf('g1', [
+    { type: 'board', key: 'board' },
+    T('r1'),
+    T('r2'),
+    T('r3'),
+    T('r4'),
+  ], 'board'), 'g1');
+  const batchClosed = closeTabsToRightInGroupPure(batch0, 'g1', 'board');
+  let batchHist = recordClosedTabsPure([], batch0, batchClosed);
+  assert.deepEqual(batchHist.map((r) => tabId(r.tab)), ['topic:r4', 'topic:r3', 'topic:r2', 'topic:r1']);
+  let batchCur = batchClosed;
+  for (let i = 0; i < 4; i += 1) {
+    const step = reopenClosedTabPure(batchCur, batchHist);
+    batchCur = step.state;
+    batchHist = step.history;
+  }
+  assert.deepEqual(findLeaf(batchCur.root, 'g1').tabs.map(tabId), ['board', 'topic:r1', 'topic:r2', 'topic:r3', 'topic:r4'], '批量关闭右侧后逐条恢复须还原原始从左到右顺序');
+  assert.equal(batchHist.length, 0);
+
+  // 2. 跳过栈顶已手动重新打开的标签：关 A 再关 B，手动重新打开 B 后，按一次撤销关闭直接找回 A
+  const stSkip0 = layout(leaf('g1', [{ type: 'board', key: 'board' }, T('sa'), T('sb')], 'topic:sb'), 'g1');
+  const stSkip1 = closeTabPure(stSkip0, 'topic:sa');
+  let skipHist = recordClosedTabsPure([], stSkip0, stSkip1);
+  const stSkip2 = closeTabPure(stSkip1, 'topic:sb');
+  skipHist = recordClosedTabsPure(skipHist, stSkip1, stSkip2);
+  const stManualB = openTabPure(stSkip2, T('sb'), { preview: false }).state;
+  assert.equal(hasReopenableClosedTab(stManualB, skipHist), true);
+  const skipRes = reopenClosedTabPure(stManualB, skipHist);
+  assert.equal(tabId(skipRes.reopened.tab), 'topic:sa', '栈顶 B 已打开时一次按键直接找回真正的下一张已关标签 A');
+  assert.equal(skipRes.history.length, 0);
+  assert.equal(hasReopenableClosedTab(skipRes.state, skipRes.history), false);
+
+  // 历史栈里仅剩一张且已在后台打开：直接激活，绝不复制第二份
+  const stWithDup = layout(leaf('g1', [T('x'), T('y')], 'topic:y'), 'g1');
+  const dupRes = reopenClosedTabPure(stWithDup, [{ tab: T('x'), groupId: 'g1', index: 0 }]);
+  assert.deepEqual(shape(dupRes.state), [['g1', ['topic:x', 'topic:y'], 'topic:x']]);
+  assert.equal(dupRes.history.length, 0);
+
+  // 3. 原窗格合拢后编号绝不复用：关掉 g2 后再劈出新格得 g3，撤销关闭原 g2 标签时落回当前聚焦窗格 g1 而非串进无关的 g3
+  const split2 = layout(split('s1', 'row', leaf('g1', [T('left'), T('other')]), leaf('g2', [T('right')])), 'g2');
+  const collapsed = closeTabPure(split2, 'topic:right');
+  const hCollapsed = recordClosedTabsPure([], split2, collapsed);
+  assert.equal(leavesOf(collapsed.root).length, 1, 'g2 最后一张关闭后合拢');
+  assert.equal(collapsed.nextGroupNum, 3, '合拢后记录单调下限，不再复用 g2');
+  const collapsedRound = parsePaneLayout(serializePaneLayout(collapsed));
+  assert.equal(collapsedRound.nextGroupNum, 3, 'nextGroupNum 持久化往返保留');
+  const resplit = SL.splitTabPure(collapsedRound, T('other'), 'g1', 'right');
+  assert.deepEqual(leavesOf(resplit.root).map((l) => l.id), ['g1', 'g3'], '再次拆分分配 g3，不复用已合拢的 g2');
+  const focusedLeft = focusGroupPure(resplit, 'g1');
+  const reopenedToFocus = reopenClosedTabPure(focusedLeft, hCollapsed);
+  assert.deepEqual(shape(reopenedToFocus.state), [
+    ['g1', ['topic:left', 'topic:right'], 'topic:right'],
+    ['g3', ['topic:other'], 'topic:other'],
+  ], '原 g2 已合拢且新格为 g3，恢复时应落到当前聚焦窗格 g1');
+  assertInvariants(reopenedToFocus.state, '原窗格合拢再拆分后恢复');
+
+  const withMorePins = layout(leaf('g1', [{ type: 'board', key: 'board', pinned: true }, T('p2', { pinned: true })], 'board'), 'g1');
+  const clamped = reopenClosedTabPure(withMorePins, [{ tab: T('old'), groupId: 'g1', index: 0 }]);
+  assert.deepEqual(findLeaf(clamped.state.root, 'g1').tabs.map(tabId), ['board', 'topic:p2', 'topic:old'], '不破坏锁定签靠左归组');
+  assertInvariants(clamped.state, '锁定区夹紧恢复');
+
+  // 4. 上限 20 条裁剪、服务端失效裁剪（透传 browserTopicKeys）与 sessionStorage 序列化往返
+  let capHist = [];
+  for (let i = 1; i <= 25; i += 1) {
+    const prevS = layout(leaf('g1', [{ type: 'board', key: 'board' }, T(`c${i}`)], `topic:c${i}`), 'g1');
+    const nextS = closeTabPure(prevS, `topic:c${i}`);
+    capHist = recordClosedTabsPure(capHist, prevS, nextS);
+  }
+  assert.equal(capHist.length, MAX_CLOSED_TABS);
+  assert.equal(tabId(capHist[0].tab), 'topic:c6');
+  assert.equal(tabId(capHist[capHist.length - 1].tab), 'topic:c25');
+  const parsedHist = parseClosedTabHistory(JSON.stringify([...capHist, { tab: { type: 'bad', key: 'x' }, groupId: 'g1', index: 0 }]));
+  assert.equal(parsedHist.length, MAX_CLOSED_TABS);
+  const prunedHist = pruneClosedTabHistoryPure(parsedHist, new Set(['c25', 'c24']), new Set(), undefined, true, undefined, new Set());
+  assert.deepEqual(prunedHist.map((r) => tabId(r.tab)), ['topic:c24', 'topic:c25']);
+
+  // 5. 命令式关闭与恢复往返
+  SL.clearClosedTabHistory();
+  for (const l of leavesOf(SL.getPaneLayout().root)) SL.closePaneGroup(l.id);
+  SL.clearClosedTabHistory();
+  SL.openTargetInGroup({ kind: 'topic', key: 'imp-1' }, { preview: false });
+  SL.openTargetInGroup({ kind: 'topic', key: 'imp-2' }, { preview: false });
+  SL.closePaneTab('topic:imp-2');
+  SL.closePaneTab('topic:imp-1');
+  assert.deepEqual(SL.getClosedTabHistory().map((r) => tabId(r.tab)), ['topic:imp-2', 'topic:imp-1']);
+  assert.equal(tabId(SL.reopenLastClosedTab().reopened.tab), 'topic:imp-1');
+  assert.equal(tabId(SL.reopenLastClosedTab().reopened.tab), 'topic:imp-2');
+  assert.equal(SL.getClosedTabHistory().length, 0);
+
+  // 6. 快捷键识别与拦截守卫：macOS Cmd+Shift+T、全平台 Ctrl+Shift+T 与备用 Option/Alt+Shift+T
+  const cmdShiftT = { key: 'T', code: 'KeyT', metaKey: true, ctrlKey: false, altKey: false, shiftKey: true };
+  const ctrlShiftT = { key: 'T', code: 'KeyT', metaKey: false, ctrlKey: true, altKey: false, shiftKey: true };
+  const altShiftT = { key: 'ˇ', code: 'KeyT', metaKey: false, ctrlKey: false, altKey: true, shiftKey: true };
+  assert.equal(mightBeWorkBarShortcut(cmdShiftT, true), true);
+  assert.equal(mightBeWorkBarShortcut(cmdShiftT, false), false, '非 macOS 不拦截 Meta+Shift+T');
+  assert.deepEqual(matchTabShortcut(cmdShiftT, [], '', true, true, false), { type: 'reopen-closed' });
+  assert.equal(matchTabShortcut(cmdShiftT, [], '', false, false, false), null);
+  for (const mac of [true, false]) {
+    assert.equal(mightBeWorkBarShortcut(ctrlShiftT, mac), true);
+    assert.equal(mightBeWorkBarShortcut(altShiftT, mac), true);
+    assert.deepEqual(matchTabShortcut(ctrlShiftT, [], '', mac, true, false), { type: 'reopen-closed' });
+    assert.deepEqual(matchTabShortcut(altShiftT, [], '', mac, true, false), { type: 'reopen-closed' });
+    assert.deepEqual(matchTabShortcut({ ...ctrlShiftT, key: 'Process', keyCode: 229, isComposing: false }, [], '', mac, true, false), { type: 'reopen-closed' });
+    assert.equal(matchTabShortcut({ ...ctrlShiftT, isComposing: true }, [], '', mac, true, false), null, '组字期豁免');
+    assert.equal(matchTabShortcut(ctrlShiftT, [], '', mac, false, true), null, '模态弹层豁免');
+  }
+
+  // 7. 菜单入口、自然口语与键盘空栈放行源码守卫
+  const barSrc2 = read('cv/PaneTabBar.tsx');
+  const moreSrc2 = read('cv/SplitPaneMoreMenu.tsx');
+  assert.match(barSrc2, /data-testid="pane-tab-ctx-reopen"/u, '标签右键菜单须提供撤销关闭入口');
+  assert.match(barSrc2, /data-testid="work-tab-menu-reopen"/u, '单窗格更多菜单须提供撤销关闭入口');
+  assert.match(moreSrc2, /data-testid="split-more-reopen"/u, '多窗格更多菜单须提供撤销关闭入口');
+  assert.match(barSrc2, /<span>撤销关闭<\/span>/u, '统一菜单文案为「撤销关闭」');
+  assert.match(moreSrc2, /<span className="sp-more-tx">撤销关闭<\/span>/u, '多窗格菜单文案统一为「撤销关闭」');
+  assert.match(barSrc2, /if \(!hasClosed\)\s*\{[\s\S]*?if \(e\.altKey\)\s*\{[\s\S]*?guardOptionChar\([^)]*'ˇ'\)[\s\S]*?没有能找回的标签了/u, '空栈时 Cmd/Ctrl+Shift+T 放行宿主，Alt+Shift+T 拦截防 ˇ 并给轻提示');
+  assert.match(barSrc2, /这一格 12 张都留着，先解锁或关一张再开/u, '12 张全受保护时弹出轻提示');
 });
 
 test('应用页不再自动收窄外侧主栏、全站统一手动折叠按钮与 /new 分屏开新话题', () => {
@@ -1837,4 +2170,224 @@ test('单窗格命中已有非激活标签时 openBesidePure 拆移至右侧新�
   const shellSrc = read('cv/Shell.tsx');
   assert.match(shellSrc, /const onOpenInSplit = useCallback\(\(target: PaneTarget\): boolean =>/u);
   assert.match(shellSrc, /paneViewOf\(next, viewportWidth\) === 'split' && next\.focusedGroupId !== beforeFocusedId/u);
+});
+
+test('同窗格标签栏横向拖拽让位与水平 FLIP 补位纯函数：不等宽换位、锁定分区隔离、滞回防抖与减弱动效守卫', () => {
+  // 1. 不等宽标签（短固定「看板」72px 与宽话题签 210px）：宽签往左跨过窄签、窄签往右跨过宽签均能自然换位且不越界
+  const mixed = [
+    { id: 'board', left: 0, width: 72, pinned: false },
+    { id: 'topic:a', left: 76, width: 210, pinned: false },
+    { id: 'topic:b', left: 290, width: 140, pinned: false },
+  ];
+  // 拖动宽签 topic:a（宽 210）往左贴边（desiredLeft = -40 -> 夹紧到 0），跨过中点 38，board 向右让出 214px
+  const wideLeft = computeInlineTabDrag(mixed, 'topic:a', -40, 1);
+  assert.ok(wideLeft);
+  assert.equal(wideLeft.targetIdx, 0, '宽签向左夹紧到 0 必须能跨过更窄的看板签');
+  assert.equal(wideLeft.dragDx, -76);
+  assert.equal(wideLeft.shifts.get('board'), 214);
+  assert.equal(wideLeft.shifts.has('topic:b'), false);
+
+  // 拖动窄签 board（宽 72）往右穿过 topic:a（中点 107）到达末位
+  const narrowRight = computeInlineTabDrag(mixed, 'board', 360, 0);
+  assert.ok(narrowRight);
+  assert.equal(narrowRight.targetIdx, 2);
+  assert.equal(narrowRight.shifts.get('topic:a'), -76);
+  assert.equal(narrowRight.shifts.get('topic:b'), -76);
+
+  // 中点附近 4px 滞回防抖：刚过中点 2px 不翻槽，超过 4px 才换位
+  const nearMid = computeInlineTabDrag(mixed, 'board', 109, 0);
+  assert.equal(nearMid.targetIdx, 0, '中点 107 + 2px 在滞回死区内不抖动翻槽');
+  const pastMid = computeInlineTabDrag(mixed, 'board', 112, 0);
+  assert.equal(pastMid.targetIdx, 1, '越过滞回阈后立刻让位');
+  assert.equal(pastMid.shifts.get('topic:a'), -76);
+
+  // 2. 锁定区与普通区严格隔离：普通签不能侵入锁定区，锁定签不能侵入普通区；单签分区返回 null 不做假拖动
+  const zoned = [
+    { id: 'board', left: 0, width: 72, pinned: true },
+    { id: 'topic:p1', left: 76, width: 120, pinned: true },
+    { id: 'topic:u1', left: 208, width: 140, pinned: false },
+    { id: 'topic:u2', left: 352, width: 140, pinned: false },
+  ];
+  const unpinnedLeft = computeInlineTabDrag(zoned, 'topic:u2', 0, 3);
+  assert.ok(unpinnedLeft);
+  assert.equal(unpinnedLeft.targetIdx, 2, '普通签左拖最远停在普通区首位，绝不越过锁定分隔线');
+  assert.equal(unpinnedLeft.dragDx, -144);
+  assert.equal(unpinnedLeft.shifts.get('topic:u1'), 144);
+  assert.equal(unpinnedLeft.shifts.has('board'), false);
+  assert.equal(unpinnedLeft.shifts.has('topic:p1'), false);
+
+  const pinnedRight = computeInlineTabDrag(zoned, 'board', 400, 0);
+  assert.ok(pinnedRight);
+  assert.equal(pinnedRight.targetIdx, 1, '锁定签右拖最远停在锁定区末位');
+  assert.equal(pinnedRight.shifts.get('topic:p1'), -76);
+  assert.equal(pinnedRight.shifts.has('topic:u1'), false);
+
+  const soloPinned = [
+    { id: 'board', left: 0, width: 72, pinned: true },
+    { id: 'topic:u1', left: 84, width: 140, pinned: false },
+  ];
+  assert.equal(computeInlineTabDrag(soloPinned, 'board', 100, 0), null, '单签锁定区不启动同栏重排');
+  assert.equal(computeInlineTabDrag(soloPinned, 'topic:u1', 0, 1), null, '单签普通区不启动同栏重排');
+
+  // 3. 水平 FLIP 计划：首次挂载不动、锁定/关签/重排算准位移、批量新入超过 3 张克制静默
+  assert.deepEqual(
+    computeTabStripFlip(new Map(), new Map([['board', 0], ['topic:a', 76]])),
+    { moves: new Map(), entered: [] },
+    '首次挂载前无旧位置，不得播入场动画',
+  );
+  const flipPin = computeTabStripFlip(
+    new Map([['board', 0], ['topic:a', 76], ['topic:b', 220]]),
+    new Map([['topic:b', 0], ['board', 152], ['topic:a', 228], ['topic:c', 372]]),
+  );
+  assert.equal(flipPin.moves.get('topic:b'), 220);
+  assert.equal(flipPin.moves.get('board'), -152);
+  assert.equal(flipPin.moves.get('topic:a'), -152);
+  assert.deepEqual(flipPin.entered, ['topic:c']);
+
+  const bulkAdd = computeTabStripFlip(
+    new Map([['board', 0]]),
+    new Map([['board', 0], ['topic:1', 76], ['topic:2', 200], ['topic:3', 324], ['topic:4', 448]]),
+  );
+  assert.deepEqual(bulkAdd.entered, [], '单批新增超过 3 张不齐闪入场');
+
+  // 3b. 横向滚动收回与超 1200px 长距离锁定归位（必改 2 + 放宽 maxDelta 回归）
+  // 复现 A：12 张签滚最右（scrollLeft 214），关掉中间一张（宽 112px）后浏览器收回 scrollLeft 到 102：
+  // 左侧标签视觉左沿右移 112px（dx = -112 平滑右滑），右侧标签内容左移 112 与滚动收回 112 抵消（视觉不动，不进 moves）
+  const closeAtRight = computeTabStripFlip(
+    new Map([['board', 0], ['topic:l1', 76], ['topic:l2', 188], ['topic:r1', 412], ['topic:r2', 524]]),
+    new Map([['board', 0], ['topic:l1', 76], ['topic:l2', 188], ['topic:r1', 300], ['topic:r2', 412]]),
+    { prevScrollLeft: 214, nextScrollLeft: 102 },
+  );
+  assert.equal(closeAtRight.moves.get('board'), -112);
+  assert.equal(closeAtRight.moves.get('topic:l1'), -112);
+  assert.equal(closeAtRight.moves.get('topic:l2'), -112);
+  assert.equal(closeAtRight.moves.has('topic:r1'), false, '右侧签内容左移与滚动收回抵消，不得先右跳再滑回');
+  assert.equal(closeAtRight.moves.has('topic:r2'), false);
+
+  // 复现 B：分屏原窗格带滚动（scrollLeft 30）跨格拖走一张（宽 112px）后滚动归 0：
+  // 左侧签 dx = -30，右侧签从视觉位 194 滑向 112（dx = +82，而非未扣滚动时的 +112）
+  const crossPaneScroll = computeTabStripFlip(
+    new Map([['board', 0], ['topic:r1', 224]]),
+    new Map([['board', 0], ['topic:r1', 112]]),
+    { prevScrollLeft: 30, nextScrollLeft: 0 },
+  );
+  assert.equal(crossPaneScroll.moves.get('board'), -30);
+  assert.equal(crossPaneScroll.moves.get('topic:r1'), 82);
+
+  // 12 张满条最右签锁定归位跨度超过 1200px 时默认不截断，仍平滑滑移
+  const longPin = computeTabStripFlip(
+    new Map([['board', 0], ['topic:end', 1280]]),
+    new Map([['topic:end', 0], ['board', 120]]),
+    { prevScrollLeft: 214, nextScrollLeft: 214 },
+  );
+  assert.equal(longPin.moves.get('topic:end'), 1280, '默认不设 1200px 上限，避免满条最右签锁定直接瞬移');
+  assert.equal(longPin.moves.get('board'), -120);
+
+  // 4. 源码与样式守卫：仅 transform/opacity/color 过渡、prefers-reduced-motion 降级、strip.scrollTo 平滑滚入且无 scrollIntoView
+  const barSrc = read('cv/PaneTabBar.tsx');
+  const dCss = read('cv/desktop-v4.css');
+  assert.match(barSrc, /strip\.scrollTo\(\{ left: nextLeft, behavior: scrollBehavior\(\) \}\)/u, '激活签滚入视野须经 scrollBehavior 平滑横滚');
+  assert.match(
+    barSrc,
+    /restLeft[\s\S]*?strip\.scrollTo\(\{ left: nextLeft, behavior: scrollBehavior\(\) \}\)[\s\S]*?\[activeTabId, activeTabPinned, draggingTabId, inlineDraggingId, syncFade\]/u,
+    '激活签滚入视野须随 activeTabId/activeTabPinned 变化触发并扣除在途 FLIP 位移，锁定末尾签后自动滚回可见区且关非激活签不误拽回',
+  );
+  assert.match(
+    barSrc,
+    /computeTabStripFlip\(effectivePrev, nextLefts, \{ prevScrollLeft, nextScrollLeft \}\)/u,
+    '水平 FLIP 须传入变化前后的 scrollLeft 换算视觉坐标',
+  );
+  assert.match(
+    barSrc,
+    /collectRestingStripLefts\(strip\)/u,
+    '标签列表未变但单签宽度变化时须用去变换静置坐标刷新基线',
+  );
+  assert.match(
+    barSrc,
+    /for \(const tabEl of el\.querySelectorAll<HTMLElement>\('\.wt-tab\[data-tab-id\]'\)\) ro\.observe\(tabEl\)/u,
+    'ResizeObserver 须同步监听每张标签宽度变化',
+  );
+  assert.doesNotMatch(barSrc, /\.scrollIntoView\(/u, '不得调用 scrollIntoView 引发看板或外层容器跳动');
+  assert.match(barSrc, /prefersReducedMotion\(\)/u, 'JS FLIP 须尊重系统减弱动效设置');
+  assert.match(dCss, /\.ptb\.is-inline-dragging\s+\.wt-tab:not\(\.dragging\)\s*\{[^}]*transition:\s*transform\s+var\(--ui-dur-glide\)/u);
+  assert.match(dCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.wt-tab[\s\S]*?transition:\s*none;/u);
+});
+
+test('满 12 普通签撤销关闭补记挤掉签并提示，且收口菜单文案、悬停提示、无障碍与死代码清理', () => {
+  // 1. 满 12 张普通签时撤销关闭：被挤掉的最早普通签补记进恢复历史并由 evicted 返回，再按一次可找回
+  const full12 = layout(leaf('g1', [
+    { type: 'board', key: 'board' },
+    ...Array.from({ length: 11 }, (_, i) => T(`n${i + 1}`, { title: `话题 ${i + 1}` })),
+  ], 'topic:n11'), 'g1');
+  const closedOne = closeTabPure(full12, 'topic:n11');
+  let hist = recordClosedTabsPure([], full12, closedOne);
+  const refilled = openTabPure(closedOne, T('n12', { title: '话题 12' }), { preview: false }).state;
+  assert.equal(findLeaf(refilled.root, 'g1').tabs.length, 12);
+
+  const reopened = reopenClosedTabPure(refilled, hist);
+  assert.equal(tabId(reopened.reopened.tab), 'topic:n11', '找回刚关掉的 n11');
+  assert.deepEqual(reopened.evicted.map(tabId), ['topic:n1'], '满 12 签时返回被挤掉的最早普通签 n1');
+  assert.deepEqual(reopened.history.map((r) => tabId(r.tab)), ['topic:n1'], '被挤掉的 n1 补记进关闭历史栈，不再永久丢失');
+  const reopenedEvicted = reopenClosedTabPure(reopened.state, reopened.history);
+  assert.equal(tabId(reopenedEvicted.reopened.tab), 'topic:n1', '再次撤销关闭可找回刚被挤掉的 n1');
+  assertInvariants(reopenedEvicted.state, '满 12 签连续撤销关闭');
+
+  // 命令式 reopenLastClosedTab 同样同步更新历史栈并返回 evicted
+  SL.clearClosedTabHistory();
+  for (const l of leavesOf(SL.getPaneLayout().root)) SL.closePaneGroup(l.id);
+  SL.clearClosedTabHistory();
+  for (let i = 1; i <= 11; i += 1) SL.openTargetInGroup({ kind: 'topic', key: `f${i}` }, { preview: false });
+  SL.closePaneTab('topic:f11');
+  SL.openTargetInGroup({ kind: 'topic', key: 'f12' }, { preview: false });
+  const impReopen = SL.reopenLastClosedTab();
+  assert.equal(tabId(impReopen.reopened.tab), 'topic:f11');
+  assert.deepEqual(impReopen.evicted.map(tabId), ['topic:f1']);
+  assert.deepEqual(SL.getClosedTabHistory().map((r) => tabId(r.tab)), ['topic:f1']);
+  SL.clearClosedTabHistory();
+
+  // 1b. 满 12 张撤销关闭挤出最早签时的轻提示：说明被收起的名称并提示再按快捷键可找回
+  const fakeKey = '8'.repeat(32);
+  const reopenSnap = { topics: [{ key: fakeKey, title: '给订单接口补集成测试' }] };
+  assert.equal(formatReopenEvictedToast([], reopenSnap, '⌥⇧T'), null);
+  assert.equal(
+    formatReopenEvictedToast([{ type: 'topic', key: fakeKey }], reopenSnap, '⌥⇧T'),
+    '这一格满 12 张了，先收起了「给订单接口补集成测试」，再按 ⌥⇧T 可以找回',
+  );
+  assert.equal(
+    formatReopenEvictedToast([{ type: 'topic', key: fakeKey }], reopenSnap, 'Alt+Shift+T'),
+    '这一格满 12 张了，先收起了「给订单接口补集成测试」，再按 Alt+Shift+T 可以找回',
+  );
+  const unnamedReopenToast = formatReopenEvictedToast([{ type: 'topic', key: fakeKey }], null, '⌥⇧T');
+  assert.equal(unnamedReopenToast, '这一格满 12 张了，先收起了最早的一张，再按 ⌥⇧T 可以找回');
+  assert.ok(!unnamedReopenToast.includes(fakeKey), '解析不到标题时绝不把 32 位 key 露给用户');
+  assert.equal(
+    formatReopenEvictedToast([{ type: 'new', key: 'new' }], reopenSnap, '⌥⇧T'),
+    '这一格满 12 张了，先收起了「新话题」',
+    '新话题签不进关闭历史，不得误提示再按快捷键可找回',
+  );
+  assert.equal(
+    formatReopenEvictedToast(
+      [{ type: 'browser', key: 'b1', title: '文档站', browser: { url: 'https://docs.example.com', controlMode: 'human' } }],
+      reopenSnap,
+      '⌥⇧T',
+    ),
+    '这一格满 12 张了，先收起了「文档站」',
+    '普通网页签不进关闭历史，不得误提示再按快捷键可找回',
+  );
+
+  // 2. 文案、图标、无障碍、死代码与术语统一守卫
+  const barSrc = read('cv/PaneTabBar.tsx');
+  const splitSrc = read('cv/splitLayout.ts');
+  const wtSrc = read('cv/workTabs.ts');
+  assert.match(barSrc, /formatReopenEvictedToast\(/u, '撤销关闭挤掉普通签时须弹出带找回提示的轻提示');
+  assert.doesNotMatch(barSrc, /锁定这张|解锁这张/u, '菜单文案须统一为锁定标签/解锁标签');
+  assert.match(barSrc, /activeTab\.pinned \? '解锁标签' : '锁定标签'/u);
+  assert.match(barSrc, /ctxTab\.pinned \? '解锁标签' : '锁定标签'/u);
+  assert.match(barSrc, /预览中 · 双击保持打开/u);
+  assert.doesNotMatch(barSrc, /<Pin\b/u, '保持打开不再复用易与锁定混淆的 Pin 图标');
+  assert.match(barSrc, /data-testid="wt-tab-lock-badge"\s+role="img"/u, '只读锁标记补充 role="img" 便于读屏朗读');
+  assert.doesNotMatch(barSrc, /\bBOARD_TAB_ID\b/u, '清理未使用的 BOARD_TAB_ID 导入');
+  assert.equal('setPaneTabPinned' in SL, false, '清理无调用方的 setPaneTabPinned 死代码');
+  assert.doesNotMatch(splitSrc, /选项卡/u, 'splitLayout.ts 统一称“标签”');
+  assert.doesNotMatch(wtSrc, /选项卡/u, 'workTabs.ts 统一称“标签”');
 });

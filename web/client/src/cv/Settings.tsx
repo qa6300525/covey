@@ -3,7 +3,7 @@ import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from
 import { ErrorBoundary } from 'react-error-boundary';
 import { Link, Navigate, NavLink, useLocation, useParams, useSearchParams } from 'react-router-dom';
 import {
-  ArrowLeft, BarChart3, BookMarked, Bot, CalendarClock, Download, FolderTree, Gauge, Info, MessageSquareReply, Plug, Settings2, SlidersHorizontal,
+  ArrowLeft, BarChart3, BookMarked, Bot, CalendarClock, Clock, Download, FolderTree, Gauge, Info, MessageSquareReply, Plug, Settings2, SlidersHorizontal,
 } from 'lucide-react';
 import type {
   SettingsConfigPage,
@@ -29,14 +29,18 @@ import { canDo } from './webOps';
 import { Head } from './Shell';
 import * as RP from './reposPage';
 import { MEMORY_TAB, WORKSPACE_TAB, memoryPending, movedTo, settingsTabs, settingsTabsLeft, withSearch, workspaceOn, workspacePending } from './pathsDevices';
-import { GENERAL_TAB, USAGE_TAB, aboutTargetPath, composeSettingsTabs, groupSettingsTabs, resolveStaticNavFlags } from './settingsNav';
+import { AUTONOMY_TAB, GENERAL_TAB, USAGE_TAB, aboutTargetPath, composeSettingsTabs, groupSettingsTabs, resolveStaticNavFlags } from './settingsNav';
 import { useSettingsOps, type Ops } from './settingsOps';
 import { countByTab, filterGroups, searchGroups, type SearchGroup } from './settingsSearch';
+import { resolveAutonomyState } from './autonomy';
+import { useTick } from './ui';
 import './settings.css';
 import { SearchResults, SearchBox } from './settings/SearchResults';
+import { AutonomyBoundaryPopover } from './settings/AutonomyBoundaryPopover';
 import { usePluginCatalog } from './settings/usePluginCatalog';
 import { PLUGINS_TAB, PLUGINS_TO, findProxyPluginPage, pluginsAttentionCount, pluginsHomeSummary, pluginsSupported } from './plugins';
 import './settings-paper.css';
+import './autonomy-tab.css';
 
 const MainMemory = lazyPage(() => import('./MainMemory.tsx').then((m) => ({ default: m.MainMemory })));
 const UsagePanel = lazyPage(() => import('./UsagePage').then((m) => ({ default: m.UsagePanel })));
@@ -46,6 +50,7 @@ const AboutTab = lazyPage(() => import('./settings/AboutTab').then((m) => ({ def
 const MemoryPane = lazyPage(() => import('./MemoryCenter.tsx').then((m) => ({ default: m.MemoryPane })));
 const WorkspacePane = lazyPage(() => import('./Workspace.tsx').then((m) => ({ default: m.WorkspacePane })));
 const GeneralTab = lazyPage(() => import('./settings/GeneralTab').then((m) => ({ default: m.GeneralTab })));
+const AutonomyTab = lazyPage(() => import('./settings/AutonomyTab').then((m) => ({ default: m.AutonomyTab })));
 const ProxyTab = lazyPage(() => import('./settings/ProxyTab').then((m) => ({ default: m.ProxyTab })));
 const TopicTab = lazyPage(() => import('./settings/LegacyTabs').then((m) => ({ default: m.TopicTab })));
 const WorkspaceTab = lazyPage(() => import('./settings/LegacyTabs').then((m) => ({ default: m.WorkspaceTab })));
@@ -58,6 +63,7 @@ function preloadSettingsTab(key: string): void {
   const loaders: Record<string, { preload: () => Promise<unknown> }> = {
     general: GeneralTab,
     config: LazyConfigTab,
+    autonomy: AutonomyTab,
     main: LazyMainTab,
     proxy: ProxyTab,
     topic: TopicTab,
@@ -77,6 +83,7 @@ function preloadSettingsTab(key: string): void {
 const TAB_ICONS: Record<string, React.FC<{ 'aria-hidden'?: boolean }>> = {
   general: SlidersHorizontal,
   config: Bot,
+  autonomy: Clock,
   proxy: MessageSquareReply,
   workspace: FolderTree,
   memory: BookMarked,
@@ -211,6 +218,7 @@ const SettingsPage: React.FC = () => {
   const tabs: { key: string; label: string }[] = useMemo(() => (
     snap ? composeSettingsTabs({
       baseTabs: visibleBase,
+      autonomyTab: AUTONOMY_TAB,
       pluginsTab: PLUGINS_TAB,
       quotaTab: quotaShown ? QUOTA_TAB : null,
       upgradeTab: upgradeShown ? UPGRADE_TAB : null,
@@ -249,6 +257,9 @@ const SettingsPage: React.FC = () => {
   const found: SearchGroup[] = useMemo(() => filterGroups(searchable, query), [searchable, query]);
   const counts: Record<string, number> = countByTab(found);
   const cfg = snap && isConfigPage(snap.data.config) ? snap.data.config : undefined;
+  const rawAutBusy: boolean = cfg?.autonomy?.mode === 'busy';
+  const autNow: number = useTick(rawAutBusy ? 30000 : 0);
+  const autonomyBusy: boolean = resolveAutonomyState(cfg, autNow).mode === 'busy';
   const moreNote: string = cfg ? cfg.more_note : '';
   const nextCtx = useMemo(() => ({
     configNext: cfg?.next,
@@ -294,7 +305,7 @@ const SettingsPage: React.FC = () => {
             : snap ? (
               <SettingsHome
                 groups={groups}
-                marks={{ pending, workspace: oldWorkspace ? 0 : wsPending, plugins: pluginsPending, upgrade: mark, quota: qMark }}
+                marks={{ pending, workspace: oldWorkspace ? 0 : wsPending, plugins: pluginsPending, upgrade: mark, quota: qMark, autonomyBusy }}
                 schedules={schedOn}
                 quota={quotaShown && quotable ? quotaSummary(qt.data?.data) : ''}
                 pluginsSummary={pluginsOn ? pluginsHomeSummary(pluginsQ.data?.data) : ''}
@@ -382,6 +393,20 @@ const SettingsPage: React.FC = () => {
               about={about}
               onRetryIndex={() => void pluginsQ.refetch()}
             />
+          ) : tab === AUTONOMY_TAB.key ? (
+            <>
+              <div className="aut-page-head">
+                <h2 className="st-ph">{AUTONOMY_TAB.label}</h2>
+                <AutonomyBoundaryPopover />
+              </div>
+              {isErr(snap.data.config) ? (
+                <ErrorPage error={snap.data.config.error} onRetry={() => void q.refetch()} />
+              ) : !cfg ? (
+                <ErrorPage error="这一页还没同步过来，稍后刷新试试" onRetry={() => void q.refetch()} />
+              ) : (
+                <AutonomyTab config={cfg} ops={ops} />
+              )}
+            </>
           ) : tab === USAGE_TAB.key ? (
             <>
               <h2 className="st-ph">{USAGE_TAB.label}</h2>
@@ -459,6 +484,9 @@ const SettingsPage: React.FC = () => {
                       {t.key === PLUGINS_TAB.key && pluginsPending && !searching ? (
                         <em className="a-badge wait" title={`有 ${pluginsPending} 个插件待处理`} data-testid="settings-plugins-pending">{pluginsPending}</em>
                       ) : null}
+                      {t.key === AUTONOMY_TAB.key && autonomyBusy && !searching ? (
+                        <i className="aut-tabdot" aria-label="忙碌托管开启中" data-testid="settings-autonomy-busy-dot" />
+                      ) : null}
                       {t.key === UPGRADE_TAB.key && mark ? <i className="up-tabdot" aria-label="有新版本" /> : null}
                       {t.key === QUOTA_TAB.key && qMark ? <i className="q-tabdot" aria-label="有账号待处理" /> : null}
                     </NavLink>
@@ -491,7 +519,11 @@ const SettingsPage: React.FC = () => {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
-      <Head title={pageTitle} back={mobileBack} />
+      <Head
+        title={pageTitle}
+        back={mobileBack}
+        right={tab === AUTONOMY_TAB.key ? <AutonomyBoundaryPopover compact /> : undefined}
+      />
       <div className="st-wrap">
         <div className="st-in st-flat">{contentNode}</div>
       </div>

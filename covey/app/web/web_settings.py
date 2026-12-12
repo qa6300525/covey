@@ -28,7 +28,8 @@ showed the same tabs was taken out: the page is the one place the owner changes 
   pages (app/web/web_panels.py); 本周用量 as the card counts it (``usage``, the item key USAGE_KEY).
   敏感词脱敏 is retired: the page no longer draws it, and a change of its two switches (``redaction``) or its terms (``terms``) from a
   page drawn before is refused, REDACTION_RETIRED. So is the butler's 私聊顶层的消息 (v15, 每条直接开一个话题 with ``confirm``): a
-  page that still sends it is told so (cards/settings_rows.py MODE_KINDS, MODE_RETIRED).
+  page that still sends it is told so (cards/settings_rows.py MODE_KINDS, MODE_RETIRED), and 长回答 (cards/settings_rows.py
+  REPLY_DOC, REPLY_DOC_RETIRED): 新话题 no longer ends with its row.
   A row's change is app/web/web_rules.py SettingsRules ``changes`` then core/butler_settings.py ``update``, the one
   main-thread.json every reader takes; the receipt is ``saved_notice``. Only the owner: app/access.py
   ``is_owner`` of the owner the Bridge knows (the page's own check is its login).
@@ -73,11 +74,11 @@ from covey.app.web import web_rules
 from covey.cards import settings_rows
 from covey.cards.workspace_manager import list_entries, tag_words, tail
 from covey.app.panels import quota_watch, self_upgrade
-from covey.app.web import web_launch, web_panels
+from covey.app.web import web_autonomy, web_launch, web_panels
 from covey.app.card_actions import GROUPS_RETIRED, REVIEW_KINDS, REVIEW_RETIRED, WORKSPACE_KINDS, WORKSPACE_RETIRED
 from covey.app.launch.workspace_manager import derived_repos, repo_entries
 from covey.core import assist as assist_records
-from covey.core import budgets, butler, butler_settings, file_cache, home as homes, home_files, night_auto_advance, projects, quiet_hours, repomap, web_sync
+from covey.core import budgets, butler, butler_settings, file_cache, home as homes, home_files, night_auto_advance, projects, repomap, web_sync
 from covey.core.defaults import EFFORT_ORDER
 from covey.core import home_switch as switch_records
 from covey.core import memstore, role_rules
@@ -102,9 +103,9 @@ COARSE_SECONDS = 60  # WebSettings.stamps: a file that changes as the bot works 
 NOTE_LENGTH = settings_rows.NOTE_LENGTH
 TOPIC_KEY = re.compile(r"[0-9a-f]{16,128}")  # 切回原模型's option: a topic's key, as the page's operations name it.
 EDITABLE = frozenset({settings_rows.TOPIC_HARNESS, settings_rows.TOPIC_PROVIDER, settings_rows.TOPIC_MODEL, settings_rows.TOPIC_EFFORT,
-                      settings_rows.SUBAGENTS, settings_rows.REPLY_DOC,
+                      settings_rows.SUBAGENTS,
                       settings_rows.DIGEST_TIMES, settings_rows.QUIET_HOURS, settings_rows.AUTO_UPGRADE,
-                      settings_rows.NIGHT_AUTO_ADVANCE, *settings_rows.AUTONOMY_KINDS,
+                      settings_rows.NIGHT_AUTO_ADVANCE, *settings_rows.AUTONOMY_KINDS, settings_rows.WAIT_REMIND,
                       settings_rows.HARNESS, settings_rows.PROVIDER, settings_rows.MODEL, settings_rows.EFFORT, settings_rows.COMPACT,
                       settings_rows.BACKUP_HARNESS, settings_rows.BACKUP_PROVIDER, settings_rows.BACKUP_MODEL, settings_rows.BACKUP_EFFORT,
                       settings_rows.BACKUP_RESTORE,
@@ -119,7 +120,7 @@ CHANGES = ("row", "extension", "untrust", "note", "redaction", "terms", "group",
            "worktrees_prune", "device_add", "device_set", "device_remove", "device_check",
            "home_config", "home_file_save", "home_file_restore", "repo_rules_peek",
            "home_check", "home_set", "home_switch_cancel", "home_snapshot_peek",
-           "role_rule_save", "role_rule_reset", "role_rule_restore",
+           "role_rule_save", "role_rule_reset", "role_rule_restore", "autonomy",
            "council", "lane_quiet")  # payload["what"].
 PROXY_TAB, PROXY_LABEL = "proxy", "代答"  # The bot menu's own 代答 card, a tab of the page's 设置 (``parts``' ``proxy``).
 HOME = "home"  # The home block (data contract v52, SettingsHomePage): a part of the item, no tab of the card.
@@ -174,23 +175,47 @@ def row(setting, editable=False, follow="") -> dict:
             "text": setting.text, "options": options, "editable": bool(editable and setting.kind in EDITABLE)}
 
 
-def autonomy(settings, now, window) -> dict:
+def autonomy(settings, now, window, recent=None) -> dict:
     """``config.autonomy``: 托管模式 as the page draws it (docs/web.md 数据约定 ``settings``; optional, a page that does not know it
     leaves it out). ``mode`` (manual, night, busy) and ``words`` the mode at ``now`` (core/night_auto_advance.py ``mode``: 忙碌托管
     over is already the mode it returns to), ``busy_until`` (epoch seconds, None unless busy: the page counts down to it) and
-    ``busy_return_mode``; the waits and the cap as numbers; ``window`` the quiet hours 夜间托管 works in ("" when they are off);
-    ``rows`` the mode, 忙碌托管's wait and the cap as settings rows the page changes like any (``{what: "row", kind, option}``)."""
+    ``busy_return_mode``; the waits and the cap as numbers; ``window`` the hours 夜间托管 works in (core/night_auto_advance.py
+    ``hours_words``: the 托管时段 on, "" when there are none);
+    ``rows`` the mode, 忙碌托管's wait and the cap as settings rows the page changes like any (``{what: "row", kind, option}``; the
+    mode row also takes ``busy_extend_1h``, 「+1 小时」 while 忙碌托管 is on); ``wait_remind`` 超时提醒's row with its ``minutes`` (0
+    off, core/wait_remind.py); ``recent`` and ``recent_total`` the cards that went on by themselves lately (app/web/web_autonomy.py),
+    left out when they could not be read."""
     current = night_auto_advance.mode(settings, now)
     busy = current == night_auto_advance.BUSY
     rows = [settings_rows.autonomy_setting(settings, now), settings_rows.busy_wait_setting(settings),
             settings_rows.auto_cap_setting(settings)]
+    remind = settings_rows.wait_remind_setting(settings)
     return {"mode": current, "words": settings_rows.autonomy_words(settings, now),
             "busy_until": settings.busy_until if busy else None,
             "busy_return_mode": settings.busy_return_mode if busy else None,
             "night_minutes": night_auto_advance.night_minutes(settings),
             "busy_wait_minutes": night_auto_advance.busy_minutes(settings),
             "max_per_topic": night_auto_advance.cap(settings), "window": window,
-            "rows": [{**row(each, True), "when": web_rules.takes_effect(each.kind)} for each in rows]}
+            "rows": [{**row(each, True), "when": web_rules.takes_effect(each.kind)} for each in rows],
+            "wait_remind": {**row(remind, True), "when": web_rules.takes_effect(remind.kind),
+                            "minutes": settings.wait_remind_minutes or 0},
+            **(recent or {})}
+
+
+def autonomy_v2(settings, now) -> dict:
+    """``config.autonomy_v2`` (data contract v101, docs/web.md): 托管 as it holds (core/butler_settings.py ``autonomy_json``:
+    ``paused_until``, ``default_level``, ``scope``, ``schedules``, ``temp_window``, ``levels``), whether the file has it written
+    (``materialized``; false: read from the 托管模式 fields, core/night_auto_advance.py ``migrated``), whether 全部暂停 holds
+    (``paused``), what 此刻生效 says (``now``, ``state``), the schedules whose times overlap (``overlaps``), each level's ranges
+    (``limits``: [low, high]) and how many schedules there may be (``schedules_max``). The page changes it with
+    ``{what: "autonomy", op, ...}`` (``WebSettings.change_autonomy``)."""
+    found = night_auto_advance.autonomy_of(settings)
+    return {**butler_settings.autonomy_json(found), "materialized": settings.autonomy_v2 is not None,
+            "paused": night_auto_advance.paused(found, now), "now": night_auto_advance.state(settings, now),
+            "overlaps": night_auto_advance.overlaps(found, now),
+            "limits": {level: {key: list(span) for key, span in ranges.items()}
+                       for level, ranges in butler_settings.LEVEL_RANGES.items()},
+            "schedules_max": butler_settings.SCHEDULES_MAX}
 
 
 def rows_of(settings_) -> list:
@@ -216,7 +241,9 @@ PARTS_OF = {"row": (CONFIG,), "extension": (CONFIG,), "untrust": (CONFIG,), "pro
             # v55: a snapshot's text for the page's 历史, in the ``home_files`` item alone.
             "home_snapshot_peek": (),
             # v57: the owner's additions to the roles' rules, the ``home_files`` item's ``roles`` alone.
-            "role_rule_save": (), "role_rule_reset": (), "role_rule_restore": ()}
+            "role_rule_save": (), "role_rule_reset": (), "role_rule_restore": (),
+            # v101: 托管 (core/night_auto_advance.py ``edit``), ``config.autonomy_v2``.
+            "autonomy": (CONFIG,)}
 HOME_FILES_WHATS = ("home_file_save", "home_file_restore", "repo_rules_peek", "home_snapshot_peek",
                     "role_rule_save", "role_rule_reset", "role_rule_restore")  # Their ack waits for ``home_files``.
 
@@ -590,6 +617,7 @@ class WebSettings:
         # last save's or restore's outcome (the home_files item's ``result``); the snapshots' texts the 历史 compares (v55).
         self.reader = home_files.Reader()
         self.home_lock, self.home_seen, self.home_looking, self.home_gen = threading.Lock(), None, False, 0
+        self.autonomy_seen = None  # (minute, key) of ``autonomy_stamp``.
         self.peeks, self.home_result, self.shots = {}, None, {}
         self.usage_lock, self.usage_cache = threading.Lock(), None
 
@@ -689,7 +717,8 @@ class WebSettings:
             (row["name"], row["consecutive_failures"], row["backoff_seconds"], row["last_error"])
             for row in loops.degraded_workers(self.env.runtime)
         )
-        return (*out, self.worktree_gen, (self.late_gen, degraded) if degraded else self.late_gen, self.home_stamps(ctx))
+        return (*out, self.worktree_gen, (self.late_gen, degraded) if degraded else self.late_gen,
+                self.home_stamps(ctx), self.recent_stamp(ctx), self.autonomy_stamp(ctx))
 
     def workdir(self):
         """The home (the default Harness's ``default_workdir``), None when it cannot be told."""
@@ -743,6 +772,32 @@ class WebSettings:
             self.home_gen += 1
             self.home_seen = None
 
+    def recent_stamp(self, ctx):
+        """What 托管与等待's list of the cards that went on by themselves is built from (app/web/web_autonomy.py ``stamp``): the
+        questions' and the jobs' indexes in memory, not a path, so ``stamps`` stays a few stats and 配置 is built again only when
+        a card went on, was stopped or chosen again, or its turn moved. 0 when the indexes cannot be read now (the next look tries)."""
+        try:
+            return web_autonomy.stamp(ctx.state_dir)
+        except Exception as exc:  # noqa: BLE001 - ``stamps`` never raises; the list is read at the next build
+            self.env.runtime.log(f"web settings autonomy stamp unreadable: {type(exc).__name__}")
+            return 0
+
+    def autonomy_stamp(self, ctx):
+        """What 托管's 此刻生效 (``config.autonomy_v2``'s ``now``) shows, read once a minute: it moves as a window opens or ends with
+        the file unchanged (a change of the file moves its own stamp). 0 when the settings cannot be read now (the next minute
+        tries again)."""
+        now = time.time()
+        if self.autonomy_seen is not None and self.autonomy_seen[0] == int(now // 60):
+            return self.autonomy_seen[1]
+        try:
+            found = night_auto_advance.window(butler_settings.load(ctx.state_dir), now)
+        except Exception as exc:  # noqa: BLE001 - ``stamps`` never raises; 此刻生效 is read at the next build
+            self.env.runtime.log(f"web settings autonomy state unreadable: {type(exc).__name__}")
+            return 0
+        key = None if found is None else (found.mode, found.level, found.label, found.start, found.end)
+        self.autonomy_seen = (int(now // 60), key)
+        return key
+
     @classmethod
     def stamp(cls, path):
         """One path's stamp as ``stamps`` has it: (mtime_ns, size), the minute for one that changes all the time (``coarse``), 0 when
@@ -766,13 +821,15 @@ class WebSettings:
 
     def part_key(self, ctx, part, chat, sources, path_stamps=None, home_stamp=None) -> tuple:
         """What a part was built from: the state directory, the chat, its sources' stamps (``sources``: part_sources) and, for
-        常用路径, the worktrees' scan (``worktree_gen``)."""
+        常用路径, the worktrees' scan (``worktree_gen``); for 配置 also the cards that went on lately (``recent_stamp``) and the
+        托管 window open now (``autonomy_stamp``: it opens and ends with the file as it was)."""
         if path_stamps is None:
             stamps = tuple(self.stamp(path) for path in sources.get(part, ()))
         else:
             stamps = tuple(path_stamps[path] for path in sources.get(part, ()))
         home_part = (self.home_stamps(ctx) if home_stamp is None else home_stamp) if part == HOME else 0
-        return (str(ctx.state_dir), chat, stamps, self.worktree_gen if part == REPOS else 0, home_part)
+        recent = (self.recent_stamp(ctx), self.autonomy_stamp(ctx)) if part == CONFIG else 0
+        return (str(ctx.state_dir), chat, stamps, self.worktree_gen if part == REPOS else 0, home_part, recent)
 
     # -- the snapshot ------------------------------------------------------------------------------------------------------------
 
@@ -1242,13 +1299,13 @@ class WebSettings:
         reminders = rows_of([settings_rows.digest_times_setting(settings), settings_rows.quiet_hours_setting(settings)])
         auto_upgrade = {**row(settings_rows.auto_upgrade_setting(settings), True),
                         "when": web_rules.takes_effect(settings_rows.AUTO_UPGRADE)}
-        # 夜间自动推进 (core/night_auto_advance.py): its row, and the 夜间免打扰 hours it works in ("" when they are off: it never
-        # goes on then). Its own key, beside the reminders: a page that does not know it leaves it out.
-        hours = quiet_hours.window(settings=settings)
-        window = f"{hours[0] // 60:02d}:{hours[0] % 60:02d}-{hours[1] // 60:02d}:{hours[1] % 60:02d}" if hours else ""
+        # 夜间自动推进 (core/night_auto_advance.py): its row, and the hours it works in (``hours_words``: the 托管时段 on; ""
+        # when there are none). Its own key, beside the reminders: a page that does not know it leaves it out.
+        window = night_auto_advance.hours_words(settings)
         now = time.time()
-        night_row = settings_rows.night_auto_advance_setting(settings, now)
-        busy = night_auto_advance.mode(settings, now) == night_auto_advance.BUSY
+        shown = night_auto_advance.older_view(settings, now)  # The older page's 托管模式, of the block once it is written.
+        night_row = settings_rows.night_auto_advance_setting(shown, now)
+        busy = night_auto_advance.mode(shown, now) == night_auto_advance.BUSY
         night_auto = {**row(night_row, True),
                       "when": web_rules.WHEN_NIGHT_AUTO_BUSY if busy else web_rules.takes_effect(settings_rows.NIGHT_AUTO_ADVANCE),
                       "minutes": 0 if night_row.current == "off" else int(night_row.current), "window": window}
@@ -1257,10 +1314,15 @@ class WebSettings:
         if lanes.enabled():
             found["lane_quiet"] = lanes.load_config(ctx.state_dir, feishu_default=placement.feishu_quiet_env())
         catalog = build_model_catalog(choices)
+        try:  # The cards that went on by themselves lately: the rest of 托管与等待 goes on without them.
+            recent = web_autonomy.recent(ctx.state_dir, chat, now)
+        except Exception as exc:  # noqa: BLE001 - the page draws 托管与等待 without its list
+            self.env.runtime.log(f"web settings autonomy recent unreadable: {type(exc).__name__}")
+            recent = None
         return {**found, "more": rows_of([settings_rows.subagent_setting(settings)]) if sub else [],
                 "more_note": settings_rows.SUBAGENT_NOTE if sub else "", "locked": settings_rows.LOCKED if on else "",
                 "reminders": reminders, "auto_upgrade": auto_upgrade, "night_auto_advance": night_auto,
-                "autonomy": autonomy(settings, now, window),
+                "autonomy": autonomy(shown, now, window, recent), "autonomy_v2": autonomy_v2(settings, now),
                 **({"model_catalog": catalog} if catalog else {}),
                 **({"next": ahead} if ahead else {}), **({"extensions": extensions} if extensions else {})}
 
@@ -1429,9 +1491,7 @@ class WebSettings:
         found = settings_rows.topic_settings(defaults, choices, web_rules.workspace_names(ctx.state_dir), LIMIT,
                                      panel.follows(ctx, defaults, choices, chat), LIMIT, panel.fallback(ctx, defaults, choices, chat),
                                      butler=butler.enabled())
-        # 长回答 (bot-wide, app/turns/reply_docs.py) with them: the page draws a row that is no model's as a line of its own under
-        # 新话题, its tooltip only when it takes effect (more_note is 子 Agent's).
-        return {"note": settings_rows.TOPIC_NOTE, "rows": rows_of([*found, settings_rows.reply_doc_setting(settings)])}
+        return {"note": settings_rows.TOPIC_NOTE, "rows": rows_of(found)}
 
     def butler(self, ctx, settings, choices) -> dict:
         """配置's 管家, its rows (Harness first, 压缩阈值 where it counts); the page may change
@@ -1628,27 +1688,42 @@ class WebSettings:
         return getattr(self, "change_" + what)(ctx, payload)
 
     def apply(self, ctx, kind, value) -> str:
-        """``value`` ({option}) of a row of ``kind`` through the rules' ``changes``, written by ``update``; the receipt."""
+        """``value`` ({option}) of a row of ``kind`` through the rules' ``changes``, written under the settings' lock
+        (core/butler_settings.py ``revise``); the receipt."""
         changes = self.panel().changes(ctx, {}, {"kind": kind, **value})
         if changes is None:
             raise ValueError(GONE)
         if not changes:
             return "没有变化"
-        _update_settings(ctx.state_dir, changes)
+        # Beside ``autonomy_v2`` the 托管模式 fields an older Bridge reads are written again from the settings as they are then
+        # (core/night_auto_advance.py ``legacy``, {} without the block), under the lock: its 夜间托管 works in the 夜间免打扰 hours,
+        # and those follow 早晚汇总 by default, so a change of either moves what it may say.
+        try:
+            butler_settings.revise(ctx.state_dir, lambda saved: {
+                **changes, **night_auto_advance.legacy(dataclasses.replace(saved, **changes), time.time())})
+        except Unreadable:
+            raise ValueError(butler_settings.UNREADABLE) from None
         return web_rules.saved_notice(kind)
 
     def apply_autonomy(self, ctx, kind, option) -> str:
-        """``option`` of 托管模式's rows or 夜间自动推进's own, worked out and written under the settings' lock from the file as it
-        is then (core/butler_settings.py ``revise``, app/web/web_rules.py ``autonomy_changes``): a click racing 忙碌托管's end
-        never writes a mode the watcher's write already went past. The receipt; ValueError for a choice not offered."""
+        """``option`` of 托管模式's rows, 夜间自动推进's own or 超时提醒's, worked out and written under the settings' lock from the
+        file as it is then (core/butler_settings.py ``revise``, app/web/web_rules.py ``autonomy_changes``): a click racing 忙碌托管's
+        end never writes a mode the watcher's write already went past, and 「+1 小时」 (``busy_extend_1h``) clicked as it ends
+        extends nothing (core/night_auto_advance.py EXTEND_OVER). The receipt; ValueError for a choice not offered."""
         was_busy = []  # Whether 忙碌托管 was on as the file said under the lock: the night row's receipt says so.
+        was_until = []  # Its end then: 「+1 小时」's receipt says how far it really moved.
+        extending = kind == settings_rows.AUTONOMY_MODE and option == night_auto_advance.BUSY_EXTEND
 
         def decide(saved):
             now = time.time()
-            was_busy.append(night_auto_advance.mode(saved, now) == night_auto_advance.BUSY)
+            seen = night_auto_advance.older_view(saved, now)  # What the page shows, of the block once it is written.
+            was_busy.append(night_auto_advance.mode(seen, now) == night_auto_advance.BUSY)
+            was_until.append(seen.busy_until)
             changes = web_rules.autonomy_changes(saved, kind, option, now)
             if changes is None:
-                raise ValueError(GONE)
+                raise ValueError(night_auto_advance.EXTEND_OVER if extending else GONE)
+            if extending and not changes:
+                raise ValueError(night_auto_advance.EXTEND_CAPPED)
             return changes
         try:
             after = butler_settings.revise(ctx.state_dir, decide)
@@ -1656,9 +1731,34 @@ class WebSettings:
             raise ValueError(butler_settings.UNREADABLE) from None
         if after is None:
             return "没有变化"
+        if extending:
+            after = night_auto_advance.older_view(after, time.time())
+            back = night_auto_advance.MODE_NAMES[after.busy_return_mode]
+            until = night_auto_advance.clock(after.busy_until)
+            moved = after.busy_until - was_until[-1]
+            if moved < night_auto_advance.EXTEND_SECONDS:  # Stopped at the cap (``extend``): say how much it really moved.
+                gained = f"{int(moved // 60)} 分钟" if moved >= 60 else "不到 1 分钟"
+                return f"只延长了 {gained}：忙碌托管最多开到现在起 12 小时，已延到上限 {until}，到点回到{back}。"
+            return f"已延长 1 小时：忙碌托管到 {until}，到点回到{back}。"
         if kind == settings_rows.NIGHT_AUTO_ADVANCE and was_busy[-1]:
             return web_rules.SAVED_NIGHT_AUTO_BUSY
         return web_rules.saved_notice(kind)
+
+    def change_autonomy(self, ctx, payload) -> str:
+        """A 托管 change (data contract v101: ``{what: "autonomy", op, ...}``, core/night_auto_advance.py OPS), worked out and
+        written under the settings' lock from the file as it is then (``edit``, core/butler_settings.py ``revise``): a pause
+        racing the watcher's end of a temporary window never writes back what it ended. The receipt; ValueError says why not."""
+        receipts, change = [], {key: value for key, value in payload.items() if key != "what"}
+
+        def decide(saved):
+            fields, receipt = night_auto_advance.edit(saved, change, time.time())
+            receipts.append(receipt)
+            return fields
+        try:
+            butler_settings.revise(ctx.state_dir, decide)
+        except Unreadable:
+            raise ValueError(butler_settings.UNREADABLE) from None
+        return receipts[-1]
 
     # Old contract R4 (the refusals below and change_untrust, change_redaction, change_terms, change_group, change_free: rows and
     # operations of pages drawn before they were taken out): retire each with the page code that still sends it (web/ R3, R4) once
@@ -1675,6 +1775,8 @@ class WebSettings:
             raise ValueError(settings_rows.MODE_RETIRED)
         if kind in settings_rows.LEAD_KINDS:  # 专项负责人's own rows on a page drawn before T982.
             raise ValueError(settings_rows.LEAD_RETIRED)
+        if kind == settings_rows.REPLY_DOC:  # 长回答 on a page drawn before it was taken out.
+            raise ValueError(settings_rows.REPLY_DOC_RETIRED)
         if kind not in EDITABLE:
             raise ValueError(READ_ONLY)
         if not isinstance(option, str):
@@ -1693,13 +1795,16 @@ class WebSettings:
             raise ValueError("时间格式不对，请填 24 小时制时间（如 05:00）或留空关闭")
         if kind == settings_rows.NIGHT_AUTO_ADVANCE and butler_settings.parse_night_auto_advance(option) is None:
             raise ValueError(f"请填 off 关闭，或 1 到 {butler_settings.NIGHT_AUTO_MAX} 之间的分钟数")
-        if kind == settings_rows.AUTONOMY_MODE and option not in dict(settings_rows.AUTONOMY_CHOICES) and option != "busy":
+        if kind == settings_rows.AUTONOMY_MODE and option not in settings_rows.AUTONOMY_OPTIONS:
             raise ValueError("托管模式只能选严格手动、夜间托管或忙碌 2 小时、4 小时、到今天结束")
         if kind == settings_rows.BUSY_WAIT and butler_settings.parse_busy_wait(option) is None:
             raise ValueError(f"请填 1 到 {butler_settings.NIGHT_AUTO_MAX} 之间的分钟数")
         if kind == settings_rows.AUTO_CAP and butler_settings.parse_max_per_topic(option) is None:
             raise ValueError("单话题上限只能是 1、2 或 3 次")
-        if kind in settings_rows.AUTONOMY_KINDS or kind == settings_rows.NIGHT_AUTO_ADVANCE:
+        if kind == settings_rows.WAIT_REMIND and butler_settings.parse_wait_remind(option) is None:
+            low, high = butler_settings.WAIT_REMIND_RANGE
+            raise ValueError(f"请填 off 关闭，或 {low} 到 {high} 之间的分钟数")
+        if kind in settings_rows.AUTONOMY_KINDS or kind in (settings_rows.NIGHT_AUTO_ADVANCE, settings_rows.WAIT_REMIND):
             return self.apply_autonomy(ctx, kind, option)
         scheduler_kinds = (settings_rows.HARNESS, settings_rows.PROVIDER, settings_rows.MODEL, settings_rows.EFFORT,
                            settings_rows.BACKUP_HARNESS, settings_rows.BACKUP_PROVIDER, settings_rows.BACKUP_MODEL, settings_rows.BACKUP_EFFORT)

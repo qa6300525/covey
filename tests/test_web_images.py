@@ -20,6 +20,7 @@ except ImportError:  # pragma: no cover - depends on the machine
 
 needs_pillow = unittest.skipUnless(Image, "needs Pillow (optional): the thumbnail and the large image are made by it")
 
+from covey.app.answers import SKIPPED, answer_message
 from covey.app.web import web_images
 from covey.app.steer.source_watch import EDIT_HEAD
 from covey.core.attachments import ATTACHMENTS_HEADER, ATTACHMENTS_HINT, FAILED_HEADER, attachment_line
@@ -567,6 +568,94 @@ class HandOnTest(ImagesCase):
         )
         self.assertEqual(len(seen_srcs), 1, "inline media line must not trigger fallback scan of prompt_text")
 
+
+class AnswerFilesShownTest(ImagesCase):
+    """问题卡里带的图片和文件 after a reload (data contract v100): the answer's turn shows its images as a say's does and the line
+    of its files apart from the answers (``attachments``), no local path; files that were the whole answer are its answer."""
+
+    TOKEN = "tok-files-0001"
+    QUESTION = "页面哪里不对？"
+
+    def answered(self, given, *items, supplement=""):
+        write_topic(self.state, topic_id=TOPIC, chat_id=CHAT, harness_id="claude", topic_number=7, origin={"title": "排版"},
+                    workspace_name="ws1")
+        write_job(self.state, "k-ask", topic_id=TOPIC, chat_id=CHAT, job_id=7, status="done", model="opus", message_id="om_1")
+        counts = {"image": 0, "file": 0}
+        lines = [ATTACHMENTS_HEADER]
+        for kind, path, name in items:
+            counts[kind] += 1
+            lines.append(attachment_line(kind, counts[kind], path, name))
+        block = "\n".join([*lines, ATTACHMENTS_HINT])
+        record = {"token": self.TOKEN, "chat_id": CHAT, "topic_id": TOPIC, "job_id": 7, "status": "answered",
+                  "created_at": T0 - 60, "answered_at": T0 - 30, "answer_event": "web-op-1", "attachments": block,
+                  "questions": [{"id": "q1", "header": "哪里不对", "question": self.QUESTION, "options": []}],
+                  "answers": {"q1": {"answers": [given]}}, **({"supplement": supplement} if supplement else {})}
+        write_json(self.state / "questions" / f"{self.TOKEN}.json", record)
+        _, text, _ = answer_message(record, record["answers"], "", [])
+        history = self.state / "topics" / TOPIC / "history.jsonl"
+        append_history(history, "user", "改一下排版", {"message_id": "om_1"})
+        append_history(history, "assistant", "有个问题要你答", {"message_id": "om_a", "job_id": 7})
+        append_history(history, "user", text, {"source_op": "op-1"})
+
+    def answer_turn(self):
+        return [item["data"] for item in self.web.items("turn") if item["data"].get("answers")][-1]
+
+    def test_words_an_image_and_a_file_show_the_image_and_the_files_line_under_the_answer(self):
+        path = png(self.media / "web-aaaaaaaaaaaaaaaa-shot.png")
+        doc = self.media / "web-bbbbbbbbbbbbbbbb-steps.md"
+        doc.write_text("1. 打开")
+        self.answered("标题和按钮错位", ("image", path, ""), ("file", doc, "steps.md"))
+        self.sync.push_once(T0)
+        self.sync.push_once(T0 + 1)
+        turn = self.answer_turn()
+        self.assertEqual(turn["answers"], [{"question": self.QUESTION, "choice": "标题和按钮错位"}])
+        self.assertEqual(turn["attachments"], ["附件：图片 1 张、文件 1 个"])
+        self.assertEqual([each["id"] for each in turn["images"]], [web_images.file_id(path)])
+        self.assertEqual(turn["display"], "答了 1 题：标题和按钮错位\n附件：图片 1 张、文件 1 个")
+        self.assertNotIn(str(self.state), self.pushed_text())
+        self.assertNotIn("incoming_media", self.pushed_text())
+
+    def test_files_that_were_the_whole_answer_are_its_answer_and_no_second_line(self):
+        path = png(self.media / "web-cccccccccccccccc-shot.png")
+        self.answered("附件：图片 1 张", ("image", path, ""))
+        self.sync.push_once(T0)
+        self.sync.push_once(T0 + 1)
+        turn = self.answer_turn()
+        self.assertEqual(turn["answers"], [{"question": self.QUESTION, "choice": "附件：图片 1 张"}])
+        self.assertNotIn("attachments", turn)
+        self.assertEqual([each["id"] for each in turn["images"]], [web_images.file_id(path)])
+        self.assertNotIn(str(self.state), self.pushed_text())
+
+    def test_a_note_written_beside_the_files_stays_the_answers_note(self):
+        path = png(self.media / "web-dddddddddddddddd-shot.png")
+        self.answered("标题和按钮错位", ("image", path, ""), supplement="手机上也一样")
+        self.sync.push_once(T0)
+        self.sync.push_once(T0 + 1)
+        turn = self.answer_turn()
+        self.assertEqual(turn["answers"], [{"question": self.QUESTION, "choice": "标题和按钮错位"}])
+        self.assertEqual((turn.get("note"), turn.get("attachments")), ("手机上也一样", ["附件：图片 1 张"]))
+        self.assertEqual(turn["display"], "答了 1 题：标题和按钮错位\n补充：手机上也一样\n附件：图片 1 张")
+
+    def test_files_sent_to_leave_every_question_are_its_note_once(self):
+        path = png(self.media / "web-eeeeeeeeeeeeeeee-shot.png")
+        self.answered(SKIPPED, ("image", path, ""), supplement="附件：图片 1 张")
+        self.sync.push_once(T0)
+        self.sync.push_once(T0 + 1)
+        turn = [item["data"] for item in self.web.items("turn") if item["data"].get("note")][-1]
+        self.assertEqual((turn["note"], turn["display"]), ("附件：图片 1 张", "没答，补充：附件：图片 1 张"))
+        self.assertNotIn("attachments", turn)
+        self.assertEqual([each["id"] for each in turn["images"]], [web_images.file_id(path)])
+
+    def test_an_answer_written_in_feishu_with_its_line_keeps_it_and_gets_no_second_one(self):
+        # A reply in the topic's thread answers with the message's display text, its "附件：…" line in it (app/clicks/interaction.py).
+        path = png(self.media / "om_2-1-img.png")
+        self.answered("看这个\n附件：图片 1 张", ("image", path, ""))
+        self.sync.push_once(T0)
+        self.sync.push_once(T0 + 1)
+        turn = self.answer_turn()
+        self.assertEqual(turn["answers"], [{"question": self.QUESTION, "choice": "看这个 附件：图片 1 张"}])  # One line in the table.
+        self.assertNotIn("attachments", turn)
+        self.assertEqual([each["id"] for each in turn["images"]], [web_images.file_id(path)])
 
 class CardFallbackDisplayTest(ImagesCase):
     """Web workbench display filters Feishu card downgrade copy and default rocket placeholder images

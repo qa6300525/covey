@@ -15,8 +15,8 @@ from support.world import UnifiedCase
 
 from covey.app.butler import butler_model_choice, butler_topics
 from covey.app.butler.butler_env import ButlerEnv
-from covey.core import butler_opened, butler_settings, devices
-from covey.core.jobs import find_job_record, upsert_job_record
+from covey.core import butler_opened, butler_settings, devices, job_archive
+from covey.core.jobs import find_job_record, job_file, upsert_job_record
 from covey.core.butler_requests import Request
 from covey.core.state import write_json
 from covey.core.steer import SteerRefused
@@ -822,6 +822,17 @@ class TopicForkTest(ButlerTopicsCase):
         self.assertEqual((fork["forked_from"]["job_id"], fork["harness_id"]), (finished["job_id"], other))
         self.assertEqual(self.job("fork-1").topic_id, answer["data"]["topic_id"])  # Its first turn, where the source is now.
 
+
+    def test_a_topic_whose_turns_all_went_to_the_archive_forks_from_its_last_finished_turn(self):
+        # Quiet a month: every record of it is in jobs/archive/ (core/job_archive.py), nothing moved back for the fork.
+        data = self.finished()
+        finished = find_job_record(self.ctx.state_dir, "main-" + butler_opened.request_token(SimpleNamespace(id="open")))
+        path = job_file(self.ctx.state_dir, finished["key"])
+        self.assertTrue(job_archive.archive_one(self.ctx.state_dir, path.name, job_archive.month_of(finished), lambda current: True))
+        answer = self.fork(data)
+        self.assertTrue(answer["ok"], answer)
+        self.assertEqual(answer["data"]["source_job_id"], finished["job_id"])
+        self.assertEqual(job_archive.archived_count(self.ctx.state_dir), 1)
 
 class HandoffTest(ButlerTopicsCase):
     """What a topic gets from the butler (app/butler/butler_handoff.py): the Bridge's note, the butler's task, the

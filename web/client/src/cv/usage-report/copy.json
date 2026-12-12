@@ -1,0 +1,2050 @@
+{
+ "version": 1,
+ "voices": [
+  {
+   "id": "头版短讯",
+   "note": "像报社一句话说完"
+  },
+  {
+   "id": "算笔小账",
+   "note": "把同时跑的事拆给你看"
+  },
+  {
+   "id": "群里聊聊",
+   "note": "给读图的人留个接话的口子"
+  },
+  {
+   "id": "夜班闲聊",
+   "note": "从凌晨的钟点说起"
+  },
+  {
+   "id": "值班台账",
+   "note": "数字排齐，像值班记录"
+  }
+ ],
+ "templates": [
+  {
+   "id": "c01",
+   "voice": "头版短讯",
+   "metric": "workdays",
+   "title": "{period}，Agent 合起来干了",
+   "subtitle": "把一起跑的时间相加，共 {hours} 小时。一天按 8 小时算。",
+   "comment": "猜几点最忙？答案是 {slot}。",
+   "when": [
+    [
+     "days",
+     ">=",
+     2
+    ]
+   ]
+  },
+  {
+   "id": "c02",
+   "voice": "头版短讯",
+   "metric": "peak",
+   "title": "{period}最热闹的时候",
+   "subtitle": "一共做完 {done} 轮，最忙的一小时是 {slot}。",
+   "comment": "这一小时合起来，跑了 {hot} 小时。",
+   "when": [
+    [
+     "peak",
+     ">=",
+     2
+    ],
+    [
+     "done",
+     ">=",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "c03",
+   "voice": "头版短讯",
+   "metric": "hours",
+   "title": "{period}，Agent 跑了多久？",
+   "subtitle": "忙的时候，{peak} 个任务在同一秒碰了头。",
+   "comment": "{slot} 这一小时，合计跑了 {hot} 小时。",
+   "when": [
+    [
+     "peak",
+     ">=",
+     2
+    ]
+   ]
+  },
+  {
+   "id": "c04",
+   "voice": "头版短讯",
+   "metric": "done",
+   "title": "{period}做完的有",
+   "subtitle": "光是 {best}新开的任务，就做完了 {bestDone} 轮。",
+   "comment": "{slot}，这一期最忙的一小时。",
+   "when": [
+    [
+     "days",
+     ">=",
+     2
+    ],
+    [
+     "done",
+     ">=",
+     1
+    ],
+    [
+     "bestDone",
+     ">=",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "c05",
+   "voice": "头版短讯",
+   "metric": "hours",
+   "title": "{period}这块表，走得挺快",
+   "subtitle": "从零点算起，Agent 最多同时跑了 {peak} 个任务。",
+   "comment": "{slot} 这一个钟头，合计跑了 {hot} 小时。",
+   "when": [
+    [
+     "days",
+     "==",
+     1
+    ],
+    [
+     "peak",
+     ">=",
+     2
+    ]
+   ]
+  },
+  {
+   "id": "c06",
+   "voice": "头版短讯",
+   "metric": "peak",
+   "title": "最挤的那张合照",
+   "subtitle": "{period}合计跑了 {hours} 小时，做完 {done} 轮。",
+   "comment": "最热闹的一小时落在 {slot}。",
+   "when": [
+    [
+     "peak",
+     ">=",
+     3
+    ],
+    [
+     "done",
+     ">=",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "c07",
+   "voice": "头版短讯",
+   "metric": "workdays",
+   "title": "日历翻了 {days} 天，工时呢？",
+   "subtitle": "Agent 跑了 {hours} 小时，同时最多开了 {peak} 个任务。",
+   "comment": "{best}最忙，记下 {bestHours} 小时。",
+   "when": [
+    [
+     "days",
+     ">=",
+     2
+    ],
+    [
+     "workdays",
+     ">",
+     "$days"
+    ]
+   ]
+  },
+  {
+   "id": "c08",
+   "voice": "头版短讯",
+   "metric": "done",
+   "title": "{period}，已经做完了",
+   "subtitle": "算下来，Agent 累计跑了 {hours} 小时。",
+   "comment": "有一刻，{peak} 个任务一起跑。",
+   "when": [
+    [
+     "done",
+     ">=",
+     1
+    ],
+    [
+     "peak",
+     ">=",
+     2
+    ]
+   ]
+  },
+  {
+   "id": "c09",
+   "voice": "头版短讯",
+   "metric": "night",
+   "title": "零点到清晨七点",
+   "subtitle": "这段时间占了 {period}总工时的 {nightShare}。",
+   "comment": "夜里最忙的是 {nightSlot}。",
+   "when": [
+    [
+     "night",
+     ">=",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "c10",
+   "voice": "头版短讯",
+   "metric": "hours",
+   "title": "{period}加起来，跑了这么久",
+   "subtitle": "{active} 天有动静，最忙的是 {best}。",
+   "comment": "把每天叠在一起，{slot} 最高。",
+   "when": [
+    [
+     "days",
+     ">=",
+     2
+    ]
+   ]
+  },
+  {
+   "id": "c11",
+   "voice": "头版短讯",
+   "metric": "peak",
+   "title": "同一刻，能跑几件事？",
+   "subtitle": "Agent 跑了 {hours} 小时，做完 {done} 轮。",
+   "comment": "{slot}，这一小时排在最前面。",
+   "when": [
+    [
+     "peak",
+     ">=",
+     1
+    ],
+    [
+     "done",
+     ">=",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "c12",
+   "voice": "头版短讯",
+   "metric": "workdays",
+   "title": "把 {period}的工时排成一列",
+   "subtitle": "Agent 一共跑了 {hours} 小时，按一天 8 小时换算。",
+   "comment": "最忙时，{peak} 个任务在同一秒碰头。",
+   "when": [
+    [
+     "days",
+     ">=",
+     2
+    ],
+    [
+     "peak",
+     ">=",
+     2
+    ]
+   ]
+  },
+  {
+   "id": "c13",
+   "voice": "算笔小账",
+   "metric": "hours",
+   "title": "合起来，表得走这么久",
+   "subtitle": "把重叠的时间只算一次，钟上是 {busy} 小时。",
+   "comment": "同一刻，最多能数到 {peak} 个任务。",
+   "when": [
+    [
+     "peak",
+     ">=",
+     2
+    ]
+   ]
+  },
+  {
+   "id": "c14",
+   "voice": "算笔小账",
+   "metric": "workdays",
+   "title": "一天算八小时，掰扯了一下",
+   "subtitle": "一共 {hours} 小时，同时最多有 {peak} 个任务在跑。",
+   "comment": "{best}这天，占了总工时的 {bestShare}。",
+   "when": [
+    [
+     "days",
+     ">=",
+     2
+    ],
+    [
+     "workdays",
+     ">",
+     "$days"
+    ]
+   ]
+  },
+  {
+   "id": "c15",
+   "voice": "算笔小账",
+   "metric": "peak",
+   "title": "一块表，最多掐了几份时间？",
+   "subtitle": "有 {parallel} 小时，至少两个任务同时在跑。",
+   "comment": "{slot} 最忙，合计 {hot} 小时。",
+   "when": [
+    [
+     "parallelHours",
+     ">=",
+     0.1
+    ]
+   ]
+  },
+  {
+   "id": "c16",
+   "voice": "算笔小账",
+   "metric": "done",
+   "title": "{period}，数数做完了多少轮",
+   "subtitle": "{done} 轮做完，另有 {stops} 轮停住了。",
+   "comment": "{peak} 个任务同跑，是这次的最高数。",
+   "when": [
+    [
+     "done",
+     ">=",
+     1
+    ],
+    [
+     "stops",
+     ">=",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "c17",
+   "voice": "算笔小账",
+   "metric": "hours",
+   "title": "一天怎么会有这么长？",
+   "subtitle": "两个任务一起跑满一小时，账上就有两小时。",
+   "comment": "就看 {slot}，合起来有 {hot} 小时。",
+   "when": [
+    [
+     "days",
+     "==",
+     1
+    ],
+    [
+     "hours",
+     ">",
+     24
+    ]
+   ]
+  },
+  {
+   "id": "c18",
+   "voice": "算笔小账",
+   "metric": "workdays",
+   "title": "把并排的工时接成一长串",
+   "subtitle": "一共 {hours} 小时，最忙时有 {peak} 个任务同时跑。",
+   "comment": "{slot} 的工时最多，占 {hotShare}。",
+   "when": [
+    [
+     "peak",
+     ">=",
+     2
+    ],
+    [
+     "workdays",
+     ">=",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "c19",
+   "voice": "算笔小账",
+   "metric": "night",
+   "title": "天亮前，这笔账有多大？",
+   "subtitle": "只数零点到七点，加起来占了总工时的 {nightShare}。",
+   "comment": "单看这七个小时，{nightSlot} 最忙。",
+   "when": [
+    [
+     "days",
+     ">=",
+     2
+    ],
+    [
+     "night",
+     ">=",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "c20",
+   "voice": "算笔小账",
+   "metric": "peak",
+   "title": "把并发最高的那一刻定格",
+   "subtitle": "{period}有 {parallel} 小时，至少两件事一起跑。",
+   "comment": "{slot} 这一栏加起来是 {hot} 小时。",
+   "when": [
+    [
+     "parallelHours",
+     ">=",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "c21",
+   "voice": "算笔小账",
+   "metric": "hours",
+   "title": "算总账，得把同时跑的都算上",
+   "subtitle": "{busy} 小时里，平均有 {average} 个任务在跑。",
+   "comment": "有那么一刻，同时跑到了 {peak} 个。",
+   "when": [
+    [
+     "peak",
+     ">=",
+     2
+    ],
+    [
+     "busyHours",
+     ">=",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "c22",
+   "voice": "算笔小账",
+   "metric": "done",
+   "title": "只数做完的，{period}有",
+   "subtitle": "{period}一共新开 {created} 轮。工时合计 {hours} 小时。",
+   "comment": "图上最高的一小时是 {slot}。",
+   "when": [
+    [
+     "done",
+     ">=",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "c23",
+   "voice": "算笔小账",
+   "metric": "workdays",
+   "title": "一天记八小时，这期记多少？",
+   "subtitle": "Agent 跑了 {hours} 小时。最忙的 {best}，就有 {bestHours} 小时。",
+   "comment": "{peak} 个任务，曾经同时在跑。",
+   "when": [
+    [
+     "days",
+     ">=",
+     2
+    ],
+    [
+     "peak",
+     ">=",
+     2
+    ]
+   ]
+  },
+  {
+   "id": "c24",
+   "voice": "算笔小账",
+   "metric": "hours",
+   "title": "{period}的时间都去哪儿了？",
+   "subtitle": "{hours} 小时里，零点到七点占 {nightShare}。",
+   "comment": "{slot} 这一小时，共记了 {hot} 小时。",
+   "when": [
+    [
+     "night",
+     ">=",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "c25",
+   "voice": "群里聊聊",
+   "metric": "peak",
+   "title": "说好一个个来呢？",
+   "subtitle": "一件还没跑完，下一件就来了。合计 {hours} 小时。",
+   "comment": "{slot}，这期的黄金档。",
+   "when": [
+    [
+     "peak",
+     ">=",
+     3
+    ]
+   ]
+  },
+  {
+   "id": "c26",
+   "voice": "群里聊聊",
+   "metric": "hours",
+   "title": "谁给{period}偷偷加了钟？",
+   "subtitle": "一天明明才 24 小时。原来有 {peak} 个任务一起跑。",
+   "comment": "{slot} 这一小时，硬是跑出了 {hot} 小时。",
+   "when": [
+    [
+     "days",
+     "==",
+     1
+    ],
+    [
+     "hours",
+     ">",
+     24
+    ]
+   ]
+  },
+  {
+   "id": "c27",
+   "voice": "群里聊聊",
+   "metric": "workdays",
+   "title": "把这几天拆开，够忙多久？",
+   "subtitle": "{days} 天，Agent 一共跑了 {hours} 小时。",
+   "comment": "{best}这天，光工时就有 {bestHours} 小时。",
+   "when": [
+    [
+     "days",
+     ">=",
+     2
+    ],
+    [
+     "workdays",
+     ">=",
+     60
+    ]
+   ]
+  },
+  {
+   "id": "c28",
+   "voice": "群里聊聊",
+   "metric": "done",
+   "title": "报个数，{period}做完了",
+   "subtitle": "按一轮敲一下回车算，得敲 {done} 下。",
+   "comment": "忙到一块儿的时候，{peak} 个任务同框。",
+   "when": [
+    [
+     "done",
+     ">=",
+     1
+    ],
+    [
+     "peak",
+     ">=",
+     2
+    ]
+   ]
+  },
+  {
+   "id": "c29",
+   "voice": "群里聊聊",
+   "metric": "peak",
+   "title": "一张桌子恐怕坐不下",
+   "subtitle": "一张八人桌坐满，还得加 {chairs} 把椅子。",
+   "comment": "{slot} 是{period}的黄金档。",
+   "when": [
+    [
+     "days",
+     "==",
+     1
+    ],
+    [
+     "peak",
+     ">=",
+     10
+    ]
+   ]
+  },
+  {
+   "id": "c30",
+   "voice": "群里聊聊",
+   "metric": "workdays",
+   "title": "这周，得过到星期几才够？",
+   "subtitle": "周一到{lastWeekday}，一共跑了 {hours} 小时。",
+   "comment": "周报里最高的那根柱子，{best}认领了。",
+   "when": [
+    [
+     "thisWeek",
+     "==",
+     1
+    ],
+    [
+     "days",
+     ">=",
+     2
+    ],
+    [
+     "workdays",
+     ">=",
+     8
+    ]
+   ]
+  },
+  {
+   "id": "c31",
+   "voice": "群里聊聊",
+   "metric": "night",
+   "title": "夜宵这桌，Agent 也来了",
+   "subtitle": "零点到七点这桌，分走了 {nightShare} 的工时。",
+   "comment": "{nightSlot} 最热闹，看来夜宵得晚点儿叫。",
+   "when": [
+    [
+     "night",
+     ">=",
+     1
+    ],
+    [
+     "nightRatio",
+     ">=",
+     0.15
+    ]
+   ]
+  },
+  {
+   "id": "c32",
+   "voice": "群里聊聊",
+   "metric": "hours",
+   "title": "{period}，时间是批发的",
+   "subtitle": "{peak} 个任务一起跑过。难怪一块表不够看。",
+   "comment": "光是 {slot}，就记下了 {hot} 小时。",
+   "when": [
+    [
+     "peak",
+     ">=",
+     8
+    ]
+   ]
+  },
+  {
+   "id": "c33",
+   "voice": "群里聊聊",
+   "metric": "peak",
+   "title": "群里喊一声“在吗”",
+   "subtitle": "要是都回一句“在”，最多能刷出 {peak} 条。",
+   "comment": "{slot} 这档最热闹，错过可以看图。",
+   "when": [
+    [
+     "peak",
+     ">=",
+     3
+    ]
+   ]
+  },
+  {
+   "id": "c34",
+   "voice": "群里聊聊",
+   "metric": "done",
+   "title": "报数，{period}做完了多少轮？",
+   "subtitle": "做完一轮画一笔，够写 {zheng} 个完整的“正”字。",
+   "comment": "最挤的时候，{peak} 个任务同时跑。",
+   "when": [
+    [
+     "done",
+     ">=",
+     5
+    ],
+    [
+     "peak",
+     ">=",
+     2
+    ]
+   ]
+  },
+  {
+   "id": "c35",
+   "voice": "群里聊聊",
+   "metric": "workdays",
+   "title": "摊开一算，日历不够翻了",
+   "subtitle": "{days} 天里有 {active} 天开了工，合计跑了 {hours} 小时。",
+   "comment": "最多有 {peak} 个任务一块儿跑，难怪。",
+   "when": [
+    [
+     "days",
+     ">=",
+     2
+    ],
+    [
+     "workdays",
+     ">",
+     "$days"
+    ],
+    [
+     "peak",
+     ">=",
+     2
+    ]
+   ]
+  },
+  {
+   "id": "c36",
+   "voice": "群里聊聊",
+   "metric": "hours",
+   "title": "{period}有点儿忙，具体有多忙？",
+   "subtitle": "反正最忙的时候，得同时盯着 {peak} 个进度条。",
+   "comment": "{slot} 的戏份最多，合计 {hot} 小时。",
+   "when": [
+    [
+     "peak",
+     ">=",
+     5
+    ]
+   ]
+  },
+  {
+   "id": "c37",
+   "voice": "夜班闲聊",
+   "metric": "night",
+   "title": "凌晨也有晚高峰",
+   "subtitle": "零点到七点的工时，占了总数的 {nightShare}。",
+   "comment": "{slot} 最忙，一个钟头攒了 {hot} 小时。",
+   "when": [
+    [
+     "night",
+     ">=",
+     1
+    ],
+    [
+     "hotHour",
+     "<",
+     6
+    ]
+   ]
+  },
+  {
+   "id": "c38",
+   "voice": "夜班闲聊",
+   "metric": "peak",
+   "title": "{period}，几件事撞到了一起？",
+   "subtitle": "光是零点到七点，Agent 就跑了 {night} 小时。",
+   "comment": "{nightSlot}，夜班最忙的一小时。",
+   "when": [
+    [
+     "days",
+     "==",
+     1
+    ],
+    [
+     "night",
+     ">=",
+     1
+    ],
+    [
+     "peak",
+     ">=",
+     2
+    ]
+   ]
+  },
+  {
+   "id": "c39",
+   "voice": "夜班闲聊",
+   "metric": "hours",
+   "title": "白天夜里，加一块儿",
+   "subtitle": "零点到七点，Agent 记下 {night} 小时，占了 {nightShare}。",
+   "comment": "{slot} 最忙，这档可真够晚的。",
+   "when": [
+    [
+     "nightRatio",
+     ">=",
+     0.25
+    ],
+    [
+     "hotHour",
+     "<",
+     6
+    ]
+   ]
+  },
+  {
+   "id": "c40",
+   "voice": "夜班闲聊",
+   "metric": "workdays",
+   "title": "把白班和夜班拼起来",
+   "subtitle": "总共跑了 {hours} 小时，光零点到七点就有 {night} 小时。",
+   "comment": "每天同一时段叠起来，{slot} 最高。",
+   "when": [
+    [
+     "days",
+     ">=",
+     2
+    ],
+    [
+     "night",
+     ">=",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "c41",
+   "voice": "夜班闲聊",
+   "metric": "done",
+   "title": "到 {cutoff}，已经做完",
+   "subtitle": "零点到七点，Agent 也跑了 {night} 小时。",
+   "comment": "夜班最忙的时候是 {nightSlot}。",
+   "when": [
+    [
+     "night",
+     ">=",
+     1
+    ],
+    [
+     "done",
+     ">=",
+     1
+    ],
+    [
+     "days",
+     "==",
+     1
+    ],
+    [
+     "partial",
+     "==",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "c42",
+   "voice": "夜班闲聊",
+   "metric": "night",
+   "title": "来，查查夜班的岗",
+   "subtitle": "{nights} 个凌晨有任务在跑，合计占 {nightShare}。",
+   "comment": "{nightSlot}，夜里最挤的那一格。",
+   "when": [
+    [
+     "days",
+     ">=",
+     2
+    ],
+    [
+     "nights",
+     ">=",
+     2
+    ]
+   ]
+  },
+  {
+   "id": "c43",
+   "voice": "夜班闲聊",
+   "metric": "hours",
+   "title": "猜猜最忙的是几点？",
+   "subtitle": "答案是 {slot}。这一小时合计跑了 {hot} 小时。",
+   "comment": "零点到七点加起来，占 {nightShare}。",
+   "when": [
+    [
+     "night",
+     ">=",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "c44",
+   "voice": "夜班闲聊",
+   "metric": "peak",
+   "title": "白班夜班，最挤那一刻",
+   "subtitle": "白天夜里加起来，Agent 合计跑了 {hours} 小时。",
+   "comment": "只看零点到七点，{nightSlot} 最忙。",
+   "when": [
+    [
+     "night",
+     ">=",
+     1
+    ],
+    [
+     "peak",
+     ">=",
+     2
+    ]
+   ]
+  },
+  {
+   "id": "c45",
+   "voice": "夜班闲聊",
+   "metric": "workdays",
+   "title": "夜里那份，也算进来了",
+   "subtitle": "{period}的 {hours} 小时里，有 {night} 小时记在凌晨。",
+   "comment": "最忙的 {slot}，正好赶上夜班。",
+   "when": [
+    [
+     "days",
+     ">=",
+     2
+    ],
+    [
+     "night",
+     ">=",
+     1
+    ],
+    [
+     "hotHour",
+     "<",
+     6
+    ]
+   ]
+  },
+  {
+   "id": "c46",
+   "voice": "夜班闲聊",
+   "metric": "night",
+   "title": "夜班，单独开一页",
+   "subtitle": "只看零点到七点。{days} 天里，Agent 上了 {nights} 回夜班。",
+   "comment": "{nightSlot} 这一档，合计 {nightHot} 小时。",
+   "when": [
+    [
+     "days",
+     ">=",
+     2
+    ],
+    [
+     "nights",
+     ">=",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "c47",
+   "voice": "夜班闲聊",
+   "metric": "hours",
+   "title": "凌晨的进度条也动了",
+   "subtitle": "从零点到七点就跑了 {night} 小时。",
+   "comment": "夜里 {nightSlot} 最忙，记了 {nightHot} 小时。",
+   "when": [
+    [
+     "night",
+     ">=",
+     0.1
+    ]
+   ]
+  },
+  {
+   "id": "c48",
+   "voice": "夜班闲聊",
+   "metric": "night",
+   "title": "零点过后，还有下半场",
+   "subtitle": "凌晨这七个小时，占了 {period}总工时的 {nightShare}。",
+   "comment": "这场的重头戏在 {nightSlot}。",
+   "when": [
+    [
+     "days",
+     "==",
+     1
+    ],
+    [
+     "night",
+     ">=",
+     1
+    ],
+    [
+     "hourNow",
+     ">=",
+     7
+    ]
+   ]
+  },
+  {
+   "id": "c49",
+   "voice": "值班台账",
+   "metric": "tokens",
+   "title": "{period}的 Token 流水",
+   "subtitle": "进 {input}，出 {output}，缓存命中 {cache}。",
+   "comment": "生成均速 {speed} Token/秒。",
+   "when": [
+    [
+     "tokens",
+     ">=",
+     1000000
+    ],
+    [
+     "speed",
+     ">",
+     0
+    ]
+   ]
+  },
+  {
+   "id": "c50",
+   "voice": "值班台账",
+   "metric": "cache",
+   "title": "缓存命中率，报个数",
+   "subtitle": "{tokens} Token 里，{cache} 直接从缓存拿。",
+   "comment": "同一段上下文，不用每次从头读。",
+   "when": [
+    [
+     "cacheRatio",
+     ">=",
+     0.8
+    ],
+    [
+     "tokens",
+     ">=",
+     1000000
+    ]
+   ]
+  },
+  {
+   "id": "c51",
+   "voice": "值班台账",
+   "metric": "ratio",
+   "title": "钟表一小时，账上几小时",
+   "subtitle": "钟表走了 {busy} 小时，Agent 合计跑了 {hours} 小时。",
+   "comment": "峰值 {peak} 个任务同跑。",
+   "when": [
+    [
+     "ratio",
+     ">=",
+     1.5
+    ],
+    [
+     "busyHours",
+     ">=",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "c52",
+   "voice": "值班台账",
+   "metric": "autonomy",
+   "title": "敲门频率：平均几轮一次",
+   "subtitle": "{created} 轮，发了 {questions} 张问题卡等你拍板。",
+   "comment": "剩下的时间，没来找你。",
+   "when": [
+    [
+     "questions",
+     ">=",
+     1
+    ],
+    [
+     "autonomy",
+     ">=",
+     2
+    ]
+   ]
+  },
+  {
+   "id": "c53",
+   "voice": "值班台账",
+   "metric": "steps",
+   "title": "工具调用，按步计",
+   "subtitle": "{created} 轮一共调用工具 {steps} 次，平均每轮 {stepsPer} 步。",
+   "comment": "{slot} 最忙。",
+   "when": [
+    [
+     "steps",
+     ">=",
+     100
+    ],
+    [
+     "created",
+     ">=",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "c54",
+   "voice": "值班台账",
+   "metric": "engine",
+   "title": "引擎分工表",
+   "subtitle": "{engine1} 拿走 {engine1Share} 的 Token，{engine2} 拿走 {engine2Share}。",
+   "comment": "一共 {tokens} Token。",
+   "when": [
+    [
+     "engine2Share",
+     ">=",
+     0.05
+    ]
+   ]
+  },
+  {
+   "id": "c55",
+   "voice": "值班台账",
+   "metric": "success",
+   "title": "{period}跑通率",
+   "subtitle": "{settled} 轮有结论，停住了 {stops} 轮，你主动停的不算。",
+   "comment": "同时最多 {peak} 个任务。",
+   "when": [
+    [
+     "settled",
+     ">=",
+     20
+    ]
+   ]
+  },
+  {
+   "id": "c56",
+   "voice": "值班台账",
+   "metric": "streak",
+   "title": "连续开工记录",
+   "subtitle": "从 {streakFrom} 起，每天都有任务在跑。",
+   "comment": "{period}合计 {hours} 小时。",
+   "when": [
+    [
+     "streak",
+     ">=",
+     7
+    ]
+   ]
+  },
+  {
+   "id": "c57",
+   "voice": "值班台账",
+   "metric": "peak",
+   "title": "并发峰值：{peakAt}",
+   "subtitle": "那一刻 {peak} 个任务一起跑，{parallel} 小时里至少两个在跑。",
+   "comment": "钟表 {busy} 小时，账上 {hours} 小时。",
+   "when": [
+    [
+     "peak",
+     ">=",
+     3
+    ],
+    [
+     "parallelHours",
+     ">=",
+     0.1
+    ]
+   ]
+  },
+  {
+   "id": "c58",
+   "voice": "值班台账",
+   "metric": "hours",
+   "title": "{period}工时汇总",
+   "subtitle": "累计 {hours} 小时，折合 {workdays} 个工作日，凌晨 0–7 点占 {nightShare}。",
+   "comment": "峰值 {peak}，最忙 {slot}。",
+   "when": [
+    [
+     "hours",
+     ">=",
+     1
+    ],
+    [
+     "night",
+     ">",
+     0
+    ]
+   ]
+  },
+  {
+   "id": "c59",
+   "voice": "值班台账",
+   "metric": "night",
+   "title": "夜班交接：零点到七点",
+   "subtitle": "这段时间跑了 {night} 小时，你发起的只有 {nightOwner} 轮。",
+   "comment": "{nightSlot} 最忙。",
+   "when": [
+    [
+     "night",
+     ">=",
+     1
+    ],
+    [
+     "nightOwner",
+     ">=",
+     1
+    ],
+    [
+     "nightOwner",
+     "<=",
+     5
+    ]
+   ]
+  },
+  {
+   "id": "c60",
+   "voice": "值班台账",
+   "metric": "done",
+   "title": "收工清单",
+   "subtitle": "新开 {created} 轮，做完 {done} 轮，跑通率 {success}。",
+   "comment": "工具调用 {steps} 次。",
+   "when": [
+    [
+     "done",
+     ">=",
+     1
+    ],
+    [
+     "settled",
+     ">=",
+     1
+    ],
+    [
+     "steps",
+     ">=",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "c61",
+   "voice": "头版短讯",
+   "metric": "autonomy",
+   "title": "{period}，平均几轮才问你一次？",
+   "subtitle": "{created} 轮里，停下来等你拍板的只有 {questions} 次。",
+   "comment": "{slot} 最忙，合计 {hot} 小时。",
+   "when": [
+    [
+     "questions",
+     ">=",
+     1
+    ],
+    [
+     "autonomy",
+     ">=",
+     3
+    ]
+   ]
+  },
+  {
+   "id": "c62",
+   "voice": "群里聊聊",
+   "metric": "autonomy",
+   "title": "活不少，喊人不多",
+   "subtitle": "跑了 {created} 轮，只来问了 {questions} 次。",
+   "comment": "比群里天天 @ 人的那位省心。",
+   "when": [
+    [
+     "questions",
+     ">=",
+     1
+    ],
+    [
+     "autonomy",
+     ">=",
+     5
+    ]
+   ]
+  },
+  {
+   "id": "c63",
+   "voice": "群里聊聊",
+   "metric": "created",
+   "title": "{period}一次都没来问你",
+   "subtitle": "{created} 轮跑下来，没有一张问题卡发到你这儿。",
+   "comment": "最忙的是 {slot}。",
+   "when": [
+    [
+     "questions",
+     "==",
+     0
+    ],
+    [
+     "created",
+     ">=",
+     10
+    ]
+   ]
+  },
+  {
+   "id": "c64",
+   "voice": "夜班闲聊",
+   "metric": "night",
+   "title": "熬夜的是机器",
+   "subtitle": "零点到七点跑了 {night} 小时，占{period}总工时的 {nightShare}。",
+   "comment": "{nightSlot} 最热闹。",
+   "when": [
+    [
+     "night",
+     ">=",
+     1
+    ],
+    [
+     "nightRatio",
+     ">=",
+     0.2
+    ]
+   ]
+  },
+  {
+   "id": "c65",
+   "voice": "夜班闲聊",
+   "metric": "night",
+   "title": "凌晨这班，没人盯也照跑",
+   "subtitle": "零点到七点，你一条消息没发，Agent 跑了 {night} 小时。",
+   "comment": "{nightSlot} 最忙，记了 {nightHot} 小时。",
+   "when": [
+    [
+     "night",
+     ">=",
+     1
+    ],
+    [
+     "nightOwner",
+     "==",
+     0
+    ]
+   ]
+  },
+  {
+   "id": "c66",
+   "voice": "群里聊聊",
+   "metric": "peak",
+   "title": "手上有个排",
+   "subtitle": "同一刻 {peak} 个任务一起跑，{period}合计 {hours} 小时。",
+   "comment": "{slot} 是黄金档。",
+   "when": [
+    [
+     "peak",
+     ">=",
+     12
+    ]
+   ]
+  },
+  {
+   "id": "c67",
+   "voice": "群里聊聊",
+   "metric": "cache",
+   "title": "大半是回头客",
+   "subtitle": "{tokens} Token 里，{cache} 是缓存命中。",
+   "comment": "同一段上下文，第二遍不用从头读。",
+   "when": [
+    [
+     "cacheRatio",
+     ">=",
+     0.85
+    ],
+    [
+     "tokens",
+     ">=",
+     1000000
+    ]
+   ]
+  },
+  {
+   "id": "c68",
+   "voice": "算笔小账",
+   "metric": "ratio",
+   "title": "一小时掰成几小时用",
+   "subtitle": "钟表走了 {busy} 小时，Agent 合计跑了 {hours} 小时。",
+   "comment": "最挤的时候，{peak} 个任务一起跑。",
+   "when": [
+    [
+     "ratio",
+     ">=",
+     2
+    ],
+    [
+     "busyHours",
+     ">=",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "c69",
+   "voice": "头版短讯",
+   "metric": "streak",
+   "title": "连着跑了多少天？",
+   "subtitle": "从 {streakFrom} 到 {endDay}，一天没断。",
+   "comment": "{period}合计跑了 {hours} 小时。",
+   "when": [
+    [
+     "streak",
+     ">=",
+     7
+    ]
+   ]
+  },
+  {
+   "id": "c70",
+   "voice": "群里聊聊",
+   "metric": "streak",
+   "title": "全勤奖发给谁？",
+   "subtitle": "连续 {streak} 天都有任务在跑，一天假没请。",
+   "comment": "{period}光工时就有 {hours} 小时。",
+   "when": [
+    [
+     "streak",
+     ">=",
+     14
+    ]
+   ]
+  },
+  {
+   "id": "c71",
+   "voice": "算笔小账",
+   "metric": "tokens",
+   "title": "读得多，写得少",
+   "subtitle": "吞进去 {input}，写出来 {output}。",
+   "comment": "缓存命中 {cache}，均速 {speed} Token/秒。",
+   "when": [
+    [
+     "tokens",
+     ">=",
+     1000000
+    ],
+    [
+     "speed",
+     ">",
+     0
+    ]
+   ]
+  },
+  {
+   "id": "c72",
+   "voice": "头版短讯",
+   "metric": "engine",
+   "title": "两套引擎，各跑了多少？",
+   "subtitle": "{engine1} 占 {engine1Share}，{engine2} 占 {engine2Share}。",
+   "comment": "合计 {tokens} Token。",
+   "when": [
+    [
+     "engine2Share",
+     ">=",
+     0.1
+    ]
+   ]
+  }
+ ],
+ "badges": [
+  {
+   "id": "b01",
+   "name": "四桌加一",
+   "tier": "special",
+   "metric": "peak",
+   "why": "同一刻 17 个任务，凑四桌麻将还多出一位。",
+   "when": [
+    [
+     "peak",
+     "==",
+     17
+    ]
+   ]
+  },
+  {
+   "id": "b02",
+   "name": "五桌缺一",
+   "tier": "special",
+   "metric": "peak",
+   "why": "同一刻 19 个任务，再来一个就凑满五桌麻将。",
+   "when": [
+    [
+     "peak",
+     "==",
+     19
+    ]
+   ]
+  },
+  {
+   "id": "b03",
+   "name": "凑齐首发",
+   "tier": "special",
+   "metric": "peak",
+   "why": "同一刻正好 11 个任务，够排一套足球首发。",
+   "when": [
+    [
+     "peak",
+     "==",
+     11
+    ]
+   ]
+  },
+  {
+   "id": "b04",
+   "name": "八仙过海",
+   "tier": "special",
+   "metric": "peak",
+   "why": "同一刻正好 8 个任务，一张八仙桌坐满。",
+   "when": [
+    [
+     "peak",
+     "==",
+     8
+    ]
+   ]
+  },
+  {
+   "id": "b05",
+   "name": "双打搭档",
+   "tier": "regular",
+   "metric": "peak",
+   "why": "最多两个任务一起跑，刚好一对双打。",
+   "when": [
+    [
+     "peak",
+     "==",
+     2
+    ]
+   ]
+  },
+  {
+   "id": "b06",
+   "name": "三缺一",
+   "tier": "regular",
+   "metric": "peak",
+   "why": "最多三个任务一起跑，打麻将还差一位。",
+   "when": [
+    [
+     "peak",
+     "==",
+     3
+    ]
+   ]
+  },
+  {
+   "id": "b07",
+   "name": "同桌开饭",
+   "tier": "regular",
+   "metric": "peak",
+   "why": "同一刻最多 {peak} 个任务，一张饭桌坐得下。",
+   "when": [
+    [
+     "peak",
+     ">=",
+     4
+    ],
+    [
+     "peak",
+     "<",
+     8
+    ]
+   ]
+  },
+  {
+   "id": "b08",
+   "name": "拼桌常客",
+   "tier": "regular",
+   "metric": "peak",
+   "why": "同一刻 {peak} 个任务，一张桌子已经坐不下。",
+   "when": [
+    [
+     "peak",
+     ">=",
+     9
+    ],
+    [
+     "peak",
+     "<",
+     12
+    ]
+   ]
+  },
+  {
+   "id": "b09",
+   "name": "两位数了",
+   "tier": "regular",
+   "metric": "peak",
+   "why": "同一刻 {peak} 个任务，并发进了两位数。",
+   "when": [
+    [
+     "peak",
+     ">=",
+     10
+    ],
+    [
+     "peak",
+     "<",
+     12
+    ]
+   ]
+  },
+  {
+   "id": "b10",
+   "name": "夜宵常客",
+   "tier": "regular",
+   "metric": "night",
+   "why": "{nights} 天的零点到七点都有任务在跑。",
+   "when": [
+    [
+     "nights",
+     ">=",
+     5
+    ]
+   ]
+  },
+  {
+   "id": "b11",
+   "name": "夜场加映",
+   "tier": "regular",
+   "metric": "night",
+   "why": "凌晨跑了 {night} 小时，占总工时的 {nightShare}。",
+   "when": [
+    [
+     "night",
+     ">=",
+     1
+    ],
+    [
+     "nightRatio",
+     ">=",
+     0.3
+    ]
+   ]
+  },
+  {
+   "id": "b12",
+   "name": "凌晨头条",
+   "tier": "regular",
+   "metric": "night",
+   "why": "最忙的一小时是 {slot}，在凌晨。",
+   "when": [
+    [
+     "hotHour",
+     "<",
+     7
+    ],
+    [
+     "night",
+     ">=",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "b13",
+   "name": "零点首映",
+   "tier": "special",
+   "metric": "night",
+   "why": "最忙的一小时是零点档，合计 {hot} 小时。",
+   "when": [
+    [
+     "hotHour",
+     "==",
+     0
+    ],
+    [
+     "night",
+     ">=",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "b14",
+   "name": "两点档",
+   "tier": "special",
+   "metric": "night",
+   "why": "最忙的一小时落在凌晨两点，合计 {hot} 小时。",
+   "when": [
+    [
+     "hotHour",
+     "==",
+     2
+    ],
+    [
+     "night",
+     ">=",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "b15",
+   "name": "日历常客",
+   "tier": "regular",
+   "metric": "streak",
+   "why": "连着 {streak} 天，天天有任务在跑。",
+   "when": [
+    [
+     "streak",
+     ">=",
+     7
+    ],
+    [
+     "streak",
+     "<",
+     14
+    ]
+   ]
+  },
+  {
+   "id": "b16",
+   "name": "连跑三十天",
+   "tier": "special",
+   "metric": "streak",
+   "why": "从 {streakFrom} 起连跑 {streak} 天，一天没歇。",
+   "when": [
+    [
+     "streak",
+     ">=",
+     30
+    ]
+   ]
+  },
+  {
+   "id": "b17",
+   "name": "工时破百",
+   "tier": "regular",
+   "metric": "hours",
+   "why": "Agent 合计跑了 {hours} 小时，破百了。",
+   "when": [
+    [
+     "hours",
+     ">=",
+     100
+    ],
+    [
+     "hours",
+     "<",
+     1000
+    ]
+   ]
+  },
+  {
+   "id": "b18",
+   "name": "一天两份",
+   "tier": "regular",
+   "metric": "hours",
+   "why": "一天里跑出 {hours} 小时，顶两个整天还多。",
+   "when": [
+    [
+     "days",
+     "==",
+     1
+    ],
+    [
+     "hours",
+     ">=",
+     48
+    ],
+    [
+     "hours",
+     "<",
+     120
+    ]
+   ]
+  },
+  {
+   "id": "b19",
+   "name": "一日五天",
+   "tier": "special",
+   "metric": "hours",
+   "why": "一天里跑出 {hours} 小时，够五个整天。",
+   "when": [
+    [
+     "days",
+     "==",
+     1
+    ],
+    [
+     "hours",
+     ">=",
+     120
+    ]
+   ]
+  },
+  {
+   "id": "b20",
+   "name": "两班同台",
+   "tier": "regular",
+   "metric": "hours",
+   "why": "有 {parallel} 小时是两个以上任务叠着跑。",
+   "when": [
+    [
+     "parallelHours",
+     ">=",
+     8
+    ]
+   ]
+  },
+  {
+   "id": "b21",
+   "name": "百轮收工",
+   "tier": "regular",
+   "metric": "done",
+   "why": "做完 {done} 轮，记正字得画 {zheng} 个。",
+   "when": [
+    [
+     "done",
+     ">=",
+     100
+    ],
+    [
+     "done",
+     "<",
+     1000
+    ]
+   ]
+  },
+  {
+   "id": "b22",
+   "name": "千轮收工",
+   "tier": "special",
+   "metric": "done",
+   "why": "做完 {done} 轮，破千了。",
+   "when": [
+    [
+     "done",
+     ">=",
+     1000
+    ]
+   ]
+  },
+  {
+   "id": "b23",
+   "name": "刚好整百",
+   "tier": "special",
+   "metric": "done",
+   "why": "做完正好 {done} 轮，一轮不多一轮不少。",
+   "when": [
+    [
+     "done",
+     ">=",
+     100
+    ],
+    [
+     "mod100",
+     "==",
+     0
+    ]
+   ]
+  },
+  {
+   "id": "b24",
+   "name": "独家放映",
+   "tier": "regular",
+   "metric": "peak",
+   "why": "同一刻只跑一个任务，一个跑完再来下一个。",
+   "when": [
+    [
+     "peak",
+     "==",
+     1
+    ]
+   ]
+  },
+  {
+   "id": "b25",
+   "name": "手上有个排",
+   "tier": "special",
+   "metric": "peak",
+   "why": "同一刻 {peak} 个任务一起跑，手上的活够编一个排。",
+   "when": [
+    [
+     "peak",
+     ">=",
+     12
+    ]
+   ]
+  },
+  {
+   "id": "b26",
+   "name": "熬夜的是机器",
+   "tier": "special",
+   "metric": "night",
+   "why": "零点到七点你一句没发，Agent 照跑了 {night} 小时。",
+   "when": [
+    [
+     "night",
+     ">=",
+     1
+    ],
+    [
+     "nightOwner",
+     "==",
+     0
+    ]
+   ]
+  },
+  {
+   "id": "b27",
+   "name": "24 小时不打烊",
+   "tier": "regular",
+   "metric": "hours",
+   "why": "24 个钟点，个个都有任务在跑。",
+   "when": [
+    [
+     "activeHours",
+     "==",
+     24
+    ]
+   ]
+  },
+  {
+   "id": "b28",
+   "name": "不靠人催",
+   "tier": "regular",
+   "metric": "autonomy",
+   "why": "平均跑 {autonomy} 轮才来问你一次。",
+   "when": [
+    [
+     "autonomy",
+     ">=",
+     12
+    ]
+   ]
+  },
+  {
+   "id": "b29",
+   "name": "缓存老司机",
+   "tier": "regular",
+   "metric": "cache",
+   "why": "缓存命中 {cache}，大半输入不用重新算。",
+   "when": [
+    [
+     "cacheRatio",
+     ">=",
+     0.92
+    ],
+    [
+     "tokens",
+     ">=",
+     1000000
+    ]
+   ]
+  },
+  {
+   "id": "b30",
+   "name": "两周全勤",
+   "tier": "regular",
+   "metric": "streak",
+   "why": "连着 {streak} 天没断过。",
+   "when": [
+    [
+     "streak",
+     ">=",
+     14
+    ],
+    [
+     "streak",
+     "<",
+     30
+    ]
+   ]
+  },
+  {
+   "id": "b31",
+   "name": "双引擎",
+   "tier": "regular",
+   "metric": "engine",
+   "why": "{engine1} 和 {engine2} 一起扛，第二家占 {engine2Share}。",
+   "when": [
+    [
+     "engine2Share",
+     ">=",
+     0.15
+    ]
+   ]
+  },
+  {
+   "id": "b32",
+   "name": "稳稳落地",
+   "tier": "regular",
+   "metric": "success",
+   "why": "跑通率 {success}，你主动停的不算在内。",
+   "when": [
+    [
+     "success",
+     ">=",
+     0.97
+    ],
+    [
+     "settled",
+     ">=",
+     50
+    ]
+   ]
+  },
+  {
+   "id": "b33",
+   "name": "周末照样跑",
+   "tier": "regular",
+   "metric": "hours",
+   "why": "周六周日加起来跑了 {weekendHours} 小时。",
+   "when": [
+    [
+     "weekendHours",
+     ">=",
+     40
+    ]
+   ]
+  },
+  {
+   "id": "b34",
+   "name": "一表五用",
+   "tier": "regular",
+   "metric": "ratio",
+   "why": "钟上走一小时，账上记 {ratio} 小时。",
+   "when": [
+    [
+     "ratio",
+     ">=",
+     4.5
+    ]
+   ]
+  },
+  {
+   "id": "b35",
+   "name": "十万步",
+   "tier": "special",
+   "metric": "steps",
+   "why": "工具一共调了 {steps} 次。",
+   "when": [
+    [
+     "steps",
+     ">=",
+     100000
+    ]
+   ]
+  },
+  {
+   "id": "b36",
+   "name": "单日破百",
+   "tier": "regular",
+   "metric": "hours",
+   "why": "{best}一天就跑了 {bestHours} 小时。",
+   "when": [
+    [
+     "bestHours",
+     ">=",
+     100
+    ]
+   ]
+  },
+  {
+   "id": "b37",
+   "name": "顺滑出字",
+   "tier": "regular",
+   "metric": "tokens",
+   "why": "出字均速 {speed} Token/秒。",
+   "when": [
+    [
+     "speed",
+     ">=",
+     75
+    ]
+   ]
+  },
+  {
+   "id": "b38",
+   "name": "一次没问",
+   "tier": "special",
+   "metric": "created",
+   "why": "{created} 轮下来，一张问题卡也没发。",
+   "when": [
+    [
+     "questions",
+     "==",
+     0
+    ],
+    [
+     "created",
+     ">=",
+     10
+    ]
+   ]
+  },
+  {
+   "id": "b39",
+   "name": "工时破千",
+   "tier": "special",
+   "metric": "hours",
+   "why": "合计 {hours} 小时，按 8 小时一天算够上 {workdays} 天班。",
+   "when": [
+    [
+     "hours",
+     ">=",
+     1000
+    ]
+   ]
+  }
+ ]
+}

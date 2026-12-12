@@ -14,7 +14,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 LOG = logging.getLogger(__name__)
 _HARNESS_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -24,6 +24,7 @@ from covey.core.harness import HARNESS_REGISTRY, BridgeContext, HarnessBackend, 
 from covey.core.paths import component_dir
 from covey.core.roster import HARNESSES, NAMES, RETIRED
 from covey.core.state import canonical_workdir, ensure_private_dir, keyed_json_path
+from covey.core.jobs import topic_turns
 from covey.core.store import directory_store
 from covey.feishu.messenger import Voice
 
@@ -34,6 +35,17 @@ def chat_records(state_dir, topic_id: str, chat_id: str, **filters) -> list[dict
     records = [r for _, r in directory_store(Path(state_dir) / "jobs").query(topic_id=topic_id, chat_id=chat_id, **filters)
                if r.get("kind", "chat") == "chat"]
     return sorted(records, key=lambda r: (str(r.get("updated_at") or r.get("created_at") or ""), int(r.get("job_id") or 0)), reverse=True)
+
+
+def earlier_chat_records(state_dir, topic_id: str, chat_id: str, **filters) -> Iterator[dict[str, Any]]:
+    """``chat_records``, then the topic's chat jobs in ``chat_id`` jobs/ no longer has, newest first: a topic quiet a month has
+    them all in jobs/archive/ (core/jobs.py topic_turns). A reader of the turns before a new one (the last ended, the last of
+    a session) uses this; taken with ``next``, it reads the archive only when jobs/ has none of what it looks for."""
+    hot = chat_records(state_dir, topic_id, chat_id, **filters)
+    yield from hot
+    seen = {record.get("key") for record in hot}
+    yield from (record for record in topic_turns(Path(state_dir), topic_id, chat_id=chat_id, **filters)
+                if record.get("key") not in seen and record.get("kind", "chat") == "chat")
 
 
 def components(name):
@@ -256,6 +268,10 @@ class Harness:
         status) narrow what is copied. A topic 🔁 换配置 moved here has its turns before on the other Harness:
         ``chat_records`` has them all."""
         return [r for r in chat_records(ctx.state_dir, ctx.topic_id, chat_id, **filters) if self.runs_jobs_of(r)]
+
+    def earlier_turns(self, ctx: BridgeContext, chat_id: str, **filters) -> Iterator[dict[str, Any]]:
+        """``topic_records``, then this Harness's chat jobs of the topic jobs/ no longer has (``earlier_chat_records``)."""
+        return (r for r in earlier_chat_records(ctx.state_dir, ctx.topic_id, chat_id, **filters) if self.runs_jobs_of(r))
 
     def topic_record(self, ctx, chat_id, job_id):
         """Copy only the requested, topic-scoped job for card navigation."""

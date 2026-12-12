@@ -1,0 +1,142 @@
+/* 双版本回复切换条（完整原稿 / 大白话简版）：仅在回复带 plain_body 时渲染，无 plain_body 零占位。
+   全部规则落在受控 @layer，颜色与尺寸仅读取 tokens.css 令牌；桌面 24px 安静轻切，手机真实 44px 触控热区。 */
+
+@layer ui {
+  .cv .rv-bar {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-width: 0;
+    margin: 0 0 6px;
+    font-size: var(--fs-note);
+    line-height: var(--lh-note);
+  }
+
+  .cv .rv-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    color: var(--ui-ink-3);
+    font-size: var(--fs-note);
+    font-weight: var(--fw-normal);
+  }
+
+  .cv .rv-bar.is-plain .rv-label {
+    color: var(--ui-ink-2);
+    font-weight: var(--fw-medium);
+  }
+
+  .cv .rv-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: var(--ui-r-pill);
+    background: var(--ui-brand-ink);
+    flex: none;
+  }
+
+  .cv .rv-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--sp-1);
+    height: 24px;
+    padding: 0 var(--sp-2);
+    border: 1px solid var(--ui-line-strong);
+    border-radius: var(--ui-r-pill);
+    background: transparent;
+    color: var(--ui-ink-2);
+    font-family: var(--font);
+    font-size: var(--fs-note);
+    font-weight: var(--fw-medium);
+    line-height: 1;
+    cursor: pointer;
+    transition:
+      background-color var(--ui-dur-color) var(--ui-ease),
+      color var(--ui-dur-color) var(--ui-ease),
+      border-color var(--ui-dur-color) var(--ui-ease);
+  }
+
+  .cv .rv-bar.is-plain .rv-toggle {
+    background: var(--ui-inset);
+    border-color: var(--ui-line-strong);
+    color: var(--ui-ink);
+  }
+
+  .cv .rv-toggle:hover {
+    background: var(--ui-hover);
+    border-color: var(--ui-line-strong);
+    color: var(--ui-brand-ink);
+  }
+
+  .cv .rv-toggle:focus-visible {
+    outline: 2px solid var(--ui-brand-ink);
+    outline-offset: 2px;
+  }
+
+  .cv .rv-toggle svg {
+    width: 12px;
+    height: 12px;
+    flex: none;
+  }
+
+  .cv .msg.is-home-read :is(.rv-label, .rv-toggle) {
+    color: var(--ui-ink);
+  }
+}
+
+@layer desktop {
+  .cv:not(.m) .rv-toggle-in {
+    display: contents;
+  }
+}
+
+@layer phone {
+  .cv.m .rv-bar {
+    justify-content: space-between;
+    min-height: var(--hit);
+    margin: 0 0 var(--sp-1);
+  }
+
+  .cv.m .rv-toggle {
+    min-height: var(--hit);
+    min-width: var(--hit);
+    height: var(--hit);
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    justify-content: flex-end;
+  }
+
+  .cv.m .rv-bar.is-plain .rv-toggle {
+    background: transparent;
+    border-color: transparent;
+  }
+
+  .cv.m .rv-toggle-in {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--sp-1);
+    height: 32px;
+    padding: 0 var(--sp-3);
+    border: 1px solid var(--ui-line-strong);
+    border-radius: var(--ui-r-pill);
+    background: var(--ui-inset);
+    color: var(--ui-ink);
+    font-size: var(--fs-note);
+    font-weight: var(--fw-medium);
+    line-height: 1;
+  }
+
+  .cv.m .rv-bar.is-full .rv-toggle-in {
+    background: transparent;
+    border-color: var(--ui-line);
+    color: var(--ui-ink-2);
+  }
+
+  .cv.m .rv-toggle:active .rv-toggle-in {
+    background: var(--ui-hover-2);
+  }
+}

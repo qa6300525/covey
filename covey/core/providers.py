@@ -79,11 +79,12 @@ def gateway_providers(existing=()):
     """Synthesize a Provider for each ``(gateway, harness)`` pair across codex/claude/agy/dsh, skipping duplicates."""
     seen = {(p.harness, p.prefix) for p in existing if p.prefix}
     found = []
+    dsh = gateways.dsh_gateway()
     for gateway in gateways.all_gateways():
         access = gateway.access or f"{gateway.display} 个人密钥"
         for harness in gateway.harnesses:
             if harness == "dsh":
-                if gateway is gateways.dsh_gateway():
+                if gateway is dsh:
                     found.append(Provider(gateway.name, "dsh", "", "", access, menu=gateway.display))
             else:
                 if (harness, gateway.prefix) in seen:
@@ -147,11 +148,12 @@ def missing_gateway(harness, model, native=()) -> str:
             "或点任务卡上的“换配置”换一个模型")
 
 
-def provider_of(harness, model):
+def provider_of(harness, model, table=None):
     """The provider of ``harness``'s model ``model``: the one whose prefix it carries, else the Harness's own;
-    None for a Harness the table does not know."""
+    None for a Harness the table does not know. ``table``: ``providers()`` as a caller asking for many models (a model
+    menu) worked it out once; each call of it asks the plugin cache for the gateways and the ACP agents again."""
     own = None
-    for provider in providers():
+    for provider in providers() if table is None else table:
         if provider.harness != harness:
             continue
         if provider.prefix and str(model or "").startswith(provider.prefix):
@@ -161,25 +163,28 @@ def provider_of(harness, model):
     return own
 
 
-def own_account(harness, environ=None) -> tuple:
+def own_account(harness, environ=None, table=None) -> tuple:
     """The keys of ``harness``'s providers that are its own login's account (T786: one account, one provider on the menus):
     those an extension declares so (``own_login``: a relay or wrapper whose address Covey cannot see), then the gateways
-    core/same_account.py finds at the own login's address with its key; () for none."""
+    core/same_account.py finds at the own login's address with its key; () for none. ``table`` as ``provider_of``'s."""
     from covey.core import same_account
 
-    declared = tuple(p.key for p in providers() if p.harness == harness and p.prefix and p.own_login)
+    declared = tuple(p.key for p in (providers() if table is None else table)
+                     if p.harness == harness and p.prefix and p.own_login)
     return declared + tuple(name for name in same_account.folded(harness, environ) if name not in declared)
 
 
-def menu_name(provider, harness_title):
+def menu_name(provider, harness_title, table=None):
     """The provider as the 换配置 card's provider select names it: its own name, else its Harness's own login
     (Claude 自带) or, for DeepSeek Harness, which runs only its gateway's models, the gateway (``menu``). A Harness's own login
-    that is a gateway's account (core/same_account.py ``folded``) is named as that gateway: one account, one name."""
+    that is a gateway's account (core/same_account.py ``folded``) is named as that gateway: one account, one name.
+    ``table`` as ``provider_of``'s."""
     if provider is None:
         return harness_title
     if not provider.prefix:
-        names = own_account(provider.harness)
-        same = next((p for p in providers() if p.harness == provider.harness and p.key in names), None) if names else None
+        table = providers() if table is None else table
+        names = own_account(provider.harness, table=table)
+        same = next((p for p in table if p.harness == provider.harness and p.key in names), None) if names else None
         if same is not None and same is not provider:
             return same.menu or same.name or harness_title
     return provider.menu or provider.name or harness_title + " 自带"

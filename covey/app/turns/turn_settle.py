@@ -34,6 +34,7 @@ class TurnResult:
     limit: Any = None  # What a limit or fault said of itself (RunResult.limit): its reset, the rows it came as.
     failure_detail: str = ""  # The backend's own words for a failure (RunResult.failure_detail): a refusal's who and what.
     failure_said: str = ""  # What the Harness itself said of the failure (RunResult.backend_said), shown in 技术详情.
+    failure_error_id: str = ""  # The failed request's id (RunResult.backend_error_id), 技术详情's 报错号.
 
 
 def settle_turn(turn, result, ctx, job, *, sessions, session_id, revision, runtime, prefix):
@@ -156,6 +157,7 @@ def _settle_status(turn, result, job, outcome, reply, is_error):
     turn.outcome = outcome
     turn.failure_detail = str(getattr(result, "failure_detail", "") or "")
     turn.failure_said = str(getattr(result, "backend_said", "") or "")
+    turn.failure_error_id = str(getattr(result, "backend_error_id", "") or "")
     turn.limit = getattr(result, "limit", None)
     if outcome is not None:
         turn.status = outcome.job_status

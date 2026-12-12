@@ -11,6 +11,7 @@ import './m/board-settings.css';
 import { pref, setPref } from './lib';
 import { fmtTok, shortWhen } from './format';
 import { UsageBars } from './UsageBars';
+import { UsageReportStudio } from './UsageReportStudio';
 import { cachePct, dayWords, mmdd, perDay, tokText, weekWord, weekdayOf, xTicks } from './usageData';
 import {
   GROUPS, PRESETS, boundsOf, customRange, daysIn, isGroup, isOneDay, monthGrid, paramsOf, plainDetail, presetRange, presetWord,
@@ -332,6 +333,8 @@ export const UsagePanel: React.FC = () => {
   const d: UsageDetailResponse | null = pending ? null : detail ?? (u ? plainDetail(u) : null);
   return (
     <div className="us-col us-in">
+      <UsageReportStudio />
+      <h3 className="us-detail-head">用量明细</h3>
       {pending ? (
         <div className="us-skel" aria-busy="true" aria-label="正在读取用量">
           <p className="us-empty">正在读取用量…</p>

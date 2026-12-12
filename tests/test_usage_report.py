@@ -16,7 +16,7 @@ from unittest import mock
 
 from support import INHERITED_DATA_HOME
 from support.records import write_job
-from covey.app.panels import bot_menu, report_data, usage_report
+from covey.app.panels import bot_menu, report_data, report_view, usage_report
 from covey.app.web import web_sync as app_web_sync
 from covey.core import browser_env, job_archive, report_style, web_sync
 from covey.core.jobs import job_file
@@ -228,7 +228,7 @@ class SharedLibraryTest(unittest.TestCase):
         self.assertGreaterEqual(len(templates), 60)
         self.assertGreaterEqual(len(badges), 30)
         text = json.dumps(bank, ensure_ascii=False)
-        poster = usage_report.POSTER.read_text(encoding="utf-8")
+        poster = (report_style.ASSETS / "poster.js").read_text(encoding="utf-8")
         for kept in ("说好一个个来呢？", "四桌加一", "五桌缺一", "偷偷加了钟？", "正字", "凌晨也有晚高峰", "熬夜的是机器", "手上有个排"):
             self.assertTrue(kept in text, kept)
         self.assertIn("省心放手比", poster)  # The poster's own label, not a line to pick.
@@ -249,6 +249,18 @@ class SharedLibraryTest(unittest.TestCase):
             self.assertTrue(badge["when"], badge["id"])
             for field, _, _ in badge["when"]:
                 self.assertIn(field, facts, badge["id"])
+
+    def test_web_mirror_matches_shared_assets_byte_for_byte(self):
+        web_dir = Path(__file__).resolve().parents[1] / "web" / "client" / "src" / "cv" / "usage-report"
+        names = ("palettes.json", "copy.json", "poster.js")
+        self.assertEqual({path.name for path in report_style.ASSETS.iterdir() if path.is_file()}, set(names))
+        self.assertEqual({path.name for path in web_dir.iterdir() if path.is_file()}, set(names))
+        for name in names:
+            self.assertEqual(
+                (web_dir / name).read_bytes(),
+                (report_style.ASSETS / name).read_bytes(),
+                f"{name} differs from web mirror; run `cd web && node scripts/sync-usage-report.mjs`",
+            )
 
 
 class PickTest(unittest.TestCase):
@@ -310,6 +322,8 @@ class ReportTest(Base):
     def test_refresh_caches_six_periods_and_keeps_the_days_pick(self):
         latest = usage_report.refresh(self.state, NOW)
         self.assertEqual(set(latest["periods"]), set(report_data.PERIODS))
+        self.assertEqual(set(latest["views"]), {"daily", "daily_live", "weekly_7d"})
+        self.assertEqual(latest["views"]["weekly_7d"]["v"], 2)
         today = latest["periods"]["today"]
         self.assertEqual(today["edition"]["palette"]["id"], today["pick"]["palette"])
         self.assertEqual(usage_report.cached(self.state), json.loads(json.dumps(latest)))
@@ -317,13 +331,17 @@ class ReportTest(Base):
         self.assertEqual(again["periods"]["today"]["pick"], today["pick"])
         self.assertLess(len(json.dumps(latest, ensure_ascii=False).encode()), 64 * 1024)
 
-    def test_period_words(self):
-        self.assertEqual(usage_report.period_of("/report"), "today")
-        self.assertEqual(usage_report.period_of("/report 本周"), "week")
-        self.assertEqual(usage_report.period_of("/战报 30天"), "30d")
-        self.assertEqual(usage_report.period_of("/report 下周"), "")
-        self.assertIsNone(usage_report.period_of("/reports"))
-        self.assertIsNone(usage_report.period_of("看看 /report"))
+    def test_report_words(self):
+        Ask = usage_report.Ask
+        self.assertEqual(usage_report.asked("/report"), Ask("daily"))
+        self.assertEqual(usage_report.asked("/report 今日"), Ask("daily", live=True))
+        self.assertEqual(usage_report.asked("/report 本周"), Ask("weekly_7d"))
+        self.assertEqual(usage_report.asked("/战报 周报 换一张 隐藏姓名"), Ask("weekly_7d", reroll=True, hide_name=True))
+        self.assertEqual(usage_report.asked("/report 匿名 换一张"), Ask("daily", reroll=True, hide_name=True))
+        self.assertEqual(usage_report.asked("/report 上周"), Ask(""))  # Only the day and the last 7 days are left.
+        self.assertEqual(usage_report.asked("/战报 30天"), Ask(""))
+        self.assertIsNone(usage_report.asked("/reports"))
+        self.assertIsNone(usage_report.asked("看看 /report"))
 
     def event(self, text, **more):
         return {"chat_id": "oc_owner", "message_id": "om_1", "message_type": "text",
@@ -333,7 +351,7 @@ class ReportTest(Base):
         messenger = mock.Mock()
         messenger.send_image.return_value = "om_picture"
         voice = mock.Mock(safe_key=lambda key: key)
-        return usage_report.UsageReport(mock.Mock(log=mock.Mock()), messenger, voice), messenger
+        return usage_report.UsageReport(mock.Mock(log=mock.Mock()), messenger, voice, mock.Mock()), messenger
 
     def test_slash_report_is_the_owners_in_a_private_chat_only(self):
         feature, _ = self.feature()
@@ -341,8 +359,8 @@ class ReportTest(Base):
         owner, member = types.SimpleNamespace(owner=True, group=False), types.SimpleNamespace(owner=False, group=False)
         group = types.SimpleNamespace(owner=True, group=True)
         with mock.patch.object(threading, "Thread") as thread:
-            self.assertTrue(feature.handle_event(ctx, self.event("/report 上周"), owner))
-            self.assertEqual(thread.call_args.kwargs["args"][2], "last_week")
+            self.assertTrue(feature.handle_event(ctx, self.event("/report 周报 换一张"), owner))
+            self.assertEqual(thread.call_args.kwargs["args"][2], usage_report.Ask("weekly_7d", reroll=True))
             self.assertFalse(feature.handle_event(ctx, self.event("/report"), member))
             self.assertFalse(feature.handle_event(ctx, self.event("/report"), group))
             self.assertTrue(feature.handle_event(ctx, self.event("/report"), group, personal_group=True))
@@ -355,14 +373,14 @@ class ReportTest(Base):
         feature, messenger = self.feature()
         ctx = types.SimpleNamespace(state_dir=self.state, profile="p")
         png = self.state / "x.png"
-        with mock.patch.object(usage_report, "make", return_value=(png, {})) as make:
-            feature.reply(ctx, "oc_owner", "week", "om_1")
+        with mock.patch.object(usage_report, "make", return_value=(png, {"draw": {"motif": "m01"}})) as make:
+            feature.reply(ctx, "oc_owner", usage_report.Ask("weekly_7d"), "om_1")
         make.assert_called_once()
         self.assertEqual(messenger.send_image.call_args.args[:3], ("p", "oc_owner", png))
-        feature.reply(ctx, "oc_owner", "", "om_2")
-        self.assertIn("今日、昨日、本周", messenger.send_text.call_args.args[2])
+        feature.reply(ctx, "oc_owner", usage_report.Ask(""), "om_2")
+        self.assertIn("日报和近 7 天周报", messenger.send_text.call_args.args[2])
         with mock.patch.object(usage_report, "make", side_effect=usage_report.figure.FigureError("没有浏览器")):
-            feature.reply(ctx, "oc_owner", "today", "om_3")
+            feature.reply(ctx, "oc_owner", usage_report.Ask("daily", live=True), "om_3")
         self.assertIn("没有浏览器", messenger.send_text.call_args.args[2])
 
     def test_the_butlers_tool_sends_to_its_chat(self):
@@ -370,15 +388,22 @@ class ReportTest(Base):
         messenger.send_image.return_value = "om_picture"
         env = types.SimpleNamespace(chat=lambda: "oc_owner", state_dir=self.state, profile="p", messenger=messenger,
                                     voice=mock.Mock(), runtime=mock.Mock(log=mock.Mock()))
-        request = types.SimpleNamespace(id="r1", args={"period": "week", "seed": "abc"})
-        report = usage_report.build("week", NOW, report_data.scan(self.state, NOW), [], "abc")
-        with mock.patch.object(usage_report, "make", return_value=(self.state / "x.png", report)) as make:
+        request = types.SimpleNamespace(id="r1", args={"period": "weekly_7d", "reroll": True})
+        view = report_view.build(self.state, "weekly_7d", NOW, report_data.scan(self.state, NOW))
+        with mock.patch.object(usage_report, "make", return_value=(self.state / "x.png", view)) as make:
             answer = usage_report.send_tool(env, request)
-        self.assertEqual(make.call_args.kwargs["seed"], "abc")
+        self.assertEqual(make.call_args.args[1], usage_report.Ask("weekly_7d", reroll=True))
         self.assertTrue(answer["ok"], answer)
+        self.assertIn(view["label"], answer["text"])
+        self.assertIn(view["copy"]["caption"]["text"], answer["text"])
         self.assertEqual(messenger.send_image.call_args.args[1], "oc_owner")
-        bad = usage_report.send_tool(env, types.SimpleNamespace(id="r2", args={"period": "明年"}))
+        # An older session's period names still work; the ones taken out say what is left.
+        self.assertEqual(usage_report.tool_ask({"period": "today"}), usage_report.Ask("daily", live=True))
+        self.assertEqual(usage_report.tool_ask({"period": "7d", "live": True}), usage_report.Ask("weekly_7d"))
+        self.assertEqual(usage_report.tool_ask({"period": "daily", "hide_name": True}), usage_report.Ask("daily", hide_name=True))
+        bad = usage_report.send_tool(env, types.SimpleNamespace(id="r2", args={"period": "30d"}))
         self.assertFalse(bad["ok"])
+        self.assertIn("日报和近 7 天周报", bad["text"])
         self.assertIn("usage_report_send", usage_report.TOOLS)
 
     def test_slash_command_and_tool_are_declared(self):
@@ -386,7 +411,8 @@ class ReportTest(Base):
         self.assertIn("usage_report", {item.key for item in app_manifest.slash_commands()})
         self.assertEqual(app_manifest.slash_key("/战报"), "usage_report")
         spec = next(tool for tool in butler_tool_specs.TOOLS if tool["name"] == "usage_report_send")
-        self.assertEqual(spec["input_schema"]["properties"]["period"]["enum"], list(report_data.PERIODS))
+        self.assertEqual(spec["input_schema"]["properties"]["period"]["enum"], list(report_data.V2_PERIODS))
+        self.assertEqual(set(spec["input_schema"]["properties"]), {"period", "live", "reroll", "hide_name"})
 
 
 # The machine's Playwright, found as tests/test_browser_live.py finds it: tests do not inherit the data home.
@@ -401,17 +427,19 @@ class RenderTest(Base):
 
     def test_report_renders_a_full_size_png(self):
         for i in range(8):
-            self.put(turn(T0 + i * H, T0 + (i + 3) * H, input_tokens=1000, cache_read_tokens=900, output_tokens=100,
-                          tool_step_count=20))
+            self.put(turn(T0 + i * H, T0 + (i + 3) * H, tool_step_count=20))
         with mock.patch.object(usage_report.time, "time", return_value=NOW), \
                 mock.patch.object(browser_env, "playwright_python", return_value=SHOT_PYTHON), \
                 mock.patch.dict(os.environ, {"FONTCONFIG_FILE": "/etc/fonts/fonts.conf"}):
-            png, report = usage_report.make(self.state, "today")
-            self.assertEqual(usage_report.png_size(png), (1800, 3360))
-            self.assertGreater(png.stat().st_size, 100_000)
-            again, _ = usage_report.make(self.state, "today")
+            png, view = usage_report.make(self.state, usage_report.Ask("daily", live=True))
+            self.assertEqual(usage_report.png_size(png), (1200, 1640))
+            self.assertGreater(png.stat().st_size, 50_000)
+            again, _ = usage_report.make(self.state, usage_report.Ask("daily", live=True))
+            weekly, _ = usage_report.make(self.state, usage_report.Ask("weekly_7d", hide_name=True))
         self.assertEqual(again, png)
-        self.assertIn(report["pick"]["palette"], png.name)
+        self.assertTrue(png.name.startswith(f"daily-{view['date_key']}-"))
+        self.assertEqual(usage_report.png_size(weekly), (1200, 1640))
+        self.assertNotEqual(weekly, png)
 
 
 class WebItemTest(Base):
@@ -442,6 +470,7 @@ class WebItemTest(Base):
         item = sent[0]["items"][0]
         self.assertEqual((item["type"], item["key"]), ("settings", "usage_report"))
         self.assertEqual(set(item["data"]["periods"]), set(report_data.PERIODS))
+        self.assertEqual(set(item["data"]["views"]), {"daily", "daily_live", "weekly_7d"})
         self.assertLess(len(json.dumps(sent[0], ensure_ascii=False).encode()), 64 * 1024)
 
     def test_the_key_is_in_both_sides_lists(self):

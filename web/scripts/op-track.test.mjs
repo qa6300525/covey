@@ -555,6 +555,55 @@ test('夜间自动推进「先等我」（hold_auto）：不删题不改话题�
   assert.equal(exp({ turns: { topic: { key: 't1' }, turns: [], question: { token: 'tok1', state: 'open' } } }), true);
 });
 
+test('自动推进反悔动作（stop_auto / override_auto）：不造假回答气泡、不删题、同步刷新 settings 与 turns 并正确收敛', async () => {
+  const P = await import('../client/src/data/pendingOps.ts');
+  const W = await import('../client/src/cv/opWords.ts');
+  const stopBody = { op_id: 'sa1', kind: 'answer', topic_key: 't1', payload: { token: 'tok1', stop_auto: true } };
+  const ovBody = { op_id: 'oa1', kind: 'answer', topic_key: 't1', payload: { token: 'tok1', override_auto: true } };
+
+  assert.equal(K.answerAct(stopBody), 'stop_auto');
+  assert.equal(K.answerAct(ovBody), 'override_auto');
+  assert.equal(K.priorAnswer([{ op_id: 'sa1', seq: 1, kind: 'answer', state: 'done', payload: stopBody.payload }], 'tok1'), null);
+  assert.equal(K.priorAnswer([{ op_id: 'oa1', seq: 2, kind: 'answer', state: 'done', payload: ovBody.payload }], 'tok1'), null);
+
+  assert.equal(P.buildIntentFromOutbox(stopBody, { includeAnswerBubble: true }).type, 'other', 'stop_auto 不应乐观插入用户回答气泡');
+  assert.equal(P.buildIntentFromOutbox(ovBody, { includeAnswerBubble: true }).type, 'other', 'override_auto 不应乐观插入用户回答气泡');
+  assert.match(W.opLine({ kind: 'answer', payload: stopBody.payload, state: 'done', message: '' }), /^停下来：/u);
+  assert.match(W.opLine({ kind: 'answer', payload: ovBody.payload, state: 'done', message: '' }), /^改选：/u);
+  assert.equal(
+    W.opLine({ kind: 'answer', payload: stopBody.payload, state: 'done', message: '已停下来：这次自动推进对应的续跑已停止' }),
+    '已停下来：这次自动推进对应的续跑已停止',
+    '有后端回执时直接展示回执，不叠“停下来：已停下来：”重复前缀',
+  );
+  assert.equal(
+    W.opLine({ kind: 'answer', payload: ovBody.payload, state: 'done', message: '已重开问题卡，请重新选择' }),
+    '已重开问题卡，请重新选择',
+  );
+  assert.match(W.opLine({ kind: 'answer', payload: stopBody.payload, state: 'failed', message: '已经停下了' }), /^停下来：没办成：/u);
+
+  const snap = {
+    topics: [{ key: 't1', state: '在做', tone: 'running' }],
+    projects: [],
+    questions: [{ token: 'tok1', topic_key: 't1', state: 'answered' }],
+  };
+  assert.equal(K.applyOptimistic(snap, stopBody), null);
+  assert.equal(K.applyOptimistic(snap, ovBody), null);
+
+  const stopPlan = K.pullPlan(stopBody, false);
+  assert.ok(stopPlan.all.some((p) => p.t === 'settings'), '停下来回执后应刷新设置页近期自动推进账本');
+  assert.ok(stopPlan.all.some((p) => p.t === 'turns' && p.key === 't1'));
+
+  const stopExp = K.expectation(stopBody, new Set());
+  assert.ok(stopExp);
+  assert.equal(stopExp({ turns: { topic: { key: 't1' }, turns: [], question: { token: 'tok1', state: 'answered', auto_control: { can_stop: true } } } }), false);
+  assert.equal(stopExp({ turns: { topic: { key: 't1' }, turns: [], question: { token: 'tok1', state: 'answered', auto_control: { can_stop: false } } } }), true);
+
+  const ovExp = K.expectation(ovBody, new Set());
+  assert.ok(ovExp);
+  assert.equal(ovExp({ turns: { topic: { key: 't1' }, turns: [], question: { token: 'tok1', state: 'answered', auto_control: { can_override: true } } } }), false);
+  assert.equal(ovExp({ turns: { topic: { key: 't1' }, turns: [], question: { token: 'tok-new', state: 'open' } } }), true);
+});
+
 test('IM 二批只读与互动动作不触发插件列表重拉（PLUGIN_NO_PULL_ACTIONS）', () => {
   for (const action of ['im_merge_forward', 'im_emojis', 'im_read_state', 'im_forward', 'im_recall', 'im_edit', 'im_chat_resources']) {
     const plan = K.pullPlan({ kind: 'plugin_op', payload: { plugin_id: 'demo_im', action } });

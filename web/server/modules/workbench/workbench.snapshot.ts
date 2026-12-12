@@ -12,6 +12,7 @@ import {
   TURN_EVENTS,
   TURN_SOURCES,
   TURNS_LIMIT_MAX,
+  type AutoControl,
   type BriefAction,
   type ChecklistItem,
   type CollabView,
@@ -58,9 +59,11 @@ import {
   snapshotRoomReadSql,
   type UnreadTopicInput,
 } from './workbench.room-read';
+import { autoControlOf } from './workbench.shapes';
 import {
-  actionsOf, answersOf, asksOf, backgroundOf, bgCommandsOf, chatOf, checklistOf, configOf, criteriaOf, deliveryOf, failureOf, gapsOf, gistOf, handoverOf, harnessActionsOf, noteMetaOf, opsOf, outsideOf, ownerSendOf, progressOf,
-  projectNotesOf, progressNotesOf, queuedJobsOf, quoteOf, reposOf, revisitOf, sessionOf, starterOf, topicViewOf, wakeOf, workerFailoverOf,
+  actionsOf, answersOf, asksOf, autoWakeOf, backgroundOf, bgCommandsOf, boundSchedulesOf, chatOf, checklistOf, configOf, criteriaOf, deliveryOf, failureOf, gapsOf, gistOf, handoverOf, harnessActionsOf, noteMetaOf, opsOf, outsideOf, ownerSendOf, progressOf,
+  projectNotesOf, progressNotesOf, queuedJobsOf, quoteOf, reposOf, revisitOf, sessionOf, starterOf, topicViewOf, turnAttachmentsOf, wakeOf,
+  workerFailoverOf,
 } from './workbench.shapes';
 import { arr, asRows, clipBody, jsonRows, missingColumn, missingTable, nodeStateName, num, obj, oneLine, safeJson, setHash, str, unescapeHtml, verOf } from './workbench.util';
 
@@ -112,6 +115,7 @@ interface SnapTopicRow {
   config: unknown;
   revisit: unknown;
   bg_commands?: unknown;
+  bound_schedules?: unknown;
   owner_send: unknown;
   session: unknown;
   pinned_at: number | string | null;
@@ -267,7 +271,7 @@ function snapTopicsSql(preview: number, compact: boolean, withVer = true, withLa
   ${repos} as repos,
   t.data->'chat' as chat, t.data->'started_by' as started_by, t.data->'ops' as ops, t.data->'outside' as outside,
   t.data->>'harness_title' as harness_title, t.data->>'provider_name' as provider_name, ${actions} as harness_actions, ${queuedJobs} as queued_jobs, ${queuedTotal} as queued_total,
-  t.data->'revisit' as revisit, t.data->'bg_commands' as bg_commands, t.data->'owner_send' as owner_send, t.data->'note_meta' as note_meta, t.data->'delivery_state' as delivery_state, t.data->'worker_failover' as worker_failover, t.data->>'node' as node, t.data->'councils' as councils, ${session} as session, r.data as rdata
+  t.data->'revisit' as revisit, t.data->'bg_commands' as bg_commands, t.data->'bound_schedules' as bound_schedules, t.data->'owner_send' as owner_send, t.data->'note_meta' as note_meta, t.data->'delivery_state' as delivery_state, t.data->'worker_failover' as worker_failover, t.data->>'node' as node, t.data->'councils' as councils, ${session} as session, r.data as rdata
   from topics t left join lateral (
     ${latestLateral}
   ) l on true
@@ -407,6 +411,9 @@ function topicExtras(r: SnapTopicRow): Partial<SnapshotTopic> {
   // v77：本机长命令列表（带 os.stat 日志活跃度与 can_stop）
   const bgCommands = bgCommandsOf(r.bg_commands);
   if (bgCommands) out.bg_commands = bgCommands;
+  // 绑定到本话题或近期驱动过本话题的周期任务
+  const boundSchedules = boundSchedulesOf(r.bound_schedules);
+  if (boundSchedules) out.bound_schedules = boundSchedules;
   const drafts = ownerSendOf(r.owner_send);
   if (drafts) out.owner_send = drafts;
   // v47 / v71 会话状态：管家、负责人与普通话题均透传
@@ -428,6 +435,9 @@ function turnExtras(d: Record<string, unknown>): Partial<TurnView> {
   const answers = answersOf(d.answers);
   const failure = failureOf(d.failure);
   if (answers) out.answers = answers;
+  // v100：回答这一轮带的附件摘要行
+  const attachments = turnAttachmentsOf(d.attachments);
+  if (attachments) out.attachments = attachments;
   if (failure) out.failure = failure;
   if (d.by === 'owner' || d.by === 'lead' || d.by === 'butler' || d.by === 'member' || d.by === 'auto') out.by = d.by;
   // v61：群里的同事说的那一行带名字（不知道时为空串）
@@ -467,6 +477,8 @@ function turnExtras(d: Record<string, unknown>): Partial<TurnView> {
   // v78：这一轮是谁起的（source）、是不是 Covey 自己起的（auto），事件行的小类（event）；只放行认得的值
   if (typeof d.source === 'string' && (TURN_SOURCES as readonly string[]).includes(d.source)) out.source = d.source as TurnSource;
   if (d.auto === true) out.auto = true;
+  const autoWake = autoWakeOf(d.auto_wake);
+  if (autoWake) out.auto_wake = autoWake;
   if (typeof d.event === 'string' && (TURN_EVENTS as readonly string[]).includes(d.event)) out.event = d.event as TurnEvent;
   // 管家同时做几件事时其余并行槽位的行并在管家这一个对话里：第几路、那一路里的第几条
   if (typeof d.track === 'number' && Number.isInteger(d.track) && d.track >= 1 && d.track <= 32) out.track = d.track;
@@ -593,6 +605,7 @@ function turnImages(v: unknown): TurnImage[] {
 export function questionView(q: QuestionRow): QuestionView {
   const d: Record<string, unknown> = obj(q.data);
   const ver: number = verOf(q.ver);
+  const autoControl: AutoControl | undefined = autoControlOf(d.auto_control);
   return {
     token: q.key,
     topic_key: q.topic_key,
@@ -604,6 +617,9 @@ export function questionView(q: QuestionRow): QuestionView {
     delegatable: d.delegatable === true,
     ...(typeof d.auto_advance_at === 'number' ? { auto_advance_at: d.auto_advance_at } : {}),
     ...(d.auto_advance_mode === 'night' || d.auto_advance_mode === 'busy' ? { auto_advance_mode: d.auto_advance_mode } : {}),
+    ...(d.auto_advance_level === 'light' || d.auto_advance_level === 'standard' || d.auto_advance_level === 'trust'
+      ? { auto_advance_level: d.auto_advance_level } : {}),
+    ...(typeof d.auto_advance_label === 'string' && d.auto_advance_label ? { auto_advance_label: d.auto_advance_label } : {}),
     ...(typeof d.auto_advance_hint === 'string' && d.auto_advance_hint ? { auto_advance_hint: d.auto_advance_hint } : {}),
     ...(d.auto_advance_holdable === true ? { auto_advance_holdable: true } : {}),
     ...(typeof d.closed_by === 'string' && d.closed_by ? { closed_by: d.closed_by } : {}),
@@ -613,6 +629,7 @@ export function questionView(q: QuestionRow): QuestionView {
     ...(typeof d.project_key === 'string' && d.project_key ? { project_key: d.project_key } : {}),
     ...(typeof d.topic_number === 'number' && d.topic_number > 0 ? { topic_number: d.topic_number } : {}),
     ...(typeof d.source_topic_key === 'string' && d.source_topic_key ? { source_topic_key: d.source_topic_key } : {}),
+    ...(autoControl ? { auto_control: autoControl } : {}),
     ...(ver > 0 ? { ver } : {}),
   };
 }

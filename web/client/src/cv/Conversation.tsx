@@ -27,7 +27,9 @@ import { queueEnterHint } from './composerText';
 import { ConfigBar } from './ConfigBar';
 import { CouncilCard } from './CouncilCard';
 import { CouncilLauncherModal, familyOfModel, type SortedCouncilModel } from './CouncilPicker';
-import { composerWords, useQuestionForm } from './Question';
+import { useQuestionForm } from './Question';
+import { QuestionAsideBanner, QuestionYieldBar } from './QuestionInput';
+import { questionAttachmentsSupported, questionAttKey } from './questionForm';
 import { ctxLimitOk, harnessTitle, queuedWords, steerQueues } from './lib';
 import {
   isFailedTurn,
@@ -92,7 +94,7 @@ import { groupTurns, knownKey, mentionInfo, roomCollabs, topicRows, type Group, 
 import { UnreadLine, LivePill, ContextMeter, PendingList, QuestionSlot, chatMarks, usePageVisible } from './ConvBits';
 import { QueuedBubbles } from './QueuedBubbles';
 import { canDo } from './webOps';
-import { buildFeedRows, keepClusterKeys, rowHasTurnKey, rowMatchesTarget, type FeedRow } from './feedRows';
+import { buildFeedRows, keepClusterKeys, rowHasTurnKey, rowMatchesTarget, type ActRowItem, type FeedRow } from './feedRows';
 import { FoldContext, foldScope, type FoldScope } from './foldMemory';
 import { ActCluster, ActRow } from './ActRow';
 import { artifactRefKey } from './docRoute';
@@ -104,9 +106,9 @@ import { FeedAnchor } from './FeedAnchor';
 import { groupKey, isHlMatch, useFeedWindow, type HlTarget } from './useFeedWindow';
 import { useConvRoute } from './useConvRoute';
 import { useConvStop } from './useConvStop';
-import { scrollBehavior } from './scrollMotion';
 import { TurnActionsCtx, syncTopicStatusIndex } from './AnswerFoot';
 import { ExcerptFloat } from './Md';
+import { pairTopicWakeTriggers } from './autoWake';
 import type { ShareRound, ShareSpeaker } from './shareFormat';
 
 const ShareModalLazy = React.lazy(() => import('./ShareModal').then((m) => ({ default: m.ShareModal })));
@@ -156,6 +158,8 @@ export const Conversation: React.FC<{
   lead?: React.ReactNode;
   /** 滚动区最下面的内容（手机与窄屏话题记忆，异步加载完成时不推动上方消息） */
   tail?: React.ReactNode;
+  /** 输入框上方常驻紧凑区（话题页自动拉起 / 后台守候条），不进滚动流、不与 .feed-dock 重叠 */
+  composerLead?: React.ReactNode;
   /** 输入框下面那行小字；不给就是上下文 */
   extra?: React.ReactNode;
   /** 话题页：输入框下沿的配置栏（换配置） */
@@ -189,7 +193,7 @@ export const Conversation: React.FC<{
   composerAppendSignal?: { id: number; topicKey?: string; text: string } | null;
   /** 房间或过滤态暂无消息时的可操作空态 */
   empty?: React.ReactNode;
-}> = ({ topicKey, mode, who = '', placeholder, butler = false, head, lead, tail, empty, extra, config, onUserScroll, launch, room, hold = false, readonly, inviteSignal = 0, mobileModelLabel, mobileModelTo, onNoteExcerpt, composerAppendSignal }) => {
+}> = ({ topicKey, mode, who = '', placeholder, butler = false, head, lead, tail, composerLead, empty, extra, config, onUserScroll, launch, room, hold = false, readonly, inviteSignal = 0, mobileModelLabel, mobileModelTo, onNoteExcerpt, composerAppendSignal }) => {
   const desktop: boolean = useIsDesktop();
   const { data: snap } = useSnapshot();
   const snapLive: boolean = useSnapshotLive();
@@ -346,6 +350,7 @@ export const Conversation: React.FC<{
   const escLastRef = useRef<number>(0);
   const escTimerRef = useRef<number>(0);
   const lastStoppedJobIdRef = useRef<string>('');
+  const pendingComposerTaskRef = useRef<(() => void) | null>(null);
   const mountedRef = useRef<boolean>(true);
   const topicKeyRef = useRef<string>(topicKey);
   topicKeyRef.current = topicKey;
@@ -363,6 +368,7 @@ export const Conversation: React.FC<{
     setEscArmed(false);
     escLastRef.current = 0;
     lastStoppedJobIdRef.current = '';
+    pendingComposerTaskRef.current = null;
     recallingQueueJobsRef.current.clear();
     if (escTimerRef.current) {
       window.clearTimeout(escTimerRef.current);
@@ -533,6 +539,15 @@ export const Conversation: React.FC<{
     prevFeedRows.current = kept;
     return kept;
   }, [shown, mode, room, topicKey, butlerKey, snap, collabMap, replyMap]);
+  const topicWakePaired = useMemo(
+    () => (mode === 'topic'
+      ? pairTopicWakeTriggers(feedRows, {
+          isHighlighted: (r: ActRowItem) => rowMatchesTarget(r, hl, focusCollab),
+          unreadLineKey: lineKey,
+        })
+      : null),
+    [mode, feedRows, hl, focusCollab, lineKey],
+  );
   // 你点开、收起的动态组、单条动态、执行过程、产物明细按页记住（cv/foldMemory.ts）：重挂、进二级页再回来都照旧
   const foldPage: string = `${isActivityRoom ? 'activity' : roomKind}:${topicKey}`;
   const fold: FoldScope = useMemo(() => foldScope(foldPage), [foldPage]);
@@ -564,18 +579,46 @@ export const Conversation: React.FC<{
     [topicIsButler, topicIsLead, topicLeadAvatar, topicNumber],
   );
 
-  // 有题在等时底部输入框就是回答
+  // 有题在等时由上方问题卡内直接作答，底栏退让成轻条（点“先聊别的”才恢复底栏按独立消息发）
   const asking = question && isOpenQuestion(question) ? question : null;
   const answering: boolean = !readonly && !butler && !!asking && asking.questions.length > 0 && !form.locked;
+  const [chatAsideToken, setChatAsideToken] = useState<string>('');
+  const [questionFolded, setQuestionFolded] = useState<boolean>(false);
+  const askingToken: string = asking?.token ?? '';
+  useEffect(() => {
+    setQuestionFolded(false);
+  }, [askingToken]);
+  const chatAside: boolean = Boolean(askingToken && chatAsideToken === askingToken);
+  const showQuestionYield: boolean = answering && !chatAside && !questionFolded;
+  const yieldStateRef = useRef<{ active: boolean; token: string }>({ active: showQuestionYield, token: askingToken });
+  yieldStateRef.current = { active: showQuestionYield, token: askingToken };
+  const openComposerAndRun = useCallback((task: () => void): void => {
+    if (yieldStateRef.current.active && yieldStateRef.current.token) {
+      pendingComposerTaskRef.current = task;
+      setChatAsideToken(yieldStateRef.current.token);
+      return;
+    }
+    task();
+  }, []);
+  const canAttachQuestion: boolean = questionAttachmentsSupported(webContract) && !readonly;
   const waiting: boolean = !!asking || Boolean(topicView?.waiting);
   const { stop: rawStop, stopping, stopLabel, stopTitle } = useConvStop({ topicKey, room, turns: ownTurns, running: stoppable || readonlyStoppable, outbox: ownOutbox, topic, targetJobId: liveJobId });
   // 正在停掉当前轮时立即剥离旧 target_job_id，防止随后发出的补充撞上已结束任务报红字；纯管家页同样支持精确补充
   const steerTargetJobId: string = !isActivityRoom && !answering && !stopping && !(waiting && !isLeadTopic(topic)) && !steerQueues(topic, running)
     ? liveJobId
     : '';
-  const { route, onText, putQuote, quoteOf, sel, setSel, focusComposer, replyCollab, onMouseUp, askSelection, canQueue: routeCanQueue, isMentionOpen, activityTargetLabel } = useConvRoute({
-    room, topicKey, mode, butler, topic, answering, snap, butlerKey, collabs, collabMap, maxSeq, input, roomTurns, targetJobId: steerTargetJobId, paneActive,
+  const { route, onText, putQuote, quoteOf, sel, setSel, replyCollab, onMouseUp, askSelection, canQueue: routeCanQueue, isMentionOpen, activityTargetLabel } = useConvRoute({
+    room, topicKey, mode, butler, topic, answering: showQuestionYield, onRequestComposer: openComposerAndRun, snap, butlerKey, collabs, collabMap, maxSeq, input, roomTurns, targetJobId: steerTargetJobId, paneActive, fold,
   });
+  const routeOpsRef = useRef({ askSelection, quoteOf, putQuote, replyCollab, onText });
+  routeOpsRef.current = { askSelection, quoteOf, putQuote, replyCollab, onText };
+  useEffect(() => {
+    if (showQuestionYield || readonly) return;
+    const task = pendingComposerTaskRef.current;
+    if (!task) return;
+    pendingComposerTaskRef.current = null;
+    task();
+  }, [showQuestionYield, readonly]);
   const onScroll = (): void => {
     if (!box.current) return;
     if (sel) setSel(null);
@@ -742,7 +785,10 @@ export const Conversation: React.FC<{
           : '原消息含文件附件，需重新添加',
       );
     }
-    window.requestAnimationFrame(() => input.current?.focus());
+    openComposerAndRun(() => {
+      if (merged !== cur) routeOpsRef.current.onText(merged);
+      window.requestAnimationFrame(() => input.current?.focus());
+    });
     return !keepFailedBubble;
   };
   const stopAndRecall = (): void => {
@@ -911,25 +957,29 @@ export const Conversation: React.FC<{
 
   const prevInviteRef = useRef<number>(inviteSignal);
   useEffect(() => {
-    if (inviteSignal <= prevInviteRef.current) return;
+    if (inviteSignal <= prevInviteRef.current || readonly) return;
     prevInviteRef.current = inviteSignal;
-    const curText: string = getDraft(topicKey);
-    input.current?.insert(curText && !/\s$/u.test(curText) ? ' @' : '@');
-  }, [inviteSignal, topicKey]);
+    openComposerAndRun(() => {
+      const curText: string = getDraft(topicKey);
+      input.current?.insert(curText && !/\s$/u.test(curText) ? ' @' : '@');
+    });
+  }, [inviteSignal, readonly, topicKey, openComposerAndRun]);
 
   const prevAppendIdRef = useRef<number>(0);
   useEffect(() => {
     if (!composerAppendSignal || composerAppendSignal.id <= prevAppendIdRef.current || readonly) return;
     if (composerAppendSignal.topicKey && composerAppendSignal.topicKey !== topicKey) return;
     prevAppendIdRef.current = composerAppendSignal.id;
-    const curText: string = getDraft(topicKey);
-    const merged: string = appendToDraftMarkdown(curText, composerAppendSignal.text);
-    if (input.current) input.current.setValue(merged);
-    else setDraft(topicKey, merged);
-    onText(merged);
-    window.requestAnimationFrame(() => input.current?.focus());
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [composerAppendSignal, readonly, topicKey]);
+    const appendText: string = composerAppendSignal.text;
+    openComposerAndRun(() => {
+      const curText: string = getDraft(topicKey);
+      const merged: string = appendToDraftMarkdown(curText, appendText);
+      if (input.current) input.current.setValue(merged);
+      else setDraft(topicKey, merged);
+      routeOpsRef.current.onText(merged);
+      window.requestAnimationFrame(() => input.current?.focus());
+    });
+  }, [composerAppendSignal, readonly, topicKey, openComposerAndRun]);
 
   const noteExcerptCtxValue = useMemo(
     () => (onNoteExcerpt ? { onExcerpt: onNoteExcerpt } : null),
@@ -944,9 +994,12 @@ export const Conversation: React.FC<{
     toQuestion(paneRoot.current);
   }, [paneRoot]);
   const stableAnswerHere = useCallback((): void => {
+    setChatAsideToken('');
     setQuestionExpandSignal((n: number) => n + 1);
   }, []);
-  const stableClearComposer = useCallback((): void => input.current?.clear(), []);
+  const stableQuestionSubmitted = useCallback((): void => {
+    setChatAsideToken('');
+  }, []);
   const locationKeyRef = useRef<string>(location.key);
   locationKeyRef.current = location.key;
   const stableJump = useCallback((seq: number, tk?: string): void => {
@@ -981,7 +1034,7 @@ export const Conversation: React.FC<{
   const recentOps: OutboxView[] = useMemo(() => {
     const next: OutboxView[] = ownOutbox
       .filter((o: OutboxView) => o.kind !== 'say' && o.kind !== 'seen' && o.kind !== 'settings' && o.kind !== 'steps_fetch' && o.kind !== 'share_doc' && o.kind !== 'queue_edit' && o.kind !== 'note_op' && o.kind !== 'artifact_fetch' && o.kind !== 'browser_op')
-      .filter((o: OutboxView) => !(o.kind === 'answer' && o.payload?.aside !== true && o.payload?.restore !== true && o.payload?.hold_auto !== true))
+      .filter((o: OutboxView) => !(o.kind === 'answer' && o.payload?.aside !== true && o.payload?.restore !== true && o.payload?.hold_auto !== true && o.payload?.stop_auto !== true && o.payload?.override_auto !== true))
       .filter((o: OutboxView) => (isOutboxDone(o) ? (ageMs(o.created_at) ?? 0) < 60000 : isOutboxFailed(o) ? (ageMs(o.created_at) ?? 0) < 30 * 60000 : true))
       .slice(0, 3);
     const prev: OutboxView[] = prevRecentOpsRef.current;
@@ -1008,30 +1061,63 @@ export const Conversation: React.FC<{
     );
   }
   const queued: { placeholder: string; hint: string } | null = !waiting && steerQueues(topic, running) ? queuedWords(topicWho, desktop) : null;
-  const canQueueSend: boolean = ((webContract ?? 0) >= 72 || queuedJobs.length > 0) && !readonly && !answering && !(waiting && !isLeadTopic(topic))
-    && !isActivityRoom && routeCanQueue;
-  const autoQueue: boolean = !readonly && !answering && !(waiting && !isLeadTopic(topic))
-    && !isActivityRoom && routeCanQueue && steerQueues(topic, running);
+  const asideQueueChat: boolean = Boolean(
+    answering && !isLeadTopic(topic) && (webContract ?? 0) >= 72 && !isActivityRoom && routeCanQueue,
+  );
+  const canQueueSend: boolean = (
+    ((webContract ?? 0) >= 72 || queuedJobs.length > 0) && !readonly && !answering && !(waiting && !isLeadTopic(topic))
+    && !isActivityRoom && routeCanQueue
+  ) || asideQueueChat;
+  const autoQueue: boolean = (
+    !readonly && !answering && !(waiting && !isLeadTopic(topic))
+    && !isActivityRoom && routeCanQueue && steerQueues(topic, running)
+  ) || asideQueueChat;
   const canQueueDelivery: boolean = canQueueSend && (running || stopping || queuedNow || queuedJobs.length > 0);
+  const effectiveQueueDelivery: boolean = canQueueDelivery || asideQueueChat;
   const canQueueAction: boolean = canQueueSend && running && !stopping && !autoQueue;
   const steerOnSend: boolean = !readonly && !isActivityRoom && running && !stopping && !autoQueue && !answering && !(waiting && !isLeadTopic(topic)) && routeCanQueue;
-  const queueBubbleOn: boolean = showQueuedBubbles && (canQueueDelivery || autoQueue || queuedNow || queuedJobs.length > 0);
+  const queueBubbleOn: boolean = showQueuedBubbles && (effectiveQueueDelivery || autoQueue || queuedNow || queuedJobs.length > 0);
   const canEditQueue: boolean = !readonly && topicAllows(topic, 'say') && canDo(webOps, 'queue_edit');
   const canStopAndRecall: boolean = running && !stopping && !readonly && !isActivityRoom && !answering
     && Boolean(extractRecallFromRound(ownTurns, topicKey, liveJobId, getPending(topicKey)));
   const copyQueuedToComposer = (text: string): void => {
-    if (input.current) input.current.setValue(text);
-    else setDraft(topicKey, text);
-    window.requestAnimationFrame(() => input.current?.focus());
+    openComposerAndRun(() => {
+      if (input.current) input.current.setValue(text);
+      else setDraft(topicKey, text);
+      routeOpsRef.current.onText(text);
+      window.requestAnimationFrame(() => input.current?.focus());
+    });
   };
-  const restorePendingToComposer = (p: Pending): boolean =>
-    fillRecallToComposer({
+  const restorePendingToComposer = (p: Pending): boolean => {
+    if (p.kind === 'answer' && asking && p.answerToken === asking.token) {
+      const recalledText: string = restorePendingDraftText(p);
+      if (recalledText) form.restoreDraft(recalledText);
+      let keepFailedBubble = false;
+      if (canAttachQuestion && (p.files?.length || p.reuseImages?.length)) {
+        const restoreRes = restoreDraftAttachments(questionAttKey(topicKey, asking.token), {
+          files: p.files,
+          reuseImages: p.reuseImages,
+        });
+        const feedback = planRestoreAttachmentsFeedback(restoreRes, {
+          maxFiles: UPLOAD_MAX_FILES,
+          source: 'failed',
+        });
+        keepFailedBubble = feedback.keepFailedBubble;
+        if (feedback.limitNotice) toast.warning(feedback.limitNotice);
+      }
+      if (!keepFailedBubble) removePending(topicKey, [p.id]);
+      setChatAsideToken('');
+      setQuestionExpandSignal((n: number) => n + 1);
+      return !keepFailedBubble;
+    }
+    return fillRecallToComposer({
       source: 'failed',
       text: restorePendingDraftText(p),
       ...(p.files?.length ? { files: p.files } : {}),
       ...(p.reuseImages?.length ? { reuseImages: p.reuseImages } : {}),
       pendingId: p.id,
     });
+  };
   const canRetryAnswer = (p: Pending): boolean =>
     p.kind === 'answer' && !!p.answerPayload && !!question && question.token === p.answerToken && isOpenQuestion(question);
   const resendPlanOf = (p: Pending) => buildResendPlan(
@@ -1048,7 +1134,8 @@ export const Conversation: React.FC<{
     },
   );
   const canResendPending = (p: Pending): boolean => canRetryAnswer(p) || Boolean(resendPlanOf(p));
-  const canRestorePending = (p: Pending): boolean => p.kind !== 'answer' || restorePendingDraftText(p).length > 0;
+  const canRestorePending = (p: Pending): boolean =>
+    p.kind !== 'answer' || restorePendingDraftText(p).length > 0 || Boolean(p.files?.length || p.reuseImages?.length);
   const resendLabelFor = (p: Pending): string =>
     canRetryAnswer(p) ? '重新提交' : (resendPlanOf(p)?.mode === 'steer' ? '作为补充再发' : '按新一轮发送');
   /** 重发失败的这句；网络报错未确认时沿用原 op_id 防重复执行，明确被服务端拒收时才换新 op_id；返回真的发出去了没有 */
@@ -1207,19 +1294,6 @@ export const Conversation: React.FC<{
     fillRecallToComposer(hit, { warnFiles: hit.source === 'stopped' });
     return true;
   };
-  const answerFromComposer = (value: string): boolean => {
-    if (form.complete(value)) {
-      form.submit(value);
-      return true;
-    }
-    form.nudge();
-    window.requestAnimationFrame(() => {
-      const panel: HTMLElement | null = askEl.current ?? paneRoot.current?.querySelector<HTMLElement>('[data-question-anchor="1"]') ?? null;
-      (panel?.querySelector<HTMLElement>('[data-missing="1"]') ?? panel)?.scrollIntoView({ block: 'center', behavior: scrollBehavior() });
-    });
-    if (form.missing) toast.message(`还差 ${form.missing} 题没答：答完，或写一句补充说明再提交`);
-    return false;
-  };
 
   // 行组件缓存：头像、失败块、交给谁、引用回调按内容缓存成同一个对象，没变的行不重画
   const els = elCache.current;
@@ -1265,9 +1339,9 @@ export const Conversation: React.FC<{
     return entry.fn;
   };
   actRef.current = {
-    quoteOf,
-    putQuote,
-    replyCollab,
+    quoteOf: (t: RoomTurn) => openComposerAndRun(() => routeOpsRef.current.quoteOf(t)),
+    putQuote: (q: QuoteRef) => openComposerAndRun(() => routeOpsRef.current.putQuote(q)),
+    replyCollab: (t: RoomTurn, c: CollabView | undefined) => openComposerAndRun(() => routeOpsRef.current.replyCollab(t, c)),
     fillRecall: (draft: RecallDraft) => {
       fillRecallToComposer(draft, { warnFiles: true });
     },
@@ -1359,15 +1433,22 @@ export const Conversation: React.FC<{
             </div>
           ) : null}
           {(hold ? NO_ROWS : feedRows).map((row: FeedRow, ri: number, list: FeedRow[]) => {
+            if (topicWakePaired?.skipKeys.has(row.key)) return null;
             const ts: number | null = row.at;
             const curDay: string = ts ? dayKey(ts) : '';
-            const prevTs: number | null = ri > 0 ? list[ri - 1].at : null;
+            let prevTs: number | null = null;
+            for (let pi = ri - 1; pi >= 0; pi -= 1) {
+              if (!topicWakePaired?.skipKeys.has(list[pi].key)) {
+                prevTs = list[pi].at;
+                break;
+              }
+            }
             const prevDay: string = prevTs ? dayKey(prevTs) : '';
-            const showDateSep: boolean = !!curDay && ((ri > 0 && curDay !== prevDay) || (ri === 0 && curDay !== dayKey(now)));
+            const showDateSep: boolean = !!curDay && ((prevTs !== null && curDay !== prevDay) || (prevTs === null && curDay !== dayKey(now)));
             const daySep: React.ReactNode = showDateSep && ts ? (
               <div className="daysep" role="separator" data-testid="conv-daysep">{dateDividerLabel(ts, now)}</div>
             ) : null;
-            const line: React.ReactNode = lineKey && rowHasTurnKey(row, lineKey) ? <UnreadLine /> : null;
+            const line: React.ReactNode = (lineKey && rowHasTurnKey(row, lineKey)) || topicWakePaired?.transferredLineDialogKey === row.key ? <UnreadLine /> : null;
 
             // 分支 1：单条动作行
             if (row.kind === 'act') {
@@ -1464,6 +1545,7 @@ export const Conversation: React.FC<{
                     liveTopic={g.agent && isRunningTurn(g.agent) ? topic : undefined}
                     replyRef={g.agent ? replyMap.get(g.agent.key) : undefined}
                     autoReport={row.autoReport}
+                    wakeTrigger={topicWakePaired?.triggerByDialogKey.get(row.key)}
                     opNotes={recentOps.length ? recentOps : undefined}
                     lastOwnerKey={lastOwnerKey}
                     ownerFails={g.owner.some((o: TurnView) => ownerFailEls.has(o.key)) ? ownerFailEls : undefined}
@@ -1582,10 +1664,10 @@ export const Conversation: React.FC<{
           ) : null}
           {question && (hold || (!!data && !isPlaceholderData)) ? (
             <div data-question-anchor="1" ref={askEl} className={readonly ? 'q-ro' : undefined} aria-disabled={readonly ? true : undefined} style={hold ? { visibility: 'hidden' } : undefined}>
-              <QuestionSlot topicKey={topicKey} form={form} onWrite={focusComposer} onSubmitted={stableClearComposer} readonly={!!readonly} sourceTopic={questionSourceTopic} onJumpToSource={stableJumpToQuestionSource} expandSignal={questionExpandSignal} onExpanded={stableScrollToQuestion} />
+              <QuestionSlot topicKey={topicKey} form={form} canAttach={canAttachQuestion} onSubmitted={stableQuestionSubmitted} onFoldChange={setQuestionFolded} readonly={!!readonly} sourceTopic={questionSourceTopic} onJumpToSource={stableJumpToQuestionSource} expandSignal={questionExpandSignal} onExpanded={stableScrollToQuestion} />
             </div>
           ) : null}
-          <PendingList topicKey={topicKey} turns={turns} outbox={outbox} loaded={loaded} room={!!room} hasCustomEmpty={Boolean(empty)} queueBubbleOn={queueBubbleOn} queuedJobs={queuedJobs} onResend={readonly ? undefined : resendPendingAsNew} canResendFor={readonly ? undefined : canResendPending} resendLabelFor={readonly ? undefined : resendLabelFor} onRestore={readonly ? undefined : restorePendingToComposer} canRestoreFor={readonly ? undefined : canRestorePending} fixFor={failFixOf} onFix={runFailFix} />
+          <PendingList topicKey={topicKey} turns={turns} outbox={outbox} loaded={loaded} room={!!room} hasCustomEmpty={Boolean(empty)} queueBubbleOn={queueBubbleOn} queuedJobs={queuedJobs} topicRunning={running || Boolean(topicView?.doing)} openQuestionToken={askingToken} onResend={readonly ? undefined : resendPendingAsNew} canResendFor={readonly ? undefined : canResendPending} resendLabelFor={readonly ? undefined : resendLabelFor} onRestore={readonly ? undefined : restorePendingToComposer} canRestoreFor={readonly ? undefined : canRestorePending} fixFor={failFixOf} onFix={runFailFix} />
           {showQueuedBubbles && dataReady ? (
             <QueuedBubbles
               topicKey={topicKey}
@@ -1638,8 +1720,11 @@ export const Conversation: React.FC<{
         <SelectionToolbar
           selection={sel}
           onAsk={!readonly ? () => {
-            askSelection(sel, topicWho);
+            const target = sel;
+            const fallback: string = topicWho;
+            setSel(null);
             window.getSelection?.()?.removeAllRanges();
+            openComposerAndRun(() => routeOpsRef.current.askSelection(target, fallback));
           } : undefined}
           onNote={onNoteExcerpt ? () => {
             onNoteExcerpt({
@@ -1685,6 +1770,7 @@ export const Conversation: React.FC<{
           <span>该群话题由 {starterWords(topic).replace(/发起$/u, '')} 发起，网页发出的回复与操作会同步到群聊</span>
         </div>
       ) : null}
+      {composerLead}
       <ReadonlyStopCtx.Provider
         value={{
           stoppable: readonlyStoppable,
@@ -1694,58 +1780,72 @@ export const Conversation: React.FC<{
           onStop: () => { void stop(); },
         }}
       >
-        {readonly ?? <Composer
-        key={topicKey}
-        topicKey={topicKey}
-        maxSeq={maxSeq}
-        onValue={onText}
-        inputRef={input}
-        placeholder={waiting && !butler && !isLeadTopic(topic) ? '写你的回答' : queued ? queued.placeholder : isActivityRoom && activityTargetLabel ? (desktop ? `发消息给 @${activityTargetLabel}，输入 @ 切换对象或发起协作…` : `发消息给 @${activityTargetLabel}…`) : placeholder}
-        hint={queued?.hint ?? (canQueueAction && desktop ? queueEnterHint() : undefined)}
-        wordsFor={answering ? (t: string) => composerWords(form, t) : undefined}
-        onSubmit={answering ? answerFromComposer : undefined}
-        canSubmitFor={answering ? (t: string) => form.complete(t) : undefined}
-        launch={launch}
-        route={route}
-        config={hold ? null : (config ?? ownConfig)}
-        mobileModelLabel={mobileModelLabel}
-        mobileModelTo={mobileModelTo}
-        sendLabel={answering ? '提交回答' : '发送'}
-        onStop={stoppable ? stop : undefined}
-        stopping={stopping}
-        stopLabel={stopLabel}
-        stopTitle={stopTitle}
-        stopIdleTitle={stopIdleTitle}
-        onStopAndRecall={canStopAndRecall ? stopAndRecall : undefined}
-        canStopAndRecall={canStopAndRecall}
-        onUpArrowRecall={readonly || isActivityRoom ? undefined : handleUpArrowRecall}
-        escArmed={escArmed}
-        queueSend={canQueueSend}
-        queueDelivery={canQueueDelivery}
-        queueAction={canQueueAction}
-        autoQueue={autoQueue}
-        steerOnSend={steerOnSend}
-        targetJobId={steerTargetJobId}
-        extra={
-          extra !== undefined ? extra : (
-            <>
-              {canCouncil ? (
-                <button
-                  type="button"
-                  className="mc-trigger"
-                  title="发起多模型讨论室"
-                  aria-label="多模型讨论室"
-                  onClick={() => setCouncilOpen(true)}
-                >
-                  <MessagesSquare style={{ width: 14, height: 14 }} />
-                  <span>讨论室</span>
-                </button>
-              ) : null}
-              {topic?.context && !topic.session ? <ContextMeter used={topic.context.used} limit={ctxLimitOk(topic.context) ? topic.context.limit : 0} /> : null}
-            </>
-          )
-        }
-      />}
+        {!readonly && showQuestionYield ? (
+          <QuestionYieldBar
+            count={asking?.questions.length ?? 1}
+            onSwitchChat={() => {
+              openComposerAndRun(() => window.requestAnimationFrame(() => input.current?.focus()));
+            }}
+          />
+        ) : (
+          <>
+            {!readonly && answering && chatAside ? (
+              <QuestionAsideBanner
+                queued={asideQueueChat}
+                onBack={stableAnswerHere}
+              />
+            ) : null}
+            {readonly ?? <Composer
+              key={topicKey}
+              topicKey={topicKey}
+              maxSeq={maxSeq}
+              onValue={onText}
+              inputRef={input}
+              placeholder={asideQueueChat ? '先聊别的（将排在问题卡后面）' : waiting && !butler && !isLeadTopic(topic) ? '写你的回答' : queued ? queued.placeholder : isActivityRoom && activityTargetLabel ? (desktop ? `发消息给 @${activityTargetLabel}，输入 @ 切换对象或发起协作…` : `发消息给 @${activityTargetLabel}…`) : placeholder}
+              hint={queued?.hint ?? (canQueueAction && desktop ? queueEnterHint() : undefined)}
+              launch={launch}
+              route={route}
+              config={hold ? null : (config ?? ownConfig)}
+              mobileModelLabel={mobileModelLabel}
+              mobileModelTo={mobileModelTo}
+              sendLabel="发送"
+              onStop={stoppable ? stop : undefined}
+              stopping={stopping}
+              stopLabel={stopLabel}
+              stopTitle={stopTitle}
+              stopIdleTitle={stopIdleTitle}
+              onStopAndRecall={canStopAndRecall ? stopAndRecall : undefined}
+              canStopAndRecall={canStopAndRecall}
+              onUpArrowRecall={readonly || isActivityRoom ? undefined : handleUpArrowRecall}
+              escArmed={escArmed}
+              queueSend={canQueueSend}
+              queueDelivery={effectiveQueueDelivery}
+              queueAction={canQueueAction}
+              autoQueue={autoQueue}
+              steerOnSend={steerOnSend}
+              targetJobId={steerTargetJobId}
+              extra={
+                extra !== undefined ? extra : (
+                  <>
+                    {canCouncil ? (
+                      <button
+                        type="button"
+                        className="mc-trigger"
+                        title="发起多模型讨论室"
+                        aria-label="多模型讨论室"
+                        onClick={() => setCouncilOpen(true)}
+                      >
+                        <MessagesSquare style={{ width: 14, height: 14 }} />
+                        <span>讨论室</span>
+                      </button>
+                    ) : null}
+                    {topic?.context && !topic.session ? <ContextMeter used={topic.context.used} limit={ctxLimitOk(topic.context) ? topic.context.limit : 0} /> : null}
+                  </>
+                )
+              }
+            />}
+          </>
+        )}
       </ReadonlyStopCtx.Provider>
       {canCouncil ? (
         <CouncilLauncherModal

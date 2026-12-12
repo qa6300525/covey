@@ -54,6 +54,7 @@ import { formatUnsyncedTabTitle, parseTopicHint, readTopicHint, type TopicHint }
 import { MemoryList, useV43TopicEntries } from './MemoryList';
 import { OwnerSendTopicBanner } from './OwnerSendCard';
 import { TopicDeliveryCapsule } from './TopicDeliveryCapsule';
+import { TopicAutoWakeBar, TopicWakeHeadChip } from './TopicAutoWakeBar';
 import { WorkerFailoverBar } from './WorkerFailoverBar';
 import { briefOf } from './memoryCenter';
 import { useTopicOverlayOps } from './sendOp';
@@ -191,6 +192,7 @@ const TopicHead: React.FC<{
           {headEta.label}
         </span>
       ) : null}
+      <TopicWakeHeadChip topic={t} />
       {/* 群话题与外部直答话题标签：主区窄时比标题先让，全文在「⋯」顶上那一行 */}
       {byMember(t) ? <span className="tag a-htag" data-testid="topic-member-tag" title={starterWords(t)}>{starterWords(t)}</span> : null}
       {isLeftGroup(t) ? <span className="tag a-htag" data-testid="topic-left-tag" title="机器人已不在该群，这个话题只能看和整理">已退群</span> : null}
@@ -235,6 +237,7 @@ const TopicHead: React.FC<{
           </span>
         </>
       ) : null}
+      <TopicWakeHeadChip topic={t} compact />
     </>
   );
   const mobileExpand = desktop
@@ -980,7 +983,8 @@ const TopicPage: React.FC = () => {
           onNoteExcerpt={!noteAllowed || (noteReadOnly && !topicProject) ? undefined : onNoteExcerpt}
           composerAppendSignal={composerAppendSignal}
           readonly={t && !topicAllows(t, 'say') ? <ReadOnlyBar t={t} /> : undefined}
-          // 顶部仅在有活跃长命令、到点回来看或代发草稿时露轻巧无框提示带，无则零占位直进对话流
+          composerLead={!hold ? <TopicAutoWakeBar topic={t} /> : undefined}
+          // 顶部仅在显式开启旧版只读代发草稿时露轻巧无框提示带，在等的长命令/回看/周期任务统一在输入框上方常驻
           lead={
             desktop && wide ? (
               <TopicOverview topicKey={key} />

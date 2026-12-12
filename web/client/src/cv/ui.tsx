@@ -116,6 +116,8 @@ export const RollNum: React.FC<{ value: number }> = ({ value }) => {
 /** 结论带 conclusion_band：小标签、大字（数字等宽）、灰色补充，最后是要你做条或分段状态条。背后一块上亮下暗的真渐变，1px 细边 */
 export const ConclusionBand: React.FC<{
   label: React.ReactNode;
+  /** 首行右侧轻插槽（如看板准数与编号总账触发胶囊） */
+  labelRight?: React.ReactNode;
   n?: number | null;
   words: React.ReactNode;
   breathe?: ToneKey | null;
@@ -124,9 +126,16 @@ export const ConclusionBand: React.FC<{
   counts?: [ToneKey, number][];
   action?: React.ReactNode;
   children?: React.ReactNode;
-}> = ({ label, n, words, breathe, sub, counts, action, children }) => (
+}> = ({ label, labelRight, n, words, breathe, sub, counts, action, children }) => (
   <section className="nb-band" aria-live="polite">
-    <div className="nb-l1">{label}</div>
+    {labelRight ? (
+      <div className="nb-l1-row">
+        <div className="nb-l1">{label}</div>
+        <div className="nb-l1-right" aria-live="off">{labelRight}</div>
+      </div>
+    ) : (
+      <div className="nb-l1">{label}</div>
+    )}
     <div className="nb-main">
       <div className="nb-left">
         <div className="nb-l2">

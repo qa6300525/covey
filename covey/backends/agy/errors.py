@@ -16,7 +16,7 @@ from covey.core.process import device_of
 from covey.core.providers import provider_of
 from covey.core.quota_hold import clock
 from covey.core.result import MAX_REPLY_BYTES
-from covey.core.text import redact
+from covey.core.text import cut_middle, redact
 
 STDERR_LINES = 40
 # What agy's error says when the turn failed for the account, not the task (its own words, matched loosely; "sign in"
@@ -40,10 +40,12 @@ WINDOW_RE = re.compile(r"\b(?:reset|refresh)\w*\s+(?:after|in|at|on)\b|\btry aga
 # "internal" in a sentence is none), and the words of an overload or a dropped connection (agy's own "There was a
 # network issue connecting to the server, please try again." among them).
 FAULT_CODES = re.compile(r"\b(?:UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)\b|\(code 50[0234]\)")
+# "stream error" as a word of its own: a gateway's "Upstream error (400): … Unsupported mime_type 'video/mp4'" is its
+# upstream refusing the request, which a retry sends again as it was (2026-12-11, retried as a fault).
 FAULT_RE = re.compile(r"\b50[0234] (?:internal|bad gateway|service unavailable|gateway time-?out)|overloaded|"
                       r"high demand|temporarily unavailable|service unavailable|connection reset|\beconnreset\b|"
                       r"broken pipe|unexpected eof|\bgoaway\b|i/o timeout|tls handshake timeout|deadline exceeded|"
-                      r"stream (?:error|closed|disconnected|ended)|network (?:issue|error)", re.I)
+                      r"\bstream (?:error|closed|disconnected|ended)|network (?:issue|error)", re.I)
 # A safety block (Gemini's finish reasons and policy words, OpenAI's policy_violation codes for the GPT models): never a
 # limit or a fault, whatever else the error says. A violation is a policy's or terms' ("violates Google's Generative AI
 # Prohibited Use Policy", "violates the Gemini API Additional Terms of Service"), not a protocol's.
@@ -59,10 +61,26 @@ POLICY_RE = re.compile(
 # through): a passing fault of its server, retried as one (``outcome``). Before the conversation began it may be the account's
 # or the model's, and stays what the turn said.
 LOST_MIDWAY_RE = re.compile(r"\bNOT_FOUND\b|\(code 404\)")
+# Google's INVALID_ARGUMENT that names no reason, once the conversation is under way (agy 1.5.30, 2026-12-12: the fifth
+# model request of a lead's turn, its answer already streaming, ended "INVALID_ARGUMENT (code 400): Request contains an
+# invalid argument." and no more; the same history had gone through four times that turn, and 161 requests as large in
+# two days). One request lost as to a NOT_FOUND: the turn goes on once in the same conversation (``lost_midway``). Only
+# the sentence alone, where agy ends it: its ``error:`` line (which may add "(response may be truncated)"), its AGY_ERROR's
+# short_error, its result's error. A 400 that names its reason (a tool's schema, a context over the window, a region,
+# a file type a gateway refuses) would fail again as it is, and stays what the turn said.
+BARE_400_RE = re.compile(r"\bINVALID_ARGUMENT \(code 400\): Request contains an invalid argument\."
+                         r"(?=[ \t]*(?:\(response may be truncated\))?[ \t]*(?:$|\"))", re.M)
+CODE_400_RE = re.compile(r"\(code 400\)")  # Every 400 agy says in Google's words, a bare one or not.
+# Which request a lost one was (``lost_midway``), as backends/agy/words.py LOST_WHAT says it.
+NOT_FOUND, BARE_400 = "not_found", "bare_400"
 # agy's AGY_ERROR line names the request that failed ("error_id":"<trajectory>-<step>"): its step number is no status code.
 # A NOT_FOUND at step 401 read as a login (AUTH_RE's 401) stayed root_failed and was never retried (2026-12-09); one at step
-# 429 would read as a limit. What the error says is read without it (``error_words``, ``auth_failure``).
-ERROR_ID_RE = re.compile(r'"error_id"\s*:\s*"[^"]*"')
+# 429 would read as a limit. What the error says is read without it (``error_words``, ``auth_failure``); the failure
+# card shows it as the request's own (``error_id``).
+ERROR_ID_RE = re.compile(r'"error_id"\s*:\s*"([^"]*)"')
+# Of one line of agy's stderr in the task runner's log (``stderr_lines``): its end is kept, where an AGY_ERROR says
+# retryable and error_id after a long short_error.
+LINE_CHARS, LINE_TAIL = 400, 120
 # The model is not the account's, not with this budget, or no longer anyone's (agy 1.5.18: 'invalid model selection
 # (--model "gemini-4-neon" --effort "xhigh"): --effort is not supported for model …' once its list lost the model;
 # 'unknown model key MODEL_PLACEHOLDER_M535: model not found' resuming a conversation of a model gone). T872.
@@ -134,9 +152,10 @@ def stream_outcome(rows, rc, cancel_event):
 
 
 def stderr_lines(stderr):
-    """agy's last lines of stderr for the failure log, credentials hidden and its sign-in URL left out."""
+    """agy's last lines of stderr for the failure log, credentials hidden and its sign-in URL left out; a long one cut in
+    its middle (LINE_CHARS), its end kept."""
     lines = [line for line in str(stderr or "").splitlines() if line.strip() and "oauth2" not in line]
-    return [redact(line)[:400] for line in lines[-STDERR_LINES:]]
+    return [cut_middle(redact(line), LINE_CHARS, LINE_TAIL) for line in lines[-STDERR_LINES:]]
 
 
 def auth_failure(stderr):
@@ -153,18 +172,39 @@ def error_words(rows, stderr) -> str:
     return "\n".join([str((rows.result or {}).get("error") or ""), *lines[-STDERR_LINES:]]).strip()
 
 
-def lost_midway(rows, stderr) -> bool:
-    """Whether a failed process lost one model request of its conversation under way to a NOT_FOUND of Google's
-    (LOST_MIDWAY_RE): the steps before it are done and kept, so backends/agy/runtime.py goes on in the same conversation
-    once before the turn fails as a server fault."""
-    return rows.sid is not None and bool(LOST_MIDWAY_RE.search(error_words(rows, stderr)))
+def bare_400(words) -> bool:
+    """Whether ``words`` name a 400 of Google's and every one of them is its INVALID_ARGUMENT with no reason (BARE_400_RE)."""
+    bare = len(BARE_400_RE.findall(words))
+    return bare > 0 and bare == len(CODE_400_RE.findall(words))
+
+
+def lost_midway(rows, stderr) -> str:
+    """Which model request of its conversation under way a failed process lost, '' for none: one answered NOT_FOUND
+    (LOST_MIDWAY_RE) or INVALID_ARGUMENT with no reason (``bare_400``), both of Google's server. The steps before it are
+    done and kept, so backends/agy/runtime.py goes on in the same conversation once; a second one ends the turn, a
+    NOT_FOUND as the server fault ``outcome`` says it, a bare 400 as root_failed, not retried later: each retry would
+    send the whole context again for what may fail on it."""
+    if rows.sid is None:
+        return ""
+    words = error_words(rows, stderr)
+    return NOT_FOUND if LOST_MIDWAY_RE.search(words) else BARE_400 if bare_400(words) else ""
+
+
+def error_id(stderr) -> str:
+    """The ``error_id`` agy's last AGY_ERROR line gives the failed request ("<trajectory>-<step>"), '' for none: the
+    failure card's 报错号, what Antigravity's side would look the request up by."""
+    for line in reversed(str(stderr or "").splitlines()):
+        found = ERROR_ID_RE.search(line) if "AGY_ERROR" in line else None
+        if found:
+            return found[1]
+    return ""
 
 
 def outcome(rows, rc, stderr, cancel_event):
     """``stream_outcome``, with a process that ended before its conversation for want of a login or eligibility said
     as ``authentication_error``, and one that said nothing of its own whose stderr names a classified error
     (auth/policy/model/quota/limit/fault) promoted to it, or, its conversation under way, a NOT_FOUND of Google's
-    (LOST_MIDWAY_RE) as a passing server fault."""
+    (LOST_MIDWAY_RE) as a passing server fault. A bare INVALID_ARGUMENT stays as it was said (``lost_midway``)."""
     status, code = stream_outcome(rows, rc, cancel_event)
     cancelled = cancel_event is not None and cancel_event.is_set()
     if code in ("process_exit", "root_incomplete") and rows.sid is None and auth_failure(stderr):
@@ -218,10 +258,11 @@ def said_words(rows, stderr, rc=None) -> str:
     return said_of(said)
 
 
-def failed_turn(result, ctx, code, words, reset, now, said=""):
-    """``result`` of a failed turn with its words (``failure_words``) and a spent quota's reset (``limit.reset_at``, for
-    app/turns/auto_retry.py), and that quota held (accounts.hold: no turn on its group starts meanwhile, accounts.holding);
-    any other result as it is. The accounts' own (accounts.turn) say theirs over these."""
+def failed_turn(result, ctx, code, words, reset, now, said="", ref=""):
+    """``result`` of a failed turn with its words (``failure_words``), what agy said (``said``) and the failed request's
+    ``error_id`` (``ref``), and a spent quota's reset (``limit.reset_at``, for app/turns/auto_retry.py), and that quota
+    held (accounts.hold: no turn on its group starts meanwhile, accounts.holding); any other result as it is. The
+    accounts' own (accounts.turn) say theirs over these."""
     if not result.is_error:
         return result
     detail = result.failure_detail or failure_words(ctx, code, words, reset, now)
@@ -230,4 +271,4 @@ def failed_turn(result, ctx, code, words, reset, now, said=""):
     external = provider is not None and bool(provider.prefix)
     if code == "quota_exhausted" and reset and not device_of(ctx) and not accounts.configured() and not external:
         accounts.hold(ctx.state_dir, ctx.model, reset, now)
-    return dataclasses.replace(result, failure_detail=detail, limit=limit, backend_said=said)
+    return dataclasses.replace(result, failure_detail=detail, limit=limit, backend_said=said, backend_error_id=ref)

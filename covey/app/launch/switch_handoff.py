@@ -42,7 +42,7 @@ from covey.core import gates
 from covey.core import assist, devices, quota_hold, worker_failover
 from covey.core.defaults import work_mode_tag
 from covey.core.harness import backend_capabilities, provides
-from covey.core.jobs import find_job_record, topic_job_records
+from covey.core.jobs import find_job_record, topic_turns
 from covey.core.session_guard import session_is_blocked
 from covey.core.state import epoch_seconds, write_private_text
 from covey.core.history_storage import history_lines, maybe_save_full_text, recent_rounds, save_full_text
@@ -268,7 +268,7 @@ def settled(ctx, revision):
         return True
     try:
         found = any(int(r.get("binding_revision") or 0) == revision and r.get("session_id")
-                    and r.get("native_resume_allowed") is True for r in topic_job_records(ctx.state_dir, ctx.topic_id))
+                    and r.get("native_resume_allowed") is True for r in topic_turns(ctx.state_dir, ctx.topic_id))
     except (OSError, ValueError, TypeError):
         return False
     if found:
@@ -285,13 +285,13 @@ def refused_session(ctx, backend, session_id):
     event's kind (core/model_policy.py), else "policy retry" when it was the retry on an older model after a
     refusal (app/turns/policy_retry.py; in all three the fork would resend that conversation to the model that stopped
     or refused it), "session blocked" when the Bridge has blocked the native session (core/session_guard.py:
-    never resumed automatically; an unreadable guard counts)."""
+    never resumed automatically; an unreadable guard counts). The session's jobs are read from the archive too: a topic
+    quiet a month has them all in jobs/archive/, and the refusal must not be lost with them."""
     try:
-        jobs = [r for r in topic_job_records(ctx.state_dir, ctx.topic_id) if r.get("session_id") == session_id]
+        latest = next((r for r in topic_turns(ctx.state_dir, ctx.topic_id) if r.get("session_id") == session_id), None)
     except (OSError, ValueError, TypeError):
-        jobs = []
-    if jobs:
-        latest = max(jobs, key=lambda r: int(r.get("job_id") or 0))
+        latest = None
+    if latest is not None:
         stop = latest.get("policy_stop")
         if stop:
             return "policy fallback" if isinstance(stop, dict) and stop.get("kind") == "fallback" else "policy refusal"
@@ -308,12 +308,11 @@ def stopped_session(ctx, session_id) -> str:
     timed out on one of them; '' otherwise (or when the records cannot be read). Read from the job records, not the
     Bridge's memory: this runs in the task runner."""
     try:
-        jobs = [r for r in topic_job_records(ctx.state_dir, ctx.topic_id) if r.get("session_id") == session_id]
+        latest = next((r for r in topic_turns(ctx.state_dir, ctx.topic_id) if r.get("session_id") == session_id), None)
     except (OSError, ValueError, TypeError):
         return ""
-    if not jobs:
+    if latest is None:
         return ""
-    latest = max(jobs, key=lambda r: int(r.get("job_id") or 0))
     code = latest.get("failure_code")
     return code if latest.get("status") in ("failed", "timed_out") and code in STOPPED_BY else ""
 

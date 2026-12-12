@@ -201,7 +201,7 @@ Bridge 进程 ── app/butler/butler_tools.py：pending → claim → 核对 j
 | `memory_revise` | key*、action*、text、title、quote | 改一条记忆：update、supersede、retire；改、替代、收起你定的规矩要带 `quote`（你这一轮的原话，核对同 `memory_save`），核对不到不改 |
 | `memory_search` | query*、limit | 查记忆 |
 | `topics_switch` | topics*、basis*、harness、model、effort | 在私聊发批量换配置卡，用户点「确认更换」后才逐个换（[批量换配置](usage.md#批量换配置)） |
-| `usage_report_send` | period、seed | 出一张用量战报图（和 `/report` 同一张）发到管家这一轮的会话；`period` 是 today、yesterday、week、last_week、7d、30d，默认 today；`seed` 换一套配色和文案（[用量战报](usage.md#用量战报)） |
+| `usage_report_send` | period、live、reroll、hide_name | 出一张用量战报图（和 `/report` 同一张）发到管家这一轮的会话，回给模型这张的抬头、母题和一句发群配文；`period` 是 daily（默认，最近一天的收版）或 weekly_7d（近 7 天），旧会话的 today、week 这些照认；`live` 日报看今天实时，`reroll` 换一张，`hide_name` 不署名（[用量战报](usage.md#用量战报)） |
 | `history_search` | query*、workspace、since | 搜 Claude、Codex、Bridge 的历史轮次（只有 `COVEY_HISTORY_CMD` 是绝对路径才列） |
 | `schedules_list` | 无 | 列周期任务：id、标题、规则、下一次、上一次怎样（[周期任务](usage.md#周期任务)，`COVEY_SCHEDULES=0` 时不列） |
 | `schedule_set` | id、title、prompt、every、at、days、hours、enabled、remove | 用户明说要定期做时建周期任务，给 `id` 是改、停、启用、删；不选交给谁：到点起管家一轮，由它判断自己答、开话题、交给已有话题还是专项负责人（用户点名的写进 `prompt`）；描述里写明到点那一轮看不到现在的对话，背景写进 `prompt`（`COVEY_SCHEDULES=0` 时不列；旧会话带的 `target` 不保留） |
@@ -395,7 +395,7 @@ Harness 自己的记忆在代答话题里不读不写，开没开这个开关都
 
 ### 设置在哪里改
 
-管家的设置（新话题默认、管家和负责人、辅助模型、管家与负责人备用、普通话题自动备用、子 Agent、长回答、早晚汇总等）只在网页工作台的设置页改（`app/web/web_settings.py`；每一行怎么列在 `cards/settings_rows.py`，选了存什么、什么时候生效在 `app/web/web_rules.py`）。管家只读设置，没有改设置的工具，用户问到时请用户到网页设置页改。飞书设置卡（菜单键 `bridge_settings`、管家以前的菜单键 `main_thread_settings`、工具 `settings_panel`）已下线：旧卡上的任何按钮和旧菜单只回一句“飞书里的设置已下线，请到网页工作台的设置页修改”，不改任何设置（[已下线的功能](legacy.md#已下线的功能)）。
+管家的设置（新话题默认、管家和负责人、辅助模型、管家与负责人备用、普通话题自动备用、子 Agent、早晚汇总等）只在网页工作台的设置页改（`app/web/web_settings.py`；每一行怎么列在 `cards/settings_rows.py`，选了存什么、什么时候生效在 `app/web/web_rules.py`）。管家只读设置，没有改设置的工具，用户问到时请用户到网页设置页改。飞书设置卡（菜单键 `bridge_settings`、管家以前的菜单键 `main_thread_settings`、工具 `settings_panel`）已下线：旧卡上的任何按钮和旧菜单只回一句“飞书里的设置已下线，请到网页工作台的设置页修改”，不改任何设置（[已下线的功能](legacy.md#已下线的功能)）。
 
 模型和思考预算只列说得出是哪一个的选项：模型行没有 Claude Code 目录里的“Default (recommended)”，思考预算行没有“推荐”和“模型原生默认”（`core/menu_choice.py` 的 `explicit`、`plain_budgets`），因为看不出它们实际跑哪个；管家、专项负责人两段的这两行也没有“默认”。新话题段的空选项留着，写明没固定、现在跟到哪个（“不固定（跟上次：Opus 5.5）”），免得看着像又一个固定的选项。以前存下的这类值照旧画出、打勾，换掉后就不再出现。代答的模型行（`cards/proxy_panel.py`）用同一套行，也一样。启动卡、换配置卡和网页开新话题也一样（`cards/launch_config.py` 的 `model_settings` 用 `offered_models`、`plain_budgets`，预选和点击记下的档用 `named_budget`）：不列“Default (recommended)”“推荐 · xhigh”“模型原生默认”，以前记下的这几项画成它实际跑的那一档；新话题段只选了 Harness、或上次用的是“Default (recommended)”时，预选这个 Harness 的具体模型（`app/launch/preselection.py` 的 `harness_model`），话题正绑在它上面时换配置卡照旧列出它（[UI 规范 · 拍板记录](ui.md#13-拍板记录) U5）。子 Agent 一项对 Bridge 起的每一轮 Claude Code 都生效（`backends/claude/subagents.py`），参数见[实现细节 · 设置的细节](butler-internals.md#设置的细节)。
 

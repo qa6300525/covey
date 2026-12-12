@@ -13,6 +13,7 @@ import { useOutboxOp, useTopicOverlayOps, type OpResult } from './sendOp';
 import { AWAITING_CONFIRM_WORD, opWords } from './opWords';
 import { openSwitch } from './switchOpen';
 import { Sheet } from './m/Sheet';
+import { holdStill } from './flip';
 import './recover.css';
 import './worker-failover.css';
 import './m/board-settings.css';
@@ -281,7 +282,10 @@ export const DismissButton: React.FC<{ topicKey: string; className?: string }> =
         <button
           type="button"
           className={className ?? 'btn sm txt'}
-          onClick={() => void op.run({ op_id: newOpId(), kind: 'dismiss', topic_key: topicKey, payload: {} })}
+          onClick={() => {
+            holdStill(450);
+            void op.run({ op_id: newOpId(), kind: 'dismiss', topic_key: topicKey, payload: {} });
+          }}
           title="从待办中移除此条提醒"
         >
           不管了

@@ -19,7 +19,8 @@ taken off from this card), ``web`` (the web page's address: 打开网页 on the 
 ``progress``: the projects at work, each {id, name, url, and 进度一行: state, lead, text, next, revisit, revisit_fired,
 app/project/project_facts.py progress_line}, 等你 → 停住了 → 可能卡住 → 在做 (app/panels/digest.py progress_view): a part 专项 after 在做, a
 topic row each (``progress_part``: its state, its name, 现在：… and the grey 下一步：… ｜ Covey 将于 23:40 自动回看; the whole row
-opens its card), as many as a part shows; a view without it (话题优先 off, an older release's) has no such part.
+opens its card), as many as a part shows, and ``progress_rework`` (本周返工 N 次, ``rework_line``) as its last line when any; a
+view without it (话题优先 off, an older release's) has no such part.
 
 The evening digest's own parts (app/panels/digest.py ``daily``), each left out when the view has none: ``reached`` (本周找你 N 次：问题 a
 次、停住 b 次, cards/weekly_usage.py reached_line) and ``proxy`` ({sent, unsent}: 今天代答) as two lines after the topics,
@@ -230,7 +231,18 @@ def progress_part(view, shown):
     elements += [progress_row(row) for row in rows[:shown]]
     if len(rows) > shown:
         elements.append(note(f"另有 {len(rows) - shown} 个：{named([row.get('name') for row in rows[shown:]])}，在专项卡上看"))
+    if rework_line(view):
+        elements.append(note(rework_line(view)))
     return elements
+
+
+def rework_line(view) -> str:
+    """The 专项 part's last line: how often this week a lead handed a topic the same work again (``progress_rework``); ''
+    for none. Only what the lead marked counts (project_topic_send's reuse): work done over in a new topic is not in it."""
+    count = view.get("progress_rework")
+    if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
+        return ""
+    return f"本周返工 {count} 次（负责人把同一件事派回原话题的次数，另开话题重做的不算）"
 
 
 def progress_text(view):
@@ -244,6 +256,8 @@ def progress_text(view):
         lines.append(" · ".join(part for part in (safe_text(row.get("name") or "专项", TITLE_CHARS), head, " ｜ ".join(tail)) if part))
     if len(rows) > SHOWN:
         lines.append(f"另有 {len(rows) - SHOWN} 个")
+    if rework_line(view):
+        lines.append(rework_line(view))
     return lines
 
 
@@ -251,12 +265,12 @@ AUTO_HEADING = "自动推进"  # Its section, 夜间托管's and 忙碌托管's 
 
 
 def auto_pick(row):
-    """What a row of the 自动推进 section says was picked and when: "忙碌托管时按推荐选了「CSV」", "夜里按推荐选了「CSV」"; ''
-    without a pick."""
+    """What a row of the 自动推进 section says was picked and when: "忙碌托管时按推荐选了「CSV」", "夜里按推荐选了「CSV」",
+    "「午休」时段按推荐选了「CSV」" (its ``when``, core/night_auto_advance.py ``when_words``); '' without a pick."""
     pick = safe_text(row.get("pick") or "", 36)
     if not pick:
         return ""
-    return ("忙碌托管时" if row.get("mode") == "busy" else "夜里") + f"按推荐选了「{pick}」"
+    return ("忙碌托管时" if row.get("mode") == "busy" else row.get("when") or "夜里") + f"按推荐选了「{pick}」"
 
 
 def auto_advanced_elements(view, shown):

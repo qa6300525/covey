@@ -15,12 +15,12 @@ let cancelledRevisits: ReadonlySet<string> = new Set<string>();
 
 const cancelListeners = new Set<() => void>();
 
-function putCancelled(mark: string): void {
+export function putCancelled(mark: string): void {
   cancelledRevisits = new Set<string>([...cancelledRevisits, mark]);
   cancelListeners.forEach((l: () => void) => l());
 }
 
-function useCancelled(): ReadonlySet<string> {
+export function useCancelled(): ReadonlySet<string> {
   return useSyncExternalStore(
     (cb: () => void) => {
       cancelListeners.add(cb);

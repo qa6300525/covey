@@ -95,6 +95,24 @@ class Base(unittest.TestCase):
         self.addCleanup(acp_agents.configure, None)
         self.addCleanup(plugin_cache.changed)
 
+    @staticmethod
+    def window_passed():
+        """As if STAT_REUSE_SECONDS went by since every stat so far, and while inside: each use stats its files again."""
+        return mock.patch.object(plugin_cache, "STAT_REUSE_SECONDS", 0)
+
+    def stats_sent(self) -> list:
+        """The files sent to the stat threads from now on (core/plugin_cache.py ``_stat_soon``)."""
+        sent, real = [], plugin_cache._stat_soon
+
+        def stat_soon(path):
+            sent.append(Path(path).name)
+            return real(path)
+
+        patch = mock.patch.object(plugin_cache, "_stat_soon", stat_soon)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return sent
+
     def reads(self) -> list:
         """The names of the plugin files read (pathlib's read_bytes and read_text) from now on."""
         seen, root = [], str(self.root)
@@ -229,7 +247,7 @@ class BuiltAgainWhenAFileChanges(Base):
         self.assertEqual(acp_agents.plugin_agents(self.paths), {})
         self.assertNotIn(".acme-home", acp_agents.agent_dirs(self.paths))
 
-    def test_another_processs_write_is_seen_at_the_next_use(self):
+    def test_another_processs_write_is_seen_at_the_first_use_past_the_reuse_window(self):
         install(self.paths, acp_manifest(), ["bridge.py"])
         self.assertIn("acme", acp_agents.plugin_agents(self.paths))
         # The command line turns it off: this process stats registry.json itself (the plugin supervisor's tick, the settings
@@ -239,16 +257,24 @@ class BuiltAgainWhenAFileChanges(Base):
         self.assertNotEqual(plugin_cache.stamp_of(self.paths.registry_file), before)
         self.assertEqual(acp_agents.plugin_agents(self.paths), {})
         self.assertIn(".acme-home", acp_agents.agent_dirs(self.paths))  # Installed, on or off: its folder is still an agent's.
+        # Nobody here stats it: the uses within STAT_REUSE_SECONDS of the last stat hand out what is kept, the first one
+        # past it sees the write.
         replace_behind(self.paths.registry_file, lambda data: data["plugins"]["acme-agent"].update(enabled=True))
-        self.assertEqual(acp_agents.plugin_agents(self.paths)["acme"].title, "Acme")
+        self.assertEqual(acp_agents.plugin_agents(self.paths), {})
+        with self.window_passed():
+            self.assertEqual(acp_agents.plugin_agents(self.paths)["acme"].title, "Acme")
         # A manifest edited by hand, a config another process saved: their stamps too.
         version_dir = self.paths.plugin_version_dir("acme-agent", "1.0.0")
         replace_behind(version_dir / plugin_manifest.MANIFEST_FILENAME,
                        lambda data: data["contributes"]["acp_agent"].update(display="Acme Two"))
-        self.assertEqual(acp_agents.plugin_agents(self.paths)["acme"].title, "Acme Two")
+        self.assertEqual(acp_agents.plugin_agents(self.paths)["acme"].title, "Acme")
+        with self.window_passed():
+            self.assertEqual(acp_agents.plugin_agents(self.paths)["acme"].title, "Acme Two")
         plugin_store.write_config(self.paths, "acme-agent", {"endpoint": "http://127.0.0.1:9"})
+        self.assertEqual(dict(acp_agents.plugin_agents(self.paths)["acme"].env), {"ACME_URL": "http://127.0.0.1:9"})
         replace_behind(self.paths.plugin_config_file("acme-agent"), lambda data: data.update(endpoint="http://127.0.0.1:5"))
-        self.assertEqual(dict(acp_agents.plugin_agents(self.paths)["acme"].env), {"ACME_URL": "http://127.0.0.1:5"})
+        with self.window_passed():
+            self.assertEqual(dict(acp_agents.plugin_agents(self.paths)["acme"].env), {"ACME_URL": "http://127.0.0.1:5"})
 
     def test_a_failed_manifest_read_is_not_kept(self):
         install(self.paths, acp_manifest(), ["bridge.py"])
@@ -289,6 +315,7 @@ class AStuckStatDoesNotHoldTheCaller(Base):
     def test_what_is_kept_is_handed_out_while_the_stat_is_stuck_and_the_change_is_seen_after_it(self):
         install(self.paths, acp_manifest(), ["bridge.py"])
         self.assertIn("acme", acp_agents.plugin_agents(self.paths))
+        self.enterContext(self.window_passed())  # Each use stats its files (AStatIsReusedForASecond for within the window).
         registry, real, stalled = str(self.paths.registry_file), plugin_cache.stamp_of, threading.Event()
 
         def stuck(path):
@@ -338,6 +365,77 @@ class AStuckStatDoesNotHoldTheCaller(Base):
 
         with mock.patch.object(plugin_cache, "stamp_of", stuck):
             self.assertIn("acme", acp_agents.plugin_agents(self.paths), "the empty list a failed read gave is not handed out")
+
+
+class AStatIsReusedForASecond(Base):
+    """One model menu (app/launch_models.py available_models) asked for the same plugin files hundreds of times, each ask
+    sending them to the stat threads and waiting for them; on a busy Bridge each round trip waited for the GIL again
+    (2026-12-12: 15,113 stats and 0.6-1.8 s for a menu of 73 entries). A use takes a stamp from a stat started less than
+    STAT_REUSE_SECONDS ago instead, never one from before this process's last write of a plugin file."""
+
+    def test_uses_within_a_second_send_no_stat_and_this_processs_write_is_seen_at_once(self):
+        install(self.paths, acp_manifest(), ["bridge.py"], config={"endpoint": "http://127.0.0.1:9"})
+        first = acp_agents.plugin_agents(self.paths)  # Built: its files stat'ed just now.
+        sent = self.stats_sent()
+        for _ in range(200):
+            self.assertEqual(acp_agents.plugin_agents(self.paths), first)
+            self.assertEqual(providers.provider_of("acp", "acme/m1").key, "acme")
+        self.assertEqual(sent, [], "files stat'ed less than STAT_REUSE_SECONDS ago are not stat'ed again")
+        # This process's write: seen at the very next use, within the window (``changed``).
+        plugin_store.write_config(self.paths, "acme-agent", {"endpoint": "http://127.0.0.1:7"})
+        self.assertEqual(dict(acp_agents.plugin_agents(self.paths)["acme"].env), {"ACME_URL": "http://127.0.0.1:7"})
+        plugin_store.set_enabled(self.paths, "acme-agent", False)
+        self.assertEqual(acp_agents.plugin_agents(self.paths), {})
+        self.assertEqual(sent, [])
+        with self.window_passed():  # Past the window the next use stats them again.
+            self.assertEqual(acp_agents.plugin_agents(self.paths), {})
+        self.assertIn("registry.json", sent)
+
+    def test_no_stat_from_before_a_write_of_this_process_is_taken_after_it(self):
+        registry = self.paths.registry_file
+        install(self.paths, acp_manifest(), ["bridge.py"])
+        plugin_cache.stamp_of(registry)
+        sent = self.stats_sent()
+        self.assertEqual(plugin_cache.stamps_now([registry], plugin_cache.STAT_REUSE_SECONDS),
+                         [plugin_cache.stamp_of(registry)])
+        self.assertEqual(sent, [])
+        plugin_cache.changed()
+        plugin_cache.stamps_now([registry], plugin_cache.STAT_REUSE_SECONDS)
+        self.assertEqual(sent, ["registry.json"])
+        plugin_cache.stamps_now([registry])  # Asked without ``reuse`` (app/access.py saved): stat'ed each time.
+        self.assertEqual(sent, ["registry.json", "registry.json"])
+
+    def test_a_stuck_stat_past_the_window_still_hands_out_what_is_kept(self):
+        install(self.paths, acp_manifest(), ["bridge.py"])
+        self.assertIn("acme", acp_agents.plugin_agents(self.paths))
+        released = threading.Event()
+        self.addCleanup(released.set)
+        sent = self.stats_sent()
+        with stuck_at(self.paths.registry_file, released), self.assertLogs("covey.core.plugin_cache", "WARNING") as logged:
+            for _ in range(20):  # Within the window: nothing is stat'ed, so nothing waits on the stuck disk.
+                self.assertIn("acme", acp_agents.plugin_agents(self.paths))
+            self.assertEqual(sent, [])
+            with self.window_passed():
+                started = time.monotonic()
+                self.assertIn("acme", acp_agents.plugin_agents(self.paths))  # Past it: the stat sticks, the value kept goes on.
+                self.assertLess(time.monotonic() - started, plugin_cache.STAT_WAIT_SECONDS + 0.5)
+            released.set()
+        self.assertEqual(len(logged.output), 1)
+        self.assertIn("registry.json", logged.output[0])
+
+    def test_a_tally_counts_a_threads_uses_their_stats_and_the_stats_reused(self):
+        install(self.paths, acp_manifest(), ["bridge.py"])
+        acp_agents.plugin_agents(self.paths)
+        with plugin_cache.tallied() as outer:
+            with self.window_passed():
+                acp_agents.plugin_agents(self.paths)  # Its files stat'ed again,
+            with plugin_cache.tallied() as inner:
+                acp_agents.plugin_agents(self.paths)  # then reused.
+        self.assertEqual((inner.uses, inner.stats), (1, 0))
+        self.assertGreater(inner.reused, 0)
+        self.assertEqual((outer.uses, outer.stats, outer.reused), (2, inner.reused, inner.reused))
+        acp_agents.plugin_agents(self.paths)
+        self.assertEqual(outer.uses, 2, "counted inside ``tallied`` only")
 
 
 class ConnectionsKept(Base):
@@ -462,6 +560,7 @@ class WorkbenchEntryKept(Base):
 
         with mock.patch.object(plugin_manifest, "load_manifest", side_effect=AssertionError("read on the operation's thread")):
             self.assertEqual(resolve(), "messages")
+            self.enterContext(self.window_passed())  # Each use stats its files.
             with stuck_at(version_dir / plugin_manifest.MANIFEST_FILENAME, released), \
                     self.assertLogs("covey.core.plugin_cache", "WARNING") as logged:
                 started = time.monotonic()

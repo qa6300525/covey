@@ -1,20 +1,21 @@
-"""Conditional plain-language polishing gate for long, dense outbound replies.
+"""One-screen digest of long outbound replies: the short version Feishu and a phone show first, the full draft beside it.
 
 Before an ordinary topic's or an owner-present lead's completed reply goes out to Feishu,
 ``maybe_polish_delivery`` runs the zero-cost deterministic triage in ``core/reply_check.py``.
-Short replies, code/diff replies, error fallbacks, proxy topics, quiet wake-ups and replies
-that already read cleanly skip this pass completely (zero latency, zero model calls).
+Short replies (one screen already), code/diff replies, error fallbacks, proxy topics, quiet wake-ups skip this pass
+completely (zero latency, zero model calls).
 
-When triage flags readability issues, the gate sends a compact three-part input (the owner's
-own request without verbose handoff instructions, the flagged issues, and the raw reply)
-through the configured assist model (``app/assist.py`` ``REPLY_POLISH``) under a bounded
-timeout (``POLISH_TIMEOUT_SECONDS``). Output is verified deterministically for key number and
-identifier preservation; when verification rejects the first rewrite, the gate retries once
-with the concrete mismatch detail under a bounded retry timeout (``POLISH_RETRY_TIMEOUT_SECONDS``).
-Any assist error, timeout, or repeated fact distortion falls back cleanly to the raw reply.
-When a polished reply is adopted, the two go their own ways: Feishu gets the polished one with a grey line under it
+Every other reply is condensed: the gate sends a compact three-part input (the owner's own request without verbose
+handoff instructions; how long the digest may be, ``reply_check.plain_budget``, what it must carry over,
+``reply_check.digest_keep``, and the words triage found to say plainly; and the full draft) through the configured
+assist model (``app/assist.py`` ``REPLY_POLISH``) under a bounded timeout (``POLISH_TIMEOUT_SECONDS``). Output is
+verified deterministically for its length and for numbers and identifiers it must not get wrong; when verification
+rejects the first rewrite, the gate retries once with every mismatch it found under a bounded retry timeout
+(``POLISH_RETRY_TIMEOUT_SECONDS``). Any assist error, timeout, or repeated rejection falls back cleanly to the raw
+reply.
+When a digest is adopted, the two go their own ways: Feishu gets the digest with a grey line under it
 pointing to the full draft (a link to the topic on the web page when there is one, ``full_draft_note``), while the topic's
-history keeps the full draft with the polished one beside it, clean of that line, for the web page to show either
+history keeps the full draft with the digest beside it, clean of that line, for the web page to show either
 (app/turns/turn_delivery.py, data contract v97 ``plain_body``). The raw draft is also archived under
 ``<state>/result-files/raw/<key>/raw-reply.md`` and registered as a task artifact.
 """
@@ -51,8 +52,8 @@ POLISH_TIMEOUT_SECONDS = 60.0
 # while capping total wall-clock wait at ``limit + min(limit, POLISH_RETRY_TIMEOUT_SECONDS)``.
 POLISH_RETRY_TIMEOUT_SECONDS = 45.0
 POLISH_MIN_RETRY_SECONDS = 5.0
-POLISH_LONG_MIN_CHARS = 5000
-LONG_SPOTS_SHOWN = 5  # Of the places a reply runs long, named in its payload.
+# The triage findings passed on to the digest: words to say plainly. A wide table or a long block stays in the full draft.
+WORD_SIGNALS = frozenset({"old_address", "zero_hype", "jargon_calque", "opaque_codes"})
 OWNER_REQUEST_MAX_CHARS = 800
 POLISH_INPUT_CAP = 26000
 RAW_REPLY_FILENAME = "raw-reply.md"
@@ -78,22 +79,22 @@ _RETRYABLE_FACT_REASONS = frozenset({
     "polarity_flip",
 })
 
-# What the rewrite keeps and how it reads, never how many characters: a fixed length or a quota of brackets made short
-# replies pad out and every reply look the same. What is too long is told per reply (``build_polish_payload``: the tier it
-# is in and where it runs long); what it must not lose is checked after (core/reply_check.py check_fact_preservation).
+# The polished reply is a one-screen digest: one conclusion, a few points and what comes next, because the full draft is a
+# tap away (``full_draft_note``, the web page's 看原稿). Its length is told per reply in the request (core/reply_check.py
+# plain_budget) and checked after with what it must not get wrong (check_fact_preservation). The shape is spelled out,
+# not implied, so whichever Harness the owner picks for it writes the same kind of digest.
 POLISH_SYSTEM = (
-    "你是飞书手机端大白话编辑。直接输出改写后的 Markdown 正文，不加寒暄或外层代码块。\n"
-    "1. 保真：结论、证据、数字、单位、限定条件和待确认事项照原稿；不改否定和主语，没做的不写成做了，谁做、谁定照原稿；"
-    "只引用原稿里出现的数字、百分比、分数、提交短号和题号，不编造、不重算，不把分开写的数字拼成斜杠分数；"
-    "完整保留 ```figure、```ui、Markdown 图片链接和末尾待确认问题；保留业界通用英文词（sidecar、diff、worktree、PR、CI、token 等）。\n"
-    "2. 精简：删重复；逐题细账、完整宽表和长日志不用搬进来，系统会在文末另附完整原稿的入口，正文里别再提原稿或它的文件名；"
-    "原稿里已有的 <details> 折叠块原样保留，原稿没有的不新加；按原稿逻辑分组，小节标题写几项就对应几条；本来就短的句子不补字。\n"
-    "3. 手机易读：第一行单独一行用加粗大白话给结论；每条列表只说一件事，长句拆短，括号里的解释摊成短句；"
-    "每块只加粗一两句关键判断，不给列表套“推荐方案：”这类加粗短标签帽。\n"
-    "4. 表格与用词：宽表改成短列表或三四列小表，表头写清跟谁比；同一列单位必须统一，一格只放一个指标；"
-    "手机打不开的 file:// 或本机绝对路径文件链接（非图片）改成短文件名；"
-    "内部简称和生造词换成同事间的日常说法，引号里专门讨论的原词原样保留；"
-    "首次出现题号、缩写或脚本名补半句解释；中英文数字间留空格，全角标点，不用感叹号。"
+    "你是飞书手机端的简版编辑：把一份长技术回复压成手机上一屏扫完的精华版。完整原稿另有入口，用户随时点开看，"
+    "这里只留最影响判断的内容。直接输出 Markdown 正文，不加寒暄、说明或外层代码块。\n"
+    "1. 结构：第一行单独一行、加粗，一句大白话说核心结论；接着 3 到 5 条短列表，每条一句、只讲一件事，"
+    "挑最影响判断的事实、数字和取舍；最后一行写下一步，原稿有要用户定的事就写成“待你定：……”。不加小节标题。\n"
+    "2. 篇幅：正文不超过请求里给的字数，宁短勿长。表格、文件清单、逐项细节、长证据、命令和日志都不搬，"
+    "<details> 折叠块也不带；正文里不提原稿或它的文件名。\n"
+    "3. 保真：只用原稿里出现的数字、百分比、分数、提交短号、题号和人名，不编造、不重算，不把分开写的数字拼成分数；"
+    "不改否定和主语，没做的不写成做了，谁做、谁定照原稿；原稿的 ```figure、```ui 块和 Markdown 图片原样放在列表后面。\n"
+    "4. 用词：同事间的日常说法，内部简称和生造词换成平常话，首次出现的题号或缩写补半句解释；"
+    "保留业界通用英文词（sidecar、diff、worktree、PR、CI、token 等）；手机打不开的本机文件链接改成短文件名；"
+    "中英文和数字之间留空格，全角标点，不用感叹号。"
 )
 
 _LEAD_PREAMBLE_RE = re.compile(
@@ -154,36 +155,49 @@ def build_polish_payload(
     triage: reply_check.ReplyTriage,
     retry_note: str = "",
 ) -> str:
-    """Build a compact three-part input for the assist model without carrying session history: the owner's words, what
-    triage flagged with the reply's length tier and the places it runs long, and the reply."""
-    issues = list(triage.reasons)
-    chars = triage.metrics.chars
-    if chars > POLISH_LONG_MIN_CHARS:
-        tier = "多方案或多模块大稿：可留一张三四列精简对比表和一到三个代表案例，其余留在完整原稿里"
-    elif chars > reply_check.FACT_MID_MAX_CHARS:
-        tier = "长稿：只留结论、关键依据和下一步，次要案例、逐项细账和宽表留在完整原稿里"
-    else:
-        tier = "中长稿：以拆句、摊开括号和补半句解释为主，篇幅和原稿相当"
-    issues.append(f"原稿 {chars} 字，属{tier}")
-    spots = reply_check.long_spots(raw_reply)
-    if spots:
-        more = f"等 {len(spots)} 处" if len(spots) > LONG_SPOTS_SHOWN else ""
-        issues.append("超长位置：" + "；".join(spots[:LONG_SPOTS_SHOWN]) + more)
+    """Build a compact input for the assist model without carrying session history: the owner's words, how long the digest
+    may be (core/reply_check.py plain_budget), what it must carry over (digest_keep) and the words triage found to say
+    plainly, and the full draft."""
+    asks = [f"原稿约 {reply_check.plain_zi(raw_reply)} 字，简版正文压到 {reply_check.plain_budget(raw_reply)} 字以内"]
+    keep = _must_keep(reply_check.digest_keep(raw_reply))
+    if keep:
+        asks.append("这些要原样带上：" + "；".join(keep))
+    asks += [sig.summary for sig in triage.signals if sig.kind in WORD_SIGNALS]
     if _LOCAL_FILE_LINK_RE.search(raw_reply):
-        issues.append("原稿含手机打不开的本地文件链接，请改成短文件名（保留图片链接）")
+        asks.append("原稿含手机打不开的本地文件链接，用到时改成短文件名（保留图片链接）")
 
-    issue_block = "\n".join(f"{idx}. {line}" for idx, line in enumerate(dict.fromkeys(issues), 1))
-    request_line = owner_request.strip() or "（无额外原话，直接按技术原稿提炼面向真人的大白话回复）"
+    ask_block = "\n".join(f"{idx}. {line}" for idx, line in enumerate(asks, 1))
+    request_line = owner_request.strip() or "（无额外原话，直接按原稿提炼给人看的一屏精华）"
     retry_block = f"【上次改写未通过核对，本次重试请重点修正】\n{retry_note.strip()}\n\n" if retry_note.strip() else ""
     return (
         "【用户本轮原话】\n"
         f"{request_line}\n\n"
-        "【分诊标出的可读性问题】\n"
-        f"{issue_block}\n\n"
+        "【简版要求】\n"
+        f"{ask_block}\n\n"
         f"{retry_block}"
-        "【待精修的原始技术稿】\n"
+        "【完整原稿】\n"
         f"{raw_reply}"
     )
+
+
+def _must_keep(keep: reply_check.DigestKeep) -> list[str]:
+    """What the digest must carry over, said the way the check counts it (reply_check.digest_keep): a model told
+    only not to invent drops commit ids and case numbers first, and the check sends the digest back for that. A line
+    already covered by another (one figure when a commit id is asked for anyway) is left out."""
+    out = []
+    if keep.commits:
+        led = [c for c in keep.lead if c in keep.commits]
+        out.append(f"至少一个提交短号（如 {(led or keep.commits)[0]}）")
+    if keep.ids:
+        topics = [i for i in keep.ids if i.startswith("T")]
+        out.append(f"至少一个题号（如 {(topics or keep.ids)[0]}）")
+    if keep.lead_need:
+        named = keep.lead[:keep.lead_need + 1]
+        more = " 等数字" if len(keep.lead) > len(named) else " "
+        out.append(f"开头结论里的 {'、'.join(named)}{more}至少带 {keep.lead_need} 个")
+    if keep.need > max(keep.lead_need, 1 if keep.commits else 0):
+        out.append(f"原稿的百分比、分数和提交短号合计至少留 {keep.need} 个")
+    return out
 
 
 def clean_polish_output(text: str) -> str:
@@ -230,8 +244,8 @@ def polish_text(
     """Run triage, conditional assist polish, and deterministic fact-preservation verification."""
     text = str(raw_reply or "")
     triage = reply_check.triage_reply(text, request=owner_request)
-    if not triage.needs_polish:
-        return PolishOutcome(False, text, f"skipped:{triage.skipped_reason or 'clean'}", triage=triage)
+    if triage.skipped_reason:
+        return PolishOutcome(False, text, f"skipped:{triage.skipped_reason}", triage=triage)
     if len(text) > POLISH_INPUT_CAP:
         log(f"reply polish skipped reason=too_large chars={len(text)}")
         return PolishOutcome(False, text, "skipped:too_large", triage=triage)
@@ -322,8 +336,8 @@ def polish_text(
         if attempt == 1 and fact.reason in _RETRYABLE_FACT_REASONS:
             last_fact = fact
             retry_note = (
-                f"{fact.detail}。请严格对照原始技术稿修正这一处："
-                "不要编造或丢漏原稿里的数字、分数、提交短号、题号和图块，不改否定和主语，篇幅不超过原稿。"
+                f"{fact.detail}。请对照完整原稿一并修正，已带上的编号和数字别再丢：不要编造或改错原稿里的数字、分数、提交短号、题号，"
+                f"图块原样带上，不改否定和主语，正文不超过 {reply_check.plain_budget(text)} 字。"
             )
             log(
                 f"reply polish retry reason={fact.reason} rate={fact.preservation_rate:.2f} "

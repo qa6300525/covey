@@ -585,6 +585,16 @@ def step_label(step):
     return title
 
 
+def cut_middle(text, limit, tail):
+    """``text`` cut to ``limit`` characters but for the mark, its last ``tail`` kept: its middle gives way to
+    "…（中间省略 N 字）…". For a log line whose end says most (an error's id and whether it may be retried come last)."""
+    text = str(text or "")
+    if len(text) <= limit:
+        return text
+    head = max(0, limit - tail)
+    return f"{text[:head]}…（中间省略 {len(text) - head - tail} 字）…{text[-tail:]}"
+
+
 def clip(text, limit):
     """Cut trace text that is already escaped for Markdown without a dangling escape or entity."""
     text = " ".join(str(text or "").split())

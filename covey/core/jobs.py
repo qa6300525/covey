@@ -10,7 +10,7 @@ import time
 import dataclasses
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from covey.core import file_cache, limits, look
 from covey.core.state import ensure_private_dir, utc_now_iso, write_json
@@ -350,24 +350,25 @@ def _lock_for_path(path: Path) -> threading.RLock:
     return resource_lock("record", path.absolute())
 
 
+_MADE_FOLDERS = set()  # The jobs folders this process made sure of (``jobs_dir``).
+
+
 def jobs_dir(state_dir: Path) -> Path:
+    """<state>/jobs, made (private, 0700) the first time this process reads or writes the records, not with a mkdir and a chmod
+    on the network disk every time. Reads did that about a hundred times a second for the web page's quick look (2026-12-01),
+    and each record write did it twice: the chmod waits for the folder's lock, which a listing of its 14,000 records holds for
+    seconds (2026-12-12: marking the answered task continued took 33 s). A record written after the folder was removed makes
+    it again (core/state.py write_private_text ``remake``, the lock's folder in core/locks.py)."""
     path = state_dir / "jobs"
-    ensure_private_dir(path)
+    if path not in _MADE_FOLDERS:
+        ensure_private_dir(path)
+        _MADE_FOLDERS.add(path)
     return path
-
-
-_READ_FOLDERS = set()  # The jobs folders this process made sure of for its reads (``records_dir``).
 
 
 def records_dir(state_dir: Path) -> Path:
-    """<state>/jobs for a read of the records: made (private, 0700) the first time this process reads them, not with a mkdir and
-    a chmod on the network disk for every read (2026-12-01 T1083: about a hundred a second from the web page's quick look, each
-    chmod a write the disk serves after everything else). A writer still goes through ``jobs_dir``."""
-    path = state_dir / "jobs"
-    if path not in _READ_FOLDERS:
-        ensure_private_dir(path)
-        _READ_FOLDERS.add(path)
-    return path
+    """<state>/jobs for a read of the records: ``jobs_dir``, by the name its readers use."""
+    return jobs_dir(state_dir)
 
 
 def job_key(message_id: str, job_id: int | str) -> str:
@@ -505,9 +506,6 @@ def upsert_job_record(state_dir: Path, key: str, **fields: Any) -> dict[str, Any
             record['latency_ms'] = durations(record['timings'])
         record.setdefault("created_at", now)
         write_json(path, record, ensure_ascii=False, indent=2, sort_keys=True, trailing_newline=True)
-    if existing is None and record.get("topic_id"):  # A new job: what jobs/ lacks of its topic's newest turns comes back.
-        from covey.core import job_archive
-        job_archive.revive_topic(state_dir, record["topic_id"])
     return record
 
 
@@ -541,7 +539,7 @@ def housekeep_job_record(state_dir: Path, key: str, *, when: Any = None, restore
     under the record's lock, only while ``when(record)`` holds (None: always), but ``updated_at`` stays as it was: the 看板,
     手上的事, the web page's 30-day window and its order read it as the job's last move, and maintenance stamping it put 84
     month-old topics back on the page (2026-12-02 T1155). An archived record is put back first (core/job_archive.py
-    restore, a rename: its times kept) unless ``restore`` is False; a record is never made here and no topic revived.
+    restore, a rename: its times kept) unless ``restore`` is False; a record is never made here.
     The record written, None when there was none or ``when`` refused it (tests/test_business_times.py holds the
     background to it)."""
     path = job_path(state_dir, key)
@@ -749,8 +747,8 @@ def select_job_records(state_dir: Path, where, *, log=None, narrow=None, readonl
     ``filters`` narrow by indexed fields first (status=RUNNING): only those records are read. ``narrow`` also, by a
     test of the indexed and carried fields (core/store.py CARRIED: ``updated_at``) that ``where`` implies.
     ``readonly``: the cached records, not copies, for a caller that changes nothing in them (JsonDirectoryStore.query)."""
-    records = [record for _, record in directory_store(records_dir(state_dir)).query(where, log=log, narrow=narrow,
-                                                                                    readonly=readonly, **filters)]
+    records = [record for _, record in directory_store(jobs_dir(state_dir)).query(where, log=log, narrow=narrow,
+                                                                                 readonly=readonly, **filters)]
     records.sort(key=lambda item: (str(item.get("updated_at") or item.get("created_at") or ""),
                                   int(item.get("job_id") or 0)), reverse=True)
     return records
@@ -766,15 +764,50 @@ def max_job_id(state_dir: Path) -> int:
     """The largest job number of any record, 0 without one; from the index, no record is read. Archived ones count
     (core/job_archive.py): a number is never given twice."""
     from covey.core import job_archive
-    return max(directory_store(records_dir(state_dir)).max_field("job_id"), job_archive.max_job_id(state_dir))
+    return max(directory_store(jobs_dir(state_dir)).max_field("job_id"), job_archive.max_job_id(state_dir))
 
 
 def topic_job_records(state_dir: Path, topic_id: str, readonly=False, **filters) -> list[dict[str, Any]]:
     """One topic's job records, narrowed by indexed fields (chat_id, job_id, status). Copies only
     those: a full list copies every record, about 0.3 s for the live 774. ``readonly``: the cached records, not
     copies, for a caller that changes nothing in them (JsonDirectoryStore.query)."""
-    return [record for _, record in directory_store(records_dir(state_dir)).query(topic_id=topic_id, readonly=readonly,
-                                                                                  **filters)]
+    return [record for _, record in directory_store(jobs_dir(state_dir)).query(topic_id=topic_id, readonly=readonly,
+                                                                               **filters)]
+
+
+def topic_turns(state_dir: Path, topic_id: str, oldest_first: bool = False, **filters) -> Iterator[dict[str, Any]]:
+    """Every job record of the topic ``topic_id``, in jobs/ or in the archive (core/job_archive.py), by job number, newest
+    first (``oldest_first``: oldest first). jobs/ is as this process's store holds it, the archive as its manifests say; a
+    record in both (moved back a moment ago) is taken from jobs/. A reader of a topic's earlier turns (the one before, the
+    first one, the last of a session) uses this, not ``topic_job_records``: jobs/ alone lacks every turn of a topic quiet a
+    month. ``filters``: fields the manifests keep too (chat_id, status, job_id), a value or a set of them. An archived record
+    is read only when the iteration gets to it: ``next`` or ``islice`` over this reads no more of them than it takes."""
+    from covey.core import job_archive
+    if not topic_id:
+        return
+    hot = {path.name: record for path, record in directory_store(records_dir(state_dir)).query(topic_id=topic_id, **filters)}
+    rows = [(job_archive.job_number(record), name, record) for name, record in hot.items()]
+    rows += [row for row in job_archive.topic_entries(state_dir, topic_id, **filters) if row[1] not in hot]
+    rows.sort(key=lambda row: row[0], reverse=not oldest_first)
+    for _, name, held in rows:
+        record = held if isinstance(held, dict) else job_archive.read_entry(state_dir, name, held)
+        if record is not None:
+            yield record
+
+
+def topic_window(state_dir: Path, topic_id: str, **filters) -> list[dict[str, Any]]:
+    """The topic's records the web page draws, oldest first: all jobs/ has of it, as the store keeps them (not copies: the caller
+    changes nothing in them), and when that is fewer than job_archive.TURNS_KEPT, the newest archived ones up to that many, read
+    where they are (core/job_archive.py). A topic back after a month has its earlier turns there: the page draws them with their
+    records, none moved back for it. ``filters`` as for ``topic_turns``."""
+    from covey.core import job_archive
+    hot = {path.name: record for path, record in directory_store(records_dir(state_dir)).query(topic_id=topic_id, readonly=True,
+                                                                                                **filters)}
+    room = job_archive.TURNS_KEPT - len(hot)
+    rows = sorted((row for row in job_archive.topic_entries(state_dir, topic_id, **filters) if row[1] not in hot),
+                  key=lambda row: row[0], reverse=True)[:max(room, 0)]
+    archived = [found for _, name, month in rows if (found := job_archive.read_entry(state_dir, name, month)) is not None]
+    return sorted([*hot.values(), *archived], key=job_archive.job_number)
 
 
 def find_job_record(state_dir: Path, ref: str) -> dict[str, Any] | None:
@@ -786,7 +819,7 @@ def find_job_record(state_dir: Path, ref: str) -> dict[str, Any] | None:
     if direct and normalized in {str(direct.get("key", "")), str(direct.get("message_id", "")), str(direct.get("job_id", ""))}:
         return direct
     if normalized.isdigit():
-        store = directory_store(records_dir(state_dir))
+        store = directory_store(jobs_dir(state_dir))
         records = store.query(job_id=int(normalized))
         if not records:
             records = store.query(job_id=normalized)

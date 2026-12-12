@@ -14,7 +14,7 @@
 
 ## 设置
 
-所有设置都在网页工作台的设置页改：「模型」（新话题默认、管家和负责人、辅助模型、受限自动备用：管家与负责人备用与普通话题自动备用、子 Agent、长回答、早晚汇总、夜间免打扰、夜间自动推进、定时自动升级）、「工作空间」（主目录、常用路径、设备）、「记忆」「代答」「能做什么」等，见[网页工作台](web.md)。改了的设置下一行灰字写着什么时候生效。
+所有设置都在网页工作台的设置页改：「模型」（新话题默认、管家和负责人、辅助模型、受限自动备用：管家与负责人备用与普通话题自动备用、子 Agent、早晚汇总、夜间免打扰、夜间自动推进、定时自动升级）、「工作空间」（主目录、常用路径、设备）、「记忆」「代答」「能做什么」等，见[网页工作台](web.md)。改了的设置下一行灰字写着什么时候生效。
 
 飞书里没有设置卡：菜单和个人群菜单卡里不再有「设置」，管家也没有发设置卡的工具。已经发出去的旧设置卡上的任何按钮、旧菜单里的「设置」只回一句“飞书里的设置已下线，请到网页工作台的设置页修改”，不改任何设置。服务现在好不好用 `covey_doctor.py` 看（[排障](troubleshooting.md)）。
 
@@ -175,13 +175,20 @@ Claude 只在两次工具调用之间读补充，一条跑得久的命令在跑�
 ### 夜间自动推进的规则
 
 - **设置（托管模式）**：`main-thread.json` 的 `autonomy_mode` 是 `manual`（严格手动）、`night`（夜间托管）或 `busy`（忙碌托管），`core/night_auto_advance.py` 的 `mode` 是唯一读法；没有这个键的旧文件按 `night_auto_advance` 读（分钟数大于 0 是夜间托管，`0` 或没设过是严格手动）。`night_auto_advance` 仍是夜间托管等待的分钟数（1–120，网页上给 5、10、20、30），切到严格手动时写成 `0`，旧版本读这个文件也不会自动推进。忙碌托管另有 `busy_until`、`busy_since`（开着的那段，秒）和 `busy_return_mode`（到点回到的档：`night` 或 `manual`），只在 `busy` 时写；`busy_wait_minutes` 是忙碌托管等多久（默认 10），`max_per_topic` 是单话题每段上限（1–3，默认 2），没设过都不写。网页设置接口在 `config.autonomy` 里给出这几项和三行设置（托管模式 `bridge_main_autonomy_mode`、忙碌托管等待 `bridge_main_busy_wait`、单话题上限 `bridge_main_auto_max_per_topic`），旧的 `config.night_auto_advance` 一行照旧（`bridge_main_night_auto_advance`：忙碌托管开着时只改它到点回到的档），见[网页工作台 · 设置条目](web.md#设置条目)。
-- **切档**：托管模式一行选 `manual`、`night` 结束忙碌托管；选 `busy_2h`、`busy_4h`、`busy_today`（到北京时间当天 24:00）从此刻开忙碌托管，记下开之前的档；忙碌托管开着时再选只改结束时间，开始时间和回到的档不变（`switch`）。到点由后台线程写回（`expired`，在设置文件锁里先确认文件还写着忙碌托管才写，`core/butler_settings.py` 的 `revise`），网页设置跟着文件变化重推。
+- **切档**：托管模式一行选 `manual`、`night` 结束忙碌托管；选 `busy_2h`、`busy_4h`、`busy_today`（到北京时间当天 24:00）从此刻开忙碌托管，记下开之前的档；忙碌托管开着时再选只改结束时间，开始时间和回到的档不变（`switch`）；网页的「+1 小时」（`busy_extend_1h`）把结束时间往后挪 1 小时，最多到点击时起 12 小时（`extend`；离上限不到 1 小时时只挪到上限，回执写“只延长了 N 分钟……已延到上限 HH:MM”），已经到点了不延长（在设置文件锁里按文件当时的样子判断，和后台线程写回不会互相覆盖）。到点由后台线程写回（`expired`，在设置文件锁里先确认文件还写着忙碌托管才写，`core/butler_settings.py` 的 `revise`），网页设置跟着文件变化重推。
 - **盖时间与单段上限**：问题保存时（`app/questions/native_questions.py` 的 `register`）只要有一道题标了 `night_auto`，才读一次设置，按此刻的档找窗口（`window`）：忙碌托管是 `busy_since` 到 `busy_until`、等 `busy_wait_minutes`；夜间托管是此刻所在的免打扰时段、等 `night_auto_advance` 分钟；严格手动、夜间托管的白天、免打扰关了都没有窗口。有窗口、同一话题在这个窗口里自动推进还没到 `max_per_topic` 次、而且整张卡都允许（`refusal`），记录里写 `auto_advance`：`at`（保存时刻加等待时间）、`wait`（秒）、`until`（窗口结束的时刻）、`mode`（`night` 或 `busy`；没有 `mode` 的旧记录按 `night` 读）。`at` 晚于 `until` 的不盖。没盖上的卡以后怎么改设置都不会自动推进。
 - **允许名单与无人值守护栏**（两档一样，不按专项另配）：每道题都标 `night_auto: true`；按题面文字和声明的 `kind` 判出来都是 `other`（五类高危含全量跑批/评测、创建 PR/MR，以及 `owner_asked`、`blocked` 都不行）；不含无人值守禁止动作（合入主干、推到远端、批量换配置、跨设备命令、切换话题；按写法认，不只认字面，`git push`、push 到 origin、merge 进主干、提交到主干、批量修改配置、`ssh`、`covey device`、另一台机器都算，`core/night_auto_advance.py` 的 `UNATTENDED_PATTERNS`，认错了只会让卡等你）；没有 `deploy`、`approval`、选项上的 `grants_approval`，不要密钥；是单选题（`multiple`、`multiSelect` 的都不行），正好一个“（推荐）”选项（或选项写 `recommended: true`）。卡上 Bridge 自己加的“以后这类还要问你吗”那道题不答。
-- **晚发重算与随时暂停/改选**：卡第一次发到你面前时（`commit_display`，负责人转交时在 `triage.escalate`）比保存晚了 1 分钟以上，等待时间从这一刻重算；重算后超出这个窗口的，不再自动推进。待答期间飞书卡片与网页问题面板提供「先等我」（`bridge_question_hold_auto` / `hold_auto`），点下后去掉 `auto_advance` 并记 `night_auto_held`；自动推进后卡片提供「停下来」（`bridge_question_stop_auto`）与「改选」（`bridge_question_override_auto`，停掉续跑并弹出带 `night_auto_held` 的新卡，提交时在发给模型的提示前注入核查提示）；早晚汇总单列「自动推进」查账区块，每行写明是夜里还是忙碌托管时选的。
+- **晚发重算与随时暂停/改选**：卡第一次发到你面前时（`commit_display`，负责人转交时在 `triage.escalate`）比保存晚了 1 分钟以上，等待时间从这一刻重算；重算后超出这个窗口的，不再自动推进。待答期间飞书卡片与网页问题面板提供「先等我」（`bridge_question_hold_auto` / `hold_auto`），点下后去掉 `auto_advance` 并记 `night_auto_held`；自动推进后卡片提供「停下来」（`bridge_question_stop_auto`）与「改选」（`bridge_question_override_auto`，停掉续跑并弹出带 `night_auto_held` 的新卡，提交时在发给模型的提示前注入核查提示）；早晚汇总单列「自动推进」查账区块，每行写明是夜里还是忙碌托管时选的。网页的问题卡和「设置 → 托管与等待」最近 7 天的单子带同一套状态和按钮（`controls`：在做、已做完、已停住、已停下来、已改选，查不到续跑那一轮时写已自动推进），网页的停下来、改选（`answer` 操作的 `stop_auto`、`override_auto`）和卡上按钮走同一处（`app/clicks/task_controls.py` 的 `stop_auto`、`override_auto`），续跑那一轮的停止记为网页点的。
 - **到点**：Bridge 的后台线程 `night-auto-advance`（`app/panels/night_auto_advance.py`）每 30 秒先读一次设置，忙碌托管到点就写回；再看带 `auto_advance` 的待答问题。卡已经在你面前（和网页“等你”同一个判断，`core/waiting.py` 的 `asks_owner`）且到了 `at`，同一话题在这个窗口里还没到上限，按推荐项提交；盖它的那一档已经关了或到点（夜间托管盖的卡在“忙碌托管、到点回夜间托管”时照旧有效）、免打扰时段已过、题目不再允许、到了上限、话题不能在卡上作答（管家、负责人、已停用、代答话题），去掉 `auto_advance` 并重画卡片。提交失败下一轮再试，3 次不成就去掉。
 - **回答是谁的**：`answer_by` 是 `{"party": "bridge", "channel": "auto"}`，`response_kind` 是 `night_auto`，补充说明写明“不是用户本人的回答，不算同意或授权，也不写进长期决定”。续接任务的轮次来源是 `answer_for`、`asserted_by: bridge`。只有 Bridge 能这样提交：别人带上这个标记提交会被拒。它不记成决定，不写规矩，不算“选了推荐项”，不放行设备 `--approved` 和专项高危授权（这几处只认你本人答的）。
 - 日志：`night auto-advance answered token=…`、`night auto-advance dropped token=…: <原因>`、`night auto-advance failed token=… try=N`、`busy autonomy over: back to <档>`。
+
+### 超时提醒的规则
+
+- **设置**：`main-thread.json` 的 `wait_remind_minutes`（15–480 分钟，`0` 是关，没设过不写）和 `wait_remind_since`（打开的那一刻，秒，只在开着时写）。从关到开时记 `wait_remind_since`，开着改分钟数不动它，关掉时去掉（`core/wait_remind.py` 的 `switch`）；手改文件开了却没写 `wait_remind_since` 的，后台线程第一次看到时补成那一刻，这一次不发。网页设置接口在 `config.autonomy.wait_remind` 给出这一行（`bridge_main_wait_remind`）。
+- **哪些卡**（`due`）：待答、已经在你面前（`asks_owner`）、话题在看板上、不在负责人手上（`triage.held`）、没有 `auto_advance` 倒计时，从发到你面前（`shown_at`，没有时用 `created_at`）算起超过设定的分钟数，而且超时那一刻不早于 `wait_remind_since`。
+- **巡检和发送**：后台线程 `wait-remind`（`app/panels/wait_remind.py`）每 30 秒看一次，只读问题的内存索引。免打扰时段里不发也不记。找到的卡先在账本 `<state>/wait-remind.json`（`{"told": {token: 时刻}}`）的锁里记下，锁外再发（和额度提醒一样走通知私聊）；一次找到几张合成一条，最多点名 5 张，其余写“另有 N 张”。明确没发出去的从账本里撤回（`release`），下一次再试；发送时抛异常、说不清发没发出去的不撤回，不会再发。不再等你的卡在记下 30 天后从账本里去掉。
+- 日志：`wait remind sent n=N tokens=…`、`wait remind not sent n=N: failed|no chat`（连着失败只记一次）、`wait remind uncertain n=N: <异常类型>`。
 
 ### 多题待答时直接发的消息
 

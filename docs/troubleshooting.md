@@ -237,14 +237,16 @@ python3 -B scripts/bridge_timing.py --state "$STATE_DIR" --since 19:30   # 可�
 - `phases=阶段:毫秒`：从读到事件起到每个阶段结束的毫秒数，前后两个相减是这一步的耗时。每次飞书调用也是一个阶段，用它的操作名（`card_create`、`msg_reply`、`card_put`、`msg_get`…）。`total_ms` 是总耗时，`api_ms`、`calls` 是其中的飞书调用；`jobs=#N` 是这次排上的任务。
 - `feishu call`：`ms` 含回执落盘和重试，`proc_ms` 是 lark-cli 进程从启动到退出（`via=sdk` 时是 SDK 请求本身），`result` 是 `ok`、`receipt`（回执里已有，没再调用）或失败类别和错误码，`bytes` 是请求体字节数。`via=sdk` 时另有飞书响应头里的 `inner_ms`（飞书服务本身）和 `origin_ms`（含 `inner_ms` 的源站时间），`proc_ms` 减 `origin_ms` 是建连、代理和到边缘的路上。流程外的调用每分钟按 `op` 汇总一行 `feishu calls`。
 
+建一遍模型菜单（任务卡的模型名、网页设置、各处模型下拉）超过 200 毫秒时另记一行 `model menu built in …ms: harnesses=… entries=… plugin_uses=… stats=… reused=…`：查了几个 Harness、菜单几条、问了插件缓存几次、其中派给 stat 线程几次、直接用了 1 秒内 stat 结果几次。
+
 这些行只有操作名、ID 末几位和数字，没有正文、令牌或用户文字。各流程的阶段：
 
 | 行 | 流程 | 阶段 |
 | --- | --- | --- |
 | `flow=message outcome=launch_card` | 新消息 → 启动卡 | `access` 谁被服务、`dedup` 去重、`route` 话题、`enrich`（`detail=fetched`、`parent=fetched` 读了消息详情、被引用的消息；`parent=saved` 用的是话题第一次读到后存下的那份）、`command` 待送达的结果和问题、`records`、`reserve`、`build`、`card_create`、`msg_reply`、`saved` |
-| `flow=message outcome=queued_card` | 话题里追发 → 排队卡 | 同上，之后 `ack_query` 查本话题等回答的任务（有则 `ack_upsert`）、`alias` 卡片别名、`state_write` 写任务记录、`recorded`、`queued` |
+| `flow=message outcome=queued_card` | 话题里追发 → 排队卡 | 同上，但 `reserve` 和 `card_create` 之间是建任务卡前的 `model_label`（算卡上的模型名，要建一遍模型菜单）和 `facts`（卡上其余要显示的）；之后 `ack_query` 查本话题等回答的任务（有则 `ack_upsert`）、`alias` 卡片别名、`state_write` 写任务记录、`recorded`、`queued` |
 | `flow=menu outcome=<event_key>` | 点机器人菜单 | `dedup`、`chat`（找到用户私聊），之后是那张卡的调用 |
-| `flow=click kind=bridge_launch_submit` | 开始任务 | `lane` 排到本话题的点击后台线程、`checked`、`bound`、`ack` 点击处理完；之后同时进行：`beside` 之后的 `card_put` 是回执，`followup` 之后是任务卡 |
+| `flow=click kind=bridge_launch_submit` | 开始任务 | `lane` 排到本话题的点击后台线程、`checked`、`bound`、`ack` 点击处理完；之后同时进行：`beside` 之后的 `card_put` 是回执，`followup` 之后是任务卡（同样先 `model_label`、`facts` 再 `card_create`） |
 | `flow=click outcome=forwarded` | 任务进程还活着时点任务卡（停止、补充等） | `forward` 写进任务进程的收件箱；`runner.log` 里同一 `event` 的 `flow=click … runner=#N` 是任务进程处理它，`inbox_ms` 是在收件箱等了多久 |
 | `flow=job_start job=#N` | 调度器取到任务 → 任务进程启动 | `queued_ms` 排队、`check` 后端检查（Claude 是 `claude auth status`，1–2 秒；5 分钟内通过过就沿用）、`spawned` |
 | `flow=runner job=#N`（`runner.log`） | 任务进程启动 → 它的第一次飞书调用 | 从 Bridge 写交接文件算起：`app`、`built`、`started`、`backend`（启动后端），然后是第一次调用；`snapshot` 是工作目录的 git 快照。`prestarted=yes` 是建任务卡之前就拉起的任务进程，`app` 接近 0。`sdk_client` 是建好 SDK 客户端（走飞书 SDK 卡片通道时在后台线程 `sdk-warmup` 里与任务开始并行，顺带预热到飞书的连接）；建不成记 `CardKit SDK warmup unavailable: <异常类型>`，第一次卡片写再建或退回 CLI |

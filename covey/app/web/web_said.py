@@ -33,6 +33,9 @@ BUTLER_NOTE = "（管家按用户的话代答）"  # app/butler/butler_tools.py 
 BUTLER_NOTES = (BUTLER_NOTE, "（管家按主人的话代答）")  # With the words of answers given before T1227.
 FIX = re.compile(r"^（(?:用户|主人)纠正负责人替答的那一条：(.*?)）", re.S)  # app/project/triage.py correct: the owner corrects the lead's answer.
 CHOICE_CHARS = 60
+# The line an answer's files become on the page (web_images.scrub of its attachments block, app/answers.py answer_message puts
+# the block after the last answer): "附件：图片 1 张、文件 1 个", "附件：1 个下载失败".
+FILES_LINE = re.compile(r"附件：(?:图片 \d+ 张|文件 \d+ 个|\d+ 个下载失败)[^\n]*")
 QUOTE_CHARS = 8000
 CARD_FALLBACK_DISPLAY = "转发了一条卡片消息"
 _FONT_TAG = re.compile(r"</?font(?:\s[^>]*)?>", re.I)
@@ -325,9 +328,21 @@ def said(row, record=None, origins=None, *, prompt: str = "", include_topic_root
 
 
 def answer_view(text, record) -> dict:
-    """An answer's line: who answered, its choices as one line (``display``), and what was written beside them (``note``)."""
+    """An answer's line: who answered, its choices as one line (``display``), what was written beside them (``note``) and
+    the line of the files that came with it (``attachments``, data contract v100), apart from the choices so the page draws
+    them under its table as a say's: none when the files were the whole answer (its written answer, or its 补充说明 when
+    every question was left, is that line already: app/answers.py answer_fields, skip_all_fields)."""
     questions = [str(q.get("question") or "") for q in (record or {}).get("questions") or () if isinstance(q, dict)]
     parts = answer_parts(text, questions)
+    last = max((index for index, (kind, _) in enumerate(parts) if kind == "answer"), default=-1)
+    before, _, tail = parts[last][1].rpartition("\n") if last >= 0 else ("", "", "")
+    # An answer written in Feishu with an image saves its words with the line already ("看这个\n附件：图片 1 张", the message's
+    # display text): it stays the answer's, as the record's answers the page draws have it.
+    saved = "\n".join(str(part) for value in ((record or {}).get("answers") or {}).values() if isinstance(value, dict)
+                      for part in value.get("answers") or ())
+    files = FILES_LINE.fullmatch(tail.strip()) if before.strip() and tail.strip() not in saved else None
+    if files:
+        parts[last] = ("answer", before.strip())
     pairs, notes, question = [], [], ""
     for kind, words in parts:
         if kind == "question":
@@ -340,7 +355,7 @@ def answer_view(text, record) -> dict:
             for note in LEAD_NOTES + BUTLER_NOTES:
                 words = words.replace(note, "")
             words = "\n".join(line for line in words.split("\n")
-                              if not line.strip().startswith(night_auto_advance.NOTE_PREFIXES)).strip()
+                              if not night_auto_advance.NOTE_START.match(line.strip())).strip()
             if words:
                 notes.append(words)
     out = {"by": answered_by(text, record)}
@@ -355,6 +370,10 @@ def answer_view(text, record) -> dict:
     if notes:
         out["note"] = "\n\n".join(notes)
     out["display"] = line + (("，补充：" if line == "没答" else "\n补充：") + out["note"] if notes else "")
+    # Files sent with nothing written are their own 补充说明 when every question is left (skip_all_fields): shown once, as the note.
+    if files and files[0] not in notes:
+        out["attachments"] = [files[0]]
+        out["display"] += "\n" + files[0]
     return out
 
 
@@ -362,7 +381,7 @@ def answered_by(text, record) -> str:
     """Who answered: night auto-advance, the lead (the question triage, app/project/triage.py), the butler
     (question_answer, on the owner's words), or the owner; the question record says it when there is one, else the note."""
     record = record or {}
-    if night_auto_advance.auto_answered(record) or any(head in str(text or "") for head in night_auto_advance.NOTE_PREFIXES):
+    if night_auto_advance.auto_answered(record) or night_auto_advance.NOTE_START.search(str(text or "")):
         return "auto"
     event = str(record.get("answer_event") or "")
     if triage.state(record) == triage.ANSWERED or event.startswith("lead-") or any(note in text for note in LEAD_NOTES):

@@ -2,9 +2,9 @@
  * 桌面端窗格分组（VS Code 式 Editor Groups）状态机与纯函数。
  *
  * - 布局是一棵最多 4 个叶子的二叉树：叶子是一个窗格分组，自带一列标签和当前标签；分叉记方向（row 左右、col 上下）与比例。
- * - 一张标签只属于一个分组：保活池里同一页只有一份 DOM，不能同时出现在两格。看板不是标签，是分组「回看板」时的落点，
- *   全站同一时刻只在一格出现；一个分组没有标签、正看着看板也算有内容。
- * - 关掉某组最后一张标签（且这组没在看看板），这片叶子从树上剪掉、兄弟撑满；全站关光回看板。
+ * - 一张标签只属于一个分组：保活池里同一页只有一份 DOM，不能同时出现在两格。看板本身也是一张真实标签，
+ *   全站同一时刻只在一格出现；单窗格仅剩看板时留在看板，不留空窗格。
+ * - 关掉某组最后一张标签，这片叶子从树上剪掉、兄弟撑满；全站关光回看板。
  * - 只剩 1 张标签的分组不能把这张标签拆到自己旁边：不出空格，拖到自己边缘也不给落位预览。
  * - 新窗格只由用户拖进来的、⌥ 点开的或主动拆出的标签产生，不按模板硬切，也不从别处挑页面往空格里塞。
  * - 状态按浏览器标签页存 sessionStorage，同时写一份 localStorage 给新开的浏览器标签页当起点；首次读到旧版 v1 标签与分屏时无损升级。
@@ -12,12 +12,15 @@
 import { useSyncExternalStore } from 'react';
 import {
   addTab,
+  BOARD_TAB_ID,
   cleanTabTitle,
+  isEvictionProtected,
   isSettingsPath,
   isShortcutBlockedByIme,
   isTabValid,
   makeWorkTab,
   MAX_WORK_TABS,
+  normalizePinnedOrder,
   openPermanentTab,
   openPreviewTab,
   parseStoredTabs,
@@ -82,6 +85,8 @@ export interface PaneLayoutStateV2 {
   maximizedGroupId: string | null;
   flashGroupId: string | null;
   flashSeq: number;
+  /** 单调递增的下一次新窗格编号（仅在有高编号窗格合拢后保留，避免新窗格复用旧编号撞上关闭历史栈） */
+  nextGroupNum?: number;
 }
 
 /** 一个可见分组此刻在看什么（由分组的当前标签推出来，供路由、窗格头和保活槽位用） */
@@ -113,9 +118,9 @@ export type SplitShortcutAction =
 export const PANE_LAYOUT_KEY = 'covey.paneLayout.v2';
 /** 旧版按浏览器标签页存的分屏模板（只读来迁移） */
 export const SPLIT_SESSION_V1_KEY = 'covey.splitSession.v1';
-export const BOARD_TAB_ID = 'board';
+export { BOARD_TAB_ID, MAX_WORK_TABS };
+export const BOARD_TAB: WorkTab = { type: 'board', key: 'board' };
 export const MAX_PANE_GROUPS = 4;
-export { MAX_WORK_TABS };
 export const MIN_PANE_W = 360;
 export const MIN_PANE_H = 300;
 export const MIN_SPLIT_VIEWPORT_W = 880;
@@ -278,6 +283,7 @@ export function workTabToTarget(tab: WorkTab): PaneTarget {
     ...(tab.route?.hash ? { hash: tab.route.hash } : {}),
   };
   switch (tab.type) {
+    case 'board': return { kind: 'board' };
     case 'butler': return { kind: 'butler', ...extras };
     case 'activity': return { kind: 'activity', ...extras };
     case 'new': return { kind: 'new', ...extras };
@@ -296,9 +302,9 @@ export function workTabToTarget(tab: WorkTab): PaneTarget {
   }
 }
 
-/** 目标 → 标签（看板不是标签，返回 null）；停留位置随目标带上 */
+/** 目标 → 标签（含看板）；停留位置随目标带上 */
 export function targetToWorkTab(target: PaneTarget): WorkTab | null {
-  if (target.kind === 'board') return null;
+  if (target.kind === 'board') return makeWorkTab('board', 'board');
   const route: TabRoute = {
     ...(target.kind === 'project' && target.sub ? { sub: target.sub } : {}),
     ...(target.search ? { search: target.search } : {}),
@@ -371,8 +377,9 @@ export function findLeaf(root: PaneNode, id: string): PaneLeaf | undefined {
 }
 
 export function findGroupOfTab(state: PaneLayoutStateV2, id: string): PaneLeaf | undefined {
-  if (id === BOARD_TAB_ID) return leavesOf(state.root).find((l: PaneLeaf) => l.activeTabId === BOARD_TAB_ID);
-  return leavesOf(state.root).find((l: PaneLeaf) => l.tabs.some((t: WorkTab) => tabId(t) === id));
+  return leavesOf(state.root).find(
+    (l: PaneLeaf) => l.tabs.some((t: WorkTab) => tabId(t) === id) || (id === BOARD_TAB_ID && l.activeTabId === BOARD_TAB_ID),
+  );
 }
 
 /** 全部分组的标签按阅读顺序摊平（旧的全局顶栏和「已打开」判断用） */
@@ -386,7 +393,6 @@ export function focusedLeafOf(state: PaneLayoutStateV2): PaneLeaf {
 }
 
 export function activeTabOf(leaf: PaneLeaf): WorkTab | null {
-  if (leaf.activeTabId === BOARD_TAB_ID) return null;
   return leaf.tabs.find((t: WorkTab) => tabId(t) === leaf.activeTabId) ?? null;
 }
 
@@ -413,7 +419,23 @@ function nodeIds(n: PaneNode, out: Set<string> = new Set<string>()): Set<string>
   return out;
 }
 
-/** 取一个新节点 id：避开前后两棵树里出现过的（被剪掉的分组 id 不立刻复用，免得窗格命令桥串号） */
+function leafNum(id: string): number {
+  const m: RegExpMatchArray | null = /^g(\d+)$/u.exec(id);
+  return m ? Number(m[1]) : 0;
+}
+
+function maxLeafNum(...roots: PaneNode[]): number {
+  let max = 0;
+  for (const r of roots) {
+    for (const l of leavesOf(r)) {
+      const n: number = leafNum(l.id);
+      if (n > max) max = n;
+    }
+  }
+  return max;
+}
+
+/** 取一个新分割节点 id：避开前后两棵树里出现过的 */
 function freshId(prefix: 'g' | 's', ...roots: PaneNode[]): string {
   const used = new Set<string>();
   for (const r of roots) nodeIds(r, used);
@@ -421,6 +443,16 @@ function freshId(prefix: 'g' | 's', ...roots: PaneNode[]): string {
     const id: string = `${prefix}${n}`;
     if (!used.has(id)) return id;
   }
+}
+
+/** 为新劈出的窗格分配永不复用的单调编号 gN，避免已合拢窗格的编号被新分屏撞用 */
+function freshGroupId(state: PaneLayoutStateV2, ...roots: PaneNode[]): string {
+  const used = new Set<string>();
+  nodeIds(state.root, used);
+  for (const r of roots) nodeIds(r, used);
+  let n: number = Math.max(state.nextGroupNum ?? 1, maxLeafNum(state.root, ...roots) + 1);
+  while (used.has(`g${n}`)) n += 1;
+  return `g${n}`;
 }
 
 function replaceLeaf(n: PaneNode, id: string, next: PaneLeaf): PaneNode {
@@ -466,9 +498,18 @@ function splitLeafAt(n: PaneNode, targetId: string, zone: EdgeZone, fresh: PaneL
 /* ---------- 状态的收口 ---------- */
 
 export function createInitialPaneLayout(first: WorkTab | null = null): PaneLayoutStateV2 {
+  const seed: WorkTab = first
+    ? makeWorkTab(first.type, first.key, {
+        preview: first.preview,
+        pinned: first.pinned,
+        title: first.title,
+        route: first.route,
+        browser: first.browser,
+      })
+    : BOARD_TAB;
   return {
     version: 2,
-    root: { type: 'leaf', id: 'g1', tabs: first ? [first] : [], activeTabId: first ? tabId(first) : BOARD_TAB_ID },
+    root: { type: 'leaf', id: 'g1', tabs: [seed], activeTabId: tabId(seed) },
     focusedGroupId: 'g1',
     maximizedGroupId: null,
     flashGroupId: null,
@@ -494,16 +535,28 @@ function settle(state: PaneLayoutStateV2, root: PaneNode, patch: Settle = {}): P
   const wantFlash: string | null = patch.flashGroupId !== undefined ? patch.flashGroupId : state.flashGroupId;
   const flashGroupId: string | null = has(wantFlash) ? wantFlash : null;
   const flashSeq: number = patch.flashSeq ?? state.flashSeq;
+  const prevFloor: number = Math.max(state.nextGroupNum ?? 1, maxLeafNum(state.root) + 1);
+  const curFloor: number = maxLeafNum(root) + 1;
+  const nextGroupNum: number | undefined = prevFloor > curFloor ? prevFloor : undefined;
   if (
     root === state.root
     && focusedGroupId === state.focusedGroupId
     && maximizedGroupId === state.maximizedGroupId
     && flashGroupId === state.flashGroupId
     && flashSeq === state.flashSeq
+    && nextGroupNum === state.nextGroupNum
   ) {
     return state;
   }
-  return { version: 2, root, focusedGroupId, maximizedGroupId, flashGroupId, flashSeq };
+  return {
+    version: 2,
+    root,
+    focusedGroupId,
+    maximizedGroupId,
+    flashGroupId,
+    flashSeq,
+    ...(nextGroupNum ? { nextGroupNum } : {}),
+  };
 }
 
 /** 切焦到某分组；它之外的分组正最大化时顺带还原，好让人看到目标 */
@@ -518,18 +571,22 @@ function flashOn(state: PaneLayoutStateV2, id: string): Settle {
   return { flashGroupId: id, flashSeq: state.flashSeq + 1 };
 }
 
-/** 从分组里拿走一张标签：当前标签被拿走时先切右邻、再左邻；emptied 表示拿空了且这格不在看看板（要剪掉或回看板） */
+/** 从分组里拿走一张标签：当前标签被拿走时先切右邻、再左邻；emptied 表示拿空了（多分组剪掉、单分组回看板） */
 function takeTab(leaf: PaneLeaf, id: string): { leaf: PaneLeaf; emptied: boolean } {
   const idx: number = leaf.tabs.findIndex((t: WorkTab) => tabId(t) === id);
   if (idx < 0) return { leaf, emptied: false };
   const tabs: WorkTab[] = leaf.tabs.filter((_t: WorkTab, i: number) => i !== idx);
   const wasActive: boolean = leaf.activeTabId === id;
+  if (tabs.length === 0) {
+    return {
+      leaf: { ...leaf, tabs: [BOARD_TAB], activeTabId: BOARD_TAB_ID },
+      emptied: wasActive,
+    };
+  }
   const activeTabId: string = !wasActive
     ? leaf.activeTabId
-    : tabs.length
-      ? tabId(tabs[Math.min(idx, tabs.length - 1)])
-      : BOARD_TAB_ID;
-  return { leaf: { ...leaf, tabs, activeTabId }, emptied: tabs.length === 0 && wasActive };
+    : tabId(tabs[Math.min(idx, tabs.length - 1)]);
+  return { leaf: { ...leaf, tabs, activeTabId }, emptied: false };
 }
 
 /** 剪掉一个分组：焦点在它身上时落到顶替它位置的相邻分组 */
@@ -540,18 +597,55 @@ function pruneLeaf(state: PaneLayoutStateV2, root: PaneNode, id: string, patch: 
   return settle(state, node, { ...patch, focusedGroupId: focus === id && heir ? heir : focus });
 }
 
-/** 单个分组超出标签上限时挤掉最早的、不是当前也不是刚进来的那张；尽量保留「请你接手」网页签 */
-function capTabs(tabs: WorkTab[], keepId: string): WorkTab[] {
-  const next: WorkTab[] = [...tabs];
+/**
+ * 单个分组超出 12 张上限时的挤签规则：
+ * - 跳过锁定签、看板签、「请你接手」网页签以及必保标签 mustKeepIds；
+ * - 优先保留 preferKeepId（如刚离开的当前激活签），实在没有其他未受保护标签时再替换它；
+ * - 若既有 12 张全部受保护，返回 blocked: true，绝不悄悄删掉受保护标签。
+ */
+function tryCapTabs(
+  tabs: readonly WorkTab[],
+  mustKeepIds: readonly string[],
+  preferKeepId?: string,
+): { tabs: WorkTab[] | null; blocked: boolean } {
+  const next: WorkTab[] = normalizePinnedOrder([...tabs]);
+  const mustKeep = new Set<string>(mustKeepIds);
   while (next.length > MAX_WORK_TABS) {
     let drop: number = next.findIndex(
-      (t: WorkTab) => tabId(t) !== keepId && !(t.type === 'browser' && t.browser?.control === 'need_human'),
+      (t: WorkTab) => !isEvictionProtected(t) && !t.preview && !mustKeep.has(tabId(t)) && tabId(t) !== preferKeepId,
     );
-    if (drop < 0) drop = next.findIndex((t: WorkTab) => tabId(t) !== keepId);
+    if (drop < 0) {
+      drop = next.findIndex(
+        (t: WorkTab) => !isEvictionProtected(t) && !mustKeep.has(tabId(t)) && tabId(t) !== preferKeepId,
+      );
+    }
+    if (drop < 0 && preferKeepId && !mustKeep.has(preferKeepId)) {
+      drop = next.findIndex((t: WorkTab) => !isEvictionProtected(t) && !mustKeep.has(tabId(t)));
+    }
+    if (drop < 0) return { tabs: null, blocked: true };
+    next.splice(drop, 1);
+  }
+  return { tabs: next, blocked: false };
+}
+
+/** 仅用于旧存档解析/迁移：超上限且全受保护时保住 keepId 并裁去末尾多余项 */
+function capTabsForMigration(tabs: readonly WorkTab[], keepId: string): WorkTab[] {
+  const capped = tryCapTabs(tabs, [keepId]);
+  if (capped.tabs) return capped.tabs;
+  const next: WorkTab[] = normalizePinnedOrder([...tabs]);
+  while (next.length > MAX_WORK_TABS) {
+    let drop: number = next.length - 1;
+    while (drop >= 0 && tabId(next[drop]) === keepId) drop -= 1;
     if (drop < 0) break;
     next.splice(drop, 1);
   }
   return next;
+}
+
+function canAcceptNewTabInGroup(leaf: PaneLeaf, incomingId: string): boolean {
+  if (leaf.tabs.length < MAX_WORK_TABS) return true;
+  if (leaf.tabs.some((t: WorkTab) => tabId(t) === incomingId)) return true;
+  return leaf.tabs.some((t: WorkTab) => !isEvictionProtected(t));
 }
 
 /* ---------- 可见分组、几何与水印角 ---------- */
@@ -762,7 +856,7 @@ export function openTabPure(
   state: PaneLayoutStateV2,
   tab: WorkTab,
   opts: OpenTabOpts = {},
-): { state: PaneLayoutStateV2; focusedExisting: boolean } {
+): { state: PaneLayoutStateV2; focusedExisting: boolean; blocked?: boolean } {
   const id: string = tabId(tab);
   const dest: PaneLeaf = (opts.groupId ? findLeaf(state.root, opts.groupId) : undefined) ?? focusedLeafOf(state);
   const home: PaneLeaf | undefined = findGroupOfTab(state, id);
@@ -805,31 +899,46 @@ export function openTabPure(
     return { state: settle(state, root, focusOn(state, home.id)), focusedExisting: false };
   }
   const listed: WorkTab[] = opts.preview === true
-    ? openPreviewTab(dest.tabs, tab)
+    ? openPreviewTab(dest.tabs, tab, MAX_WORK_TABS + 1)
     : opts.preview === false
-      ? openPermanentTab(dest.tabs, tab)
-      : addTab(dest.tabs, tab);
-  const root: PaneNode = replaceLeaf(state.root, dest.id, { ...dest, tabs: capTabs(listed, id), activeTabId: id });
+      ? openPermanentTab(dest.tabs, tab, MAX_WORK_TABS + 1)
+      : addTab(dest.tabs, tab, MAX_WORK_TABS + 1);
+  const capped = tryCapTabs(listed, [id], dest.activeTabId);
+  if (capped.blocked || !capped.tabs) {
+    return { state, focusedExisting: false, blocked: true };
+  }
+  const root: PaneNode = replaceLeaf(state.root, dest.id, { ...dest, tabs: capped.tabs, activeTabId: id });
   return { state: settle(state, root, opts.preserveFocus ? {} : focusOn(state, dest.id)), focusedExisting: false };
 }
 
 /**
- * 在分组里回看板：看板已在别的分组时切过去并轻闪；
- * 非聚焦分组自动跳回看板（它当前那页已失效）而看板已在别格时，直接关掉这一格当前那页，不抢焦点也不出第二个看板。
+ * 在分组里打开/切回看板：看板本身是一张真实工作签，全站最多只出现在一个分组里；
+ * - 看板已在别的分组（前台或后台）：非静默切过去并激活看板签、轻闪那一格；
+ * - 非聚焦分组因当前页失效静默回退看板、而看板已在别格时：直接强制关掉这一格失效页，不抢焦点也不出第二个看板；
+ * - 看板尚未打开：在目标分组以常驻签打开并激活。
  */
 export function openBoardPure(
   state: PaneLayoutStateV2,
   opts: { groupId?: string; preserveFocus?: boolean; flash?: boolean } = {},
-): { state: PaneLayoutStateV2; focusedExisting: boolean } {
+): { state: PaneLayoutStateV2; focusedExisting: boolean; blocked?: boolean } {
   const dest: PaneLeaf = (opts.groupId ? findLeaf(state.root, opts.groupId) : undefined) ?? focusedLeafOf(state);
   const home: PaneLeaf | undefined = findGroupOfTab(state, BOARD_TAB_ID);
   if (home && home.id !== dest.id) {
-    if (opts.preserveFocus) return { state: closeTabPure(state, dest.activeTabId, dest.id), focusedExisting: false };
+    if (opts.preserveFocus) return { state: closeTabPure(state, dest.activeTabId, dest.id, { force: true }), focusedExisting: false };
     const flash: boolean = opts.flash !== false;
-    return { state: settle(state, state.root, { ...focusOn(state, home.id), ...(flash ? flashOn(state, home.id) : {}) }), focusedExisting: true };
+    const hasBoardInHome: boolean = home.tabs.some((t: WorkTab) => tabId(t) === BOARD_TAB_ID);
+    let nextHome: PaneLeaf = home;
+    if (hasBoardInHome) {
+      if (home.activeTabId !== BOARD_TAB_ID) nextHome = { ...home, activeTabId: BOARD_TAB_ID };
+    } else {
+      const capped = tryCapTabs([...home.tabs, BOARD_TAB], [BOARD_TAB_ID], home.activeTabId);
+      if (capped.blocked || !capped.tabs) return { state, focusedExisting: false, blocked: true };
+      nextHome = { ...home, tabs: capped.tabs, activeTabId: BOARD_TAB_ID };
+    }
+    const root: PaneNode = nextHome === home ? state.root : replaceLeaf(state.root, home.id, nextHome);
+    return { state: settle(state, root, { ...focusOn(state, home.id), ...(flash ? flashOn(state, home.id) : {}) }), focusedExisting: true };
   }
-  const root: PaneNode = dest.activeTabId === BOARD_TAB_ID ? state.root : replaceLeaf(state.root, dest.id, { ...dest, activeTabId: BOARD_TAB_ID });
-  return { state: settle(state, root, opts.preserveFocus ? {} : focusOn(state, dest.id)), focusedExisting: false };
+  return openTabPure(state, BOARD_TAB, { ...opts, preview: false });
 }
 
 /** 打开一个目标（看板或标签） */
@@ -837,7 +946,8 @@ export function openTargetPure(
   state: PaneLayoutStateV2,
   target: PaneTarget,
   opts: OpenTabOpts = {},
-): { state: PaneLayoutStateV2; focusedExisting: boolean } {
+): { state: PaneLayoutStateV2; focusedExisting: boolean; blocked?: boolean } {
+  if (target.kind === 'board') return openBoardPure(state, opts);
   const tab: WorkTab | null = targetToWorkTab(target);
   return tab ? openTabPure(state, tab, opts) : openBoardPure(state, opts);
 }
@@ -852,9 +962,25 @@ export function focusGroupPure(state: PaneLayoutStateV2, groupId: string, opts: 
 /** 把一张预览签转为常驻签（双击标签、正文里滚动/点击/输入、开始拖它） */
 export function promoteTabPure(state: PaneLayoutStateV2, id: string): PaneLayoutStateV2 {
   const home: PaneLeaf | undefined = findGroupOfTab(state, id);
-  if (!home || id === BOARD_TAB_ID) return state;
+  if (!home || !home.tabs.some((t: WorkTab) => tabId(t) === id)) return state;
   const tabs: WorkTab[] = patchTab(home.tabs, id, { preview: false });
   return tabs === home.tabs ? state : settle(state, replaceLeaf(state.root, home.id, { ...home, tabs }));
+}
+
+/** 设置或取消一张标签的锁定状态：锁定自动转常驻并归入本组左侧，取消锁定回到未锁定区首部 */
+export function setTabPinnedPure(state: PaneLayoutStateV2, id: string, pinned: boolean): PaneLayoutStateV2 {
+  const home: PaneLeaf | undefined = findGroupOfTab(state, id);
+  if (!home || !home.tabs.some((t: WorkTab) => tabId(t) === id)) return state;
+  const tabs: WorkTab[] = patchTab(home.tabs, id, { pinned, ...(pinned ? { preview: false } : {}) });
+  return tabs === home.tabs ? state : settle(state, replaceLeaf(state.root, home.id, { ...home, tabs }));
+}
+
+/** 切换一张标签的锁定状态 */
+export function toggleTabPinnedPure(state: PaneLayoutStateV2, id: string): PaneLayoutStateV2 {
+  const home: PaneLeaf | undefined = findGroupOfTab(state, id);
+  const cur: WorkTab | undefined = home?.tabs.find((t: WorkTab) => tabId(t) === id);
+  if (!cur) return state;
+  return setTabPinnedPure(state, id, !cur.pinned);
 }
 
 /** 更新一张标签的展示标题 */
@@ -989,13 +1115,14 @@ export function openBackgroundBrowserPreviewPure(
         || (dest.id === owner.id && tabId(t) === dest.activeTabId)
       ),
     );
-    const rawDest: WorkTab[] = destKeepPreview ? [...dest.tabs, entry] : openPreviewTab(dest.tabs, entry);
-    const listed: WorkTab[] = capTabs(rawDest, id);
-    const root: PaneNode = replaceLeaf(state.root, dest.id, { ...dest, tabs: listed, activeTabId: id });
+    const rawDest: WorkTab[] = destKeepPreview ? [...dest.tabs, entry] : openPreviewTab(dest.tabs, entry, MAX_WORK_TABS + 1);
+    const capped = tryCapTabs(rawDest, [id], dest.activeTabId);
+    if (capped.blocked || !capped.tabs) return state;
+    const root: PaneNode = replaceLeaf(state.root, dest.id, { ...dest, tabs: capped.tabs, activeTabId: id });
     return settle(state, root, { focusedGroupId: focused.id });
   }
   if (leaves.length === 1 && vpW >= MIN_SPLIT_VIEWPORT_W && focused.tabs.length > 0 && canSplitTo(state, entry, focused.id)) {
-    const fresh: PaneLeaf = { type: 'leaf', id: freshId('g', state.root), tabs: [entry], activeTabId: id };
+    const fresh: PaneLeaf = { type: 'leaf', id: freshGroupId(state), tabs: [entry], activeTabId: id };
     const root: PaneNode = splitLeafAt(state.root, focused.id, 'right', fresh, freshId('s', state.root));
     return settle(state, root, { focusedGroupId: focused.id, maximizedGroupId: null });
   }
@@ -1006,9 +1133,10 @@ export function openBackgroundBrowserPreviewPure(
   );
   const rawListed: WorkTab[] = activeIsPreview
     ? [...host.tabs, entry]
-    : openPreviewTab(host.tabs, entry);
-  const listed: WorkTab[] = capTabs(rawListed, host.activeTabId);
-  const root: PaneNode = replaceLeaf(state.root, host.id, { ...host, tabs: listed });
+    : openPreviewTab(host.tabs, entry, MAX_WORK_TABS + 1);
+  const capped = tryCapTabs(rawListed, [host.activeTabId, id]);
+  if (capped.blocked || !capped.tabs) return state;
+  const root: PaneNode = replaceLeaf(state.root, host.id, { ...host, tabs: capped.tabs });
   return settle(state, root, { focusedGroupId: focused.id });
 }
 
@@ -1053,21 +1181,31 @@ export function openBrowserTabBesidePure(
 
 /**
  * 关一张标签（不给分组时按它所在的分组）：
- * - 关掉某组最后一张且这组不在看看板：多分组时剪掉这片叶子、兄弟撑满；全站只剩这一组时回看板；
- * - 关的是 BOARD_TAB_ID：这一格不再看看板，切回自己的标签；没有标签可切时（多分组）剪掉这格。
+ * - 已锁定标签（pinned: true）默认禁止关闭，须先取消锁定（服务端裁剪失效话题时传 force: true 才强制清理）；
+ * - 单分组仅剩看板这一张签时原样留在看板；
+ * - 关掉某组最后一张签：多分组时剪掉这片叶子、兄弟撑满；全站只剩这一组时回看板。
  */
-export function closeTabPure(state: PaneLayoutStateV2, id: string, groupId?: string): PaneLayoutStateV2 {
+export function closeTabPure(
+  state: PaneLayoutStateV2,
+  id: string,
+  groupId?: string,
+  opts?: { force?: boolean },
+): PaneLayoutStateV2 {
   const home: PaneLeaf | undefined = groupId ? findLeaf(state.root, groupId) : findGroupOfTab(state, id);
   if (!home) return state;
   const multi: boolean = leavesOf(state.root).length > 1;
-  if (id === BOARD_TAB_ID) {
-    if (home.activeTabId !== BOARD_TAB_ID) return state;
-    if (home.tabs.length) {
-      return settle(state, replaceLeaf(state.root, home.id, { ...home, activeTabId: tabId(home.tabs[home.tabs.length - 1]) }));
+  const target: WorkTab | undefined = home.tabs.find((t: WorkTab) => tabId(t) === id);
+  if (!target) {
+    if (id === BOARD_TAB_ID && home.activeTabId === BOARD_TAB_ID) {
+      if (home.tabs.length) {
+        return settle(state, replaceLeaf(state.root, home.id, { ...home, activeTabId: tabId(home.tabs[home.tabs.length - 1]) }));
+      }
+      return multi ? pruneLeaf(state, state.root, home.id) : state;
     }
-    return multi ? pruneLeaf(state, state.root, home.id) : state;
+    return state;
   }
-  if (!home.tabs.some((t: WorkTab) => tabId(t) === id)) return state;
+  if (target.pinned && !opts?.force) return state;
+  if (!multi && home.tabs.length === 1 && target.type === 'board') return state;
   const { leaf, emptied } = takeTab(home, id);
   const root: PaneNode = replaceLeaf(state.root, home.id, leaf);
   if (!emptied) return settle(state, root);
@@ -1075,33 +1213,44 @@ export function closeTabPure(state: PaneLayoutStateV2, id: string, groupId?: str
 }
 
 /** 一次关好几张（关闭其他、关闭右侧、关闭全部、快照清理失效标签） */
-export function closeTabsPure(state: PaneLayoutStateV2, ids: Iterable<string>): PaneLayoutStateV2 {
+export function closeTabsPure(
+  state: PaneLayoutStateV2,
+  ids: Iterable<string>,
+  opts?: { force?: boolean },
+): PaneLayoutStateV2 {
   let next: PaneLayoutStateV2 = state;
-  for (const id of ids) next = closeTabPure(next, id);
+  for (const id of ids) next = closeTabPure(next, id, undefined, opts);
   return next;
 }
 
-/** 关掉这一组里除了 keepId 以外的标签（keepId 不在本组时原样返回，防右键菜单过期误关整组） */
+/** 关掉这一组里除了 keepId 与已锁定标签以外的标签（keepId 不在本组时原样返回，防右键菜单过期误关整组） */
 export function closeOtherTabsInGroupPure(state: PaneLayoutStateV2, groupId: string, keepId: string): PaneLayoutStateV2 {
   const leaf: PaneLeaf | undefined = findLeaf(state.root, groupId);
   if (!leaf || !leaf.tabs.some((t: WorkTab) => tabId(t) === keepId)) return state;
-  return closeTabsPure(state, leaf.tabs.map(tabId).filter((id: string) => id !== keepId));
+  const ids: string[] = leaf.tabs
+    .filter((t: WorkTab) => tabId(t) !== keepId && !t.pinned)
+    .map(tabId);
+  return ids.length ? closeTabsPure(state, ids) : state;
 }
 
-/** 关掉这一组里 id 右边的标签 */
+/** 关掉这一组里 id 右边所有未锁定的标签 */
 export function closeTabsToRightInGroupPure(state: PaneLayoutStateV2, groupId: string, id: string): PaneLayoutStateV2 {
   const leaf: PaneLeaf | undefined = findLeaf(state.root, groupId);
   const idx: number = leaf ? leaf.tabs.findIndex((t: WorkTab) => tabId(t) === id) : -1;
   if (!leaf || idx < 0) return state;
-  return closeTabsPure(state, leaf.tabs.slice(idx + 1).map(tabId));
+  const ids: string[] = leaf.tabs
+    .slice(idx + 1)
+    .filter((t: WorkTab) => !t.pinned)
+    .map(tabId);
+  return ids.length ? closeTabsPure(state, ids) : state;
 }
 
-/** 关掉整个分组（连同它的标签与看板视图）；只剩这一组时回到干净的看板 */
+/** 关掉整个分组里的未锁定标签；组内全未锁定时连同该窗格合拢（只剩这一组时回到干净的看板）；有锁定签时仅关未锁定签并保留锁定签 */
 export function closeGroupPure(state: PaneLayoutStateV2, groupId: string): PaneLayoutStateV2 {
   const leaf: PaneLeaf | undefined = findLeaf(state.root, groupId);
   if (!leaf) return state;
-  const next: PaneLayoutStateV2 = closeTabsPure(state, leaf.tabs.map(tabId));
-  return findLeaf(next.root, groupId) ? closeTabPure(next, BOARD_TAB_ID, groupId) : next;
+  const closable: string[] = leaf.tabs.filter((t: WorkTab) => !t.pinned).map(tabId);
+  return closable.length ? closeTabsPure(state, closable) : state;
 }
 
 /** 判断这一组能不能无损并进相邻分组：至少两个分组，且两组合计标签数不超过上限 MAX_WORK_TABS */
@@ -1127,6 +1276,7 @@ export interface EvictedNameSource {
 
 /** 把被挤掉的标签解析成可读中文名（绝不把 32 位话题 key 或 butler 英文标识直接露给用户） */
 export function resolveEvictedTabLabel(tab: WorkTab, snap?: EvictedNameSource | null): string | null {
+  if (tab.type === 'board') return '看板';
   if (tab.type === 'butler') return '管家';
   if (tab.type === 'activity') return '全部动态';
   if (tab.type === 'new') return '新话题';
@@ -1157,6 +1307,23 @@ export function formatEvictedToast(evicted: readonly WorkTab[], snap?: EvictedNa
   return `目标窗格已满 ${MAX_WORK_TABS} 张，已收起最早的「${name}」${suffix}`;
 }
 
+/** 构造满 12 张时撤销关闭挤出最早签的轻提示：仅当被挤掉的签确实记入关闭历史时才提示可再按快捷键找回 */
+export function formatReopenEvictedToast(
+  evicted: readonly WorkTab[],
+  snap?: EvictedNameSource | null,
+  reopenHint = '⌥⇧T',
+): string | null {
+  if (!evicted.length) return null;
+  const restoreTail: string = evicted.some(isHistoryTrackableTab) ? `，再按 ${reopenHint} 可以找回` : '';
+  const name: string | null = resolveEvictedTabLabel(evicted[0], snap);
+  if (!name) {
+    const target: string = evicted.length > 1 ? `最早的 ${evicted.length} 张` : '最早的一张';
+    return `这一格满 ${MAX_WORK_TABS} 张了，先收起了${target}${restoreTail}`;
+  }
+  const suffix: string = evicted.length > 1 ? `等 ${evicted.length} 张` : '';
+  return `这一格满 ${MAX_WORK_TABS} 张了，先收起了「${name}」${suffix}${restoreTail}`;
+}
+
 /** 把一个分组并进相邻分组：两组合计超 12 张时原样返回不丢签；未超限时标签一张不丢地挪过去（预览签转正），这一格合拢 */
 export function mergeGroupPure(state: PaneLayoutStateV2, groupId: string): PaneLayoutStateV2 {
   const leaf: PaneLeaf | undefined = findLeaf(state.root, groupId);
@@ -1165,21 +1332,23 @@ export function mergeGroupPure(state: PaneLayoutStateV2, groupId: string): PaneL
   const heirLeaf: PaneLeaf | undefined = node && heir ? findLeaf(node, heir) : undefined;
   if (!node || !heirLeaf) return state;
   if (heirLeaf.tabs.length + leaf.tabs.length > MAX_WORK_TABS) return state;
-  const moved: WorkTab[] = leaf.tabs.map((t: WorkTab) => makeWorkTab(t.type, t.key, { title: t.title, route: t.route, browser: t.browser }));
+  const moved: WorkTab[] = leaf.tabs.map((t: WorkTab) => makeWorkTab(t.type, t.key, { pinned: t.pinned, title: t.title, route: t.route, browser: t.browser }));
   const activeTabId: string = activeTabOf(leaf) ? leaf.activeTabId : heirLeaf.activeTabId;
-  const merged: PaneLeaf = { ...heirLeaf, tabs: [...heirLeaf.tabs, ...moved], activeTabId };
+  const merged: PaneLeaf = { ...heirLeaf, tabs: normalizePinnedOrder([...heirLeaf.tabs, ...moved]), activeTabId };
   return settle(state, replaceLeaf(node, heirLeaf.id, merged), { focusedGroupId: heirLeaf.id, maximizedGroupId: null });
 }
 
 /* ---------- 挪动、拆分与拖放 ---------- */
 
 /**
- * 挪一张标签：同组内换位置；跨组时从原组拿出（拖动即转正）插进目标组并切焦过去，原组拿空了就剪掉。
+ * 挪一张标签：同组内换位置（锁定区与未锁定区各自排）；跨组时从原组拿出（拖动即转正、保留锁定态）插进目标组对应分区并切焦过去，原组拿空了就剪掉。
  */
 export function moveTabPure(state: PaneLayoutStateV2, id: string, toGroupId: string, toIndex?: number): PaneLayoutStateV2 {
   const home: PaneLeaf | undefined = findGroupOfTab(state, id);
   const dest: PaneLeaf | undefined = findLeaf(state.root, toGroupId);
-  if (!home || !dest || id === BOARD_TAB_ID) return state;
+  if (!home || !dest) return state;
+  const prev: WorkTab | undefined = home.tabs.find((t: WorkTab) => tabId(t) === id);
+  if (!prev) return state;
   if (home.id === dest.id) {
     if (toIndex === undefined) return state;
     const reordered: WorkTab[] = reorderTabs(home.tabs, id, toIndex);
@@ -1187,14 +1356,19 @@ export function moveTabPure(state: PaneLayoutStateV2, id: string, toGroupId: str
     const tabs: WorkTab[] = patchTab(reordered, id, { preview: false });
     return settle(state, replaceLeaf(state.root, home.id, { ...home, tabs }));
   }
-  const prev: WorkTab = home.tabs.find((t: WorkTab) => tabId(t) === id) as WorkTab;
-  const moving: WorkTab = makeWorkTab(prev.type, prev.key, { title: prev.title, route: prev.route, browser: prev.browser });
-  const { leaf: src, emptied } = takeTab(home, id);
+  const moving: WorkTab = makeWorkTab(prev.type, prev.key, { pinned: prev.pinned, title: prev.title, route: prev.route, browser: prev.browser });
   const destTabs: WorkTab[] = [...dest.tabs];
-  const at: number = toIndex === undefined ? destTabs.length : Math.max(0, Math.min(destTabs.length, Math.round(toIndex)));
+  const destPinCount: number = destTabs.filter((t: WorkTab) => Boolean(t.pinned)).length;
+  const rawAt: number = toIndex === undefined ? (moving.pinned ? destPinCount : destTabs.length) : Math.round(toIndex);
+  const at: number = moving.pinned
+    ? Math.max(0, Math.min(destPinCount, rawAt))
+    : Math.max(destPinCount, Math.min(destTabs.length, rawAt));
   destTabs.splice(at, 0, moving);
+  const capped = tryCapTabs(destTabs, [id], dest.activeTabId);
+  if (capped.blocked || !capped.tabs) return state;
+  const { leaf: src, emptied } = takeTab(home, id);
   let root: PaneNode = replaceLeaf(state.root, home.id, src);
-  root = replaceLeaf(root, dest.id, { ...dest, tabs: capTabs(destTabs, id), activeTabId: id });
+  root = replaceLeaf(root, dest.id, { ...dest, tabs: capped.tabs, activeTabId: id });
   const patch: Settle = focusOn(state, dest.id);
   return emptied ? pruneLeaf(state, root, home.id, patch) : settle(state, root, patch);
 }
@@ -1208,7 +1382,7 @@ export function canSplitTo(state: PaneLayoutStateV2, tab: Pick<WorkTab, 'type' |
   if (!findLeaf(state.root, groupId)) return false;
   const home: PaneLeaf | undefined = findGroupOfTab(state, tabId(tab));
   if (home && home.id === groupId && home.tabs.length <= 1) return false;
-  const freed: number = home && home.id !== groupId && home.tabs.length === 1 && home.activeTabId !== BOARD_TAB_ID ? 1 : 0;
+  const freed: number = home && home.id !== groupId && home.tabs.length === 1 ? 1 : 0;
   return leavesOf(state.root).length + 1 - freed <= MAX_PANE_GROUPS;
 }
 
@@ -1225,15 +1399,17 @@ export function splitTabPure(state: PaneLayoutStateV2, tab: WorkTab, groupId: st
   const id: string = tabId(tab);
   const home: PaneLeaf | undefined = findGroupOfTab(state, id);
   let root: PaneNode = state.root;
-  let moving: WorkTab = makeWorkTab(tab.type, tab.key, { title: tab.title, route: tab.route, browser: tab.browser });
+  let moving: WorkTab = makeWorkTab(tab.type, tab.key, { pinned: tab.pinned, title: tab.title, route: tab.route, browser: tab.browser });
   if (home) {
-    const prev: WorkTab = home.tabs.find((t: WorkTab) => tabId(t) === id) as WorkTab;
-    moving = makeWorkTab(prev.type, prev.key, { title: prev.title, route: tab.route ?? prev.route, browser: prev.browser });
-    const { leaf: src, emptied } = takeTab(home, id);
-    root = replaceLeaf(root, home.id, src);
-    if (emptied) root = removeLeaf(root, home.id).node ?? root;
+    const prev: WorkTab | undefined = home.tabs.find((t: WorkTab) => tabId(t) === id);
+    if (prev) {
+      moving = makeWorkTab(prev.type, prev.key, { pinned: prev.pinned, title: prev.title, route: tab.route ?? prev.route, browser: prev.browser });
+      const { leaf: src, emptied } = takeTab(home, id);
+      root = replaceLeaf(root, home.id, src);
+      if (emptied) root = removeLeaf(root, home.id).node ?? root;
+    }
   }
-  const fresh: PaneLeaf = { type: 'leaf', id: freshId('g', state.root, root), tabs: [moving], activeTabId: id };
+  const fresh: PaneLeaf = { type: 'leaf', id: freshGroupId(state, root), tabs: [moving], activeTabId: id };
   root = splitLeafAt(root, groupId, zone, fresh, freshId('s', state.root, root));
   return settle(state, root, { focusedGroupId: fresh.id, maximizedGroupId: null });
 }
@@ -1289,10 +1465,7 @@ export function openBesidePure(state: PaneLayoutStateV2, target: PaneTarget): Pa
   }
   const beside: string | null = besideGroupId(state);
   if (beside) return openTargetPure(state, target, { groupId: beside, preview: false }).state;
-  if (tab) return splitTabPure(state, tab, focusedLeafOf(state).id, 'right');
-  const root: PaneNode = state.root;
-  const fresh: PaneLeaf = { type: 'leaf', id: freshId('g', root), tabs: [], activeTabId: BOARD_TAB_ID };
-  return settle(state, splitLeafAt(root, focusedLeafOf(state).id, 'right', fresh, freshId('s', root)), { focusedGroupId: fresh.id, maximizedGroupId: null });
+  return tab ? splitTabPure(state, tab, focusedLeafOf(state).id, 'right') : state;
 }
 
 /* ---------- 焦点、最大化与比例 ---------- */
@@ -1343,7 +1516,7 @@ export function pruneGroupTabsPure(
   const gone: string[] = allTabsOf(state)
     .filter((t: WorkTab) => !isTabValid(t, topicKeys, projectKeys, keepTopicKeys, hasButler, appKeys, browserTopicKeys))
     .map(tabId);
-  return gone.length ? closeTabsPure(state, gone) : state;
+  return gone.length ? closeTabsPure(state, gone, { force: true }) : state;
 }
 
 /** 汇总所有正在取回的归档话题 key（覆盖顶层路由、全部分组的全部标签与请求中集合），防止快照到达时误裁剪 */
@@ -1406,16 +1579,21 @@ function parseNode(raw: unknown, depth: number, ctx: { leaves: number; tabs: Set
   ctx.ids.add(id);
   if (o.type === 'leaf') {
     if (ctx.leaves >= MAX_PANE_GROUPS) return null;
-    const tabs: WorkTab[] = parseTabList(o.tabs).filter((t: WorkTab) => !ctx.tabs.has(tabId(t)));
-    for (const t of tabs) ctx.tabs.add(tabId(t));
+    let tabs: WorkTab[] = parseTabList(o.tabs).filter((t: WorkTab) => !ctx.tabs.has(tabId(t)));
     const want: string = typeof o.activeTabId === 'string' ? o.activeTabId : '';
-    let activeTabId: string;
-    if (want !== BOARD_TAB_ID && tabs.some((t: WorkTab) => tabId(t) === want)) activeTabId = want;
-    else if (want === BOARD_TAB_ID && !ctx.board) activeTabId = BOARD_TAB_ID;
-    else if (tabs.length) activeTabId = tabId(tabs[0]);
-    else if (!ctx.board) activeTabId = BOARD_TAB_ID;
-    else return null;
-    if (activeTabId === BOARD_TAB_ID) ctx.board = true;
+    const hasBoardInTabs: boolean = tabs.some((t: WorkTab) => tabId(t) === BOARD_TAB_ID);
+    // 兼容旧版 v2 存档：旧版看板不在 tabs 数组里，而是 activeTabId='board'，读入时无损补成真实看板签
+    if (!hasBoardInTabs && !ctx.board && (want === BOARD_TAB_ID || tabs.length === 0)) {
+      const pinCount: number = tabs.filter((t: WorkTab) => Boolean(t.pinned)).length;
+      const inserted: WorkTab[] = [...tabs];
+      inserted.splice(pinCount, 0, BOARD_TAB);
+      tabs = capTabsForMigration(inserted, BOARD_TAB_ID);
+    }
+    tabs = normalizePinnedOrder(tabs);
+    for (const t of tabs) ctx.tabs.add(tabId(t));
+    if (tabs.some((t: WorkTab) => tabId(t) === BOARD_TAB_ID)) ctx.board = true;
+    if (!tabs.length) return null;
+    const activeTabId: string = tabs.some((t: WorkTab) => tabId(t) === want) ? want : tabId(tabs[0]);
     ctx.leaves += 1;
     return { type: 'leaf', id, tabs, activeTabId };
   }
@@ -1464,7 +1642,20 @@ export function parsePaneLayout(raw: string | null): PaneLayoutStateV2 | null {
     const max: string | null = !ctx.badIds && leaves.length > 1 && typeof o.maximizedGroupId === 'string' && leaves.some((l: PaneLeaf) => l.id === o.maximizedGroupId)
       ? o.maximizedGroupId
       : null;
-    return { version: 2, root, focusedGroupId: focus, maximizedGroupId: max, flashGroupId: null, flashSeq: 0 };
+    const curFloor: number = maxLeafNum(root) + 1;
+    const rawNext: unknown = o.nextGroupNum;
+    const nextGroupNum: number | undefined = !ctx.badIds && typeof rawNext === 'number' && Number.isInteger(rawNext) && rawNext > curFloor
+      ? rawNext
+      : undefined;
+    return {
+      version: 2,
+      root,
+      focusedGroupId: focus,
+      maximizedGroupId: max,
+      flashGroupId: null,
+      flashSeq: 0,
+      ...(nextGroupNum ? { nextGroupNum } : {}),
+    };
   } catch {
     return null;
   }
@@ -1476,6 +1667,7 @@ export function serializePaneLayout(state: PaneLayoutStateV2): string {
     root: state.root,
     focusedGroupId: state.focusedGroupId,
     maximizedGroupId: state.maximizedGroupId,
+    ...(state.nextGroupNum ? { nextGroupNum: state.nextGroupNum } : {}),
   });
 }
 
@@ -1604,15 +1796,19 @@ export function migratePaneLayoutV1(rawTabs: string | null, rawSplit: string | n
     const id: string = `g${i + 1}`;
     const own: WorkTab | null = targetToWorkTab(p.target);
     const known: WorkTab | undefined = own ? tabs.find((t: WorkTab) => tabId(t) === tabId(own)) : undefined;
-    const ownTab: WorkTab | null = own ? makeWorkTab(own.type, own.key, { preview: known?.preview, title: known?.title, route: own.route }) : null;
-    if (i !== focusIdx) return { type: 'leaf', id, tabs: ownTab ? [ownTab] : [], activeTabId: ownTab ? tabId(ownTab) : BOARD_TAB_ID };
+    const ownTab: WorkTab = own
+      ? makeWorkTab(own.type, own.key, { preview: known?.preview, pinned: known?.pinned, title: known?.title, route: own.route })
+      : BOARD_TAB;
+    if (i !== focusIdx) return { type: 'leaf', id, tabs: [ownTab], activeTabId: tabId(ownTab) };
     // 聚焦那一格收下所有没在别格上屏的旧标签，保持原来的先后
     const rest: WorkTab[] = tabs
-      .filter((t: WorkTab) => !shownIds.has(tabId(t)) || (ownTab && tabId(t) === tabId(ownTab)))
-      .map((t: WorkTab) => (ownTab && tabId(t) === tabId(ownTab) ? ownTab : t));
-    const list: WorkTab[] = ownTab && !rest.some((t: WorkTab) => tabId(t) === tabId(ownTab)) ? [...rest, ownTab] : rest;
-    const capped: WorkTab[] = ownTab ? capTabs(list, tabId(ownTab)) : list.slice(0, MAX_WORK_TABS);
-    return { type: 'leaf', id, tabs: capped, activeTabId: ownTab ? tabId(ownTab) : BOARD_TAB_ID };
+      .filter((t: WorkTab) => !shownIds.has(tabId(t)) || tabId(t) === tabId(ownTab))
+      .map((t: WorkTab) => (tabId(t) === tabId(ownTab) ? ownTab : t));
+    const list: WorkTab[] = !rest.some((t: WorkTab) => tabId(t) === tabId(ownTab))
+      ? (ownTab.type === 'board' ? [ownTab, ...rest] : [...rest, ownTab])
+      : rest;
+    const capped: WorkTab[] = capTabsForMigration(list, tabId(ownTab));
+    return { type: 'leaf', id, tabs: capped, activeTabId: tabId(ownTab) };
   });
   const root: PaneNode = split && leaves.length > 1 ? treeOfV1(split, leaves) : leaves[0];
   const maxIdx: number = split?.maximizedPaneId ? panes.findIndex((p) => p.id === split.maximizedPaneId) : -1;
@@ -1700,6 +1896,178 @@ function schedulePaneFlush(): void {
 }
 
 if (paneDirty) schedulePaneFlush();
+
+/** 最近关闭标签历史栈上限（支持 Cmd/Ctrl+Shift+T、Option/Alt+Shift+T 与菜单逐条撤销关闭） */
+export const MAX_CLOSED_TABS = 20;
+export const CLOSED_TABS_KEY = 'covey.closedTabs.v1';
+
+export interface ClosedTabRecord {
+  tab: WorkTab;
+  groupId: string;
+  index: number;
+}
+
+function isHistoryTrackableTab(t: WorkTab): boolean {
+  return !t.pinned && t.type !== 'browser' && t.type !== 'new';
+}
+
+function cleanRestorableTab(t: WorkTab): WorkTab {
+  return makeWorkTab(t.type, t.key, { title: t.title, route: t.route, browser: t.browser });
+}
+
+/** 校验并还原 sessionStorage 里的最近关闭历史栈（坏数据安全丢弃，排除网页签与新话题签，剥离锁定/预览标记） */
+export function parseClosedTabHistory(raw: string | null, max: number = MAX_CLOSED_TABS): ClosedTabRecord[] {
+  if (!raw) return [];
+  try {
+    const arr: unknown = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    const seen = new Set<string>();
+    const out: ClosedTabRecord[] = [];
+    for (let i = arr.length - 1; i >= 0; i -= 1) {
+      const item: unknown = arr[i];
+      if (!item || typeof item !== 'object') continue;
+      const o = item as Record<string, unknown>;
+      const parsed: WorkTab | undefined = parseTabList([o.tab], 1)[0];
+      if (!parsed || !isHistoryTrackableTab(parsed)) continue;
+      const id: string = tabId(parsed);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const groupId: string = typeof o.groupId === 'string' && o.groupId ? o.groupId : 'g1';
+      const index: number = typeof o.index === 'number' && Number.isFinite(o.index) && o.index >= 0 ? Math.floor(o.index) : 0;
+      out.push({ tab: cleanRestorableTab(parsed), groupId, index });
+      if (out.length >= max) break;
+    }
+    return out.reverse();
+  } catch {
+    return [];
+  }
+}
+
+/** 记录用户显式关闭的标签（跳过锁定签、网页签和新话题签；批量关闭时倒序压栈，逐条恢复可还原原先后顺序） */
+export function recordClosedTabsPure(
+  history: readonly ClosedTabRecord[],
+  prev: PaneLayoutStateV2,
+  next: PaneLayoutStateV2,
+  max: number = MAX_CLOSED_TABS,
+): ClosedTabRecord[] {
+  if (next === prev) return history as ClosedTabRecord[];
+  const keep = new Set<string>(allTabsOf(next).map(tabId));
+  const added: ClosedTabRecord[] = [];
+  for (const leaf of leavesOf(prev.root)) {
+    leaf.tabs.forEach((t: WorkTab, idx: number) => {
+      if (!isHistoryTrackableTab(t)) return;
+      if (!keep.has(tabId(t))) {
+        added.push({ tab: cleanRestorableTab(t), groupId: leaf.id, index: idx });
+      }
+    });
+  }
+  if (!added.length) return history as ClosedTabRecord[];
+  added.reverse();
+  const addedIds = new Set<string>(added.map((r: ClosedTabRecord) => tabId(r.tab)));
+  const merged: ClosedTabRecord[] = [
+    ...history.filter((r: ClosedTabRecord) => !addedIds.has(tabId(r.tab))),
+    ...added,
+  ];
+  return merged.length > max ? merged.slice(merged.length - max) : merged;
+}
+
+/** 清理历史栈里已被服务端删除的失效话题/专项/应用，避免恢复出死页 */
+export function pruneClosedTabHistoryPure(
+  history: readonly ClosedTabRecord[],
+  topicKeys: ReadonlySet<string>,
+  projectKeys: ReadonlySet<string>,
+  keepTopicKeys?: ReadonlySet<string>,
+  hasButler = true,
+  appKeys?: ReadonlySet<string>,
+  browserTopicKeys?: ReadonlySet<string>,
+): ClosedTabRecord[] {
+  if (!history.length) return history as ClosedTabRecord[];
+  const next: ClosedTabRecord[] = history.filter((r: ClosedTabRecord) => (
+    isTabValid(r.tab, topicKeys, projectKeys, keepTopicKeys, hasButler, appKeys, browserTopicKeys)
+  ));
+  return next.length === history.length ? (history as ClosedTabRecord[]) : next;
+}
+
+/** 历史栈里是否还有当前未打开、真正可以找回的标签 */
+export function hasReopenableClosedTab(state: PaneLayoutStateV2, history: readonly ClosedTabRecord[]): boolean {
+  return history.some((r: ClosedTabRecord) => !findGroupOfTab(state, tabId(r.tab)));
+}
+
+/**
+ * 撤销关闭最近关掉的标签：
+ * - 栈顶记录若已经重新打开在某个窗格里，自动跳过继续往下找下一张真正关掉的标签；
+ * - 历史栈里全是已打开的标签时，若其中有后台非激活签则直接切过去，绝不复制第二份；
+ * - 原窗格仍在时放回原位（夹在锁定区后），原窗格已合拢时恢复到当前聚焦窗格末尾；
+ * - 目标窗格 12 张全部受保护时返回 blocked: true，既不删受保护标签也不丢历史记录。
+ */
+export function reopenClosedTabPure(
+  state: PaneLayoutStateV2,
+  history: readonly ClosedTabRecord[],
+): { state: PaneLayoutStateV2; history: ClosedTabRecord[]; reopened: ClosedTabRecord | null; evicted: WorkTab[]; blocked?: boolean } {
+  if (!history.length) return { state, history: history as ClosedTabRecord[], reopened: null, evicted: [] };
+  const rest: ClosedTabRecord[] = [...history];
+  let fallbackOpen: ClosedTabRecord | null = null;
+  while (rest.length > 0) {
+    const rec: ClosedTabRecord = rest.pop() as ClosedTabRecord;
+    const id: string = tabId(rec.tab);
+    const home: PaneLeaf | undefined = findGroupOfTab(state, id);
+    if (home) {
+      if (!fallbackOpen && (home.id !== state.focusedGroupId || home.activeTabId !== id)) {
+        fallbackOpen = rec;
+      }
+      continue;
+    }
+    const origLeaf: PaneLeaf | undefined = findLeaf(state.root, rec.groupId);
+    const dest: PaneLeaf = origLeaf ?? focusedLeafOf(state);
+    const restored: WorkTab = cleanRestorableTab(rec.tab);
+    const nextTabs: WorkTab[] = [...dest.tabs];
+    const pinCount: number = nextTabs.filter((t: WorkTab) => Boolean(t.pinned)).length;
+    const at: number = origLeaf
+      ? Math.max(pinCount, Math.min(nextTabs.length, rec.index))
+      : nextTabs.length;
+    nextTabs.splice(at, 0, restored);
+    const capped = tryCapTabs(nextTabs, [id], dest.activeTabId);
+    if (capped.blocked || !capped.tabs) {
+      return { state, history: history as ClosedTabRecord[], reopened: null, evicted: [], blocked: true };
+    }
+    const root: PaneNode = replaceLeaf(state.root, dest.id, { ...dest, tabs: capped.tabs, activeTabId: id });
+    const switchedGroup: boolean = dest.id !== state.focusedGroupId;
+    const patch: Settle = {
+      ...focusOn(state, dest.id),
+      ...(switchedGroup ? flashOn(state, dest.id) : {}),
+    };
+    const nextState: PaneLayoutStateV2 = settle(state, root, patch);
+    const evicted: WorkTab[] = evictedTabsBetween(state, nextState);
+    const nextHistory: ClosedTabRecord[] = evicted.length
+      ? recordClosedTabsPure(rest, state, nextState)
+      : rest;
+    return { state: nextState, history: nextHistory, reopened: rec, evicted };
+  }
+  if (fallbackOpen) {
+    const res = openTabPure(state, fallbackOpen.tab, { preview: false, flash: true });
+    return { state: res.state, history: [], reopened: fallbackOpen, evicted: [] };
+  }
+  return { state, history: [], reopened: null, evicted: [] };
+}
+
+let capBlockedSeq = 0;
+const capBlockedListeners = new Set<() => void>();
+
+function emitCapBlocked(): void {
+  capBlockedSeq += 1;
+  capBlockedListeners.forEach((fn: () => void) => fn());
+}
+
+export function useTabCapBlocked(): number {
+  return useSyncExternalStore(
+    (cb: () => void) => {
+      capBlockedListeners.add(cb);
+      return () => capBlockedListeners.delete(cb);
+    },
+    () => capBlockedSeq,
+    () => 0,
+  );
+}
 
 /** 显式关闭、快照清理或文档/产物临时签被替换产出的淘汰批次：话题临时签替换不淘汰以留给 LRU 快切，大体积文档/产物临时签被替换时同步释放保活窗格 */
 export interface TabEvictionBatch {
@@ -1829,6 +2197,10 @@ export function promoteWorkTab(target: WorkTab | string): void {
   commit(promoteTabPure(paneState, typeof target === 'string' ? target : tabId(target)));
 }
 
+export function togglePaneTabPinned(target: WorkTab | string): PaneLayoutStateV2 {
+  return commit(toggleTabPinnedPure(paneState, typeof target === 'string' ? target : tabId(target)));
+}
+
 /** 若当前路由对应一个临时预览签，则原地转为常驻签 */
 export function promoteActivePreview(pathname: string): void {
   const parsed: WorkTab | null = parseWorkRoute(pathname);
@@ -1850,14 +2222,30 @@ export function setWorkTabTitle(target: WorkTab | string, title: string): void {
 export function openTargetInGroup(
   target: PaneTarget,
   opts: Omit<OpenTabOpts, 'preview'> = {},
-): { state: PaneLayoutStateV2; focusedExisting: boolean } {
+): { state: PaneLayoutStateV2; focusedExisting: boolean; blocked?: boolean } {
+  if (target.kind === 'board') {
+    const res = openBoardPure(paneState, opts);
+    if (res.blocked) {
+      emitCapBlocked();
+      return { state: paneState, focusedExisting: false, blocked: true };
+    }
+    return { state: commit(res.state), focusedExisting: res.focusedExisting };
+  }
   const tab: WorkTab | null = targetToWorkTab(target);
   if (!tab) {
     const res = openBoardPure(paneState, opts);
+    if (res.blocked) {
+      emitCapBlocked();
+      return { state: paneState, focusedExisting: false, blocked: true };
+    }
     return { state: commit(res.state), focusedExisting: res.focusedExisting };
   }
   const pending = takePendingOpen(tabId(tab));
   const res = openTabPure(paneState, pending?.title ? { ...tab, title: pending.title } : tab, { ...opts, preview: pending?.preview });
+  if (res.blocked) {
+    emitCapBlocked();
+    return { state: paneState, focusedExisting: false, blocked: true };
+  }
   return { state: commit(res.state, 'docs'), focusedExisting: res.focusedExisting };
 }
 
@@ -1873,6 +2261,13 @@ export function syncRouteToPanes(pathname: string, search = '', hash = ''): Pane
 
 /** ⌥ 点开 / ⌘K 里 ⌥回车：在旁边打开 */
 export function openTargetBeside(target: PaneTarget): PaneLayoutStateV2 {
+  const id: string = paneTargetId(target);
+  const beside: string | null = besideGroupId(paneState);
+  const besideLeaf: PaneLeaf | undefined = beside ? findLeaf(paneState.root, beside) : undefined;
+  if (besideLeaf && !findGroupOfTab(paneState, id) && !canAcceptNewTabInGroup(besideLeaf, id)) {
+    emitCapBlocked();
+    return paneState;
+  }
   return commit(withPendingTitle(openBesidePure(paneState, target), target), 'docs');
 }
 
@@ -1887,24 +2282,81 @@ export function focusPaneGroup(groupId: string, opts: { flash?: boolean } = {}):
   return commit(focusGroupPure(paneState, groupId, opts));
 }
 
+let closedTabHistory: ClosedTabRecord[] = (() => {
+  try {
+    return typeof window === 'undefined' ? [] : parseClosedTabHistory(window.sessionStorage.getItem(CLOSED_TABS_KEY));
+  } catch {
+    return [];
+  }
+})();
+const closedHistoryListeners = new Set<() => void>();
+
+function saveClosedTabHistory(next: ClosedTabRecord[]): void {
+  if (next === closedTabHistory) return;
+  closedTabHistory = next;
+  if (typeof window !== 'undefined') {
+    try {
+      if (next.length) window.sessionStorage.setItem(CLOSED_TABS_KEY, JSON.stringify(next));
+      else window.sessionStorage.removeItem(CLOSED_TABS_KEY);
+    } catch {
+      // 隐私模式或存储配额满：仅保留内存历史栈
+    }
+  }
+  closedHistoryListeners.forEach((fn: () => void) => fn());
+}
+
+export const getClosedTabHistory = (): readonly ClosedTabRecord[] => closedTabHistory;
+
+export function useClosedTabHistory(): readonly ClosedTabRecord[] {
+  return useSyncExternalStore(
+    (cb: () => void) => {
+      closedHistoryListeners.add(cb);
+      return () => closedHistoryListeners.delete(cb);
+    },
+    () => closedTabHistory,
+    () => closedTabHistory,
+  );
+}
+
+export function clearClosedTabHistory(): void {
+  saveClosedTabHistory([]);
+}
+
+function commitClose(next: PaneLayoutStateV2): PaneLayoutStateV2 {
+  const prev: PaneLayoutStateV2 = paneState;
+  const out: PaneLayoutStateV2 = commit(next);
+  if (out !== prev) saveClosedTabHistory(recordClosedTabsPure(closedTabHistory, prev, out));
+  return out;
+}
+
+export function reopenLastClosedTab(): { state: PaneLayoutStateV2; reopened: ClosedTabRecord | null; evicted: WorkTab[]; blocked?: boolean } {
+  const { state: next, history, reopened, evicted, blocked } = reopenClosedTabPure(paneState, closedTabHistory);
+  if (blocked) {
+    emitCapBlocked();
+    return { state: paneState, reopened: null, evicted: [], blocked: true };
+  }
+  saveClosedTabHistory(history);
+  return { state: commit(next, 'docs'), reopened, evicted };
+}
+
 export function closePaneTab(id: string, groupId?: string): PaneLayoutStateV2 {
-  return commit(closeTabPure(paneState, id, groupId));
+  return commitClose(closeTabPure(paneState, id, groupId));
 }
 
 export function closePaneTabs(ids: Iterable<string>): PaneLayoutStateV2 {
-  return commit(closeTabsPure(paneState, ids));
+  return commitClose(closeTabsPure(paneState, ids));
 }
 
 export function closeOtherTabsInGroup(groupId: string, keepId: string): PaneLayoutStateV2 {
-  return commit(closeOtherTabsInGroupPure(paneState, groupId, keepId));
+  return commitClose(closeOtherTabsInGroupPure(paneState, groupId, keepId));
 }
 
 export function closeTabsToRightInGroup(groupId: string, id: string): PaneLayoutStateV2 {
-  return commit(closeTabsToRightInGroupPure(paneState, groupId, id));
+  return commitClose(closeTabsToRightInGroupPure(paneState, groupId, id));
 }
 
 export function closePaneGroup(groupId: string): PaneLayoutStateV2 {
-  return commit(closeGroupPure(paneState, groupId));
+  return commitClose(closeGroupPure(paneState, groupId));
 }
 
 export function mergePaneGroup(groupId: string): PaneLayoutStateV2 {
@@ -1912,6 +2364,12 @@ export function mergePaneGroup(groupId: string): PaneLayoutStateV2 {
 }
 
 export function movePaneTab(id: string, toGroupId: string, toIndex?: number): PaneLayoutStateV2 {
+  const home: PaneLeaf | undefined = findGroupOfTab(paneState, id);
+  const dest: PaneLeaf | undefined = findLeaf(paneState.root, toGroupId);
+  if (home && dest && home.id !== dest.id && !canAcceptNewTabInGroup(dest, id)) {
+    emitCapBlocked();
+    return paneState;
+  }
   return commit(moveTabPure(paneState, id, toGroupId, toIndex), 'docs');
 }
 
@@ -1941,20 +2399,44 @@ export function dropOnTabBarPure(
   }
   const dest: PaneLeaf | undefined = findLeaf(state.root, toGroupId);
   if (!dest) return state;
-  const perm: WorkTab = makeWorkTab(tab.type, tab.key, { title: tab.title, route: tab.route, browser: tab.browser });
+  const perm: WorkTab = makeWorkTab(tab.type, tab.key, { pinned: tab.pinned, title: tab.title, route: tab.route, browser: tab.browser });
   const nextTabs: WorkTab[] = [...dest.tabs];
-  const at: number = Math.max(0, Math.min(nextTabs.length, Math.round(gapIndex)));
+  const pinCount: number = nextTabs.filter((t: WorkTab) => Boolean(t.pinned)).length;
+  const rawAt: number = Math.round(gapIndex);
+  const at: number = perm.pinned
+    ? Math.max(0, Math.min(pinCount, rawAt))
+    : Math.max(pinCount, Math.min(nextTabs.length, rawAt));
   nextTabs.splice(at, 0, perm);
-  const root: PaneNode = replaceLeaf(state.root, dest.id, { ...dest, tabs: capTabs(nextTabs, id), activeTabId: id });
+  const capped = tryCapTabs(nextTabs, [id], dest.activeTabId);
+  if (capped.blocked || !capped.tabs) return state;
+  const root: PaneNode = replaceLeaf(state.root, dest.id, { ...dest, tabs: capped.tabs, activeTabId: id });
   return settle(state, root, focusOn(state, dest.id));
 }
 
 export function dropOnTabBar(target: PaneTarget, toGroupId: string, gapIndex: number): PaneLayoutStateV2 {
+  const id: string = paneTargetId(target);
+  const home: PaneLeaf | undefined = findGroupOfTab(paneState, id);
+  const dest: PaneLeaf | undefined = findLeaf(paneState.root, toGroupId);
+  if (dest && home?.id !== dest.id && !canAcceptNewTabInGroup(dest, id)) {
+    emitCapBlocked();
+    return paneState;
+  }
   return commit(withPendingTitle(dropOnTabBarPure(paneState, targetToWorkTab(target), toGroupId, gapIndex), target), 'docs');
 }
 
 export function dropOnPaneGroup(target: PaneTarget, groupId: string, zone: DropZone): PaneLayoutStateV2 {
-  return commit(withPendingTitle(dropOnGroupPure(paneState, targetToWorkTab(target), groupId, zone), target), 'docs');
+  const tab: WorkTab | null = targetToWorkTab(target);
+  const plan: DropPlan | null = resolveDropPure(paneState, tab, groupId, zone);
+  if (plan?.kind === 'into' && tab) {
+    const id: string = tabId(tab);
+    const home: PaneLeaf | undefined = findGroupOfTab(paneState, id);
+    const dest: PaneLeaf | undefined = findLeaf(paneState.root, groupId);
+    if (dest && home?.id !== dest.id && !canAcceptNewTabInGroup(dest, id)) {
+      emitCapBlocked();
+      return paneState;
+    }
+  }
+  return commit(withPendingTitle(dropOnGroupPure(paneState, tab, groupId, zone), target), 'docs');
 }
 
 export function splitActiveGroupRight(): PaneLayoutStateV2 {
@@ -1998,7 +2480,7 @@ export function openBrowserTabBeside(tab: WorkTab, viewportWidth?: number): Pane
   return commit(openBrowserTabBesidePure(paneState, tab, { viewportWidth: viewportWidth ?? viewportMetrics.viewportWidth }), 'docs');
 }
 
-/** 线上快照到达后清理失效标签与失效的冷启恢复路径 */
+/** 线上快照到达后清理失效标签、失效关闭历史与失效的冷启恢复路径 */
 export function prunePaneTabs(
   topicKeys: ReadonlySet<string>,
   projectKeys: ReadonlySet<string>,
@@ -2008,6 +2490,7 @@ export function prunePaneTabs(
   browserTopicKeys?: ReadonlySet<string>,
 ): PaneLayoutStateV2 {
   pruneLastWorkPath(topicKeys, projectKeys, keepTopicKeys, hasButler, appKeys, browserTopicKeys);
+  saveClosedTabHistory(pruneClosedTabHistoryPure(closedTabHistory, topicKeys, projectKeys, keepTopicKeys, hasButler, appKeys, browserTopicKeys));
   return commit(pruneGroupTabsPure(paneState, topicKeys, projectKeys, keepTopicKeys, hasButler, appKeys, browserTopicKeys));
 }
 
@@ -2100,9 +2583,11 @@ function probeTabBar(
     if (clientX < br.left || clientX > br.right || clientY < br.top - 4 || clientY > br.bottom + 6) continue;
     const gid: string | undefined = bar.dataset.tabbarGroup;
     if (!gid || !findLeaf(paneState.root, gid)) continue;
+    const destLeaf: PaneLeaf | undefined = findLeaf(paneState.root, gid);
+    if (!destLeaf) continue;
     const strip: HTMLElement = bar.querySelector<HTMLElement>('.wt-strip') ?? bar;
     const tabEls: HTMLElement[] = [...strip.querySelectorAll<HTMLElement>('.wt-tab[data-tab-id]')]
-      .filter((el: HTMLElement) => el.dataset.tabId && el.dataset.tabId !== BOARD_TAB_ID);
+      .filter((el: HTMLElement) => Boolean(el.dataset.tabId));
     let ins: TabInsertTarget | null = null;
     for (let i = 0; i < tabEls.length; i += 1) {
       const tr: DOMRect = tabEls[i].getBoundingClientRect();
@@ -2121,6 +2606,12 @@ function probeTabBar(
       const lastId: string = tabEls.length ? (tabEls[tabEls.length - 1].dataset.tabId ?? '') : '';
       ins = { groupId: gid, index: tabEls.length, anchorTabId: lastId, side: 'after' };
     }
+    const movingPinned: boolean = Boolean(home?.tabs.find((t: WorkTab) => tabId(t) === movingId)?.pinned);
+    const pinCount: number = destLeaf.tabs.filter((t: WorkTab) => Boolean(t.pinned)).length;
+    const inZone: boolean = movingPinned
+      ? ins.index >= 0 && ins.index <= pinCount
+      : ins.index >= pinCount && ins.index <= tabEls.length;
+    if (!inZone) return { overBar: true, insert: null };
     if (home && home.id === gid) {
       if (home.tabs.length <= 1) return { overBar: true, insert: null };
       const fromIdx: number = home.tabs.findIndex((t: WorkTab) => tabId(t) === movingId);
@@ -2219,7 +2710,6 @@ export function resolveShortcutActiveTabId(opts: {
     const pane: PaneSlot = byTarget
       ?? opts.visiblePanes.find((p: PaneSlot) => p.id === opts.focusedPaneId)
       ?? opts.visiblePanes[0];
-    if (pane.target.kind === 'board') return '';
     return paneTargetId(pane.target);
   }
   const routeTab: WorkTab | null = parseWorkRoute(opts.pathname);

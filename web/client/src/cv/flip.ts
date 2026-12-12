@@ -16,13 +16,32 @@ export const flipAnimates = (before: number, added: number, quiet: boolean): boo
 
 const MS = 200;
 
-/** 自己点的那一下引起的挪动（置顶、取消置顶：置顶区多一行、少一行，T1173 用户反馈“钉一下画面抖一下”）：这段时间里的变化只记新位置、
- *  不滑动；点的那一行由调用方留在鼠标底下（PinBits.tsx keepInPlace） */
-let stillUntil = 0;
-export function holdStill(ms: number): void {
-  if (typeof performance !== 'undefined') stillUntil = Math.max(stillUntil, performance.now() + ms);
+/** 自己点的那一下引起的挪动（置顶、取消置顶、筛选切换等）：这段时间里的变化只记新位置、不滑动；
+ *  传入 scope 时仅静默对应容器（如侧栏 'sidebar'），不波及同屏看板；省略 scope 时按全局静默兼容旧调用方 */
+let globalStillUntil = 0;
+const scopedStillUntil = new Map<string, number>();
+
+export function holdStill(ms: number, scope?: string): void {
+  if (typeof performance === 'undefined') return;
+  const until: number = performance.now() + ms;
+  if (!scope) {
+    globalStillUntil = Math.max(globalStillUntil, until);
+    return;
+  }
+  scopedStillUntil.set(scope, Math.max(scopedStillUntil.get(scope) ?? 0, until));
 }
-const heldStill = (): boolean => typeof performance !== 'undefined' && performance.now() < stillUntil;
+
+/** 主动解除某个容器作用域的静默期（如鼠标移出侧栏准备平滑收起暂留行时） */
+export function clearHoldStill(scope: string): void {
+  scopedStillUntil.delete(scope);
+}
+
+/** 判断指定容器作用域此刻是否处于静默期 */
+export function isHeldStill(scope?: string, now?: number): boolean {
+  const t: number = now ?? (typeof performance !== 'undefined' ? performance.now() : 0);
+  if (t < globalStillUntil) return true;
+  return scope ? t < (scopedStillUntil.get(scope) ?? 0) : false;
+}
 const EASE = 'cubic-bezier(.22,1,.36,1)';
 const ID = 'cv-flip';
 
@@ -74,15 +93,80 @@ export function collectVisibleOffsets<E extends Measurable>(
   return out;
 }
 
-/** 位置变化里哪些要动、怎么动：纯函数，单测见 web/scripts/flip.test.mjs */
-export function moves(before: Map<Element, number>, after: Map<Element, number>, limit: number): { el: Element; dy: number | null }[] {
+/** 位置变化里哪些要动、怎么动：纯函数，单测见 web/scripts/flip.test.mjs；
+ *  scrollShift 为滚动锚定（Scroll Anchoring）在两次测量间自动补偿的 scrollTop 差值，扣减后只对真实屏幕位移起动画 */
+export function moves(
+  before: Map<Element, number>,
+  after: Map<Element, number>,
+  limit: number,
+  scrollShift = 0,
+): { el: Element; dy: number | null }[] {
   const out: { el: Element; dy: number | null }[] = [];
   for (const [el, y] of after) {
     const was: number | undefined = before.get(el);
     if (was === undefined) out.push({ el, dy: null });
-    else if (Math.abs(was - y) >= 2 && Math.abs(was - y) <= limit) out.push({ el, dy: was - y });
+    else {
+      const dy: number = was + scrollShift - y;
+      if (Math.abs(dy) >= 2 && Math.abs(dy) <= limit) out.push({ el, dy });
+    }
   }
   return out;
+}
+
+/** 统计可视区内新出现的节点数（仅统计 after 中不在 before 里的元素，不把视口外未测量元素误算为新增） */
+export function countVisibleAdded<E>(before: ReadonlyMap<E, number>, after: ReadonlyMap<E, number>): number {
+  let added = 0;
+  for (const el of after.keys()) {
+    if (!before.has(el)) added += 1;
+  }
+  return added;
+}
+
+/** 融合正在运行的 FLIP 动画视觉偏移：若同一帧内或动画中途再次结算，把取消动画前读到的当前视觉位置还原成真实起点，避免丢掉首段位移 */
+export function effectiveBeforeOffsets<E>(
+  last: ReadonlyMap<E, number>,
+  now: ReadonlyMap<E, number>,
+  visualBeforeCancel?: ReadonlyMap<E, number>,
+): Map<E, number> {
+  if (!visualBeforeCancel || visualBeforeCancel.size === 0) return new Map<E, number>(last);
+  const out = new Map<E, number>(last);
+  for (const [el, visY] of visualBeforeCancel) {
+    const prevLayout: number | undefined = last.get(el);
+    const curLayout: number | undefined = now.get(el);
+    if (prevLayout === undefined || curLayout === undefined) continue;
+    out.set(el, prevLayout + (visY - curLayout));
+  }
+  return out;
+}
+
+export interface FlipSettlePlanInput {
+  lastCount: number;
+  newlyObservedCount: number;
+  last: ReadonlyMap<Element, number>;
+  now: ReadonlyMap<Element, number>;
+  limit: number;
+  scrollShift: number;
+  quiet: boolean;
+  visualBeforeCancel?: ReadonlyMap<Element, number>;
+}
+
+/** 计算单次 FLIP 结算是否起动画及每个可视节点的补间位移（纯函数，便于直接测视口外剔除、同帧连结与滚动锚定） */
+export function planFlipMoves(input: FlipSettlePlanInput): {
+  willAnimate: boolean;
+  added: number;
+  items: { el: Element; dy: number | null }[];
+} {
+  const added: number = input.newlyObservedCount > FLIP_MAX_ADDED
+    ? input.newlyObservedCount
+    : countVisibleAdded(input.last, input.now);
+  const willAnimate: boolean = flipAnimates(input.lastCount, added, input.quiet);
+  if (!willAnimate) return { willAnimate: false, added, items: [] };
+  const effectiveBefore = effectiveBeforeOffsets(input.last, input.now, input.visualBeforeCancel);
+  return {
+    willAnimate: true,
+    added,
+    items: moves(effectiveBefore, input.now as Map<Element, number>, input.limit, input.scrollShift),
+  };
 }
 
 /** 两次挑出来的元素是不是同一批、同样的顺序（只改了字、没增删换序）：纯函数，单测见 web/scripts/flip.test.mjs */
@@ -92,11 +176,11 @@ export function sameOrder(a: readonly unknown[], b: readonly unknown[]): boolean
 
 /**
  * 返回的是回调 ref：挂到容器上（`ref={flip}`），容器换了、晚一点才挂上都接得上。
- * 同一帧里的结构变更并成一次放到下一帧（rAF）处理；仅监听 childList（不监听 characterData），
- * 并用 IntersectionObserver 追踪视口内元素，仅测量可见元素，避免全量 getBoundingClientRect 击穿 content-visibility: auto。
- * 系统开了“减少动态效果”时什么都不做。
+ * 在 MutationObserver 微任务里（浏览器绘制本帧之前）同步结算同批结构变更，避免先闪到新位置再下一帧回拽；
+ * 仅监听 childList（不监听 characterData），并用 IntersectionObserver 追踪视口内元素，仅测量可见元素，
+ * 避免全量 getBoundingClientRect 击穿 content-visibility: auto。系统开了“减少动态效果”时什么都不做。
  */
-export function useFlip<T extends HTMLElement>(selector: string, enabled = true): (node: T | null) => void {
+export function useFlip<T extends HTMLElement>(selector: string, enabled = true, scope?: string): (node: T | null) => void {
   const [box, setBox] = useState<T | null>(null);
   useEffect(() => {
     if (!enabled || !box || typeof MutationObserver === 'undefined' || typeof box.animate !== 'function') return undefined;
@@ -108,21 +192,28 @@ export function useFlip<T extends HTMLElement>(selector: string, enabled = true)
     let ioReady = false;
     let lastEls: Element[] = pick();
     let last: Map<Element, number> = collectVisibleOffsets(box, lastEls);
-    let raf = 0;
-    let animate = false;
+    let lastScrollTop: number = box.scrollTop;
+    let lastScrollHeight: number = box.scrollHeight;
     let cancelIdle: (() => void) | null = null;
+    // 仅在容器总高未变（纯用户滚动，非视口上方高度变化触发的浏览器滚动锚定）时同步基准 scrollTop
+    const onScroll = (): void => {
+      if (box.scrollHeight === lastScrollHeight) lastScrollTop = box.scrollTop;
+    };
+    box.addEventListener('scroll', onScroll, { passive: true });
 
     const io: IntersectionObserver | null = typeof IntersectionObserver === 'undefined'
       ? null
       : new IntersectionObserver(
           (entries: IntersectionObserverEntry[]) => {
             ioReady = true;
-            const rootTop: number | undefined = entries[0]?.rootBounds?.top;
-            const base: number | null = rootTop !== undefined ? rootTop - box.scrollTop : null;
+            // rootBounds 带上了 rootMargin（80px）偏移，不能直接拿来当容器原点；
+            // 仅在有进入视口的条目时读取一次 box.getBoundingClientRect().top，与 collectVisibleOffsets 保持同一坐标系
+            let base: number | null = null;
             for (const entry of entries) {
               if (entry.isIntersecting) {
                 visible.add(entry.target);
-                if (base !== null) last.set(entry.target, entry.boundingClientRect.top - base);
+                if (base === null) base = box.getBoundingClientRect().top - box.scrollTop;
+                last.set(entry.target, entry.boundingClientRect.top - base);
               } else {
                 visible.delete(entry.target);
                 last.delete(entry.target);
@@ -159,9 +250,9 @@ export function useFlip<T extends HTMLElement>(selector: string, enabled = true)
       if (!extraVisible || extraVisible.length === 0) {
         return collectVisibleOffsets(box, els, { visible });
       }
-      const scope = new Set<Element>(visible);
-      for (const el of extraVisible) scope.add(el);
-      return collectVisibleOffsets(box, els, { visible: scope });
+      const visScope = new Set<Element>(visible);
+      for (const el of extraVisible) visScope.add(el);
+      return collectVisibleOffsets(box, els, { visible: visScope });
     };
 
     const remeasure = (): void => {
@@ -169,57 +260,83 @@ export function useFlip<T extends HTMLElement>(selector: string, enabled = true)
       lastEls = pick();
       syncObserved(lastEls);
       last = measure(lastEls);
+      lastScrollTop = box.scrollTop;
+      lastScrollHeight = box.scrollHeight;
     };
+    const heldStill = (): boolean => isHeldStill(scope);
     const settle = (): void => {
-      raf = 0;
+      if (!box.isConnected) return;
       const els: Element[] = pick();
       if (sameOrder(lastEls, els)) {
         if (!cancelIdle) cancelIdle = whenIdle(remeasure, 1000);
-        animate = false;
         return;
       }
       cancelIdle?.();
       cancelIdle = null;
       const newlyObserved: Element[] = syncObserved(els);
-      const added: number = newlyObserved.length > 0
-        ? newlyObserved.length
-        : els.reduce((n: number, el: Element) => (last.has(el) ? n : n + 1), 0);
-      const willAnimate: boolean = animate && flipAnimates(lastEls.length, added, bootQuiet() || heldStill());
-      // 正在滑的可见节点先停下，量到的才是它真正的位置
+      const quiet: boolean = bootQuiet() || heldStill();
+      // 取消正在滑的 FLIP 动画前，分两遍“先统一读、再统一取消”，避免循环内交替读写触发布局抖动，并供同帧连结/中途打断还原真实起点
+      const toCancel: Animation[] = [];
+      const visualBeforeCancel = new Map<Element, number>();
+      let baseBefore: number | null = null;
       for (const el of (ioReady ? visible : els)) {
-        for (const a of el.getAnimations()) if (a.id === ID) a.cancel();
+        const activeFlips: Animation[] = el.getAnimations().filter((a: Animation) => a.id === ID);
+        if (activeFlips.length === 0) continue;
+        if (!quiet) {
+          if (baseBefore === null) baseBefore = box.getBoundingClientRect().top - box.scrollTop;
+          visualBeforeCancel.set(el, el.getBoundingClientRect().top - baseBefore);
+        }
+        for (const a of activeFlips) toCancel.push(a);
       }
+      for (const a of toCancel) a.cancel();
       // 批量展开（超过动画上限）不额外测量未上屏的新增节点，交给 IntersectionObserver 异步补齐可见集
-      const now: Map<Element, number> = measure(els, willAnimate ? newlyObserved : undefined);
-      if (willAnimate) {
-        for (const { el, dy } of moves(last, now, Math.max(box.clientHeight, 400) * 1.5)) {
+      const measureExtra: Element[] | undefined = !quiet && newlyObserved.length > 0 && newlyObserved.length <= FLIP_MAX_ADDED
+        ? newlyObserved
+        : undefined;
+      const now: Map<Element, number> = measure(els, measureExtra);
+      if (ioReady && measureExtra) {
+        for (const el of measureExtra) {
+          if (now.has(el)) visible.add(el);
+        }
+      }
+      const nowScrollTop: number = box.scrollTop;
+      const scrollShift: number = nowScrollTop - lastScrollTop;
+      const plan = planFlipMoves({
+        lastCount: lastEls.length,
+        newlyObservedCount: newlyObserved.length,
+        last,
+        now,
+        limit: Math.max(box.clientHeight, 400) * 1.5,
+        scrollShift,
+        quiet,
+        visualBeforeCancel,
+      });
+      if (plan.willAnimate) {
+        for (const { el, dy } of plan.items) {
           const a: Animation = dy === null
             ? el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: MS, easing: 'ease-out' })
             : el.animate([{ transform: `translateY(${dy}px)` }, { transform: 'none' }], { duration: MS, easing: EASE });
           a.id = ID;
         }
       }
-      animate = false;
       lastEls = els;
       last = now;
+      lastScrollTop = nowScrollTop;
+      lastScrollHeight = box.scrollHeight;
     };
-    const later = (anim: boolean): void => {
-      animate = animate || anim;
-      if (!raf) raf = window.requestAnimationFrame(settle);
-    };
-    const mo = new MutationObserver(() => later(true));
+    const mo = new MutationObserver(settle);
     mo.observe(box, { childList: true, subtree: true });
     const ro: ResizeObserver | null = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {
       if (!cancelIdle) cancelIdle = whenIdle(remeasure, 1000);
     });
     ro?.observe(box);
     return () => {
+      box.removeEventListener('scroll', onScroll);
       mo.disconnect();
       ro?.disconnect();
       io?.disconnect();
-      if (raf) window.cancelAnimationFrame(raf);
       cancelIdle?.();
     };
-  }, [box, selector, enabled]);
+  }, [box, selector, enabled, scope]);
   return setBox;
 }

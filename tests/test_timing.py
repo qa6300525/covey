@@ -215,8 +215,9 @@ class LiveFlowsTest(unittest.TestCase):
         names = phase_names(line)
         self.assertEqual(names[:7], ["lane", "access", "route", "job_route", "checked", "bound", "ack"])
         receipt = {"beside", "card_put"}
+        # The task card's facts before it is created: the model menu (``model_label``) is what it waited on before.
         self.assertEqual([n for n in names[7:] if n not in receipt],
-                         ["followup", "card_create", "msg_reply", *RECORDED, "queued"])
+                         ["followup", "model_label", "facts", "card_create", "msg_reply", *RECORDED, "queued"])
         # The receipt, then its retry, which finds it written.
         self.assertEqual([n for n in names[7:] if n in receipt], ["beside", "card_put", "beside"])
 
@@ -236,7 +237,8 @@ class LiveFlowsTest(unittest.TestCase):
         values = fields(line)
         self.assertEqual((values["outcome"], values["parent"]), ("queued_card", "fetched"))
         self.assertEqual(phase_names(line), ["access", "dedup", "route", "msg_get", "enrich", "context", *COMMAND,
-                                             "command", "history", "prepare", "records", "reserve", "card_create", "msg_reply",
+                                             "command", "history", "prepare", "records", "reserve",
+                                             "model_label", "facts", "card_create", "msg_reply",
                                              *RECORDED, "queued"])
         self.assertEqual(self.app.runtime.jobs.by_id[int(values["jobs"].lstrip("#"))].message_id, "om_more")
 

@@ -92,12 +92,12 @@ def webOpsCases : String :=
     | n + 1 => [] :: (Event.all.flatMap fun e => (seqs n).map (e :: ·))
   let runs := [Phase.sending, .waiting, .unsent].flatMap fun p => (seqs 3).eraseDups.map fun es =>
     s!"[{pq p}, {jsonList (es.map eq)}, {pq (run p es)}]"
-  let ages := [0, hold - 1, hold, ttl - 1, ttl]
-  let doneAges := [0, hold - 1, hold]
-  let retains := Phase.all.flatMap fun p => ages.flatMap fun a => doneAges.flatMap fun d => [false, true].map fun c =>
-    s!"[{pq p}, {a}, {d}, {jsonBool c}, {jsonBool (retain p a d c)}]"
-  let freshes := Phase.all.flatMap fun p => ages.flatMap fun a => doneAges.map fun d =>
-    s!"[{pq p}, {a}, {d}, {jsonBool (fresh p a d)}]"
+  let ages := [0, hold - 1, hold, longHold - 1, longHold, ttl - 1, ttl]
+  let doneAges := [0, hold - 1, hold, longHold - 1, longHold]
+  let retains := Phase.all.flatMap fun p => ages.flatMap fun a => doneAges.flatMap fun d => [false, true].flatMap fun c => [false, true].map fun ext =>
+    s!"[{pq p}, {a}, {d}, {jsonBool c}, {jsonBool ext}, {jsonBool (retain p a d c ext)}]"
+  let freshes := Phase.all.flatMap fun p => ages.flatMap fun a => doneAges.flatMap fun d => [false, true].map fun ext =>
+    s!"[{pq p}, {a}, {d}, {jsonBool ext}, {jsonBool (fresh p a d ext)}]"
   let shown : List Shown := [1, 2].flatMap fun r => ["", "a", "b"].flatMap fun l => [5, 6].map fun u => ⟨r, l, u⟩
   let sj (x : Shown) := s!"[{x.round}, {quote x.latest}, {x.updated}]"
   let covered := shown.flatMap fun t => shown.map fun i => s!"[{sj t}, {sj i}, {jsonBool (covers t i)}]"

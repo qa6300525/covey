@@ -1,7 +1,7 @@
 import { keepPreviousData, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
-import type { ReportResponse, SearchResult, StatsResponse, UsageDetailResponse, UsageResponse, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
-import { fetchMe, fetchReport, fetchSearchResult, fetchStats, fetchSnapshot, fetchUsage, fetchUsageDetail, type Intent, type WorkbenchMe } from '@client/src/api/workbench';
+import type { ReportResponse, SearchResult, StatsResponse, UsageDetailResponse, UsageReportResponse, UsageResponse, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
+import { fetchMe, fetchReport, fetchSearchResult, fetchStats, fetchSnapshot, fetchUsage, fetchUsageDetail, fetchUsageReport, type Intent, type WorkbenchMe } from '@client/src/api/workbench';
 import { isSnapshotUnchanged, type SnapshotReply, type SnapshotWire } from '@shared/api.interface';
 import { bootEntry, loadBootSync, siteOf, SNAP_WHO, storeNow, validBootSync, waitLateBoot, type IdbEntry, type IdbSyncMeta } from '@client/src/data/snapCache';
 import {
@@ -536,6 +536,10 @@ export const useUsage = () => {
 /** 用量明细只在用量页读（几百 KB，Covey 最多 5 分钟推一次）：两分钟拉一次 */
 export const useUsageDetail = () =>
   useQuery<UsageDetailResponse | null>({ queryKey: ['usage-detail'], queryFn: fetchUsageDetail, refetchInterval: 120000, staleTime: 60000, gcTime: KEEP_MS });
+
+/** v99：用量战报六期快照与自动缓存成稿（Covey 每 15 分钟推一次）：两分钟拉一次 */
+export const useUsageReport = () =>
+  useQuery<UsageReportResponse | null>({ queryKey: ['usage-report'], queryFn: fetchUsageReport, refetchInterval: 120000, staleTime: 60000, gcTime: KEEP_MS });
 
 export const useReport = (key: string, enabled = true) => {
   const live: boolean = usePaneActive();

@@ -932,7 +932,8 @@ test('网页工作台 B1–B3（T1253，用户 12-04 定）：窄电脑外壳、
   assert.match(read('cv/board-v4.css'), /\.cv\s+\.nb-actgrid,\s*\.cv\s+\.nb-rows\s*\{\s*display:\s*flex;\s*flex-direction:\s*column;/u, '看板待办区满宽单列浮胶囊，不留空列');
   assert.match(read('cv/board-v4.css'), /@container\s*\(max-width:\s*600px\)\s*\{[\s\S]*?\.cv\s+\.nb-left\s*\{\s*flex:\s*none;/u, '窄窗/分屏纵向排版时 .nb-left 取消 280px 纵向伸缩基准');
   assert.doesNotMatch(read('cv/TopicOverview.tsx'), /ov2-band/u, '话题页顶部不再渲染重复截断的大框总览卡');
-  assert.match(read('cv/TopicOverview.tsx'), /data-testid="topic-wait-strip"/u, '有活跃长命令/回看/代发草稿时露轻巧无框提示带');
+  assert.match(read('cv/TopicOverview.tsx'), /data-testid="topic-wait-strip"/u, '显式开启只读代发草稿时露轻巧无框提示带');
+  assert.match(read('cv/TopicAutoWakeBar.tsx'), /data-testid="topic-auto-wake-bar"/u, '活跃后台长命令/定时与条件回看/绑定周期任务停靠在输入框上方');
   assert.match(read('cv/TopicOverview.tsx'), /data-testid="topic-drawer-goal"/u, '目标收进右侧进度与产物抽屉顶部');
   assert.match(read('cv/chatTurn.tsx'), /\{live && \(roomKey \|\| brief\) \? <Pill tone="running" \/> : null\}/u, '话题页的轮次不再标在做');
   assert.match(read('cv/Shell.tsx'), /import '\.\/desktop-v4\.css';\nimport '\.\/board-v4\.css';\nimport '\.\/chat-v4\.css';\nimport '\.\/m\/mobile-v4\.css';/u);

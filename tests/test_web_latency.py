@@ -926,14 +926,18 @@ class ProjectsBuildTest(WebCase):
 
 
 class RecordsFolderTest(WebCase):
-    def test_a_read_of_the_records_makes_sure_of_their_folder_once(self):
+    def test_reads_and_writes_of_the_records_make_sure_of_their_folder_once(self):
+        """A mkdir and a chmod on the network disk for every read (2026-12-01) and twice for every write: the chmod waits for the
+        folder's lock, which a listing of its 14,000 records holds for seconds (2026-12-12: marking an answered task continued
+        took 33 s)."""
         from covey.core import jobs
-        jobs._READ_FOLDERS.discard(self.state / "jobs")
+        state = self.state / "fresh"
         with mock.patch.object(jobs, "ensure_private_dir", wraps=jobs.ensure_private_dir) as ensure:
-            for _ in range(3):
-                jobs.topic_job_records(self.state, TOPIC)
-                jobs.select_job_records(self.state, None)
+            for n in range(3):
+                jobs.topic_job_records(state, TOPIC)
+                jobs.select_job_records(state, None)
+                jobs.upsert_job_record(state, f"k{n}", topic_id=TOPIC, chat_id=CHAT, job_id=n + 1, status="waiting_user")
+                self.assertIsNotNone(jobs.transition_job_record(state, f"k{n}", {"waiting_user"}, status="continued"))
             self.assertEqual(ensure.call_count, 1)
-            jobs.jobs_dir(self.state)  # A writer's: every time, as before (the runs/ protocol makes the folder with it).
-            self.assertEqual(ensure.call_count, 2)
-        self.assertTrue((self.state / "jobs").is_dir())
+        self.assertEqual((state / "jobs").stat().st_mode & 0o777, 0o700)
+        self.assertEqual(jobs.find_job_record(state, "k2")["status"], "continued")

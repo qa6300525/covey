@@ -26,7 +26,7 @@ from covey.cards import board
 from covey.cards import project_card as view
 from covey.cards.digest import digest_card, digest_text
 from covey.cards.elements import CARD_BYTES, CARD_NODES, element_count, find_element, json_size
-from covey.core import butler_tool_specs, projects, topic_first
+from covey.core import butler_tool_specs, project_checklist, projects, topic_first
 from covey.core import revisits as revisit_records
 from covey.core.state import write_json
 
@@ -370,6 +370,23 @@ class DigestViewTest(Case):
         self.assertEqual(found[-1]["text"], "T1209 整理对比表")
         card = digest_card({**VIEW, "progress": found})
         self.assertIn("**专项**  <font color='grey'>3 个</font>", markdown(card))
+
+    def test_the_weeks_reworks_of_the_chats_projects_are_one_line_under_the_part(self):
+        self.job(T1, 2, "running", phase="整理对比表")
+        self.add("b" * 12, "d" * 16, 1, "running", phase="x")
+        projects.update(self.state, "b" * 12, lambda record: record.update(state=projects.DONE))
+        for pid, at in ((PID, NOW - 3600), (PID, NOW - 8 * 86400), ("b" * 12, NOW - 86400)):
+            project_checklist.note_rework(self.state, pid, project_checklist.Rework(at=at, topic=T1, items=("c1",), reuse="rework",
+                                                                                    job="lead-job"))
+        view = self.feature.progress_view(self.ctx, CHAT, NOW)
+        self.assertEqual(view["progress_rework"], 2)  # The one a week and a day ago is not this week's; a done project's is.
+        line = "本周返工 2 次（负责人把同一件事派回原话题的次数，另开话题重做的不算）"
+        self.assertIn(f"<font color='grey'>{line}</font>", "\n".join(markdown(digest_card({**VIEW, **view}))))
+        self.assertIn(line, digest_text({**VIEW, **view}))
+        project_checklist.rework_path(self.state, "b" * 12).unlink()
+        project_checklist.rework_path(self.state, PID).write_text("")
+        self.assertNotIn("progress_rework", self.feature.progress_view(self.ctx, CHAT, NOW))
+        self.assertNotIn("本周返工", digest_text({**VIEW, **self.feature.progress_view(self.ctx, CHAT, NOW)}))
 
     def test_none_in_a_group_or_with_none_at_work(self):
         self.feature.runtime.access.agent_groups = ("oc_group",)

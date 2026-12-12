@@ -477,24 +477,42 @@ def question(row, topic, count, project="", number=0, records=(), rows=()):
             "auto_advance_at": plan["at"] if plan else None,
             "project_key": project, "topic_number": number,
             **({"source_topic_key": source_topic} if source_topic else {}),
-            **lesser(row, state, closed_by)}
+            **lesser(row, state, closed_by), **auto_control(row, records)}
+
+
+def auto_control(row, records=()) -> dict:
+    """{"auto_control": ...} of a card that went on by itself (夜间托管 or 忙碌托管), {} for any other: where it stands and whether
+    停下来 and 改选 still apply, read as 设置's list of the cards that went on lately reads it (core/night_auto_advance.py
+    ``controls``), from the turn its answer started among ``records`` (its topic's jobs; the card's ``delivery_state`` without
+    them). The page answers them with ``{stop_auto: true}`` or ``{override_auto: true}`` (app/web/web_ops.py ``auto_control``)."""
+    if row.get("status") != "answered" or not night_auto_advance.auto_answered(row):
+        return {}
+    turn = str(row.get("continuation_job_id") or "")
+    job = next((record for record in records if turn and str(record.get("job_id") or "") == turn), None)
+    return {"auto_control": night_auto_advance.controls(row, str(job.get("status") or "") if job else "")}
 
 
 def lesser(row, state, closed_by) -> dict:
     """What the page needs of 不处理 beside 提交回答 (data contract v20, v29; cards/question_cards.py aside_offered): ``extras`` whether
     it can be clicked on an open question, ``restorable`` whether a question set aside (``closed_by`` set_aside) can still be opened
     again (its topic's next turn has not taken it), ``delegatable`` whether low-risk one-click delegation is allowed, and the
-    auto-advance hint, holdable state and the mode it was stamped in (``auto_advance_mode``: night or busy) when present."""
+    auto-advance hint, holdable state, the mode it was stamped in (``auto_advance_mode``: night, a 托管时段, or busy, the
+    temporary window), its level and its window's name (``auto_advance_level``, ``auto_advance_label``, data contract v101)
+    when present. A card that already went on by itself (``closed_by`` night_auto) says them too: the page titles it by them."""
     out = {"extras": bool(state == "open" and aside_offered(row)), "restorable": closed_by == "set_aside",
            "delegatable": bool(state == "open" and delegate_offered(row))}
+    found = night_auto_advance.plan(row)
+    if closed_by == "night_auto" or (state == "open" and found is not None):
+        # The stamp stays on the answered record (core/night_auto_advance.py ``settled`` reads it too); one from before the
+        # modes has no mode and is night's, one from before the levels is 标准.
+        out.update(auto_advance_mode=night_auto_advance.stamped_mode(found), auto_advance_level=night_auto_advance.level_of(found),
+                   auto_advance_label=night_auto_advance.label_of(found))
     if state == "open":
         hint = night_auto_advance.hint(row)
         if hint:
             out["auto_advance_hint"] = hint
-        found = night_auto_advance.plan(row)
         if found is not None:
             out["auto_advance_holdable"] = True
-            out["auto_advance_mode"] = night_auto_advance.stamped_mode(found)  # night or busy: the page's line says which.
     return out
 
 
@@ -566,9 +584,8 @@ SETTLED_WORDS = {
     "skipped": "此题你已{where}选择不回答（{at}）。如需继续，请直接在本话题发送消息。",
     "set_aside": "这组问题你已{where}选择暂不处理（{at}）。如需回答，请先点击撤销，或直接在本话题发送消息。",
     "lead": "专项负责人已代答（{at}）：{answer}。如需修改，请直接在本话题发送消息。",
-    "night_auto": "此题夜里没人回，已在 {at} 按推荐项自动推进：{answer}。这不算你同意；如需调整，请直接在本话题发送消息。",
-    # Not a ``closed_by`` (a card 忙碌托管 answered is closed_by night_auto too): its words only (``settled_words``).
-    "busy_auto": "此题忙碌托管期间没人回，已在 {at} 按推荐项自动推进：{answer}。这不算你同意；如需调整，请直接在本话题发送消息。",
+    # {when}: the window it went on in (core/night_auto_advance.py ``when_words``): 夜里, 忙碌托管期间, 「午休」时段.
+    "night_auto": "此题{when}没人回，已在 {at} 按推荐项自动推进：{answer}。这不算你同意；如需调整，请直接在本话题发送消息。",
     "superseded": "这组问题已收起：话题已提出新问题（{at}），请回答最新一组。",
     "stale": "此题已超时自动关闭（{at}）。如需继续，请直接在本话题发送消息。",
     "switched": "话题已更换配置，此题已作废（{at}）。请直接在本话题向新模型发送消息。",
@@ -592,6 +609,6 @@ def settled_words(row, records=(), rows=()) -> str:
     when = time.strftime("%m-%d %H:%M", time.localtime(at)) if at else "时间不详"
     answer = "；".join(each["choice"] for each in answer_rows(row) if each["choice"] != NOT_ANSWERED) or "（没有选项）"
     where = "在网页上" if str(row.get("answer_event") or row.get("set_aside_event") or "").startswith(WEB_EVENT) else "在飞书里"
-    if how == "night_auto" and night_auto_advance.stamped_mode(night_auto_advance.plan(row)) == night_auto_advance.BUSY:
-        how = "busy_auto"
-    return SETTLED_WORDS.get(how, SETTLED_WORDS["cancelled"]).format(at=when, answer=answer[:200], where=where)
+    shown = answer if len(answer) <= 200 else answer[:199] + "…"
+    return SETTLED_WORDS.get(how, SETTLED_WORDS["cancelled"]).format(
+        at=when, answer=shown, where=where, when=night_auto_advance.when_words(night_auto_advance.plan(row)))

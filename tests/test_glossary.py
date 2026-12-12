@@ -590,7 +590,8 @@ class RuleWritingTest(unittest.TestCase):
         listed some 30 words to avoid, which a model says back (a rule's own words: T1261)."""
         from covey.app.turns import reply_polish
         text = reply_polish.POLISH_SYSTEM
-        self.assertIn("原稿里已有的 <details> 折叠块原样保留", text)
+        # A digest leaves <details> in the full draft beside it, as the rules leave details out of the reply's body.
+        self.assertIn("<details> 折叠块也不带", text)
         self.assertNotIn("绝不要把", text)
         for word in ("落地", "补捞", "封盘", "全绿", "闭环", "口径", "收口", "兜底", "现网", "裂脑", "拍板", "主人"):
             self.assertNotIn(word, text)

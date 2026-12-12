@@ -46,6 +46,20 @@
   .cv.m .cv-offline.is-inline{position:static;top:auto;left:auto;right:auto;transform:none;width:100%;max-width:100%;margin:0;box-sizing:border-box;border-radius:0;border:0;border-bottom:1px solid var(--hairline);background:var(--s2);padding:var(--sp-2) var(--sp-3);justify-content:center;pointer-events:auto}
   .cv.m .cv-offline.cv-syncing.in-app.is-inline{top:auto;left:auto;right:auto;margin:0;max-width:100%;padding:6px var(--sp-3)}
 
+  /* ---------- 看板：准数与编号总账（方案 A 手机 44px 触控轻条 + 原地平滑展开面板） ---------- */
+  .cv.m .nb-lg-mwrap{display:flex;flex-direction:column;align-items:stretch;min-width:0}
+  .cv.m .nb-lg-trig{width:100%;height:auto;min-height:var(--hit);padding:0 var(--sp-3);margin:0;border-radius:var(--ui-r-ctl);justify-content:space-between;text-align:left}
+  .cv.m .nb-lg-fold{padding:var(--sp-2) 1px 2px}
+  .cv.m .nb-lg-drawer{padding:var(--sp-3) var(--sp-3)}
+  .cv.m .nb-lg-row{min-height:var(--hit);padding:var(--sp-2) var(--sp-1);gap:var(--sp-1) var(--sp-2)}
+  .cv.m .nb-lg-row-l{flex-direction:column;flex-wrap:nowrap;align-items:flex-start;gap:2px}
+  .cv.m .nb-lg-row-r{gap:var(--hit-gap)}
+  .cv.m .nb-lg-link{height:var(--hit);padding:0 var(--sp-2);border:6px solid transparent;border-left-width:0;border-right-width:0;border-radius:12px;background-clip:padding-box}
+  .cv.m .nb-lg-close{min-height:var(--hit);padding:0 var(--sp-2);margin:calc(var(--sp-2) * -1) calc(var(--sp-2) * -1) calc(var(--sp-2) * -1) 0}
+  .cv.m .nb-lg-retry{min-height:var(--hit);padding:0 var(--sp-3)}
+  .cv.m .nb-lg-fallback-acts{gap:var(--hit-gap)}
+  .cv.m :is(.nb-lg-trig,.nb-lg-link,.nb-lg-close,.nb-lg-retry)::after{content:none}
+
   /* ---------- 看板：要你处理的卡（Board.tsx ActCard 手机分支） ---------- */
   .cv.m .nb-mact{gap:var(--sp-2);padding:var(--sp-3) var(--sp-4)}
   .cv.m .nb-mact .nb-acth{gap:var(--sp-2);min-width:0}

@@ -5,6 +5,7 @@ import type { SnapshotProject, TurnView } from '@shared/api.interface';
 import type { ShareImage, ShareTurn } from '@shared/shareHtml';
 import { topicColor } from './look.gen';
 import { hasRich, richBlocks, type RichBlock } from './richBlocks';
+import { stripLegacyGreyNote } from './replyVariant';
 import { metricLines, type UiSpec } from './uiSpec';
 import { REDACT_BLOCK_TOKEN, REDACT_INLINE_TOKEN } from './shareRedact';
 
@@ -42,7 +43,7 @@ function formatUiMarkdown(spec: UiSpec): string {
 
 /** 将回答正文里的 figure / ui / metrics 富文本块归一为分享友好 Markdown，同时抽出 figure 默认档位的同步图编号（供长图和分享页拉图嵌入） */
 export function normalizeRichForShare(body: string): { markdown: string; figureImages: ShareFigureImageRef[] } {
-  const raw = String(body || '');
+  const raw = stripLegacyGreyNote(String(body || ''));
   if (!raw || !hasRich(raw)) return { markdown: raw, figureImages: [] };
   const figureImages: ShareFigureImageRef[] = [];
   const seenIds = new Set<string>();
@@ -639,7 +640,7 @@ export function roundAt(r: ShareRound): number | null {
 
 export function roundDigest(r: ShareRound): RoundDigest {
   const asked: string = r.owner.map(ownerText).find((t) => t.trim()) ?? '';
-  const answer: string = r.agent ? firstSentence(r.agent.body) : '';
+  const answer: string = r.agent ? firstSentence(stripLegacyGreyNote(r.agent.body)) : '';
   return {
     ask: asked ? askOf(asked) : '',
     answer: answer || (r.agent?.status === 'running' ? '正在回答…' : '（没有正文）'),

@@ -3,7 +3,8 @@
  * 它们在记录里是一条用户行，但不是你说的话：对话里画成一行灰字（谁、为什么起了这一轮），不画成你的气泡。
  * 新数据看 Covey 带来的 source；没有 source 的旧行（只推最近 100 轮，更早的不会再推）按正文开头兜底。
  */
-import type { TurnSource, TurnView } from '@shared/api.interface';
+import type { TurnAutoWake, TurnSource, TurnView } from '@shared/api.interface';
+import { inferLegacyAutoWake } from './autoWake';
 
 /** 这一行是 Covey 写的、不是你说的：周期任务、两种叫醒、话题转给管家 */
 const SYSTEM_SOURCES: ReadonlySet<TurnSource> = new Set<TurnSource>(['schedule', 'bridge_wake', 'wake', 'handover']);
@@ -33,7 +34,10 @@ export function systemLine(t: Pick<TurnView, 'body' | 'display'>): string {
   return first.length > LINE_CHARS ? `${first.slice(0, LINE_CHARS - 1)}…` : first;
 }
 
-/** 画对话时把它当一行事件：role 换成 event、正文换成那一行字，其余（时刻、seq、key）照旧 */
+/** 画对话时把它当一行事件：role 换成 event、正文换成那一行字；截断前保留或提取结构化 auto_wake 供展开原触发详情 */
 export function asSystemEvent<T extends TurnView>(t: T): T {
-  return { ...t, role: 'event', body: systemLine(t) };
+  const wake: TurnAutoWake | null = t.auto_wake ?? inferLegacyAutoWake(t);
+  return wake
+    ? { ...t, role: 'event', body: systemLine(t), auto_wake: wake }
+    : { ...t, role: 'event', body: systemLine(t) };
 }

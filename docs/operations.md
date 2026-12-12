@@ -193,7 +193,7 @@ Bridge 自己停了、或者和飞书断了，它自己说不了话。所以由�
 │  ├─ digest.json                  早晚汇总
 │  ├─ memory-candidates.json       旧版晚间汇总里“你反复说的”候选和用户点的「记下」「不用」（旧版留下，只读兼容：晚间候选已下线，新版不再读写，备份照带）
 │  ├─ memory-usage.json、memory-tidy.json、memory-harvest.json   旧版每条记忆最后一次被用到的时间（只读）、每天整理记忆收起了什么（撤销用，`COVEY_MEMORY` 没关）、旧版读过的 Codex 和 Claude Code 自己的记忆
-│  ├─ projects/                    专项（`COVEY_PROJECTS`）：`<专项>.json`；`<专项>/` 里是记忆 `memory.json`（旧版也读写）、它的新字段 `memory-v2.json`、决定记录 `decisions.jsonl`、资料库索引 `library.json` 和复制的文件 `library/`、收件箱 `inbox/` 和它移出的不会再变的回执 `inbox-archive/`；整理专项的记录 `tidy/`
+│  ├─ projects/                    专项（`COVEY_PROJECTS`）：`<专项>.json`；`<专项>/` 里是记忆 `memory.json`（旧版也读写）、它的新字段 `memory-v2.json`、决定记录 `decisions.jsonl`、返工记录 `rework.jsonl`、资料库索引 `library.json` 和复制的文件 `library/`、收件箱 `inbox/` 和它移出的不会再变的回执 `inbox-archive/`；整理专项的记录 `tidy/`
 │  ├─ owner-send/                  代发的草稿和发送记录
 │  ├─ butler-asks/                 话题转给管家的事（`COVEY_PROJECTS`）：每轮一个，转了什么、发没发出去
 │  ├─ patrol/                      已下线的“我本来想找你的事”留下的记录，不再写、不再读、也不再被维护清理，可以手动删
@@ -205,6 +205,7 @@ Bridge 自己停了、或者和飞书断了，它自己说不了话。所以由�
 └─ 后端
    ├─ backend-health/              各后端最近一次任务的结果和模型目录查询结果，doctor 从这里读
    ├─ launch-models/、native-models/、acp-models/   模型目录缓存、扩展的实测档位、ACP agent 的模型列表（一小时内不再问）
+   ├─ agy-tool-lists/              Antigravity 开跑前各 MCP 服务上次列出的工具（按命令和环境一份，最多 200 份），服务这次没按时列出时照它预载（`backends/agy/home.py` 的 `known_tools`）
    ├─ claude-upstream.json         `claude --gateway-status` 报的上游地址，缓存 10 分钟（`backends/claude/upstream.py`，扩展在 Claude Code 前面放本机中继时用）
    ├─ <网关名>/、<扩展>-sessions/   后端自己的会话和运行文件（<网关名>/relay.log 是模型网关的繁忙记录）
    ├─ pi-sessions/                 已下线的 Pi 留下的会话（老部署才有），不再读写，可以删
@@ -476,7 +477,7 @@ Bridge 的 maintenance 后台线程每小时检查一次（`core/maintenance.py`
 | `job-diffs/` | 超过 30 天的删除；总量超过 200 MiB 时从最旧的删，但只删云空间上传已确认的，一天内写的不删 |
 | 备份 | 最多 7 份、合计不超过 400 MiB，超出时从最旧的删，最新一份总保留；重启打断留下的 `.tmp` 一天后删 |
 | 记忆的文件 `memory/`、`decisions.jsonl` | 变更记录 `memory/log.jsonl` 只留 90 天；每个 `decisions.jsonl` 把同一条决定的几行合成一行，作废满 30 天的去掉；`memory/topics.json`（有记忆的话题）照话题目录重做一遍，这是唯一一处逐个看话题目录的地方，启动时不看 |
-| 按月归档 `jobs/archive/<年-月>/`、`traces/archive/<年-月>/`（`COVEY_ARCHIVE_DAYS`，不设不归档） | 已结束超过这么多天、任务进程不在的任务记录，连同执行过程挪进当月目录（按最后更新的月份；每次最多 500 条，`archived=`）；近 30 天有任务的话题最新 100 轮、还有问题在等（待回答、送达未确认、不处理）、结果还没投递完、同一条重试链没有全部满期的都不挪。每条先在当月 `.manifest.jsonl` 记一行再改名，持记录锁和执行过程的写入锁；按键、按编号读时找得到，写之前挪回，话题有新任务时把它最新 100 轮挪回。`--unarchive` 全部挪回；状态目录里还有归档时，`deploy_bridge.sh` 拒绝部署不认归档的版本（`pre.archive`） |
+| 按月归档 `jobs/archive/<年-月>/`、`traces/archive/<年-月>/`（`COVEY_ARCHIVE_DAYS`，不设不归档） | 已结束超过这么多天、任务进程不在的任务记录，连同执行过程挪进当月目录（按最后更新的月份；每次最多 500 条，`archived=`）；近 30 天有任务的话题最新 100 轮、还有问题在等（待回答、送达未确认、不处理）、结果还没投递完、同一条重试链没有全部满期的都不挪。每条先在当月 `.manifest.jsonl` 记一行再改名，持记录锁和执行过程的写入锁；按键、按编号读时找得到，写之前挪回；别的时候不挪回：读一个话题以前的轮次（新一轮读上一轮、换配置查会话、负责人和管家读、网页画回来的老话题和取回的话题）都在归档里原地读（`core/jobs.py` 的 `topic_turns`、`topic_window`）。`--unarchive` 全部挪回；状态目录里还有归档时，`deploy_bridge.sh` 拒绝部署不认归档的版本（`pre.archive`） |
 | 陈旧记录 | 等待工作区、等待回答的任务和待回答的问题超过 7 天没有动静时关闭，原卡改成“超过 7 天未处理，已自动关闭；需要继续请在本话题直接发消息。”；启动卡没送达的消息 1 天没有动静就关闭。送达未确认的问题和在跑的任务不关。每次关闭记一行 `stale ... closed` |
 
 维护不删除工作区目录或用户产物。

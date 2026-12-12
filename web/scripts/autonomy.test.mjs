@@ -350,27 +350,199 @@ test('topicText.saidLabel 区分忙碌托管自动推进与夜间自动推进，
   assert.equal(T.saidLabel({ by: 'auto', body: '' }, true), '夜间自动推进');
 });
 
+test('resolveAutonomyState 与新纯函数：覆盖倒计时 HH:MM:SS、进度条、近期账本、超时轻提醒、自定义分钟校验与免打扰恢复', async () => {
+  const A = await import(resolve(SRC, 'cv/autonomy.ts'));
+  const DAY = Date.parse('2026-12-12T14:00:00+08:00') / 1000;
+
+  // 1. 等宽倒计时与进度条
+  assert.equal(A.formatClockHms(3661), '01:01:01');
+  assert.equal(A.formatClockHms(0), '00:00:00');
+  assert.equal(A.formatClockHms(-5), '00:00:00');
+  assert.equal(A.busyProgressPercent(3600, 7200), 50);
+  assert.equal(A.busyProgressPercent(60, 7200), 4, '极少剩余时保底 4% 细条可见');
+  assert.equal(A.busyProgressPercent(0, 7200), 0);
+
+  // 2. 近期自动推进相对时间与账本摘要（含 0 条、有在做、超 20 条显式截断标记）
+  assert.equal(A.formatRelativeRecent(DAY - 20, DAY), '刚刚');
+  assert.equal(A.formatRelativeRecent(DAY - 14 * 60, DAY), '14 分钟前');
+  assert.equal(A.formatRelativeRecent(DAY - 2 * 3600, DAY), '2 小时前');
+  assert.equal(A.formatRelativeRecent(Date.parse('2026-12-11T01:18:00+08:00') / 1000, DAY), '昨天 01:18');
+
+  const emptySum = A.recentSummary([], 0, DAY, true);
+  assert.equal(emptySum.empty, true);
+  assert.equal(emptySum.title, '近 7 天没有自动推进记录');
+  const unsupportedSum = A.recentSummary([], 0, DAY, false);
+  assert.equal(unsupportedSum.empty, true);
+  assert.equal(unsupportedSum.title, '近期自动推进记录暂时看不到');
+
+  const sampleRecent = [
+    {
+      token: 'tok-1',
+      topic_key: 't-1842',
+      topic_number: 1842,
+      title: '样式与静态门禁收尾检查',
+      pick: '先跑受影响单测再收口（推荐）',
+      mode: 'busy',
+      at: DAY - 14 * 60,
+      state: 'running',
+      state_label: '在做',
+      can_stop: true,
+      can_override: true,
+    },
+    {
+      token: 'tok-2',
+      topic_key: 't-1839',
+      topic_number: 1839,
+      title: '前端构建缓存路径清理确认',
+      pick: '保留默认缓存目录（推荐）',
+      mode: 'night',
+      at: DAY - 3 * 3600,
+      state: 'done',
+      state_label: '已做完',
+      can_stop: false,
+      can_override: true,
+    },
+  ];
+  const fullSum = A.recentSummary(sampleRecent, 25, DAY);
+  assert.equal(fullSum.empty, false);
+  assert.equal(fullSum.title, '近 7 天自动推进 25 条');
+  assert.equal(fullSum.sub, '最近 14 分钟前 · 1 条在做');
+  assert.equal(fullSum.truncated, true);
+
+  // 3. resolveAutonomyState 透传 wait_remind / recent / recent_total / quietRow / digestRow / nightOn / busyClockHms
+  const rich = A.resolveAutonomyState(
+    makeAutonomyConfig({
+      autonomy: {
+        mode: 'busy',
+        words: '忙碌托管中，到 16:00 回到夜间托管',
+        busy_until: DAY + 101 * 60 + 52,
+        busy_return_mode: 'night',
+        wait_remind: {
+          ...row('wait_remind', 'bridge_main_wait_remind', '超时提醒', '30', '等你超过 30 分钟就提醒一次', [
+            { value: 'off', text: '关闭（默认）' },
+            { value: '30', text: '等你超过 30 分钟就提醒一次' },
+            { value: '60', text: '等你超过 1 小时就提醒一次' },
+            { value: '120', text: '等你超过 2 小时就提醒一次' },
+          ]),
+          minutes: 30,
+        },
+        recent: sampleRecent,
+        recent_total: 25,
+      },
+    }),
+    DAY,
+  );
+  assert.equal(rich.nightOn, true, '忙碌托管到期回落夜间托管时，夜间自动推进开关应保持开启');
+  assert.equal(rich.busyClockHms, '01:41:52');
+  assert.equal(rich.busyExtendCapped, false);
+  assert.equal(rich.extendSupported, true);
+  assert.equal(rich.waitRemindMinutes, 30);
+  assert.equal(rich.waitRemindRow?.kind, 'bridge_main_wait_remind');
+  assert.equal(rich.recentSupported, true);
+  assert.equal(rich.recent.length, 2);
+  assert.equal(rich.recentTotal, 25);
+  assert.equal(rich.quietRow?.key, 'quiet_hours');
+  assert.equal(rich.digestRow?.key, 'digest_times');
+
+  // 3b. 12 小时延长上限（N1）与无 wait_remind/recent 的中间后端（N6）
+  const capped = A.resolveAutonomyState(
+    makeAutonomyConfig({
+      autonomy: { mode: 'busy', busy_until: DAY + 12 * 3600 + 60, busy_return_mode: 'manual', recent: [] },
+    }),
+    DAY,
+  );
+  assert.equal(capped.busyExtendCapped, true, '剩余 >= 12 小时应标为已达延长上限');
+  assert.equal(capped.extendSupported, true);
+
+  const midBackend = A.resolveAutonomyState(
+    makeAutonomyConfig({
+      autonomy: { mode: 'busy', busy_until: DAY + 3600, busy_return_mode: 'manual' },
+    }),
+    DAY,
+  );
+  assert.equal(midBackend.extendSupported, false, '无 wait_remind 与 recent 的中间版本不显示 +1 小时延长');
+
+  // 4. 折叠头摘要（含旧后端不写不支持的忙碌等待/上限 N3）、自定义分钟校验、免打扰一键恢复与新操作 payload
+  assert.equal(A.advancedParamsSummary(rich), '忙碌等 10 分 · 上限 2 次 · 汇总 09:30 / 21:30 · 超时提醒 30 分');
+  const legacyState = A.resolveAutonomyState(makeAutonomyConfig({ omitAutonomy: true }), DAY);
+  assert.equal(A.advancedParamsSummary(legacyState), '汇总 09:30 / 21:30', '旧后端摘要不应虚写忙碌等待和单话题上限');
+  assert.equal(A.validateWaitMinutes('15', 1, 120).value, 15);
+  assert.notEqual(A.validateWaitMinutes('0', 1, 120).error, '');
+  assert.notEqual(A.validateWaitMinutes('121', 1, 120).error, '');
+  assert.notEqual(A.validateWaitMinutes('14', 15, 480).error, '');
+  assert.equal(A.validateWaitMinutes('480', 15, 480).value, 480);
+  assert.deepEqual(A.quietRecoveryChoice('09:30,23:30'), { option: '', buttonLabel: '恢复 23:30–09:30' });
+  assert.deepEqual(A.quietRecoveryChoice('off'), { option: '22:00-09:00', buttonLabel: '恢复 22:00–09:00' });
+
+  assert.deepEqual(A.autonomySwitchPayload('busy_extend_1h', rich), {
+    what: 'row',
+    kind: 'bridge_main_autonomy_mode',
+    option: 'busy_extend_1h',
+  });
+  assert.deepEqual(A.nightAutoTogglePayload(true, 20), {
+    what: 'row',
+    kind: 'bridge_main_night_auto_advance',
+    option: '20',
+  });
+  assert.deepEqual(A.nightAutoTogglePayload(false, 20), {
+    what: 'row',
+    kind: 'bridge_main_night_auto_advance',
+    option: 'off',
+  });
+  assert.deepEqual(A.waitRemindPayload('60'), {
+    what: 'row',
+    kind: 'bridge_main_wait_remind',
+    option: '60',
+  });
+  assert.deepEqual(A.autoControlPayload('tok-1', 'stop'), { token: 'tok-1', stop_auto: true });
+  assert.deepEqual(A.autoControlPayload('tok-1', 'override'), { token: 'tok-1', override_auto: true });
+});
+
 test('设置页、看板胶囊与问题卡源码接线、样式分层与名词表守卫', () => {
   const general = readSrc('cv', 'settings', 'GeneralTab.tsx');
+  const autonomyTab = readSrc('cv', 'settings', 'AutonomyTab.tsx');
+  const boundaryPop = readSrc('cv', 'settings', 'AutonomyBoundaryPopover.tsx');
+  const ctlActions = readSrc('cv', 'AutoControlActions.tsx');
+  const settings = readSrc('cv', 'Settings.tsx');
+  const settingsHome = readSrc('cv', 'SettingsHome.tsx');
   const capsule = readSrc('cv', 'AutonomyCapsule.tsx');
   const autonomyCss = readSrc('cv', 'autonomy.css');
+  const autonomyTabCss = readSrc('cv', 'autonomy-tab.css');
   const board = readSrc('cv', 'Board.tsx');
   const question = readSrc('cv', 'Question.tsx');
   const tagsCss = readSrc('cv', 'tags.css');
 
-  // 1. GeneralTab 接入 config.autonomy 三档与三行设置
-  assert.match(general, /resolveAutonomyState/u);
-  assert.match(general, /settings-autonomy-section/u);
-  assert.match(general, /autonomy-tier-manual/u);
-  assert.match(general, /autonomy-tier-night/u);
-  assert.match(general, /autonomy-tier-busy/u);
-  assert.match(general, /busy_2h/u);
-  assert.match(general, /busy_4h/u);
-  assert.match(general, /busy_today/u);
-  assert.match(general, /autonomy-quiet-warn/u);
+  // 1. GeneralTab 已瘦身，彻底迁出托管与早晚汇总/免打扰；AutonomyTab 承载方案 A 完整界面
+  assert.doesNotMatch(general, /resolveAutonomyState|settings-autonomy-section|digest_times|quiet_hours/u);
+  assert.match(autonomyTab, /resolveAutonomyState/u);
+  assert.match(autonomyTab, /autonomy-focus-card/u);
+  assert.match(autonomyTab, /autonomy-start-\$\{c\.option\}/u);
+  assert.match(autonomyTab, /autonomy-busy-extend/u);
+  assert.match(autonomyTab, /autonomy-busy-stop/u);
+  assert.match(autonomyTab, /autonomy-audit-toggle/u);
+  assert.match(autonomyTab, /autonomy-night-switch/u);
+  assert.match(autonomyTab, /autonomy-quiet-warn/u);
+  assert.match(autonomyTab, /autonomy-advanced-toggle/u);
+  assert.match(autonomyTab, /autonomy-wait-remind-switch/u);
+  assert.match(autonomyTab, /<AutoControlActions\b/u);
+  assert.match(autonomyTab, /<TopicTag\b/u);
+  assert.match(autonomyTab, /<Switch\b/u);
+  assert.match(autonomyTab, /<Collapsible\b/u);
+  assert.match(autonomyTab, /<Segmented\b/u);
+  assert.match(autonomyTab, /<Select\b/u);
 
-  // 2. AutonomyCapsule 使用 Base UI Popover 并挂入 Board 双端顶栏
+  // 1b. Settings.tsx / SettingsHome.tsx 接入 /settings/autonomy、暖琥珀忙碌小点与放行边界浮层
+  assert.match(settings, /AUTONOMY_TAB/u);
+  assert.match(settings, /settings-autonomy-busy-dot/u);
+  assert.match(settings, /<AutonomyBoundaryPopover\b/u);
+  assert.match(settings, /<AutonomyBoundaryPopover\s+compact\s*\/>/u);
+  assert.match(settingsHome, /settings-home-autonomy-busy-dot/u);
+  assert.match(boundaryPop, /from '@\/components\/ui\/popover'/u);
+  assert.match(boundaryPop, /<Popover\b/u);
+
+  // 2. AutonomyCapsule 使用 Base UI Popover，跳转至 /settings/autonomy 并挂入 Board 双端顶栏
   assert.match(capsule, /from '@\/components\/ui\/popover'/u);
+  assert.match(capsule, /to="\/settings\/autonomy"/u);
   assert.match(capsule, /<Popover\b/u);
   assert.match(capsule, /<PopoverTrigger\b/u);
   assert.match(capsule, /<PopoverContent\b/u);
@@ -379,45 +551,56 @@ test('设置页、看板胶囊与问题卡源码接线、样式分层与名词�
   assert.match(board, /<AutonomyCapsule\s*\/>/u);
   assert.match(board, /<AutonomyCapsule\s+compact\s*\/>/u);
 
-  // 3. Question.tsx 与 Board.tsx 接入倒计时与已自动推进结算展示
+  // 3. Question.tsx 与 Board.tsx 接入倒计时、已自动推进结算展示与共用反悔控制组件
   assert.match(question, /questionAutoAdvance/u);
   assert.match(question, /isAutoSettledQuestion/u);
   assert.match(question, /question-auto-settled/u);
+  assert.match(question, /<AutoControlActions\b/u);
+  assert.match(ctlActions, /auto-control-stop/u);
+  assert.match(ctlActions, /auto-control-override/u);
   assert.match(board, /questionAutoAdvance/u);
   assert.match(board, /board-question-auto-bar/u);
 
-  // 4. autonomy.css 严格进 @layer、零裸 hex、.aut-pop 不脱流定位
-  const root = postcss.parse(autonomyCss);
-  root.each((node) => {
-    if (node.type === 'comment') return;
-    assert.equal(node.type, 'atrule', 'autonomy.css 顶层规则必须全部写在 @layer 内');
-    assert.equal(node.name, 'layer');
-  });
-  root.walkDecls((d) => {
-    assert.doesNotMatch(d.value, /#[0-9a-f]{3,8}\b/iu, `autonomy.css 禁止裸色值：${d.prop}: ${d.value}`);
-  });
-  root.walkRules((r) => {
-    if (r.selectors.some((s) => /\.aut-pop\b/u.test(s) && !/\.aut-pop-/u.test(s))) {
-      r.walkDecls((d) => {
-        if (d.prop === 'position') assert.equal(d.value.trim(), 'relative');
-        if (['top', 'right', 'bottom', 'left'].includes(d.prop)) assert.equal(d.value.trim(), 'auto');
-      });
-    }
-  });
+  // 4. autonomy.css 与 autonomy-tab.css 严格进 @layer、零裸 hex、浮层不脱流定位
+  for (const [cssName, cssText] of [['autonomy.css', autonomyCss], ['autonomy-tab.css', autonomyTabCss]]) {
+    const root = postcss.parse(cssText);
+    root.each((node) => {
+      if (node.type === 'comment') return;
+      assert.equal(node.type, 'atrule', `${cssName} 顶层规则必须全部写在 @layer 内`);
+      assert.equal(node.name, 'layer');
+    });
+    root.walkDecls((d) => {
+      assert.doesNotMatch(d.value, /#[0-9a-f]{3,8}\b/iu, `${cssName} 禁止裸色值：${d.prop}: ${d.value}`);
+    });
+    root.walkRules((r) => {
+      if (r.selectors.some((s) => /\.(?:aut-pop|aut-boundary-pop)\b/u.test(s) && !/\.aut-pop-/u.test(s))) {
+        r.walkDecls((d) => {
+          if (d.prop === 'position') assert.equal(d.value.trim(), 'relative');
+          if (['top', 'right', 'bottom', 'left'].includes(d.prop)) assert.equal(d.value.trim(), 'auto');
+        });
+      }
+    });
+  }
 
   // 5. 新增短标签均已登记进 tags.css
-  for (const cls of ['.aut-cap-pill', '.aut-pop-tag', '.q-auto-tag']) {
+  for (const cls of ['.aut-cap-pill', '.aut-pop-tag', '.q-auto-tag', '.q-auto-st-tag', '.aut-state-tag', '.aut-mode-tag', '.aut-st-tag']) {
     assert.ok(tagsCss.includes(cls), `tags.css 缺少短标签类 ${cls}`);
   }
 
-  // 6. 名词表防回潮（docs/glossary.md）
-  const retired = /自治档位|托管级别|勿扰托管|夜间超时自动推进|夜间自动选/u;
+  // 6. 名词表与后端行名一致防回潮（docs/glossary.md + settings_rows.py）
+  const retired = /自治档位|托管级别|勿扰托管|夜间超时自动推进|夜间自动选|高危卡超时轻提醒|夜间自动托管|单话题连续上限|到今晚结束|夜间稳态/u;
   for (const [name, text] of [
     ['GeneralTab.tsx', general],
+    ['AutonomyTab.tsx', autonomyTab],
+    ['AutonomyBoundaryPopover.tsx', boundaryPop],
+    ['AutoControlActions.tsx', ctlActions],
     ['AutonomyCapsule.tsx', capsule],
     ['Question.tsx', question],
     ['Board.tsx', board],
   ]) {
-    assert.doesNotMatch(text, retired, `${name} 不得出现名词表已停用的说法`);
+    assert.doesNotMatch(text, retired, `${name} 不得出现名词表已停用或与后端不一致的说法`);
   }
+  const nightFoldStart = autonomyTab.indexOf('<Collapsible open={shownNightOn}>');
+  const nightFoldEnd = autonomyTab.indexOf('</Collapsible>', nightFoldStart);
+  assert.ok(autonomyTab.indexOf('data-testid="autonomy-quiet-row"') > nightFoldEnd, '夜间免打扰须在夜间自动推进折叠区之外，严格手动下直接可见可改');
 });

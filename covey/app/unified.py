@@ -150,8 +150,8 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
              'weekly_usage', 'usage_report', 'memory_accept', 'overview', 'butler_env', 'butler_tools', 'butler_search', 'memguard_alerts', 'storage_alerts', 'home_switch', 'digest', 'memory_tidy',
              'topic_seen', 'app_setup', 'dispatch_cards', 'project_cards', 'project_talk', 'project_slash', 'projects', 'project_tidy', 'topic_promote',
              'project_loop', 'devices', 'nodes', 'web_sync', 'web_login', 'source_watch', 'extension_features', 'features', 'menu', 'group_menu', 'group_boards',
-             'welcome', 'revisits', 'scheduled_topics', 'bg_commands', 'schedules', 'collab', 'council_cards', 'council_after', 'quick_ask', 'fold_close', 'figure_flip', 'ui_input', 'owner_ledger', 'quota_watch', 'night_auto_advance', 'batch_switch',
-             'first_import')
+             'welcome', 'revisits', 'scheduled_topics', 'bg_commands', 'schedules', 'collab', 'council_cards', 'council_after', 'quick_ask', 'fold_close', 'figure_flip', 'ui_input', 'owner_ledger', 'quota_watch', 'night_auto_advance', 'wait_remind',
+             'batch_switch', 'first_import')
 
     # Feishu-only panels and consumers whose background threads stay off when Feishu is not configured.
     FEISHU_ONLY_FEATURES = ('proxy', 'overview', 'topic_seen', 'digest', 'app_setup', 'welcome', 'first_import',
@@ -276,6 +276,7 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
         from covey.app.panels.owner_ledger import Reconcile as OwnerLedger
         from covey.app.panels.quota_watch import QuotaWatch
         from covey.app.panels.night_auto_advance import NightAutoAdvance
+        from covey.app.panels.wait_remind import WaitRemind
         from covey.app.collab.collab_flow import Collaboration
         from covey.app.launch.workspace_manager import WorkspaceManager
         with self.parts_lock:
@@ -288,9 +289,10 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             self.rewind = RewindCards(self.topics)
             self.proxy = Proxy(self.topics)
             self.weekly_usage = WeeklyUsage(self.runtime, self.messenger, self.voice, self.titles)
-            # 用量战报 (app/panels/usage_report.py): a thread that keeps the six periods' snapshots cached for the web page
-            # and sends nothing; /report and the butler's usage_report_send draw one as a picture on demand.
-            self.usage_report = usage_report.UsageReport(self.runtime, self.messenger, self.voice)
+            # 用量战报 (app/panels/usage_report.py): a thread that keeps the periods cached for the web page and warms the
+            # day's short line through the 辅助模型, sending nothing; /report and the butler's usage_report_send draw one as a
+            # picture on demand.
+            self.usage_report = usage_report.UsageReport(self.runtime, self.messenger, self.voice, self.topics)
             # 采纳 under an answer card's line that waits in 待审核 (app/memory/memory_collect.py AcceptLine).
             self.memory_accept = AcceptLine(self.runtime, self.messenger, self.voice)
             # 节点 (app/nodes/nodes.py): the gateway the nodes dial, the hub's own node, their alerts; no thread unless
@@ -433,6 +435,8 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             self.quota_watch = QuotaWatch(self.runtime, self.messenger, self.voice, self.apps)
             # 夜间自动推进 (app/panels/night_auto_advance.py): one thread; it reads only the question records stamped when asked.
             self.night_auto_advance = NightAutoAdvance(self.runtime, self.topics)
+            # 超时提醒 (app/panels/wait_remind.py): one thread; it sends nothing unless the owner turned it on in web settings.
+            self.wait_remind = WaitRemind(self.runtime, self.messenger, self.voice)
             features = (self.weekly_usage, self.usage_report, self.workspace_manager, self.memguard_alerts, self.storage_alerts, self.home_switch,
                         self.proxy,
                         self.overview, self.topic_seen, self.butler_tools,
@@ -441,7 +445,7 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
                         self.dispatch_cards, self.project_cards, self.project_slash, self.projects, self.project_tidy,
                         self.project_loop, self.devices, self.nodes, self.web_sync, self.source_watch,
                         self.revisits, self.scheduled_topics, self.bg_commands, self.schedules, self.collab, self.owner_ledger, self.quota_watch,
-                        self.night_auto_advance, *self.extension_features)
+                        self.night_auto_advance, self.wait_remind, *self.extension_features)
             # The bot menu's items (app/panels/bot_menu.py): each answers in the owner's private chat, its card
             # replacing the one it sent before, or folding and unfolding it while it is the newest (``menu_folds()``).
             self.menu = BotMenu(self.runtime, INBOUND_DIR,

@@ -24,6 +24,14 @@ again. A file is stat'ed by one thread at a time: those who ask while it is stuc
 failed read is never handed out so, and a build stats and reads on its own thread as before. ``stamps_now`` lends the same
 stat threads to other small files asked for on every operation (app/access.py ``saved``: the owner's identity files).
 
+A use does not stat a file again that was stat'ed less than STAT_REUSE_SECONDS ago (by a use or a build), unless this process
+wrote a plugin file since that stat started (``changed``). One model menu (app/launch_models.py ``available_models``) asks
+for the same twenty-odd files hundreds of times: each ask sent them to the stat threads and waited for them, and with the
+Bridge's other threads holding the GIL each round trip waited its turn again (2026-12-12, a menu the size of one machine's,
+13 plugins and 73 entries: 815 uses and 15,113 stats, 0.6 s alone and 1.3-1.8 s beside one half-busy thread). Another
+process's write is seen at most that much later; the network disk's attribute cache (acregmin=30) already holds another
+machine's for up to 30 s.
+
 Only the files read are watched: a plugin's entry program, its venv and where a symlink of its folder points are checked when
 the value is built (core/plugin_manifest.py resolve_plugin_command). The Bridge runs the commands kept so (an ACP agent's
 ``models_command``, listing its models); a turn's own agent process is started by its task runner, a process of its own that
@@ -56,6 +64,7 @@ STAT_WAIT_SECONDS = 1.0  # How long a use waits for its files' stats: past it th
 # most in the minutes after the Bridge started while its threads were busy; each handed out a kept value for nothing.
 STAT_THREADS = 4  # Stat threads at most: one stuck file holds one of them, the others go on with the rest.
 STAT_IDLE_SECONDS = 0.5  # A stat thread with nothing to stat for this long ends (the next use starts one again).
+STAT_REUSE_SECONDS = 1.0  # A use takes a file's stamp from a stat started this recently instead of stat'ing it again.
 
 
 @dataclass(frozen=True)
@@ -65,14 +74,24 @@ class _Kept:
     generation: int
 
 
+@dataclass
+class Tally:
+    """What the uses on one thread cost inside ``tallied``: for the slow-build line of whoever asked."""
+    uses: int = 0  # ``kept`` calls.
+    stats: int = 0  # Files sent to the stat threads.
+    reused: int = 0  # Stamps taken from a stat of the last STAT_REUSE_SECONDS instead.
+
+
 _lock = threading.Lock()
 _kept: dict = {}
 _generation = 0
+_written_at = float("-inf")  # Monotonic of this process's last write of a plugin file (``changed``).
 _building = threading.local()  # ``files``: {path: stamp} of the build under way on this thread; None outside one.
+_tally = threading.local()  # ``now``: the Tally of the ``tallied`` under way on this thread; None outside one.
 
 _stat_lock = threading.Lock()
 _stating: dict = {}  # {path: (Future, monotonic it was asked at)}: the stat of each file under way, one at a time.
-_seen: dict = {}  # {path: stamp}: what the last stat of each file that came back saw.
+_seen: dict = {}  # {path: (stamp, monotonic the stat started at)}: what the last stat of each file that came back saw.
 _stuck_told: set = set()  # Files whose stuck stat was logged: once a stall.
 _stat_queue: queue.SimpleQueue = queue.SimpleQueue()
 _stat_pid = None  # The process the stat threads run in (a forked child starts its own).
@@ -83,6 +102,7 @@ _stat_waiting = 0
 
 def stamp_of(path) -> tuple | None:
     """(inode, mtime_ns, size) of ``path``, following a link; None when there is none."""
+    started = time.monotonic()
     try:
         with storage_watch.watched("查文件 " + storage_watch.named(path)):
             stat = os.stat(path)
@@ -90,7 +110,7 @@ def stamp_of(path) -> tuple | None:
         stamp = None
     else:
         stamp = stat.st_ino, stat.st_mtime_ns, stat.st_size
-    _seen[str(path)] = stamp
+    _seen[str(path)] = stamp, started
     return stamp
 
 
@@ -154,14 +174,25 @@ def _stat_soon(path: str) -> tuple:
     return going
 
 
-def stamps_now(paths) -> list | None:
+def stamps_now(paths, reuse=0.0) -> list | None:
     """The stamps of ``paths`` now, stat'ed on the stat threads; None when one has not come back within STAT_WAIT_SECONDS of
-    when it was asked for (asked for by an earlier use and still stuck: not waited for again)."""
-    asked = [(str(path), *_stat_soon(str(path))) for path in paths]
-    stamps = []
+    when it was asked for (asked for by an earlier use and still stuck: not waited for again). A file whose last stat started
+    less than ``reuse`` seconds ago, after this process last wrote a plugin file, is not stat'ed again: that stat's stamp."""
+    paths = [str(path) for path in paths]
+    now = time.monotonic()
+    recent = {}
+    for path in paths if reuse > 0 else ():
+        seen = _seen.get(path)
+        if seen is not None and _written_at < seen[1] and now - seen[1] < reuse:
+            recent[path] = seen[0]
+    asked = [(path, *_stat_soon(path)) for path in paths if path not in recent]
+    tally = getattr(_tally, "now", None)
+    if tally is not None:
+        tally.stats += len(asked)
+        tally.reused += len(recent)
     for path, future, at in asked:
         try:
-            stamps.append(future.result(timeout=max(0.0, at + STAT_WAIT_SECONDS - time.monotonic())))
+            recent[path] = future.result(timeout=max(0.0, at + STAT_WAIT_SECONDS - time.monotonic()))
         except FutureTimeout:
             with _stat_lock:
                 first = path not in _stuck_told
@@ -170,7 +201,7 @@ def stamps_now(paths) -> list | None:
                 LOG.warning("file %s: its stat is stuck (network disk?), going on with what was kept",
                             storage_watch.named(path))
             return None
-    return stamps
+    return [recent[path] for path in paths]
 
 
 def _note(path, stamp) -> None:
@@ -187,7 +218,7 @@ def present(path) -> bool:
     a stat stuck past STAT_WAIT_SECONDS answers with what the file's last stat saw (once it has been seen)."""
     if getattr(_building, "files", None) is None and str(path) in _seen:
         now = stamps_now([path])
-        stamp = now[0] if now is not None else _seen.get(str(path))
+        stamp = now[0] if now is not None else _seen[str(path)][0]
     else:
         stamp = stamp_of(path)
     _note(path, stamp)
@@ -220,11 +251,14 @@ def _pass_on(stamps) -> None:
 def kept(key: Hashable, build: Callable[[], Any]) -> Any:
     """``build()``'s value for ``key``, built again only as the module says. What ``build`` raises reaches the caller and
     nothing is kept. The value is shared: the caller copies what it hands out that can be changed."""
+    tally = getattr(_tally, "now", None)
+    if tally is not None:
+        tally.uses += 1
     with _lock:
         generation = _generation
         entry = _kept.get(key)
     if entry is not None and entry.generation == generation and all(stamp != UNREAD for _, stamp in entry.stamps):
-        now = stamps_now([path for path, _ in entry.stamps])
+        now = stamps_now([path for path, _ in entry.stamps], STAT_REUSE_SECONDS)
         if now is None or all(seen == stamp for seen, (_, stamp) in zip(now, entry.stamps)):
             _pass_on(entry.stamps)
             return entry.value
@@ -259,8 +293,23 @@ def writing():
 
 def changed() -> None:
     """This process wrote a plugin file (registry.json, a plugin's config, an installed version): every value is built again
-    at its next use."""
-    global _generation
+    at its next use, and no stat from before the write is taken again (STAT_REUSE_SECONDS)."""
+    global _generation, _written_at
     with _lock:
         _generation += 1
+        _written_at = time.monotonic()
         _kept.clear()
+
+
+@contextlib.contextmanager
+def tallied():
+    """Count this thread's uses and their stats while inside, in the Tally it gives; an outer one counts them too."""
+    outer = getattr(_tally, "now", None)
+    tally = _tally.now = Tally()
+    try:
+        yield tally
+    finally:
+        _tally.now = outer
+        if outer is not None:
+            outer.uses, outer.stats, outer.reused = (outer.uses + tally.uses, outer.stats + tally.stats,
+                                                     outer.reused + tally.reused)

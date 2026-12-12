@@ -1,5 +1,6 @@
 import { axiosForBackend } from '@lark-apaas/client-toolkit/utils/getAxiosForBackend';
 import type { CreateShareRequest, CreateShareResponse, ShareMeta } from '@shared/shareHtml';
+import { ledgerOf } from '@shared/topicLedger';
 import { snapshotQuery, type SnapshotAsk } from '@client/src/data/snapshotQuery';
 import { buildHeader, noteServed } from '@client/src/data/webBuild';
 import {
@@ -44,6 +45,7 @@ import type {
   StatsResponse,
   StepsFetchResult,
   TidyResponse,
+  TopicLedgerResponse,
   UsageDetailResponse,
   UsageReportResponse,
   UsageResponse,
@@ -597,6 +599,22 @@ export async function fetchTidy(): Promise<TidyResponse> {
   const res = await axiosForBackend({ url: '/api/tidy', method: 'GET' });
   const d = res.data as TidyResponse | '';
   return d && typeof d === 'object' && Array.isArray(d.proposals) ? d : null;
+}
+
+/** v98：编号总账（settings 条目 topic_ledger）；经 ledgerOf 校验，未推送、形状不符或网络异常统一降级为 null，不抛错打断看板 */
+export async function fetchLedger(): Promise<TopicLedgerResponse> {
+  try {
+    const res = await axiosForBackend({
+      url: '/api/ledger',
+      method: 'GET',
+      headers: { [INTENT_HEADER]: 'prefetch' },
+    });
+    if (typeof res?.status === 'number' && res.status >= 400) return null;
+    return ledgerOf(res.data);
+  } catch {
+    /* 离线、超时或服务端异常时降级为空，看板保留本地快照准数并提供「重新获取」入口 */
+    return null;
+  }
 }
 
 /* v20：输入框附件，分段传（支持取消信号与多节点 peer 路由，删卡时立即中断在途上传） */

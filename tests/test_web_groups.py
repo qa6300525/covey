@@ -17,7 +17,8 @@ from support.records import write_job, write_topic
 
 from covey.app import access as access_module
 from covey.app.web import web_ops as app_ops
-from covey.core import spaces, topic_pins, web_sync
+from covey.app.web.web_sync import WebSync
+from covey.core import http_upstream, spaces, topic_pins, web_sync
 from covey.core.groups import save_group
 from covey.core.history_storage import append_history
 from covey.core.state import read_object, write_json
@@ -155,6 +156,26 @@ class ShownTest(GroupCase):
             self.sync.push_once(T0 + i * 100)
         deleted = [row for batch in self.web.upserts for row in batch["deleted"]]
         self.assertTrue(any(row.get("type") == "topic" and row.get("key") == GTOPIC and row.get("ver", 0) > 0 for row in deleted), deleted)
+
+    def test_a_restart_keeps_the_groups_topics_on_the_page(self):
+        """A process's first pass began before the page's first answer, so no group was shown yet (group_scope): its end
+        deleted every topic of the groups, turns and all, and the next pass pushed them again. Each restart, a deploy. A folder
+        with no job left that the page may keep is deleted all the same: by the next pass, which knows the groups."""
+        self.topic()
+        self.group_topic()
+        self.push()
+        self.assertIsNotNone(self.topic_item(GTOPIC))
+        left = "f" * 32
+        write_topic(self.state, topic_id=left, chat_id=CHAT, harness_id="claude", topic_number=40)
+        before = len(self.web.upserts)
+        again = WebSync(self.runtime, self.env)
+        again.client.opener = http_upstream.opener(direct=True)
+        for i in range(3, 6):
+            again.push_once(T0 + i * 100)
+        deleted = [row["key"] for batch in self.web.upserts[before:] for row in batch["deleted"] if row["type"] == "topic"]
+        self.assertNotIn(GTOPIC, deleted)
+        self.assertNotIn(TOPIC, deleted)
+        self.assertIn(left, deleted)
 
     def test_a_group_the_access_does_not_list_is_not_read(self):
         self.group_topic(chat=OTHER_GROUP)

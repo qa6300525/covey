@@ -7,33 +7,41 @@
  * - PaneShortcuts：桌面工作台挂载一次，负责 ⌥W/Ctrl+W、Ctrl+Tab、⌥1..9（仅当前聚焦组）、
  *   ⌥\、⌥方向键切焦、⌥⇧回车最大化、⌥⇧W 关组与按住 Option 显示数字角标。
  */
-import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Link, useLocation, useNavigate, type NavigateOptions, type To } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
+  BookmarkCheck,
   Columns2,
   FileText,
   Folder,
   Globe,
   LayoutDashboard,
   LayoutTemplate,
+  Lock,
+  LockOpen,
   Maximize2,
   Merge,
   MessageSquarePlus,
   Minimize2,
   MoreHorizontal,
-  Pin,
+  RotateCcw,
   Rows2,
   X,
 } from 'lucide-react';
-import type { SnapshotProject, SnapshotTopic } from '@shared/api.interface';
+import { toast } from 'sonner';
+import type { SnapshotProject, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
+import { SNAPSHOT_KEY } from '@client/src/hooks/query-shared';
 import { useSettings, useSnapshot, useSnapshotTier, type SnapshotTier } from '@client/src/hooks/use-workbench';
 import { usePluginsIndex } from '@client/src/hooks/use-plugins';
 import { useBrowserSnapshotLoaded, useBrowserTabHeaders } from '@client/src/hooks/use-browser';
 import { cancelPendingGo, clearIntent, intentProps } from '@client/src/lib/navIntent';
 import { followPointer, type PointerEndReason, type PointerSession } from '@client/src/lib/pointerSession';
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@/components/ui/menu';
+import { prefersReducedMotion } from '@/components/ui/motion';
 import { Dot } from './ui';
+import { scrollBehavior } from './scrollMotion';
 import { parseDocKey, resolveDocDisplayMeta } from './docRoute';
 import { getArtifactMeta, useDocCacheVersion } from './docCache';
 import { getCanvasMeta } from './canvasStore';
@@ -50,6 +58,8 @@ import { groupTag } from './groups';
 import { type ToneKey } from './lib';
 import { openQuestionKeys, selectTopicView } from './topicSelectors';
 import {
+  computeInlineTabDrag,
+  computeTabStripFlip,
   isEditableElement,
   isInModalOverlay,
   isMacPlatform,
@@ -62,20 +72,23 @@ import {
   tabId,
   tabShortcutBadge,
   tabShortcutHint,
+  type TabSlotBox,
   type WorkTab,
 } from './workTabs';
 import {
   activeTabOf,
-  BOARD_TAB_ID,
   canMergeGroup,
   canSplitTo,
   closeOtherTabsInGroup,
   closePaneGroup,
   closePaneTab,
   closeTabsToRightInGroup,
-  dragHoverAt,
   findLeaf,
   focusPaneGroup,
+  formatReopenEvictedToast,
+  getClosedTabHistory,
+  getPaneLayout,
+  hasReopenableClosedTab,
   isSplittableRoute,
   leafTargetOf,
   leavesOf,
@@ -84,18 +97,23 @@ import {
   MIN_SPLIT_VIEWPORT_W,
   moveFocusByDirection,
   moveFocusByDirectionPure,
+  movePaneTab,
   openTargetInGroup,
   paneFocusUrl,
   paneTargetId,
   paneTargetPath,
   promoteWorkTab,
+  reopenLastClosedTab,
   resolveShortcutActiveTabId,
   splitActiveGroupRight,
   splitTabFromGroup,
   toggleMaximizePaneGroup,
+  togglePaneTabPinned,
+  useClosedTabHistory,
   usePaneLayout,
   useSplitDrag,
   useSplitViewport,
+  useTabCapBlocked,
   visiblePanesOf,
   workTabToTarget,
   type PaneLayoutStateV2,
@@ -110,6 +128,60 @@ import { SplitPaneMoreMenu } from './SplitPaneMoreMenu';
 const DRAG_THRESHOLD = 6;
 const SYNC_HINT_DELAY_MS = 250;
 const MERGE_OVERFLOW_TIP = '合并后会超过 12 张，先关几张再合并';
+const TAB_FLIP_MS = 200;
+const TAB_ENTER_MS = 160;
+const TAB_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+const TAB_FLIP_ANIM_ID = 'cv-tab-flip';
+const TAB_ENTER_ANIM_ID = 'cv-tab-enter';
+
+/** 读取标签元素当前动画叠加的水平位移（px），用于连续快速关签/锁定时无跳变衔接 */
+function readCurrentTranslateX(el: HTMLElement): number {
+  if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return 0;
+  const raw: string = window.getComputedStyle(el).transform;
+  if (!raw || raw === 'none') return 0;
+  if (typeof DOMMatrixReadOnly !== 'undefined') {
+    const tx: number = new DOMMatrixReadOnly(raw).m41;
+    return Number.isFinite(tx) ? tx : 0;
+  }
+  const m2d: RegExpMatchArray | null = /^matrix\(([^)]+)\)$/u.exec(raw);
+  if (m2d) {
+    const parts: string[] = m2d[1].split(',');
+    const tx: number = Number(parts[4]);
+    return Number.isFinite(tx) ? tx : 0;
+  }
+  return 0;
+}
+
+/** 采集标签条内所有标签在内容坐标系下的当前视觉左沿（含行内拖拽位移，供拖拽松手与取消衔接） */
+function collectStripLefts(strip: HTMLElement): Map<string, number> {
+  const out = new Map<string, number>();
+  const sr: DOMRect = strip.getBoundingClientRect();
+  for (const el of strip.querySelectorAll<HTMLElement>('.wt-tab[data-tab-id]')) {
+    const id: string | undefined = el.dataset.tabId;
+    if (!id) continue;
+    out.set(id, el.getBoundingClientRect().left - sr.left + strip.scrollLeft);
+  }
+  return out;
+}
+
+/** 采集标签条内所有标签去除水平 transform 后的静置布局内容左沿（不随在途 FLIP 动画偏移） */
+function collectRestingStripLefts(strip: HTMLElement): Map<string, number> {
+  const out = new Map<string, number>();
+  const sr: DOMRect = strip.getBoundingClientRect();
+  for (const el of strip.querySelectorAll<HTMLElement>('.wt-tab[data-tab-id]')) {
+    const id: string | undefined = el.dataset.tabId;
+    if (!id) continue;
+    out.set(id, el.getBoundingClientRect().left - sr.left + strip.scrollLeft - readCurrentTranslateX(el));
+  }
+  return out;
+}
+
+function cancelTabAnims(el: HTMLElement): void {
+  if (typeof el.getAnimations !== 'function') return;
+  for (const anim of el.getAnimations()) {
+    if (anim.id === TAB_FLIP_ANIM_ID || anim.id === TAB_ENTER_ANIM_ID) anim.cancel();
+  }
+}
 
 /* ---------- Option/Alt 按住态共享存储（PaneShortcuts 写入，仅聚焦窗格标签栏显示 +1..+9 角标） ---------- */
 
@@ -138,7 +210,9 @@ function useAltHeld(): boolean {
 export const PaneShortcuts: React.FC = () => {
   const loc = useLocation();
   const nav = useNavigate();
+  const qc = useQueryClient();
   const split: PaneLayoutStateV2 = usePaneLayout();
+  const capBlockedSeq: number = useTabCapBlocked();
   const { viewportWidth } = useSplitViewport();
   const mac: boolean = useMemo(() => isMacPlatform(), []);
   const visiblePanes: PaneSlot[] = useMemo(() => visiblePanesOf(split, viewportWidth), [split, viewportWidth]);
@@ -174,6 +248,15 @@ export const PaneShortcuts: React.FC = () => {
     const nextUrl: string | null = paneFocusUrl({ pathname: loc.pathname, search: loc.search, hash: loc.hash }, next, leave);
     if (nextUrl) void nav(nextUrl, replace && isSplittableRoute(loc.pathname) ? { replace: true } : undefined);
   }, [loc.pathname, loc.search, loc.hash, nav]);
+
+  // 当前窗格 12 张全受保护（锁定 / 看板 / 请你接手网页签）无法再开新签时给轻提示，并把地址栏对齐回当前激活签
+  const prevCapBlockedRef = useRef<number>(capBlockedSeq);
+  useEffect(() => {
+    if (capBlockedSeq === prevCapBlockedRef.current) return;
+    prevCapBlockedRef.current = capBlockedSeq;
+    toast.info('这一格 12 张都留着，先解锁或关一张再开', { id: 'tab-cap-protected' });
+    syncSplitUrl(getPaneLayout(), true);
+  }, [capBlockedSeq, syncSplitUrl]);
 
   // 按住 Option/Alt 显示 +1..+9 角标：松键、失焦、切标签页或松开 Option 后的点击立刻清掉，杜绝 Alt+Tab 切窗卡死；
   // 按着 Option 的点击（Option+点链接旁边打开）不清：角标一收标签就变窄左移，松手落到别的元素上点击会落空
@@ -235,13 +318,13 @@ export const PaneShortcuts: React.FC = () => {
   }, [loc.pathname]);
 
   useEffect(() => {
-    const guardOptionSigma = (target: EventTarget | null): void => {
+    const guardOptionChar = (target: EventTarget | null, ch: string): void => {
       sigmaGuardCleanupRef.current?.();
       const onBeforeInput = (ev: InputEvent): void => {
         const hitTarget: boolean = !target
           || ev.target === target
           || (target instanceof Node && ev.target instanceof Node && target.contains(ev.target));
-        if (ev.data === '∑' && hitTarget) {
+        if (ev.data === ch && hitTarget) {
           ev.preventDefault();
           ev.stopPropagation();
           sigmaGuardCleanupRef.current?.();
@@ -289,7 +372,12 @@ export const PaneShortcuts: React.FC = () => {
         if (splitAct.type === 'close-group') {
           if (multiGroup) {
             e.preventDefault();
-            syncSplitUrl(closePaneGroup(split.focusedGroupId), true);
+            const curLeaf: PaneLeaf | undefined = findLeaf(split.root, split.focusedGroupId);
+            if (curLeaf && curLeaf.tabs.length > 0 && curLeaf.tabs.every((t: WorkTab) => Boolean(t.pinned))) {
+              toast.info('这一格全锁着，先解锁再关', { id: 'tab-pinned-guard' });
+            } else {
+              syncSplitUrl(closePaneGroup(split.focusedGroupId), true);
+            }
           }
           return;
         }
@@ -312,6 +400,39 @@ export const PaneShortcuts: React.FC = () => {
       const leafTabs: readonly WorkTab[] = keyLeaf?.tabs ?? [];
       const act = matchTabShortcut(e, leafTabs, shortcutActiveId, mac, editing, inOverlay);
       if (!act) return;
+      if (act.type === 'reopen-closed') {
+        const hasClosed: boolean = hasReopenableClosedTab(split, getClosedTabHistory());
+        if (!hasClosed) {
+          // 历史为空或全已重新打开时：备用键 ⌥⇧T/Alt+Shift+T 给轻提示；Cmd/Ctrl+Shift+T 放行给浏览器宿主
+          if (e.altKey) {
+            e.preventDefault();
+            if (editing) {
+              e.stopPropagation();
+              guardOptionChar(e.target ?? document.activeElement, 'ˇ');
+            }
+            toast.info('没有能找回的标签了', { id: 'tab-reopen-empty' });
+          }
+          return;
+        }
+        e.preventDefault();
+        if (editing) {
+          e.stopPropagation();
+          if (e.altKey) guardOptionChar(e.target ?? document.activeElement, 'ˇ');
+        }
+        cancelPendingGo();
+        clearIntent();
+        const res = reopenLastClosedTab();
+        if (res.reopened) {
+          const reopenMsg: string | null = formatReopenEvictedToast(
+            res.evicted,
+            qc.getQueryData<SnapshotResponse>(SNAPSHOT_KEY),
+            mac ? '⌥⇧T' : 'Alt+Shift+T',
+          );
+          if (reopenMsg) toast.info(reopenMsg);
+          syncSplitUrl(res.state, false, true);
+        }
+        return;
+      }
       e.preventDefault();
       if (act.type === 'close' && editing) e.stopPropagation();
       cancelPendingGo();
@@ -319,9 +440,15 @@ export const PaneShortcuts: React.FC = () => {
       if (act.type === 'switch') {
         const res = openTargetInGroup(workTabToTarget(act.tab), { groupId: keyLeaf?.id, flash: false });
         syncSplitUrl(res.state, false, true);
+      } else if (act.type === 'close-locked') {
+        if (editing) {
+          e.stopPropagation();
+          if (e.altKey) guardOptionChar(e.target ?? document.activeElement, '∑');
+        }
+        toast.info('这张锁着呢，先解锁再关', { id: 'tab-pinned-guard' });
       } else {
         if (editing) {
-          if (e.altKey) guardOptionSigma(e.target ?? document.activeElement);
+          if (e.altKey) guardOptionChar(e.target ?? document.activeElement, '∑');
           if (document.activeElement instanceof HTMLElement && isEditableElement(document.activeElement)) {
             document.activeElement.blur();
           }
@@ -332,7 +459,7 @@ export const PaneShortcuts: React.FC = () => {
 
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [loc.pathname, mac, split, multiGroup, viewportWidth, inSplitView, visiblePanes, syncSplitUrl]);
+  }, [loc.pathname, mac, qc, split, multiGroup, viewportWidth, inSplitView, visiblePanes, syncSplitUrl]);
 
   return null;
 };
@@ -395,6 +522,11 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
   }, [focused, live, snap]);
 
   const split: PaneLayoutStateV2 = usePaneLayout();
+  const closedHistory = useClosedTabHistory();
+  const canReopenClosed: boolean = useMemo(
+    () => hasReopenableClosedTab(split, closedHistory),
+    [split, closedHistory],
+  );
   const { viewportWidth } = useSplitViewport();
   const dragSession: SplitDragSession | null = useSplitDrag();
   const altHeld: boolean = useAltHeld();
@@ -413,11 +545,19 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
   const [fade, setFade] = useState<{ left: boolean; right: boolean }>({ left: false, right: false });
   const [ctxMenu, setCtxMenu] = useState<TabCtxMenuState | null>(null);
   const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
+  const [inlineDraggingId, setInlineDraggingId] = useState<string | null>(null);
 
   // 拖拽真换了位、跨组移动或拖进了分屏：拦下松手后那一下 click（按下手抖几像素但没移动的照常算点击）
   const suppressClickRef = useRef<boolean>(false);
   // pointerdown 已完成切签时记下目标 id，拦下紧随其后的原生 Link click 防止重复入栈
   const pointerActivatedRef = useRef<string | null>(null);
+  // 正在进行同窗格横向重排拖拽（期间挂起 FLIP，待落位后再由 FLIP 接手收尾）
+  const inlineDraggingRef = useRef<boolean>(false);
+  // 上一次稳定布局的标签内容区左沿表、对应横向滚动位置与容器宽（供水平 FLIP 扣滚动换算视觉坐标与防大幅改宽误播）
+  const prevLeftsRef = useRef<Map<string, number>>(new Map());
+  const prevScrollLeftRef = useRef<number>(0);
+  const prevStripWidthRef = useRef<number>(0);
+  const justFlippedRef = useRef<boolean>(false);
   // 正在进行的拖拽收尾函数：卸载时立即取消，不留 window 监听和停靠浮层
   const dragCancelRef = useRef<(() => void) | null>(null);
   useEffect(() => () => dragCancelRef.current?.(), []);
@@ -443,6 +583,7 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
 
   const activeTab: WorkTab | null = activeTabOf(leaf);
   const activeTabId: string = nonSplitPage ? '' : leaf.activeTabId;
+  const activeTabPinned: boolean = Boolean(activeTab?.pinned);
   const activeIdx: number = activeTab ? leaf.tabs.findIndex((t: WorkTab) => tabId(t) === tabId(activeTab)) : -1;
   const viewportAllowsSplit: boolean = viewportWidth <= 0 || viewportWidth >= MIN_SPLIT_VIEWPORT_W;
   const canSplitGroup: boolean = Boolean(!nonSplitPage && activeTab && viewportAllowsSplit && canSplitTo(split, activeTab, leaf.id));
@@ -469,6 +610,93 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
     syncSplitUrl(closePaneTab(id, leaf.id), multiGroup);
   }, [leaf.id, multiGroup, syncSplitUrl]);
 
+  const reopenHint: string = mac ? '⌥⇧T' : 'Alt+Shift+T';
+  const reopenTitle: string = mac
+    ? '桌面应用里也能按 ⌘⇧T；普通浏览器占了就用 ⌥⇧T'
+    : '桌面应用里也能按 Ctrl+Shift+T；普通浏览器占了就用 Alt+Shift+T';
+
+  const reopenClosedSynced = useCallback((): void => {
+    const res = reopenLastClosedTab();
+    if (res.reopened) {
+      const reopenMsg: string | null = formatReopenEvictedToast(res.evicted, snapRef.current, reopenHint);
+      if (reopenMsg) toast.info(reopenMsg);
+      syncSplitUrl(res.state, false, true);
+    }
+  }, [reopenHint, syncSplitUrl]);
+
+  const tabLayoutSig: string = useMemo(
+    () => leaf.tabs.map((t: WorkTab) => `${tabId(t)}:${t.pinned ? 1 : 0}`).join('|'),
+    [leaf.tabs],
+  );
+
+  // 标签增删、重排、锁定/解锁归位或跨组落位时执行仅 transform/opacity 的水平 FLIP 平滑补位（扣除滚动变化按视觉坐标计算，遵守减弱动效）
+  useLayoutEffect(() => {
+    const strip: HTMLDivElement | null = stripRef.current;
+    if (!strip) return;
+    if (inlineDraggingRef.current) {
+      // 同窗格拖拽中途若外部同步改动了标签列，先干净收掉过期拖拽再刷新坐标基线
+      dragCancelRef.current?.();
+    }
+    const stripWidth: number = strip.clientWidth;
+    // 仅在窗格拆分/合拢/大幅缩放（>80px）时跳过 FLIP；单枚「向右拆分」按钮显隐（约 28px）保留新签轻入与补位
+    const resized: boolean = prevStripWidthRef.current > 0 && Math.abs(stripWidth - prevStripWidthRef.current) > 80;
+    const prevScrollLeft: number = prevScrollLeftRef.current;
+    const els: HTMLElement[] = [...strip.querySelectorAll<HTMLElement>('.wt-tab[data-tab-id]')];
+    const effectivePrev = new Map<string, number>();
+    for (const el of els) {
+      const id: string | undefined = el.dataset.tabId;
+      if (!id) continue;
+      const baseLeft: number | undefined = prevLeftsRef.current.get(id);
+      if (baseLeft !== undefined) {
+        const runningFlip: boolean = typeof el.getAnimations === 'function'
+          && el.getAnimations().some((a: Animation) => a.id === TAB_FLIP_ANIM_ID && a.playState === 'running');
+        effectivePrev.set(id, runningFlip ? baseLeft + readCurrentTranslateX(el) : baseLeft);
+      }
+      cancelTabAnims(el);
+    }
+    const nextScrollLeft: number = strip.scrollLeft;
+    const nextLefts: Map<string, number> = collectStripLefts(strip);
+    const shouldAnimate: boolean = !resized && !prefersReducedMotion() && typeof strip.animate === 'function';
+    if (shouldAnimate) {
+      const plan = computeTabStripFlip(effectivePrev, nextLefts, { prevScrollLeft, nextScrollLeft });
+      if (plan.moves.size > 0 || plan.entered.length > 0) {
+        const byId = new Map<string, HTMLElement>();
+        for (const el of els) {
+          if (el.dataset.tabId) byId.set(el.dataset.tabId, el);
+        }
+        for (const [id, dx] of plan.moves) {
+          byId.get(id)?.animate(
+            [{ transform: `translate3d(${dx}px, 0, 0)` }, { transform: 'translate3d(0, 0, 0)' }],
+            { duration: TAB_FLIP_MS, easing: TAB_EASE, id: TAB_FLIP_ANIM_ID },
+          );
+        }
+        for (const id of plan.entered) {
+          byId.get(id)?.animate(
+            [{ opacity: 0, transform: 'translate3d(0, 4px, 0)' }, { opacity: 1, transform: 'translate3d(0, 0, 0)' }],
+            { duration: TAB_ENTER_MS, easing: TAB_EASE, id: TAB_ENTER_ANIM_ID },
+          );
+        }
+      }
+    }
+    prevLeftsRef.current = nextLefts;
+    prevScrollLeftRef.current = nextScrollLeft;
+    prevStripWidthRef.current = stripWidth;
+    justFlippedRef.current = true;
+  }, [tabLayoutSig]);
+
+  // 标签列表未变但单签宽度变化（如标题补齐、未读加粗、按住 Alt 出现编号角标）时刷新静置布局基线，避免下一次 FLIP 起点偏移
+  useLayoutEffect(() => {
+    if (justFlippedRef.current) {
+      justFlippedRef.current = false;
+      return;
+    }
+    const strip: HTMLDivElement | null = stripRef.current;
+    if (!strip || inlineDraggingRef.current || strip.clientWidth <= 0) return;
+    prevLeftsRef.current = collectRestingStripLefts(strip);
+    prevScrollLeftRef.current = strip.scrollLeft;
+    prevStripWidthRef.current = strip.clientWidth;
+  });
+
   // 左右溢出微渐隐状态同步
   const syncFade = useCallback((): void => {
     const el: HTMLDivElement | null = stripRef.current;
@@ -478,15 +706,38 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
     setFade((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
   }, []);
 
-  // 当前激活标签自动滚动进视野（拖拽中不抢滚动）
+  // 当前激活标签自动横向滚入标签条视野（随 activeTabId 或 activeTabPinned 变化触发：切签与锁定/解锁归位都会滚回可见区，
+  // 滚到远处关闭非激活签时不会误拽回当前签；扣除在途 FLIP 位移按静置位置判定，绝不调用外层 scrollIntoView）
   useEffect(() => {
-    if (!activeTabId || draggingTabId || !stripRef.current) return;
-    const el: HTMLElement | null = stripRef.current.querySelector<HTMLElement>(`[data-tab-id="${CSS.escape(activeTabId)}"]`);
-    el?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+    const strip: HTMLDivElement | null = stripRef.current;
+    if (!activeTabId || draggingTabId || inlineDraggingId || !strip) return;
+    const el: HTMLElement | null = strip.querySelector<HTMLElement>(`[data-tab-id="${CSS.escape(activeTabId)}"]`);
+    if (el) {
+      const sr: DOMRect = strip.getBoundingClientRect();
+      const er: DOMRect = el.getBoundingClientRect();
+      const tx: number = readCurrentTranslateX(el);
+      const restLeft: number = er.left - tx;
+      const restRight: number = er.right - tx;
+      const pad = 4;
+      let nextLeft: number | null = null;
+      if (restLeft < sr.left + pad) {
+        nextLeft = Math.max(0, strip.scrollLeft + (restLeft - sr.left) - pad);
+      } else if (restRight > sr.right - pad) {
+        nextLeft = strip.scrollLeft + (restRight - sr.right) + pad;
+      }
+      if (nextLeft !== null && Math.abs(nextLeft - strip.scrollLeft) >= 1) {
+        if (typeof strip.scrollTo === 'function') {
+          strip.scrollTo({ left: nextLeft, behavior: scrollBehavior() });
+        } else {
+          strip.scrollLeft = nextLeft;
+        }
+        prevScrollLeftRef.current = strip.scrollLeft;
+      }
+    }
     syncFade();
-  }, [activeTabId, draggingTabId, syncFade]);
+  }, [activeTabId, activeTabPinned, draggingTabId, inlineDraggingId, syncFade]);
 
-  // 鼠标滚轮横向滑动标签条 + ResizeObserver 溢出渐隐监听
+  // 鼠标滚轮横向滑动标签条 + ResizeObserver 监听条宽与单签宽度变化（刷新溢出渐隐与静置基线）
   useEffect(() => {
     const el: HTMLDivElement | null = stripRef.current;
     if (!el) return undefined;
@@ -497,15 +748,22 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
         e.preventDefault();
         const scale: number = e.deltaMode === 1 ? 24 : e.deltaMode === 2 ? el.clientWidth : 1;
         el.scrollLeft += e.deltaY * scale;
+        prevScrollLeftRef.current = el.scrollLeft;
         syncFade();
       }
     };
     const onScroll = (): void => {
+      prevScrollLeftRef.current = el.scrollLeft;
       syncFade();
       setCtxMenu(null);
     };
     let roRaf = 0;
-    const scheduleFade = (): void => {
+    const onResize = (): void => {
+      if (!inlineDraggingRef.current && el.clientWidth > 0) {
+        prevStripWidthRef.current = el.clientWidth;
+        prevLeftsRef.current = collectRestingStripLefts(el);
+        prevScrollLeftRef.current = el.scrollLeft;
+      }
       if (roRaf) return;
       roRaf = window.requestAnimationFrame(() => {
         roRaf = 0;
@@ -514,8 +772,11 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     el.addEventListener('scroll', onScroll, { passive: true });
-    const ro: ResizeObserver | null = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(scheduleFade);
-    ro?.observe(el);
+    const ro: ResizeObserver | null = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(onResize);
+    if (ro) {
+      ro.observe(el);
+      for (const tabEl of el.querySelectorAll<HTMLElement>('.wt-tab[data-tab-id]')) ro.observe(tabEl);
+    }
     syncFade();
     return () => {
       el.removeEventListener('wheel', onWheel);
@@ -523,7 +784,7 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
       ro?.disconnect();
       if (roRaf) window.cancelAnimationFrame(roRaf);
     };
-  }, [leaf.tabs.length, syncFade]);
+  }, [tabLayoutSig, syncFade]);
 
   // 路由切换或标签数变化时收起右键菜单
   useEffect(() => {
@@ -546,22 +807,28 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
   };
 
   const onBarPointerDownCapture = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (stripRef.current && !inlineDraggingRef.current) {
+      prevScrollLeftRef.current = stripRef.current.scrollLeft;
+    }
     if (focused || !multiGroup || e.button !== 0) return;
     const el = e.target as Element | null;
-    if (el?.closest('.wt-x, .ptb-act, .sp-btn, .wt-tab')) return;
+    if (!el || !barRef.current?.contains(el)) return;
+    if (el.closest('.wt-x, .ptb-act, .sp-btn, .wt-tab')) return;
     syncSplitUrl(focusPaneGroup(leaf.id), true);
   };
 
   const onBarDoubleClick = (e: React.MouseEvent<HTMLDivElement>): void => {
     if (!multiGroup) return;
     const el = e.target as Element | null;
-    if (el?.closest('.wt-tab, button, a, input')) return;
+    if (!el || !barRef.current?.contains(el)) return;
+    if (el.closest('.wt-tab, button, a, input')) return;
     e.preventDefault();
     syncSplitUrl(toggleMaximizePaneGroup(leaf.id), true);
   };
 
-  // 统一指针拖拽：左键无修饰键、不在 × 上时按下即切签（避免松手滑到 × 或缝里丢点击）；6px 阈值防误触，
-  // 开始拖拽即把预览签转常驻签；同组/跨组标签栏显示 2px 插入线，拖入窗格正文亮四周 28% 边缘蓝框（单签拖自己边缘不亮框）。
+  // 统一指针拖拽：左键无修饰键、不在 × 上时按下即切签（避免松手滑到 × 或缝里丢点击）；6px 阈值防误触；
+  // 同窗格标签栏内横向拖动时，被拖标签跟手移动、同分区其余标签实时平滑滑移让位，松手由 FLIP 轻柔落位；
+  // 拖出本窗格标签栏即无缝切换为跨窗格拖放停靠（2px 插入线 + 四周 28% 边缘劈分，单签拖自己边缘不亮假蓝框）。
   // 全程交 followPointer 管收尾与指针捕获：经过跨站 iframe、切走窗口或又按一次都按取消干净收掉，不吞下一次点击
   const onTabPointerDown = (tb: WorkTab, tabLabel: string, e: React.PointerEvent<HTMLDivElement>): void => {
     if (e.button !== 0) return;
@@ -578,8 +845,80 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
     }
     const startX: number = e.clientX;
     const startY: number = e.clientY;
+    const grabOffset: number = startX - e.currentTarget.getBoundingClientRect().left;
+    const pointerType: string = e.pointerType;
+    let inlineDrag: {
+      slots: TabSlotBox[];
+      fromIdx: number;
+      targetIdx: number;
+      dragDx: number;
+      elById: Map<string, HTMLElement>;
+    } | null = null;
     let dockSession: ReturnType<typeof startSplitPointerDrag> | null = null;
     let session: PointerSession | null = null;
+
+    const exitInlineDrag = (animateBack: boolean): void => {
+      const active = inlineDrag;
+      if (!active) return;
+      inlineDrag = null;
+      const strip: HTMLDivElement | null = stripRef.current;
+      const liveLefts: Map<string, number> | null = animateBack && strip && !prefersReducedMotion()
+        ? collectStripLefts(strip)
+        : null;
+      // 先同步摘掉 is-inline-dragging 关停 CSS transform 过渡，再清空行内偏移，确保 restingLefts 读到真实静置位
+      barRef.current?.classList.remove('is-inline-dragging');
+      for (const el of active.elById.values()) el.style.transform = '';
+      inlineDraggingRef.current = false;
+      setInlineDraggingId(null);
+      if (liveLefts && strip) {
+        const restingLefts: Map<string, number> = collectStripLefts(strip);
+        for (const [tid, el] of active.elById) {
+          const liveX: number | undefined = liveLefts.get(tid);
+          const restX: number | undefined = restingLefts.get(tid);
+          if (liveX === undefined || restX === undefined) continue;
+          const dx: number = Math.round((liveX - restX) * 100) / 100;
+          if (Math.abs(dx) >= 1 && typeof el.animate === 'function') {
+            cancelTabAnims(el);
+            el.animate(
+              [{ transform: `translate3d(${dx}px, 0, 0)` }, { transform: 'translate3d(0, 0, 0)' }],
+              { duration: TAB_ENTER_MS, easing: TAB_EASE, id: TAB_FLIP_ANIM_ID },
+            );
+          }
+        }
+        prevLeftsRef.current = restingLefts;
+        prevScrollLeftRef.current = strip.scrollLeft;
+      }
+    };
+
+    const beginInlineDrag = (): boolean => {
+      if (inlineDrag) return true;
+      const strip: HTMLDivElement | null = stripRef.current;
+      if (!strip) return false;
+      const els: HTMLElement[] = [...strip.querySelectorAll<HTMLElement>('.wt-tab[data-tab-id]')];
+      for (const el of els) cancelTabAnims(el);
+      const sr: DOMRect = strip.getBoundingClientRect();
+      const slots: TabSlotBox[] = [];
+      const elById = new Map<string, HTMLElement>();
+      for (const el of els) {
+        const tid: string | undefined = el.dataset.tabId;
+        if (!tid) continue;
+        const r: DOMRect = el.getBoundingClientRect();
+        slots.push({
+          id: tid,
+          left: r.left - sr.left + strip.scrollLeft,
+          width: r.width,
+          pinned: el.dataset.pinned === '1',
+        });
+        elById.set(tid, el);
+      }
+      const fromIdx: number = slots.findIndex((s: TabSlotBox) => s.id === id);
+      if (fromIdx < 0 || !computeInlineTabDrag(slots, id, slots[fromIdx].left, fromIdx)) return false;
+      inlineDrag = { slots, fromIdx, targetIdx: fromIdx, dragDx: 0, elById };
+      inlineDraggingRef.current = true;
+      setInlineDraggingId(id);
+      if (pointerType !== 'touch') session?.capture(barRef.current);
+      return true;
+    };
 
     const beginDock = (): void => {
       if (dockSession) return;
@@ -601,36 +940,73 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
     const onMove = (ev: PointerEvent): void => {
       const bar: HTMLDivElement | null = barRef.current;
       if (!bar) return;
-      if (!dockSession) {
+      if (!inlineDrag && !dockSession) {
         if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < DRAG_THRESHOLD) return;
         cancelPendingGo();
         clearIntent();
         setCtxMenu(null);
-        const barRect: DOMRect = bar.getBoundingClientRect();
-        const outsideBar: boolean = ev.clientY > barRect.bottom + 8
-          || ev.clientY < barRect.top - 8
-          || ev.clientX < barRect.left - 8
-          || ev.clientX > barRect.right + 8;
-        const probe = dragHoverAt(paneTarget, ev.clientX, ev.clientY);
-        // 只是按下时手抖超过 6px、既没移出标签栏也没越过另一张签的插入位：不启拖拽，照常算点击
-        if (!outsideBar && !probe.tabInsert) return;
+      }
+      const barRect: DOMRect = bar.getBoundingClientRect();
+      const padY: number = inlineDrag ? 10 : 8;
+      // 左右边界不加外扩缓冲：分屏下相邻窗格标签栏紧贴零缝隙，拖越本栏左右沿须立即交接给跨窗格停靠
+      const outsideBar: boolean = ev.clientY > barRect.bottom + padY
+        || ev.clientY < barRect.top - padY
+        || ev.clientX < barRect.left
+        || ev.clientX > barRect.right;
+      if (outsideBar && !dockSession) {
+        if (inlineDrag) exitInlineDrag(true);
         beginDock();
       }
-      // 标签栏左右边缘自动轻推横滚
-      const strip: HTMLDivElement | null = stripRef.current;
-      if (strip) {
-        const sr: DOMRect = strip.getBoundingClientRect();
-        if (ev.clientY >= sr.top - 4 && ev.clientY <= sr.bottom + 6) {
-          if (ev.clientX < sr.left + 24 && strip.scrollLeft > 0) {
-            strip.scrollLeft -= 10;
-            syncFade();
-          } else if (ev.clientX > sr.right - 24 && strip.scrollLeft < strip.scrollWidth - strip.clientWidth) {
-            strip.scrollLeft += 10;
-            syncFade();
+      if (dockSession) {
+        // 跨窗格停靠拖经本标签栏左右边缘时轻推横滚
+        const strip: HTMLDivElement | null = stripRef.current;
+        if (strip) {
+          const sr: DOMRect = strip.getBoundingClientRect();
+          if (ev.clientY >= sr.top - 4 && ev.clientY <= sr.bottom + 6) {
+            if (ev.clientX < sr.left + 24 && strip.scrollLeft > 0) {
+              strip.scrollLeft -= 10;
+              prevScrollLeftRef.current = strip.scrollLeft;
+              syncFade();
+            } else if (ev.clientX > sr.right - 24 && strip.scrollLeft < strip.scrollWidth - strip.clientWidth) {
+              strip.scrollLeft += 10;
+              prevScrollLeftRef.current = strip.scrollLeft;
+              syncFade();
+            }
           }
         }
+        dockSession.move(ev.clientX, ev.clientY);
+        return;
       }
-      dockSession?.move(ev.clientX, ev.clientY);
+
+      if (!inlineDrag && !beginInlineDrag()) return;
+      const active = inlineDrag;
+      const strip: HTMLDivElement | null = stripRef.current;
+      if (!active || !strip) return;
+      const sr: DOMRect = strip.getBoundingClientRect();
+      if (ev.clientX < sr.left + 24 && strip.scrollLeft > 0) {
+        strip.scrollLeft = Math.max(0, strip.scrollLeft - 10);
+        prevScrollLeftRef.current = strip.scrollLeft;
+        syncFade();
+      } else if (ev.clientX > sr.right - 24 && strip.scrollLeft < strip.scrollWidth - strip.clientWidth) {
+        strip.scrollLeft = Math.min(strip.scrollWidth - strip.clientWidth, strip.scrollLeft + 10);
+        prevScrollLeftRef.current = strip.scrollLeft;
+        syncFade();
+      }
+      const desiredLeft: number = (ev.clientX - grabOffset) - sr.left + strip.scrollLeft;
+      const plan = computeInlineTabDrag(active.slots, id, desiredLeft, active.targetIdx);
+      if (!plan) return;
+      active.dragDx = plan.dragDx;
+      const dragEl: HTMLElement | undefined = active.elById.get(id);
+      if (dragEl) dragEl.style.transform = `translate3d(${plan.dragDx}px, 0, 0)`;
+      if (plan.targetIdx !== active.targetIdx) {
+        active.targetIdx = plan.targetIdx;
+        if (plan.targetIdx !== active.fromIdx) suppressClickRef.current = true;
+        for (const [tid, el] of active.elById) {
+          if (tid === id) continue;
+          const shift: number = plan.shifts.get(tid) ?? 0;
+          el.style.transform = shift ? `translate3d(${shift}px, 0, 0)` : '';
+        }
+      }
     };
 
     const finish = (reason: PointerEndReason): void => {
@@ -638,6 +1014,24 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
       if (dockSession) {
         dockSession.finish(reason !== 'up');
         dockSession = null;
+      } else if (inlineDrag) {
+        const active = inlineDrag;
+        const shouldCommit: boolean = reason === 'up' && active.targetIdx !== active.fromIdx;
+        if (shouldCommit) {
+          inlineDrag = null;
+          const strip: HTMLDivElement | null = stripRef.current;
+          if (strip) {
+            prevLeftsRef.current = collectStripLefts(strip);
+            prevScrollLeftRef.current = strip.scrollLeft;
+          }
+          barRef.current?.classList.remove('is-inline-dragging');
+          for (const el of active.elById.values()) el.style.transform = '';
+          inlineDraggingRef.current = false;
+          setInlineDraggingId(null);
+          movePaneTab(id, leaf.id, active.targetIdx);
+        } else {
+          exitInlineDrag(reason === 'up' || Math.abs(active.dragDx) >= 1);
+        }
       }
       setDraggingTabId(null);
       if (pointerActivatedRef.current === id) {
@@ -720,10 +1114,16 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
   const ctxTabId: string = ctxTab ? tabId(ctxTab) : '';
   const ctxTabIdx: number = ctxTab ? leaf.tabs.findIndex((t: WorkTab) => tabId(t) === ctxTabId) : -1;
   const canSplitCtxTab: boolean = Boolean(!nonSplitPage && ctxTab && viewportAllowsSplit && canSplitTo(split, ctxTab, leaf.id));
+  const isSoleSingleBoard = (tb: WorkTab): boolean => tb.type === 'board' && leaf.tabs.length === 1 && !multiGroup;
+  const canCloseTab = (tb: WorkTab | null): boolean => Boolean(tb && !tb.pinned && !isSoleSingleBoard(tb));
+  const canCloseOthersOf = (keepId: string): boolean => Boolean(keepId && leaf.tabs.some((t: WorkTab) => tabId(t) !== keepId && !t.pinned));
+  const canCloseRightOf = (idx: number): boolean => idx >= 0 && leaf.tabs.slice(idx + 1).some((t: WorkTab) => !t.pinned);
+  const canCloseAllTabs: boolean = leaf.tabs.some((t: WorkTab) => !t.pinned && !isSoleSingleBoard(t));
+  const canCloseGroupAction: boolean = multiGroup
+    ? leaf.tabs.some((t: WorkTab) => !t.pinned)
+    : canCloseAllTabs;
   const showAltBadges: boolean = altHeld && focused;
   const tabInsert = dragSession?.tabInsert?.groupId === leaf.id ? dragSession.tabInsert : null;
-  const showBoardTab: boolean = leaf.activeTabId === BOARD_TAB_ID;
-  const canCloseBoardTab: boolean = leaf.tabs.length > 0 || multiGroup;
 
   const paneSlot: PaneSlot = useMemo(() => ({ id: leaf.id, target: leafTargetOf(leaf) }), [leaf]);
 
@@ -736,6 +1136,15 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
     extraCls?: string;
     tabStyle?: React.CSSProperties;
   } => {
+    if (tb.type === 'board') {
+      return {
+        label: '看板',
+        lead: <LayoutDashboard className="wt-ic" aria-hidden="true" />,
+        code: null,
+        extra: null,
+        unread: false,
+      };
+    }
     if (tb.type === 'activity') {
       const unreadAct: number = snap?.room_unread?.activity ?? 0;
       return {
@@ -869,7 +1278,7 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
   return (
     <div
       ref={barRef}
-      className={`ptb${focused ? ' is-focused' : ''}${multiGroup ? ' is-multi' : ''}${draggingTabId ? ' is-dragging' : ''}${showAltBadges ? ' alt-held' : ''}`}
+      className={`ptb${focused ? ' is-focused' : ''}${multiGroup ? ' is-multi' : ''}${draggingTabId || inlineDraggingId ? ' is-dragging' : ''}${inlineDraggingId ? ' is-inline-dragging' : ''}${showAltBadges ? ' alt-held' : ''}`}
       role="navigation"
       aria-label="窗格标签页"
       data-testid={`pane-tabbar-${leaf.id}`}
@@ -888,62 +1297,20 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
           role="tablist"
           aria-label="当前窗格已打开的标签"
         >
-          {showBoardTab ? (
-            <div
-              key={BOARD_TAB_ID}
-              data-tab-id={BOARD_TAB_ID}
-              role="tab"
-              aria-selected={activeTabId === BOARD_TAB_ID}
-              className={`wt-tab wt-tab-board${activeTabId === BOARD_TAB_ID ? ' on' : ''}`}
-              onPointerDown={(e: React.PointerEvent<HTMLDivElement>) => {
-                if (e.button !== 0 || e.pointerType === 'touch' || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-                if ((e.target as HTMLElement | null)?.closest('.wt-x')) return;
-                pointerActivatedRef.current = BOARD_TAB_ID;
-                if (activeTabId !== BOARD_TAB_ID || !focused || nonSplitPage) {
-                  activateTab({ kind: 'board' });
-                }
-                window.setTimeout(() => {
-                  if (pointerActivatedRef.current === BOARD_TAB_ID) pointerActivatedRef.current = null;
-                }, 0);
-              }}
-              onAuxClick={(e: React.MouseEvent) => {
-                if (e.button === 1 && canCloseBoardTab) onCloseBtn(BOARD_TAB_ID, e);
-              }}
-            >
-              <Link
-                to="/"
-                className="wt-link"
-                title="看板"
-                draggable={false}
-                onMouseDown={keepClick}
-                onClick={(e: React.MouseEvent<HTMLAnchorElement>) => onTabLinkClick({ kind: 'board' }, e)}
-              >
-                <span className="wt-lead"><LayoutDashboard className="wt-ic" aria-hidden="true" /></span>
-                <span className="wt-lbl">看板</span>
-              </Link>
-              {canCloseBoardTab ? (
-                <button
-                  type="button"
-                  className="wt-x"
-                  aria-label="关闭看板"
-                  title="关闭看板"
-                  onMouseDown={(e: React.MouseEvent) => e.stopPropagation()}
-                  onClick={(e: React.MouseEvent) => onCloseBtn(BOARD_TAB_ID, e)}
-                >
-                  <X aria-hidden="true" />
-                </button>
-              ) : null}
-            </div>
-          ) : null}
           {leaf.tabs.map((tb: WorkTab, idx: number) => {
             const id: string = tabId(tb);
             const target: PaneTarget = workTabToTarget(tb);
             const to: string = paneTargetPath(target);
             const isOn: boolean = id === activeTabId;
             const isPreview: boolean = Boolean(tb.preview);
-            const isDragging: boolean = draggingTabId === id;
+            const isPinned: boolean = Boolean(tb.pinned);
+            const isFixedShort: boolean = tb.type === 'board' || tb.type === 'butler' || tb.type === 'activity';
+            const isPinBoundary: boolean = isPinned && idx < leaf.tabs.length - 1 && !leaf.tabs[idx + 1]?.pinned;
+            const canCloseThis: boolean = canCloseTab(tb);
+            const isDragging: boolean = draggingTabId === id || inlineDraggingId === id;
             const shortcut: string = focused ? tabShortcutHint(idx, leaf.tabs.length, mac) : '';
-            const previewNote: string = isPreview ? ' · 预览签 · 双击固定' : '';
+            const previewNote: string = isPreview ? ' · 预览中 · 双击保持打开' : '';
+            const pinNote: string = isPinned ? ' · 已锁定' : '';
             const badge: string = showAltBadges ? tabShortcutBadge(idx, leaf.tabs.length) : '';
             const insertCls: string = tabInsert && tabInsert.anchorTabId === id ? ` drop-${tabInsert.side}` : '';
             const vis = resolveTabVisual(tb);
@@ -954,18 +1321,28 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
                 data-tab-id={id}
                 data-group-id={leaf.id}
                 data-preview={isPreview ? '1' : undefined}
+                data-pinned={isPinned ? '1' : undefined}
                 role="tab"
                 aria-selected={isOn}
-                className={`wt-tab${isOn ? ' on' : ''}${isPreview ? ' is-preview' : ''}${isDragging ? ' dragging' : ''}${vis.unread ? ' unseen' : ''}${badge ? ' has-hint' : ''}${insertCls}${vis.extraCls ?? ''}`}
+                className={`wt-tab${tb.type === 'board' ? ' wt-tab-board' : ''}${isFixedShort ? ' wt-tab-fixed' : ''}${isOn ? ' on' : ''}${isPreview ? ' is-preview' : ''}${isPinned ? ' is-pinned' : ''}${isPinBoundary ? ' pin-boundary' : ''}${isDragging ? ' dragging' : ''}${vis.unread ? ' unseen' : ''}${badge ? ' has-hint' : ''}${insertCls}${vis.extraCls ?? ''}`}
                 style={vis.tabStyle}
                 onPointerDown={(e: React.PointerEvent<HTMLDivElement>) => onTabPointerDown(tb, vis.label, e)}
                 onContextMenu={(e: React.MouseEvent) => onTabContextMenu(tb, e)}
-                onAuxClick={(e: React.MouseEvent) => { if (e.button === 1) onCloseBtn(id, e); }}
+                onAuxClick={(e: React.MouseEvent) => {
+                  if (e.button !== 1) return;
+                  if (isPinned) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    toast.info('这张锁着呢，先解锁再关', { id: 'tab-pinned-guard' });
+                    return;
+                  }
+                  if (canCloseThis) onCloseBtn(id, e);
+                }}
               >
                 <Link
                   to={to}
                   className="wt-link"
-                  title={`${vis.label}${shortcut}${previewNote}`}
+                  title={`${vis.label}${shortcut}${pinNote}${previewNote}`}
                   draggable={false}
                   onMouseDown={keepClick}
                   onDoubleClick={(e: React.MouseEvent) => onDoubleClickTab(tb, e)}
@@ -981,16 +1358,28 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
                   {vis.extra}
                   {badge ? <span className="wt-sbadge" data-testid="wt-shortcut-badge" aria-hidden="true">{badge}</span> : null}
                 </Link>
-                <button
-                  type="button"
-                  className="wt-x"
-                  aria-label={`关闭 ${vis.label}`}
-                  title={`关闭（${mac ? '⌥W' : 'Alt+W'}）`}
-                  onMouseDown={(e: React.MouseEvent) => e.stopPropagation()}
-                  onClick={(e: React.MouseEvent) => onCloseBtn(id, e)}
-                >
-                  <X aria-hidden="true" />
-                </button>
+                {isPinned ? (
+                  <span
+                    className="wt-lock"
+                    data-testid="wt-tab-lock-badge"
+                    role="img"
+                    aria-label={`已锁定 ${vis.label}`}
+                    title="锁着呢（右键可解锁）"
+                  >
+                    <Lock className="wt-lock-ic" aria-hidden="true" />
+                  </span>
+                ) : canCloseThis ? (
+                  <button
+                    type="button"
+                    className="wt-x"
+                    aria-label={`关闭 ${vis.label}`}
+                    title={`关闭（${mac ? '⌥W' : 'Alt+W'}）`}
+                    onMouseDown={(e: React.MouseEvent) => e.stopPropagation()}
+                    onClick={(e: React.MouseEvent) => onCloseBtn(id, e)}
+                  >
+                    <X aria-hidden="true" />
+                  </button>
+                ) : null}
               </div>
             );
           })}
@@ -1049,8 +1438,12 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
               canMerge,
               mergeDisabledReason: mergeDisabledTip,
               onMergeGroup: () => syncSplitUrl(mergePaneGroup(leaf.id), true),
-              canCloseOthers: Boolean(activeTab && leaf.tabs.length > 1),
+              canReopenClosed,
+              reopenTitle,
+              onReopenClosed: reopenClosedSynced,
+              canCloseOthers: Boolean(activeTab && canCloseOthersOf(tabId(activeTab))),
               onCloseOthers: () => { if (activeTab) syncSplitUrl(closeOtherTabsInGroup(leaf.id, tabId(activeTab)), true); },
+              canCloseGroup: canCloseGroupAction,
               onCloseGroup: () => syncSplitUrl(closePaneGroup(leaf.id), true),
             }}
           />
@@ -1070,6 +1463,18 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
               <MoreHorizontal aria-hidden="true" />
             </MenuTrigger>
             <MenuContent align="end" side="bottom" sideOffset={4} data-testid="work-tab-menu">
+              {activeTab ? (
+                <>
+                  <MenuItem
+                    data-testid="work-tab-menu-pin"
+                    onClick={() => { togglePaneTabPinned(activeTab); }}
+                  >
+                    {activeTab.pinned ? <LockOpen aria-hidden="true" /> : <Lock aria-hidden="true" />}
+                    <span>{activeTab.pinned ? '解锁标签' : '锁定标签'}</span>
+                  </MenuItem>
+                  <MenuSeparator />
+                </>
+              ) : null}
               <MenuItem
                 disabled={!canSplitGroup}
                 hint={mac ? '⌥\\' : 'Alt+\\'}
@@ -1087,20 +1492,30 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
               </MenuItem>
               <MenuSeparator />
               <MenuItem
-                disabled={!activeTab || leaf.tabs.length <= 1}
+                data-testid="work-tab-menu-reopen"
+                disabled={!canReopenClosed}
+                hint={reopenHint}
+                title={reopenTitle}
+                onClick={reopenClosedSynced}
+              >
+                <RotateCcw aria-hidden="true" />
+                <span>撤销关闭</span>
+              </MenuItem>
+              <MenuItem
+                disabled={!activeTab || !canCloseOthersOf(tabId(activeTab))}
                 onClick={() => { if (activeTab) syncSplitUrl(closeOtherTabsInGroup(leaf.id, tabId(activeTab))); }}
               >
                 <span>关闭其他标签</span>
               </MenuItem>
               <MenuItem
-                disabled={activeIdx < 0 || activeIdx >= leaf.tabs.length - 1}
+                disabled={!canCloseRightOf(activeIdx)}
                 onClick={() => { if (activeTab) syncSplitUrl(closeTabsToRightInGroup(leaf.id, tabId(activeTab))); }}
               >
                 <span>关闭右侧标签</span>
               </MenuItem>
               <MenuItem
                 tone="danger"
-                disabled={leaf.tabs.length === 0}
+                disabled={!canCloseAllTabs}
                 onClick={() => syncSplitUrl(closePaneGroup(leaf.id))}
               >
                 <span>关闭全部标签</span>
@@ -1124,6 +1539,18 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
           sideOffset={2}
           data-testid="pane-tab-ctx-menu"
         >
+          {ctxTab ? (
+            <MenuItem
+              data-testid="pane-tab-ctx-pin"
+              onClick={() => {
+                togglePaneTabPinned(ctxTab);
+                setCtxMenu(null);
+              }}
+            >
+              {ctxTab.pinned ? <LockOpen aria-hidden="true" /> : <Lock aria-hidden="true" />}
+              <span>{ctxTab.pinned ? '解锁标签' : '锁定标签'}</span>
+            </MenuItem>
+          ) : null}
           {ctxTab?.preview ? (
             <MenuItem
               hint="双击"
@@ -1132,8 +1559,8 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
                 setCtxMenu(null);
               }}
             >
-              <Pin aria-hidden="true" />
-              <span>固定为常驻签</span>
+              <BookmarkCheck aria-hidden="true" />
+              <span>保持打开</span>
             </MenuItem>
           ) : null}
           <MenuItem
@@ -1159,9 +1586,23 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
           </MenuItem>
           <MenuSeparator />
           <MenuItem
+            data-testid="pane-tab-ctx-reopen"
+            disabled={!canReopenClosed}
+            hint={reopenHint}
+            title={reopenTitle}
+            onClick={() => {
+              reopenClosedSynced();
+              setCtxMenu(null);
+            }}
+          >
+            <RotateCcw aria-hidden="true" />
+            <span>撤销关闭</span>
+          </MenuItem>
+          <MenuItem
+            disabled={!canCloseTab(ctxTab)}
             hint={mac ? '⌥W' : 'Alt+W'}
             onClick={() => {
-              if (ctxTabId) closeTabSynced(ctxTabId);
+              if (ctxTabId && canCloseTab(ctxTab)) closeTabSynced(ctxTabId);
               setCtxMenu(null);
             }}
           >
@@ -1169,7 +1610,7 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
             <span>关闭标签</span>
           </MenuItem>
           <MenuItem
-            disabled={!ctxTab || leaf.tabs.length <= 1}
+            disabled={!ctxTab || !canCloseOthersOf(ctxTabId)}
             onClick={() => {
               if (ctxTabId) syncSplitUrl(closeOtherTabsInGroup(leaf.id, ctxTabId), multiGroup);
               setCtxMenu(null);
@@ -1178,7 +1619,7 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
             <span>关闭其他标签</span>
           </MenuItem>
           <MenuItem
-            disabled={ctxTabIdx < 0 || ctxTabIdx >= leaf.tabs.length - 1}
+            disabled={!canCloseRightOf(ctxTabIdx)}
             onClick={() => {
               if (ctxTabId) syncSplitUrl(closeTabsToRightInGroup(leaf.id, ctxTabId), multiGroup);
               setCtxMenu(null);
@@ -1209,6 +1650,7 @@ export const PaneTabBar: React.FC<PaneTabBarProps> = ({
           <MenuSeparator />
           <MenuItem
             tone="danger"
+            disabled={!canCloseGroupAction}
             onClick={() => {
               syncSplitUrl(closePaneGroup(leaf.id), multiGroup);
               setCtxMenu(null);

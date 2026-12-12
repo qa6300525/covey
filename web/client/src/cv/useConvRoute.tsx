@@ -3,6 +3,7 @@ import { ArrowDown } from 'lucide-react';
 import { toast } from 'sonner';
 import type { CollabView, RoomScopeKind, SayDelivery, SayFile, SayQuote, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
 import { newOpId } from '@client/src/hooks/use-workbench';
+import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { afterSend } from '@client/src/lib/idle';
 import { useSendOutbox } from './sendOp';
 import { addPending, getDraft, patchPending, setDraft, type PendingFile } from '@client/src/lib/conv-store';
@@ -10,6 +11,8 @@ import { errorText } from './format';
 import { useSay, type ComposerHandle, type ComposerRoute, type KeyLike } from './Composer';
 import { localImage } from './attachments';
 import { quoteText, speaker, targetRoomForTopic, type RoomTurn } from './room';
+import type { FoldScope } from './foldMemory';
+import { replyVariantFoldKey, resolveReplyVariant } from './replyVariant';
 import { ActivityTargetBar } from './ActivityTargetBar';
 import { RouteChip, RouteTop } from './RoomBits';
 import { dropMention, participants, plainMentions, type MentionAttrs } from './mention';
@@ -145,14 +148,16 @@ const MentionRouteTop = React.memo(function MentionRouteTop({
  * 对话底部输入框的点名、汇总方和引用：大厅和话题页能点名的那一套，
  * 交给谁照 route 算；选中回答里的一段浮出“引用这段”；@ 联想态下沉到 MentionRouteTop，打字选人不重绘外层对话。
  */
-export function useConvRoute({ room, topicKey, mode, butler, topic, answering, snap, butlerKey, collabs, collabMap, maxSeq, input, roomTurns, targetJobId, paneActive = true }: {
+export function useConvRoute({ room, topicKey, mode, butler, topic, answering, onRequestComposer, snap, butlerKey, collabs, collabMap, maxSeq, input, roomTurns, targetJobId, paneActive = true, fold }: {
   room: { scope?: RoomScopeKind; lead?: { key: string; project: string } } | undefined;
   topicKey: string;
   mode: 'topic' | 'chat';
   butler: boolean;
   topic: SnapshotTopic | undefined;
-  /** 有题在等、还没交：底部输入框就是回答，点名先放下 */
+  /** 有题在等、底栏处于退让轻条态：点名先放下，收到外部插入请求时先通知外层展开底栏 */
   answering: boolean;
+  /** 底栏处于问题卡退让态时，先自动切到「先聊别的」展开底栏再执行动作 */
+  onRequestComposer?: (run: () => void) => void;
   snap: SnapshotResponse | undefined;
   butlerKey: string | null;
   collabs: CollabView[];
@@ -164,8 +169,11 @@ export function useConvRoute({ room, topicKey, mode, butler, topic, answering, s
   targetJobId?: string;
   /** 当前保活页是否处于前台展示 */
   paneActive?: boolean;
+  /** 当前对话页的折叠与双版本记忆域（由 Conversation 传入，避免两边各拼页键） */
+  fold: FoldScope;
 }) {
   const paneId: string = usePaneId();
+  const desktop: boolean = useIsDesktop();
   const send = useSendOutbox();
   const say = useSay(topicKey);
   const isActivity: boolean = room?.scope === 'activity';
@@ -196,8 +204,10 @@ export function useConvRoute({ room, topicKey, mode, butler, topic, answering, s
   const mentionStoreRef = useRef<MentionLocalStore | null>(null);
   if (!mentionStoreRef.current) mentionStoreRef.current = createMentionLocalStore();
   const mentionStore: MentionLocalStore = mentionStoreRef.current;
-  /** 能点名：全部动态、纯管家（允许 @ 提及与协作）、普通话题的话题页（没在答题）；负责人对话交给谁是定的 */
+  /** 能点名：全部动态、纯管家（允许 @ 提及与协作）、普通话题的话题页（底栏未退让给上方问题卡）；负责人对话交给谁是定的 */
   const canPick: boolean = room ? !fixedLead : mode === 'topic' && !butler && topic?.kind === 'topic' && !answering;
+  /** 窗格具备点名能力（用于顶栏「成员」在退让态先自动切到「先聊别的」再插入） */
+  const canMentionInPane: boolean = canPick || (!room && mode === 'topic' && !butler && topic?.kind === 'topic');
   const here: string | null = room ? null : topicKey;
   // 全部动态中若正文未手动 @ 成员且未挂引用，则按底栏当前选中的快捷目标对象构造路由计划
   const buildPlanInput = (
@@ -263,9 +273,14 @@ export function useConvRoute({ room, topicKey, mode, butler, topic, answering, s
       setActivityTargetKey(t.topic_key);
     }
     const c: string = t.collab && collabMap.has(t.collab.key) ? t.collab.key : '';
+    const quotedBody: string = part ?? resolveReplyVariant(
+      t,
+      desktop,
+      fold.get(replyVariantFoldKey(t)),
+    ).activeBody;
     putQuote({
       key: t.key, topic_key: t.topic_key, ...(t.orig_seq ? { seq: t.orig_seq } : {}), ...(c ? { collab: c } : {}),
-      who: speaker(t, snap, butlerKey).name, text: quoteText(part ?? t.body),
+      who: speaker(t, snap, butlerKey).name, text: quoteText(quotedBody),
     });
   };
   // 选中一位：把“@查询词”换成胶囊（插入、名单由 onText 跟着算）
@@ -294,11 +309,17 @@ export function useConvRoute({ room, topicKey, mode, butler, topic, answering, s
     const text: string = getDraft(topicKey);
     input.current?.insert(text && !/\s$/u.test(text) ? ' @' : '@');
   };
-  // 顶栏「成员」点了一位：按本窗格 paneId 接收，避免多窗格同开时串插到另一格
-  useEffect(() => (canPick && paneActive ? onMentionRequest((a: MentionAttrs) => {
-    input.current?.mention(a);
-    focusInput();
-  }, paneId) : undefined), [canPick, paneActive, paneId]);
+  const onRequestComposerRef = useRef<((run: () => void) => void) | undefined>(onRequestComposer);
+  onRequestComposerRef.current = onRequestComposer;
+  // 顶栏「成员」点了一位：按本窗格 paneId 接收，避免多窗格同开时串插到另一格；底栏退让时先切到「先聊别的」展开输入框再插入
+  useEffect(() => (canMentionInPane && paneActive ? onMentionRequest((a: MentionAttrs) => {
+    const run = (): void => {
+      input.current?.mention(a);
+      focusInput();
+    };
+    if (answering && onRequestComposerRef.current) onRequestComposerRef.current(run);
+    else run();
+  }, paneId) : undefined), [canMentionInPane, paneActive, paneId, answering]);
   // 胶囊要的环境：每位的样子、汇总方（带“汇总”角标）、点胶囊的菜单
   const mentionKeys: string[] = picks;
   const infoMap = useMemo(

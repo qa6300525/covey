@@ -188,12 +188,40 @@ class ViewTest(unittest.TestCase):
         self.assertIn("拆成更小的几步", prompt)
 
 
+class MidwayTest(unittest.TestCase):
+    def test_a_turn_stopped_after_its_steps_says_how_many_are_kept_and_the_request_s_id(self):
+        """2026-12-12: a lead's turn ran six steps before Antigravity refused its fifth model request; its card said only
+        that the main task failed partway (and its reply, "while wrapping up"). It says how many steps stay done, and
+        技术详情 has the failed request's 报错号 beside what Antigravity said."""
+        record = failed(failure_code="root_failed", backend="agy", tool_step_count=6,
+                        failure_said="INVALID_ARGUMENT (code 400): Request contains an invalid argument.",
+                        failure_error_id="6105fd4f-a282-440a-954d-0e9139635948-3017")
+        view = failure.failure_view(record)
+        self.assertEqual(view["title"], "这一轮没做完（主任务中途出错），前面做的 6 步保留着；可以在新会话里接着做，或先看原因")
+        self.assertTrue(view["detail"].endswith(
+            "Antigravity 原话：INVALID_ARGUMENT (code 400): Request contains an invalid argument.；"
+            "报错号 6105fd4f-a282-440a-954d-0e9139635948-3017"), view["detail"])
+        self.assertEqual(failure.split_title(view["title"])[0], "这一轮没做完（主任务中途出错），前面做的 6 步保留着")
+        # None run: as before.
+        self.assertIn("已做的部分保留着", failure.failure_view(failed(failure_code="root_failed", tool_step_count=0))["title"])
+
+    def test_root_failed_says_partway_as_its_card_and_how_to_go_on_without_inner_words(self):
+        from covey.core.result import DETAILS, RECOVERY_DEFAULT, ExecutionOutcome
+        self.assertEqual(DETAILS["root_failed"], "主任务中途出错了。")
+        reply = ExecutionOutcome("failed", "root_failed").failure_reply()
+        self.assertTrue(reply.startswith("本轮任务未全部完成。主任务中途出错了。"), reply)
+        for inner in ("原生会话", "已验证公开回复", "可交付"):
+            self.assertNotIn(inner, RECOVERY_DEFAULT)
+        for plain in ("再发一条消息", "新会话", "最近的对话"):
+            self.assertIn(plain, RECOVERY_DEFAULT)
+
+
 class CardTest(unittest.TestCase):
     def test_a_failed_card_has_its_old_words_in_details_and_its_next_steps(self):
-        record = failed(failure_code="root_failed", final_text="本轮任务未全部完成。主任务收尾时出错了。")
+        record = failed(failure_code="root_failed", final_text="本轮任务未全部完成。主任务中途出错了。")
         text = json.dumps(auto_retry.failed_controls("topic", 7, record), ensure_ascii=False)
         self.assertIn("技术详情", text)
-        self.assertIn("主任务收尾时出错了", text)
+        self.assertIn("主任务中途出错了", text)
         self.assertIn(DIAGNOSE_KIND, text)
         self.assertIn("检查并继续", text)
         limited = json.dumps(auto_retry.failed_controls("topic", 7, failed(failure_code="rate_limited")), ensure_ascii=False)
@@ -263,11 +291,16 @@ class CardTest(unittest.TestCase):
         from covey.app.turns.turn_delivery import TurnDelivery
         turn = SimpleNamespace(status="failed", verified_delivery=None, status_message="本轮执行未全部完成，原生会话不可续接",
                                outcome=SimpleNamespace(error_code="root_failed", policy_event=None), failure_detail="",
-                               final_text="本轮任务未全部完成。主任务收尾时出错了。")
-        delivery = SimpleNamespace(job=SimpleNamespace(topic_id="topic", job_id=7, progress=object()), turn=turn, retry=None)
+                               final_text="本轮任务未全部完成。主任务中途出错了。")
+        job = SimpleNamespace(topic_id="topic", job_id=7, progress=object(), tool_trace=None)
+        delivery = SimpleNamespace(job=job, turn=turn, retry=None)
         delivery.failure_fields = lambda: TurnDelivery.failure_fields(delivery)
         self.assertEqual(TurnDelivery.card_text(delivery, turn.final_text),
                          "**这一轮没做完（主任务中途出错），已做的部分保留着；可以在新会话里接着做，或先看原因**")
+        # Stopped after steps of its own (2026-12-12: six, its fifth model request refused): how many are kept.
+        job.tool_trace = SimpleNamespace(total=6)
+        self.assertEqual(TurnDelivery.card_text(delivery, turn.final_text),
+                         "**这一轮没做完（主任务中途出错），前面做的 6 步保留着；可以在新会话里接着做，或先看原因**")
         turn.outcome = SimpleNamespace(error_code="policy_refusal", policy_event=POLICY)
         self.assertEqual(TurnDelivery.card_text(delivery, "本轮已停止：……"), "本轮已停止：……")
 

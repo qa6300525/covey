@@ -10,11 +10,13 @@ end), leaving out the ones that turn's own checkpoint made: the session wrote th
 """
 from __future__ import annotations
 
+from itertools import islice
+
 from covey.app.prompts import knowledge_block
 from covey.core import knowledge, turn_source
 from covey.core import memory as core_memory
 from covey.core.board_read import ended_at
-from covey.core.jobs import jobs_dir
+from covey.core.jobs import jobs_dir, topic_turns
 from covey.core.butler import is_butler_topic
 from covey.core.butler_opened import handed_on
 from covey.core.statuses import RUNNING
@@ -23,15 +25,20 @@ from covey.core.topics import proxy_topic
 
 
 def previous_turn(state_dir, topic_id, job_id) -> tuple[float | None, set]:
-    """(when the latest earlier turn of ``topic_id`` ended, the keys of the topic's earlier turns); None without one."""
-    ended, keys = None, set()
-    for _, record in directory_store(jobs_dir(state_dir)).query(topic_id=topic_id):
+    """(when the latest earlier turn of ``topic_id`` ended, the keys of the topic's earlier turns); None without one. A topic
+    quiet a month has none in jobs/: its latest earlier turn is read from the archive (core/jobs.py topic_turns), the others
+    there left alone (their entries are older than it)."""
+    def earlier(record):
         try:
             number = int(record.get("job_id") or 0)
         except (TypeError, ValueError):
-            continue
-        if number >= int(job_id or 0) or record.get("status") in RUNNING or not record.get("status"):
-            continue
+            return False
+        return number < int(job_id or 0) and record.get("status") not in RUNNING and bool(record.get("status"))
+    ended, keys = None, set()
+    found = [record for _, record in directory_store(jobs_dir(state_dir)).query(topic_id=topic_id) if earlier(record)]
+    if not found:
+        found = [record for record in islice(filter(earlier, topic_turns(state_dir, topic_id)), 1)]
+    for record in found:
         keys.add(str(record.get("key") or ""))
         at = ended_at(record)
         ended = at if ended is None else max(ended, at)

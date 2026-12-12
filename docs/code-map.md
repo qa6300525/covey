@@ -177,14 +177,15 @@
 | `app/panels/group_context.py` | 群里前面的消息 (COVEY_GROUP_CONTEXT, default on) |
 | `app/panels/group_menu.py` | The menu card of a personal group |
 | `app/panels/memguard_alerts.py` | The memory watchdog's alerts, sent by the Bridge |
-| `app/panels/night_auto_advance.py` | 夜间自动推进 at the Bridge |
+| `app/panels/night_auto_advance.py` | 托管's watcher at the Bridge |
 | `app/panels/overview.py` | 手上的事: one card in the owner's private chat with the bot, pinned (Pin 消息), that lists what waits for the owner … |
 | `app/panels/owner_ledger.py` | 等用户的账 at the Bridge |
 | `app/panels/pins.py` | The pinned board: the owner's private chat's topics pinned (Pin 消息) in the order the Bridge keeps, under … |
 | `app/panels/quota_notice.py` | 账号与额度's two notices to the owner |
 | `app/panels/quota_return.py` | 额度恢复了的一句话: a turn that failed on a spent quota whose reset is known but further off than … |
 | `app/panels/quota_watch.py` | 账号与额度 at the Bridge: one thread that keeps the quota snapshots current, unless COVEY_QUOTA=0 |
-| `app/panels/report_data.py` | 用量战报的数：从任务记录（jobs/ 和按月归档）和问题记录算出一期的脱敏快照，六个周期一次读完。 |
+| `app/panels/report_data.py` | 用量战报的数：从任务记录（jobs/ 和按月归档）和问题记录算出一期的脱敏数，一次读完（`scan`）各期共用。 |
+| `app/panels/report_view.py` | 用量战报 v2 的一期（`build`）：数、署名和私章、抽中的母题、文案和辅助模型的短评，合成网页和飞书出图共用的一份 脱敏数据（字段见 covey/assets/usage_report/v2/README.md）。 |
 | `app/panels/revisits.py` | 到点回来看 at the Bridge: a topic that waits on something outside (a training, CI, a deploy) ends its turn with … |
 | `app/panels/schedules.py` | 周期任务 at the Bridge (COVEY_SCHEDULES, on unless 0 |
 | `app/panels/self_upgrade.py` | 网页上点一下就升级: whether this deployment has a newer version, and its upgrade started from the page and carried on … |
@@ -192,7 +193,8 @@
 | `app/panels/storage_alerts.py` | The state directory's disk at the Bridge |
 | `app/panels/strangers.py` | The one line a person who is not the owner gets for writing to the bot in private |
 | `app/panels/topic_seen.py` | Which topics the owner has seen, from Feishu's read receipts |
-| `app/panels/usage_report.py` | 用量战报：每 15 分钟静默把六个周期的脱敏快照算好存起来（网页打开就有，不往飞书发任何东西），飞书里发 /report（可跟 今日、昨日、本周、上周、7天、30天）或叫管家“发本周战报”时，现出一张 2 … |
+| `app/panels/usage_report.py` | 用量战报：每 15 分钟静默把各期的脱敏数据算好存起来（网页打开就有，不往飞书发任何东西）；飞书里发 /report（可跟日报、 今日、周报、换一张、隐藏姓名）或叫管家“发一张周报”时，现出一张 2 … |
+| `app/panels/wait_remind.py` | 超时提醒 at the Bridge: one thread that, every TICK seconds while the owner turned it on, finds the question … |
 | `app/panels/weekly_usage.py` | 本周用量: the bot menu's item answered with a card of the last WINDOW_DAYS days' tasks |
 | `app/panels/welcome.py` | The welcome card: sent once per new deployment to the owner's private chat, its examples taken as his messages |
 
@@ -300,8 +302,8 @@
 | `app/turns/record_cards.py` | Writes to a job's card from its record once its own writer has ended (finished, or the job is in another … |
 | `app/turns/recovery_cards.py` | The card of a task that did not end as it should (interrupted, failed, or its result not delivered) and the … |
 | `app/turns/redelivery.py` | Sending a recorded task's saved result or question again, without running the model (检查并继续 on a task whose … |
-| `app/turns/reply_docs.py` | 全文文档: a long reply's whole text in a Feishu cloud document, its card keeping only the conclusion, what it … |
-| `app/turns/reply_polish.py` | Conditional plain-language polishing gate for long, dense outbound replies |
+| `app/turns/reply_docs.py` | What a card keeps of a reply too long for it, and Markdown exported as a Feishu cloud document when the owner … |
+| `app/turns/reply_polish.py` | One-screen digest of long outbound replies |
 | `app/turns/repos_turn.py` | The repositories' part of a turn |
 | `app/turns/runner.py` | The task runner process: one job of the Bridge, to completion |
 | `app/turns/runner_spawn.py` | Starting a job's task runner, the Bridge side of app/turns/detached.py |
@@ -323,6 +325,7 @@
 | 文件 | 管什么 |
 | --- | --- |
 | `app/web/web_artifacts.py` | 网页按需打开一轮的产物: the page names one file of a turn's 产物 by its `key` and gets, with the operation's ack, what to … |
+| `app/web/web_autonomy.py` | The cards that went on by themselves lately, on the web page's 设置 |
 | `app/web/web_browser.py` | 网页签 at the Bridge: what the web page needs of the 常驻浏览器 to show a topic's page and let the owner drive it, in … |
 | `app/web/web_collect.py` | 网页工作台同步的收集: `Collector` reads the records of the owner's chat and makes the items (topics, turns, questions … |
 | `app/web/web_files.py` | 网页上传的附件 |
@@ -504,6 +507,7 @@
 | `core/jobs.py` | Shared durable job-state helpers for the Feishu bridge scripts |
 | `core/knowledge.py` | 知识条目: short entries the owner asked to be remembered ("记一下"), kept in one place so every Harness reads them … |
 | `core/lanes.py` | Main / side lane definitions, weekday quiet-window rules, and optional per-state runtime quiet-window config |
+| `core/lead_only.py` | The Bridge's lines written for a project's lead alone, which a lead's hand-on never quotes to a topic |
 | `core/limit_reset.py` | When a model limit resets, and what a passing server fault looks like, read off Claude Code's own output |
 | `core/limits.py` | Shared business and tool limits: single source of truth for lengths, counts, and sizing rules |
 | `core/listen.py` | Where a local server listens (`parse_bind`: `[::]:10601`, `0.0.0.0:10601` or a bare port, meaning `[::]` |
@@ -538,7 +542,7 @@
 | `core/model_names.py` | How model ids read: a readable name from an id, the budget a preset id ends with and where a budget ranks |
 | `core/model_policy.py` | Bounded model safety metadata and user-facing stop reasons |
 | `core/model_settings.py` | Persisted model defaults with per-job configuration snapshots |
-| `core/night_auto_advance.py` | 夜间自动推进: a topic's question card nobody answers goes on with its recommended options once the owner's wait is … |
+| `core/night_auto_advance.py` | 夜间自动推进 and 托管: a topic's question card nobody answers goes on with its recommended options once the owner's … |
 | `core/node_agent.py` | The Node: the program that stays on a device (and on the hub itself) and keeps one connection to its hub |
 | `core/node_rules.py` | The rules that turn a node's samples into alerts, as pure functions |
 | `core/nodes.py` | Nodes (节点): the machines that keep a connection to this hub, the hub itself included, and what they report |
@@ -603,6 +607,8 @@
 | `core/repo_check.py` | 仓库出口检查: what a turn wrote into repositories that are not Covey's own, read for Covey's inside words |
 | `core/repo_words.py` | Covey's inside words in what is written into a repository: the patterns 仓库出口检查 and its commit guard share |
 | `core/repomap.py` | The repo map: the git repositories and plain directories this deployment works in, on this machine or on a … |
+| `core/report_copy.py` | 用量战报 v2 的文案：128 条精写库（assets/usage_report/v2/copy_bank.json：64 条图上短句、64 条发群配文）怎么挑、 怎么填，辅助模型现写的短评交出去什么、回来怎么验。 |
+| `core/report_motifs.py` | 用量战报 v2 的 32 套视觉母题：元数据（assets/usage_report/v2/motifs.json）、四维确定性种子和防重抽签。 |
 | `core/report_style.py` | 用量战报的样子：共享色盘与文案库（assets/usage_report 下的 palettes.json、copy.json）怎么读、怎么挑、怎么填。 |
 | `core/result.py` | Validated root reply identity, separate from execution and continuation rights |
 | `core/result_row.py` | A Claude Code result row read alone: what failed and what it said (`result_failure`, `claude_words`) |
@@ -667,6 +673,7 @@
 | `core/upgrader.py` | Where a bot's upgrader is |
 | `core/usage.py` | Numeric-only output throughput |
 | `core/versions.py` | Semantic release versions, git tag resolution and release notes parsing |
+| `core/wait_remind.py` | 超时提醒: a question card that waits for the owner and will not go on by itself is told of once, in a short … |
 | `core/waiting.py` | Unified pure read model for topic waiting and blocking state (`waiting_on`) |
 | `core/web_backup.py` | 自托管网页的数据库备份与恢复: the page's own PGlite database in the daily backup and back out of it |
 | `core/web_ended.py` | Topics the owner ended (终结) on the web page's 看板: `<state>/web/ended.json` {chat: {topic: {at, job}}} |

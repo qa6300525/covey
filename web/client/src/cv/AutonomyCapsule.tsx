@@ -206,12 +206,12 @@ export const AutonomyCapsule: React.FC<{ compact?: boolean }> = ({ compact = fal
           <div className="aut-pop-foot">
             <p className="aut-pop-note">仅常规低风险单选题会自动推进，部署、删除、花钱、外发等高危确认一律等你定。</p>
             <Link
-              to="/settings/general"
+              to="/settings/autonomy"
               className="aut-pop-link"
               data-testid="autonomy-pop-settings-link"
               onClick={close}
             >
-              <span>调整等待时间与单话题上限</span>
+              <span>管理托管、等待与提醒</span>
               <ChevronRight aria-hidden="true" />
             </Link>
           </div>

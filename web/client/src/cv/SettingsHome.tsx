@@ -1,7 +1,7 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
 import {
-  BarChart3, Bot, BookMarked, CalendarClock, ChevronRight, Download, FolderTree, Gauge, Info, MessageSquareReply, Palette, Plug, Settings2, SlidersHorizontal,
+  BarChart3, Bot, BookMarked, CalendarClock, ChevronRight, Clock, Download, FolderTree, Gauge, Info, MessageSquareReply, Palette, Plug, Settings2, SlidersHorizontal,
 } from 'lucide-react';
 import type { SettingsNavGroup } from './settingsNav';
 import { ThemeSeg } from './settings/GeneralTab';
@@ -12,6 +12,7 @@ import './m/board-settings.css';
 const ICONS: Record<string, React.FC<{ 'aria-hidden'?: boolean }>> = {
   general: SlidersHorizontal,
   config: Bot,
+  autonomy: Clock,
   proxy: MessageSquareReply,
   workspace: FolderTree,
   memory: BookMarked,
@@ -28,6 +29,7 @@ interface HomeMarks {
   plugins: number;
   upgrade: boolean;
   quota: boolean;
+  autonomyBusy?: boolean;
 }
 
 /** 外观一行：三选一和「通用」页是同一个组件，选了当场换 */
@@ -82,6 +84,7 @@ export const SettingsHome: React.FC<{
                     {t.key === 'memory' && marks.pending ? <em className="a-badge wait" title={`有 ${marks.pending} 条记忆待审核`}>{marks.pending}</em> : null}
                     {t.key === 'plugins' && pluginsSummary ? <span className="shome-qs">{pluginsSummary}</span> : null}
                     {t.key === 'plugins' && marks.plugins ? <em className="a-badge wait" title={`有 ${marks.plugins} 个插件待处理`} data-testid="settings-plugins-pending">{marks.plugins}</em> : null}
+                    {t.key === 'autonomy' && marks.autonomyBusy ? <i className="aut-tabdot" aria-label="忙碌托管开启中" data-testid="settings-home-autonomy-busy-dot" /> : null}
                     {t.key === 'upgrade' && marks.upgrade ? <i className="up-tabdot" aria-label="有新版本" /> : null}
                     {t.key === 'quota' && marks.quota ? <i className="q-tabdot" aria-label="有账号待处理" /> : null}
                     <ChevronRight className="shome-go" aria-hidden />

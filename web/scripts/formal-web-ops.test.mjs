@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DONE_HOLD_MS, OP_EVENTS, OP_PHASES, PENDING_OP_TTL_MS, nextPhase, overlayFresh, retainOp } from '../client/src/data/opCore.ts';
+import { ANSWER_RUNNING_HOLD_MS, DONE_HOLD_MS, OP_EVENTS, OP_PHASES, PENDING_OP_TTL_MS, nextPhase, overlayFresh, retainOp } from '../client/src/data/opCore.ts';
 import { seenCovers } from '../client/src/data/topicSeen.ts';
 
 const GOLDEN = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'tests', 'golden', 'formal', 'web_ops.json');
@@ -31,16 +31,17 @@ test('最多三条消息的每种先后（含重复、乱序）走完以后的�
   }
 });
 
-test('对账去留、叠不叠到视图上：两个时限前后一毫秒都和模型一样', () => {
-  const hold = Math.max(...cases.retain.map(([, , d]) => d));
+test('对账去留、叠不叠到视图上：正常 1 分钟、答题运行中 10 分钟与 24 小时三档时限前后一毫秒都和模型一样', () => {
+  const extHold = Math.max(...cases.retain.map(([, , d]) => d));
   const ttl = Math.max(...cases.retain.map(([, a]) => a));
-  assert.equal(hold, DONE_HOLD_MS, '模型的办好保留时长就是 DONE_HOLD_MS');
+  assert.ok(cases.retain.some(([, , d, , ext]) => !ext && d === DONE_HOLD_MS), '模型覆盖正常办好保留时长 DONE_HOLD_MS');
+  assert.equal(extHold, ANSWER_RUNNING_HOLD_MS, '模型的答题运行中办好保留时长就是 ANSWER_RUNNING_HOLD_MS');
   assert.equal(ttl, PENDING_OP_TTL_MS, '模型的 24 小时就是 PENDING_OP_TTL_MS');
-  for (const [phase, age, doneAge, converged, want] of cases.retain) {
-    assert.equal(retainOp(aged(phase, age, doneAge), NOW, converged), want, `retain ${phase} ${age} ${doneAge} ${converged}`);
+  for (const [phase, age, doneAge, converged, extended, want] of cases.retain) {
+    assert.equal(retainOp(aged(phase, age, doneAge), NOW, converged, extended), want, `retain ${phase} ${age} ${doneAge} ${converged} ${extended}`);
   }
-  for (const [phase, age, doneAge, want] of cases.fresh) {
-    assert.equal(overlayFresh(aged(phase, age, doneAge), NOW), want, `fresh ${phase} ${age} ${doneAge}`);
+  for (const [phase, age, doneAge, extended, want] of cases.fresh) {
+    assert.equal(overlayFresh(aged(phase, age, doneAge), NOW, extended), want, `fresh ${phase} ${age} ${doneAge} ${extended}`);
   }
 });
 

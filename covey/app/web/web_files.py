@@ -52,40 +52,48 @@ def listed(files) -> list:
 
 def fetch(request, media_dir, files) -> list:
     """Each of ``files`` (``listed``) taken from the page with ``request`` (app/web/web_push_client.py Client.request) and saved under
-    ``media_dir``: ListedAttachment each, in order. ValueError names the file that could not be taken and why."""
+    ``media_dir``: ListedAttachment each, in order. ValueError names the file that could not be taken and why; the files it
+    saved before that one are removed again (one it only overwrote stays)."""
     from covey.app.web.web_push_client import WebError
     media_dir = Path(media_dir)
-    saved = []
-    for each in files:
-        name = each["name"] or "附件"
-        try:
-            meta = request("GET", f"/sync/upload?id={each['id']}")
-            size, parts = int(meta.get("size") or 0), int(meta.get("parts") or 0)
-            if not meta.get("done") or parts <= 0:
-                raise ValueError(f"附件 {name} 还没传完")
-            if size > MAX_BYTES:
-                raise ValueError(f"附件 {name} 超过 {MAX_BYTES // 1024 // 1024} MB")
-            chunks, total = [], 0
-            for n in range(parts):
-                data = base64.b64decode(str(request("GET", f"/sync/upload/part?id={each['id']}&n={n}").get("data") or ""), validate=True)
-                total += len(data)
-                if total > size:
-                    raise ValueError(f"附件 {name} 实际大小与声明不符")
-                chunks.append(data)
-            if total != size:
-                raise ValueError(f"附件 {name} 不完整")
-        except WebError as exc:
-            raise ValueError(f"附件 {name} 取不到：" + ("已过期或没传完" if exc.status == 404 else str(exc))) from None
-        except (TypeError, ValueError) as exc:
-            if str(exc).startswith("附件 "):
-                raise
-            raise ValueError(f"附件 {name} 取不到：内容不对") from None
-        mime = meta.get("mime") or each["mime"]
-        media_dir.mkdir(parents=True, exist_ok=True)
-        path = media_dir / f"web-{each['id'][:16]}-{safe_name(meta.get('name') or name, mime)}"
-        path.write_bytes(b"".join(chunks))
-        kind = "image" if str(mime).startswith("image/") else "file"
-        saved.append(ListedAttachment(kind, "" if kind == "image" else str(meta.get("name") or name), str(path)))
+    saved, created = [], []
+    try:
+        for each in files:
+            name = each["name"] or "附件"
+            try:
+                meta = request("GET", f"/sync/upload?id={each['id']}")
+                size, parts = int(meta.get("size") or 0), int(meta.get("parts") or 0)
+                if not meta.get("done") or parts <= 0:
+                    raise ValueError(f"附件 {name} 还没传完")
+                if size > MAX_BYTES:
+                    raise ValueError(f"附件 {name} 超过 {MAX_BYTES // 1024 // 1024} MB")
+                chunks, total = [], 0
+                for n in range(parts):
+                    data = base64.b64decode(str(request("GET", f"/sync/upload/part?id={each['id']}&n={n}").get("data") or ""), validate=True)
+                    total += len(data)
+                    if total > size:
+                        raise ValueError(f"附件 {name} 实际大小与声明不符")
+                    chunks.append(data)
+                if total != size:
+                    raise ValueError(f"附件 {name} 不完整")
+            except WebError as exc:
+                raise ValueError(f"附件 {name} 取不到：" + ("已过期或没传完" if exc.status == 404 else str(exc))) from None
+            except (TypeError, ValueError) as exc:
+                if str(exc).startswith("附件 "):
+                    raise
+                raise ValueError(f"附件 {name} 取不到：内容不对") from None
+            mime = meta.get("mime") or each["mime"]
+            media_dir.mkdir(parents=True, exist_ok=True)
+            path = media_dir / f"web-{each['id'][:16]}-{safe_name(meta.get('name') or name, mime)}"
+            if not path.exists():
+                created.append(path)
+            path.write_bytes(b"".join(chunks))
+            kind = "image" if str(mime).startswith("image/") else "file"
+            saved.append(ListedAttachment(kind, "" if kind == "image" else str(meta.get("name") or name), str(path)))
+    except ValueError:
+        for path in created:  # A say or answer that fails keeps none of the files it took before the one that failed.
+            path.unlink(missing_ok=True)
+        raise
     return saved
 
 

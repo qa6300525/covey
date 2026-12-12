@@ -4,7 +4,7 @@
 /** 这份网页（服务端和页面同一个构建）实现到的数据约定版本，同 docs/web.md「数据约定的版本」表的最新一行。
  * 服务端在 /openapi/sync/upsert、/openapi/sync/inbox 的响应里带上 contract（T1165，版本握手的第一步）：Covey 读到就记下对面是哪一版，
  * 退役旧约定的兼容分支前先看在用的网页都到了哪一版；旧服务端没有这个键，Covey 当它是不知道版本的旧网页。数据约定升版本时这里一起改 */
-export const CONTRACT_VERSION = 99;
+export const CONTRACT_VERSION = 101;
 
 /** memory_fix（v31）已下线：Covey 早就不认，网页也不再发，服务端按不认识的 kind 拒收；upgrade（v39）：检查更新、全部更新，见 UpgradePayload；quota_refresh（v42）：账号与额度的「刷新」，不带 topic_key、project_key，payload 空；topic_pin（v59）：网页侧栏的「置顶」，见 TopicPinPayload；topic_rename（v60）：给话题改名，见 TopicRenamePayload；topic_move（v66）：跨专项调整话题归属或移出专项，见 TopicMovePayload；project_rename（v66）：给专项改名，见 ProjectRenamePayload；project_avatar（v66）：更换专项负责人头像，见 ProjectAvatarPayload；topic_fetch（v68）：把超过 30 天、网页上已经没有的话题取回网页，要 topic_key、payload 空；steps_fetch（v70）：按需拉取某一轮的完整执行步骤与进展说明（通过回执 data 一次性返回，不膨胀常规同步库）；share_doc（v73）：把勾选的对话正文导出为飞书云文档并通过回执 data 返回文档链接；queue_edit（v75）：原地修改未开始排队任务的正文并保留排序与附件；bg_stop（v77）：停掉话题的受管本机长命令（payload 只有 bg_id），拒绝停外部 watch 进程；owner_send_act（v79）：在网页上直接确认代发草稿（发送/改后发送、不发送、选收件人、先问一句），见 OwnerSendActPayload；plugin_op（v80/v81）：插件中心管理与工作台通用 App/聊天插件读写透传动作，见 PluginOpPayload；note_op（v82）：旁栏精读笔记读写与飞书云文档创建/绑定/追加/覆盖校验，见 NoteOpPayload；artifact_fetch（v88）：按需打开一轮的某个产物（payload 是 job_id、key 或旧轮次的 name、mode），Covey 按任务自己的产物清单反查文件、经回执 data 返回 ArtifactFetchResult，见 ArtifactFetchPayload；im_assist（v93）：聊天区的只读 AI 辅助（群或话题摘要、帮拟回复草稿），payload 是页面手上已有的几条消息正文，Covey 用辅助模型答一次、经回执 data 返回 ImAssistResult，不写任何记录、不调插件写接口，见 ImAssistPayload；browser_op（v94）：网页签对话题页面的操作（看进度续约、接管、交还附言、回答确认、点击按键整段发字），要 topic_key，见 BrowserOpPayload；v43：记忆中心与仓库（`memory:*` 键、MemoryEditPayloadV43、repos_* 设置操作、启动与换配置的 repos），全是可选字段，旧 Covey 不推新键时与 v42 行为相同 */
 export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'revisit_now', 'end', 'council', 'council_say', 'council_decide', 'council_stop', 'bg_stop', 'memory_edit', 'upgrade', 'quota_refresh', 'schedule_save', 'schedule_remove', 'topic_pin', 'topic_rename', 'topic_move', 'project_rename', 'project_avatar', 'project_pin', 'project_lane', 'topic_fetch', 'steps_fetch', 'share_doc', 'queue_edit', 'owner_send_act', 'plugin_op', 'note_op', 'artifact_fetch', 'im_assist', 'browser_op'] as const;
@@ -742,8 +742,12 @@ export interface QuestionView {
   delegatable?: boolean;
   /** 自动推进倒计时触发时间戳（epoch 秒）；未计划自动推进时为 null/未提供 */
   auto_advance_at?: number | null;
-  /** 盖章时的托管模式（夜间托管或忙碌托管）；旧后端未下发时缺省 */
+  /** 盖章时的托管来源：night 是周期托管时段（含旧的夜间托管），busy 是临时窗（忙碌托管）；旧后端未下发时缺省 */
   auto_advance_mode?: AutoAdvanceMode;
+  /** 盖章时的托管程度（light 轻度 / standard 标准 / trust 信任；v101，旧卡按标准）；旧后端未下发时缺省 */
+  auto_advance_level?: AutonomyLevel;
+  /** 盖章时的时段名（如「工作日夜间」「午休」，临时窗是「忙碌托管」；v101）；旧后端未下发时缺省 */
+  auto_advance_label?: string;
   /** 自动推进提示文案（倒计时或已暂停时提供） */
   auto_advance_hint?: string;
   /** 本题是否正在等待自动推进，可点「先等我」取消 */
@@ -761,8 +765,30 @@ export interface QuestionView {
   topic_number?: number;
   /** 引发这道问题的来源子话题（如子话题转交负责人提问时的 topic_key），供横条与问题卡直达前文说明 */
   source_topic_key?: string;
+  /** 自动推进（夜间托管或忙碌托管）替你选过的题才有：现在走到哪、还能不能「停下来」「改选」，和设置页「近期自动推进」同一份判断；旧 Covey 不推 */
+  auto_control?: AutoControl;
   /** Bridge 读盘起始时刻分配的单调版本号（防旧数据覆写新数据，老版本推送为 0 或省略） */
   ver?: number;
+}
+
+/** 自动推进了的问题卡现在走到哪：改选过、停下来了，或看它接着做的那一轮（在做、已做完、已停住）；那一轮的记录不在手边时是 advanced（已自动推进） */
+export type AutoControlState = 'running' | 'done' | 'stopped' | 'overridden' | 'failed' | 'advanced';
+
+/** 自动推进了的问题卡的状态和反悔按钮（Covey core/night_auto_advance.py 的 controls）：
+ *  「停下来」发 answer 操作 {token, stop_auto: true}，「改选」发 {token, override_auto: true}（停掉接着做的那一轮，再发一张不自动推进的新卡） */
+export interface AutoControl {
+  state: AutoControlState;
+  /** 在做、已做完、已停下来、已改选、已停住、已自动推进 */
+  state_label: string;
+  /** 接着做的那一轮还在跑或不确定已经结束，也没点过停下来或改选 */
+  can_stop: boolean;
+  /** 还没改选过 */
+  can_override: boolean;
+  /** 点停下来、改选的时刻（epoch 秒） */
+  stopped_at?: number;
+  overridden_at?: number;
+  /** 改选后新发的问题卡 token */
+  override_token?: string;
 }
 
 export interface TopicBrief {
@@ -1215,6 +1241,16 @@ export type TurnSource = typeof TURN_SOURCES[number];
 /** v78：事件行（role 是 event）的小类：负责人调度、负责人派出了、成员话题做完了、转交回执、协助方回执 */
 export const TURN_EVENTS = ['wake', 'dispatch', 'member_end', 'handover', 'collab_helper'] as const;
 export type TurnEvent = typeof TURN_EVENTS[number];
+/** 自动拉起轮次的细分来源：长命令结束、长命令超时巡检、定时回看、条件回看、周期任务、负责人唤醒 */
+export const AUTO_WAKE_KINDS = ['bg_exit', 'bg_timeout', 'revisit_due', 'revisit_check', 'schedule', 'lead_wake'] as const;
+export type AutoWakeKind = (typeof AUTO_WAKE_KINDS)[number];
+export interface TurnAutoWake {
+  kind: AutoWakeKind;
+  /** 单行简明触发摘要（去掉内部前缀与模型指令，<=120 字） */
+  summary?: string;
+  /** 可展开查看的原触发详情（<=600 字） */
+  detail?: string;
+}
 
 /** v83：持久化房间级转交引用，替代易过期的 main-thread/opened/ 供前端精确配对与去重 */
 export const HANDOFF_REF_KINDS = ['dispatch', 'project_send', 'ask_butler', 'ask_lead'] as const;
@@ -1260,6 +1296,8 @@ export interface TurnView {
   source?: TurnSource;
   /** v78：Covey 自己起的这一轮（周期任务、到点回来看和长命令的叫醒、叫醒负责人），不是你刚说的话 */
   auto?: boolean;
+  /** 结构化自动拉起元数据（长命令结束/超时、定时/条件回看、周期任务、负责人唤醒及触发摘要/详情） */
+  auto_wake?: TurnAutoWake;
   /** v78：事件行的小类（只在 role 是 event 的行上） */
   event?: TurnEvent;
   /** v78：管家同时做几件事时，这一行来自其余几路的哪一路（1–4），并在管家的对话里；track_seq 是它在那一路里的第几条。
@@ -1297,6 +1335,9 @@ export interface TurnView {
   quote?: TurnQuote;
   /** v4 新增，可选 */
   answers?: TurnAnswer[];
+  /** v100 新增，可选：回答问题卡时随回答带的附件摘要行（如“附件：图片 1 张、文件 1 个”），画在答题表下面，图片本身仍在 images；
+   *  只传附件没写字时答案就是这一行，不再另给 */
+  attachments?: string[];
   failure?: TurnFailure;
   /** v3 新增，都可选 */
   steps?: StepView[];
@@ -1634,6 +1675,8 @@ export interface SnapshotTopic {
   revisit?: TopicRevisit;
   /** v77：本机长命令（covey bg）活跃列表，带纯 os.stat 日志活跃度与 can_stop（外部 watch 恒为 false） */
   bg_commands?: TopicBgCommand[];
+  /** 绑定到本话题或近期驱动过本话题的周期任务轻量摘要 */
+  bound_schedules?: TopicBoundSchedule[];
   /** v34 / v79：等你确认的代发草稿（开了代发、有草稿才有）；v79 补齐网页确认所需完整字段，并配合 settings.ops 里的 owner_send_act 支持在网页直接操作 */
   owner_send?: OwnerSendDraft[];
   /** 话题内多模型讨论记录列表 */
@@ -2555,8 +2598,101 @@ export interface SettingsAutonomy {
   max_per_topic: number;
   /** 夜间托管生效的免打扰时段（HH:MM-HH:MM）；未开夜间免打扰时为空串 */
   window: string;
-  /** 三行后端设置：bridge_main_autonomy_mode / bridge_main_busy_wait / bridge_main_auto_max_per_topic */
+  /** 三行后端设置：bridge_main_autonomy_mode / bridge_main_busy_wait / bridge_main_auto_max_per_topic；
+   *  忙碌托管开着时托管模式一行另收 option busy_extend_1h（「+1 小时」：结束时间往后挪 1 小时，最多到此刻起 12 小时；已到点结束的回 failed 并说明） */
   rows: SettingsRow[];
+  /** 超时提醒一行（kind bridge_main_wait_remind，option 是 off 或 15–480 分钟，给 30、60、120）：等你的问题卡不会自动推进、超时没回就提醒一次；minutes 为 0 是关。旧 Covey 不推 */
+  wait_remind?: SettingsRow & { minutes: number };
+  /** 最近 7 天自动推进替你选过的题，新的在前，最多 20 条；旧 Covey 不推，读不出来时也不推 */
+  recent?: AutonomyRecentItem[];
+  /** 最近 7 天一共几条（recent 只放最新 20 条） */
+  recent_total?: number;
+}
+
+/** 托管程度（v101）：轻度 / 标准 / 信任；信任只能在临时窗里单开，不能当默认 */
+export type AutonomyLevel = 'light' | 'standard' | 'trust';
+/** 托管范围（v101）：只托勾选（新配置默认）/ 全量托管排除少数（旧配置迁移过来）；第一期还没有勾选清单，只托勾选等于不推进 */
+export type AutonomyScopeMode = 'allowlist' | 'all_except';
+
+/** 一档的规则（v101）；轻度两个开关恒为 false；max_hours 只有信任档有（单话题连续自动推进的小时上限） */
+export interface AutonomyLevelRule {
+  wait_minutes: number;
+  max_per_topic: number;
+  allow_multi_q: boolean;
+  allow_blocked: boolean;
+  max_hours?: number;
+}
+
+/** 一条周期托管时段（v101）：days 是 1–7（周一到周日）；start/end 是 HH:MM，end 不晚于 start 就跨到次日，00:00-24:00 是全天；
+ *  level 只能是 light/standard 或 null（跟默认程度）；wait_minutes 为 null 时用档位的 */
+export interface AutonomySchedule {
+  id: string;
+  label: string;
+  enabled: boolean;
+  days: number[];
+  start: string;
+  end: string;
+  level: AutonomyLevel | null;
+  wait_minutes: number | null;
+}
+
+/** 临时窗（v101，旧版叫忙碌托管）：since/until 是 epoch 秒；level 可为信任（开时要 confirm） */
+export interface AutonomyTempWindow {
+  since: number;
+  until: number;
+  label: string;
+  level: AutonomyLevel | null;
+  wait_minutes: number | null;
+}
+
+/** 此刻生效（v101）：开着时写来源、时段名、档位、等待、上限和到几点；关着时写原因和下一段几点开始 */
+export type AutonomyNow =
+  | {
+    on: true; source: 'temp' | 'schedule'; label: string; level: AutonomyLevel; wait_minutes: number; max_per_topic: number;
+    until: number; max_hours: number; allow_multi_q: boolean; allow_blocked: boolean;
+  }
+  | { on: false; why: string; next_start: number | null };
+
+/** config.autonomy_v2（v101）：托管时段和免打扰分开，多条周期时段、临时窗、全部暂停、三档程度和范围。
+ *  改它发 settings 的 {what: 'autonomy', op, ...}（AUTONOMY_OPS）；过渡期 config.autonomy 照旧下发 */
+export interface SettingsAutonomyV2 {
+  version: 2;
+  /** 全部暂停到几点（epoch 秒）；-1 是到手动恢复；0 是没暂停 */
+  paused_until: number;
+  default_level: 'light' | 'standard';
+  scope: { default_mode: AutonomyScopeMode; retroactive_stamp: boolean };
+  schedules: AutonomySchedule[];
+  temp_window: AutonomyTempWindow | null;
+  levels: Record<AutonomyLevel, AutonomyLevelRule>;
+  /** 文件里已经写了 autonomy_v2；false 时是按旧托管模式字段推出来的（旧配置还没在新页面上改过） */
+  materialized: boolean;
+  paused: boolean;
+  now: AutonomyNow;
+  /** 时间有重叠的两条时段（按 id）；重叠处取程度低、等待长、上限小的 */
+  overlaps: [string, string][];
+  /** 各档可填的范围 [下限, 上限] */
+  limits: Record<AutonomyLevel, Record<string, [number, number]>>;
+  schedules_max: number;
+}
+
+/** 设置页「近期自动推进」的一条：状态与反悔按钮和话题页问题卡的 auto_control 同源 */
+export interface AutonomyRecentItem extends AutoControl {
+  token: string;
+  topic_key: string;
+  /** 话题 T 号；还没编号的话题没有 */
+  topic_number?: number;
+  /** 话题标题，过长时 Covey 已截断并带省略号 */
+  title: string;
+  /** 替你选的选项，多题用“ / ”隔开 */
+  pick: string;
+  /** 哪一档盖的：夜间托管或忙碌托管 */
+  mode: AutoAdvanceMode;
+  /** 托管程度（v101；旧 Covey 不推） */
+  level?: AutonomyLevel;
+  /** 时段名（v101；旧 Covey 不推） */
+  label?: string;
+  /** 自动推进的时刻（epoch 秒） */
+  at: number;
 }
 
 /** 干活话题备用池单条规则（from.model 空表示该 Harness 的全部模型；to.effort 空表示模型默认） */
@@ -2811,6 +2947,8 @@ export interface SettingsConfigPage {
   night_auto_advance?: SettingsRow & { minutes?: number; window?: string };
   /** 三档托管模式（严格手动 / 夜间托管 / 忙碌托管）与忙碌等待、单话题上限三行设置 */
   autonomy?: SettingsAutonomy;
+  /** 托管 v2（v101）：周期时段、临时窗、全部暂停、三档程度和范围；旧 Covey 不推 */
+  autonomy_v2?: SettingsAutonomyV2;
   /** 干活话题备用池（普通话题限流、额度用完、上游连续出错或安全拒答时的备用模型规则与冷却状态） */
   worker_failover?: SettingsWorkerFailover;
   /** 本机可用 4 级模型树（Harness → 供应商 → 模型 → 思考预算），供插件 format:"model_binding" 选择器使用 */
@@ -3177,6 +3315,26 @@ export interface SayPayload {
   /** v83：标记消息从「全部动态」发出，供三路分房归属与精确回显 */
   from_activity?: boolean;
 }
+/** 问题卡上一题的回答：选项原文、写的字、多选的选项原文列表，或 {skip: true}（不回答此题）。不答的题不放进来 */
+export type AnswerValue = string | string[] | { skip: true };
+/** outbox kind=answer 的 payload：token 是问题编号。answers 是“题目 id → AnswerValue”；note 是补充说明，带了它没答的题算不回答（v29）；
+ * skip 只交补充说明、每题算没答（ask 是 v29 前的“先问一句”，按 skip 处理）；delegate 交给你定；aside、restore 是不处理和撤销（v20）；
+ * hold_auto 是先等我（暂停自动推进），这四样不看别的字段。
+ * v100：files、reuse_images 同 say 的（files 先经 /api/uploads 传完），随回答存进话题、交给模型；带了附件时 note 和 answers 可以都空：
+ * 单题以附件摘要（“附件：图片 1 张”）作答，skip 以附件摘要作补充说明，几道题的仍要每题答或写补充说明。附件取不到时整次回答不算数，题照旧等你 */
+export interface AnswerPayload {
+  token: string;
+  answers?: Record<string, AnswerValue>;
+  note?: string;
+  skip?: boolean;
+  ask?: boolean;
+  delegate?: boolean;
+  aside?: boolean;
+  restore?: boolean;
+  hold_auto?: boolean;
+  files?: SayFile[];
+  reuse_images?: string[];
+}
 /** outbox kind=stop 的 payload（v31）：带 collab 时只停这次协作排队和在跑的咨询轮，不停接收方别的工作；
  * v72：带 job_id 时只撤回该任务号对应的未开始排队任务，不停止当前正在运行的一轮 */
 export interface StopPayload {
@@ -3333,12 +3491,19 @@ export const SETTINGS_WHATS = [
   'role_rule_save', 'role_rule_reset', 'role_rule_restore',
   // v64：扩展自己的设置一节里改一行（section、row、value）
   'extension',
+  // v101：托管（op 见 AUTONOMY_OPS，取值范围由 Covey 校验）
+  'autonomy',
   // 本地定制：多模型讨论室默认配置、主副线静默免打扰配置
   'council', 'lane_quiet',
 ] as const;
 export type SettingsWhat = (typeof SETTINGS_WHATS)[number];
 /** 设置操作的整个 payload：what 加上它自己的那几样（前端发件处拿它约束形状，T1171） */
 export type SettingsOp<W extends SettingsWhat, P = Record<never, never>> = { what: W } & P;
+/** settings 的 what=autonomy 的 op（v101，core/night_auto_advance.py OPS 同一份） */
+export const AUTONOMY_OPS = [
+  'pause', 'resume', 'temp_start', 'temp_extend', 'temp_end', 'temp_level', 'default_level', 'level_rule', 'scope',
+  'schedule_save', 'schedule_remove',
+] as const;
 /** v15：proxy 的 op；add（T1001）：按邮箱加白名单；login（T1001）：在网页上扫码登录 */
 export const PROXY_OPS = ['enable', 'disable', 'add', 'login', 'row', 'pause', 'resume', 'remove'] as const;
 /** 同步条目 type=settings 的 key；settings 是设置快照，usage 是本周用量（v15），tidy 是整理专项的建议（v16），asks 是要你处理（v34），
@@ -3432,11 +3597,47 @@ export interface TidyDecidePayload {
 }
 
 /* ---- v34：到点回来看、代发草稿、完成标准与改动、要你处理的权威计数 ---- */
+export interface TopicRevisitCheckLast {
+  at: number;
+  found: string;
+  said: string;
+}
+export interface TopicRevisitCheck {
+  /** 检查间隔（分钟） */
+  every: number;
+  /** ok 退出码 0 满足；changed 结果变化满足 */
+  when: 'ok' | 'changed';
+  /** 精简后的检查命令文本 */
+  run_text: string;
+  /** 下一次检查时刻（秒） */
+  next_at?: number;
+  /** 已检查次数 */
+  runs: number;
+  /** 连续出错次数 */
+  errors: number;
+  /** 最近一次检查结果 */
+  last?: TopicRevisitCheckLast;
+}
+export interface TopicRevisitHit {
+  at?: number;
+  why: string;
+  said: string;
+}
 export interface TopicRevisit {
   /** 约好的时刻（秒） */
   at: number;
   /** 到点要看什么（一句话） */
   what: string;
+  /** 原始回看说明（仅在 what 拼接了条件/提示尾巴时另带） */
+  look?: string;
+  /** 第几轮连续回看（>=1） */
+  round?: number;
+  /** 条件回看检查详情 */
+  check?: TopicRevisitCheck;
+  /** 条件回看命中或报错停止的记录 */
+  hit?: TopicRevisitHit;
+  /** 条件检查未生效时的说明 */
+  note?: string;
   /** v35：这条预约是几点约下的（秒，带小数）；「取消」带上它，Covey 只取消同一条，换了新的不误删。旧 Covey 没有，就不画「取消」 */
   set_at?: number;
   /** v35：Covey 已经排出回看那一轮、正在回看（这时取消不了） */
@@ -3450,7 +3651,7 @@ export interface BgLogActivity {
   mtime?: number;
 }
 export type BgCommandKind = 'managed' | 'watch';
-export type BgCommandState = 'running' | 'exited' | 'abnormal';
+export type BgCommandState = 'running' | 'exited' | 'abnormal' | 'stopped';
 export interface TopicBgCommand {
   id: string;
   kind: BgCommandKind;
@@ -3463,8 +3664,25 @@ export interface TopicBgCommand {
   state: BgCommandState;
   rc?: number;
   end_reason?: string;
+  /** 超时巡检提醒周期（秒，仅配置且 >0 时带） */
+  timeout_hook_seconds?: number;
+  /** 已触发超时巡检提醒次数 */
+  hook_count?: number;
+  /** 最近一次超时巡检提醒时刻（秒） */
+  last_hook_at?: number;
+  /** 下一次超时巡检提醒时刻（秒） */
+  hook_due_at?: number;
   /** 只有 managed 且 running 为 true；外部 watch 进程恒为 false */
   can_stop: boolean;
+}
+export interface TopicBoundSchedule {
+  id: string;
+  title: string;
+  rule_text: string;
+  enabled: boolean;
+  next_at: number | null;
+  running?: boolean;
+  paused_why?: string;
 }
 export interface BgStopPayload {
   bg_id: string;

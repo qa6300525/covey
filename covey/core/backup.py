@@ -163,6 +163,7 @@ NOT_BACKED_UP = {
     "launch-models": "model lists, asked again",
     "native-models": "model lists, asked again",
     "acp-models": "an ACP agent's model list, asked again (backends/acp/bridge.py)",
+    "agy-tool-lists": "each MCP server's tools as it last listed them before an Antigravity turn, listed again each turn",
     "pi-sessions": "a backend's own sessions: no Harness's session store is backed up",
     "<网关名>": "a model gateway's relay log",
     "<扩展>-sessions": "a backend's own sessions: no Harness's session store is backed up",

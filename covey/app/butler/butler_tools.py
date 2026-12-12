@@ -27,6 +27,7 @@ from __future__ import annotations
 import re
 import threading
 import time
+from itertools import islice
 from pathlib import Path
 
 from covey.app.access import group_label, readable_group_chat, speaker_label
@@ -49,7 +50,7 @@ from covey.core import butler_opened
 from covey.core.butler_opened import done, record_path
 from covey.core.checkpoint import (checkpoint_delivery, checkpoint_steps, current_step, step_words, turn_summary)
 from covey.core.checkpoint import current as current_checkpoint
-from covey.core.jobs import job_file, newest_turn, read_job_record, records_dir, topic_job_records, upsert_job_record
+from covey.core.jobs import job_file, newest_turn, read_job_record, records_dir, topic_job_records, topic_turns, upsert_job_record
 from covey.core.locks import resource_lock
 from covey.core.metrics import step_age
 from covey.core.loops import every
@@ -325,11 +326,19 @@ def _group_readonly_refusal(env, chat, ref, *, wanted_number: int | None = None)
 def archived_topic(env, chat, topic_id):
     """(topic_id, its records oldest first) of ``chat``'s own topic ``topic_id`` the board's reading of jobs/ may lack: quiet a
     month, every record of it went to jobs/archive/ (core/job_archive.py) while its topic.json stayed. Those are read where they
-    are, the newest TURNS_KEPT, with whatever jobs/ has of it; None when it is no topic of ``chat`` or one of the butler's."""
+    are, the newest TURNS_KEPT of jobs/ and the archive together; None when it is no topic of ``chat`` or one of the butler's."""
     if not topic_id or topic_data(env, topic_id).get("chat_id") != chat or butler.is_butler_topic(topic_id, chat):
         return None
-    records = [*topic_job_records(env.state_dir, topic_id), *job_archive.topic_records(env.state_dir, topic_id)]
-    return topic_id, sorted(records, key=job_number)
+    return topic_id, list(islice(topic_turns(env.state_dir, topic_id), job_archive.TURNS_KEPT))[::-1]
+
+
+def with_archived(env, topic_id, hot):
+    """``hot`` (what jobs/ has of the topic, oldest first), or, when that is fewer than TURNS_KEPT and the archive has more of it,
+    its newest TURNS_KEPT of both, oldest first: a topic back after a month has its earlier turns in jobs/archive/ only
+    (core/job_archive.py), and nothing moves them back for its new turn."""
+    if len(hot) >= job_archive.TURNS_KEPT or not job_archive.topic_entries(env.state_dir, topic_id):
+        return hot
+    return list(islice(topic_turns(env.state_dir, topic_id), job_archive.TURNS_KEPT))[::-1]
 
 
 def resolve(env, chat, ref, records=None, *, allow_lead=False, allow_external=False, allow_group=False):
@@ -343,7 +352,7 @@ def resolve(env, chat, ref, records=None, *, allow_lead=False, allow_external=Fa
         wanted = int(match.group(1))
         for topic_id in records:
             if number(env, topic_id) == wanted:
-                return topic_id, records[topic_id]
+                return topic_id, with_archived(env, topic_id, records[topic_id])
         found = archived_topic(env, chat, butler_topics.numbered_topic(env.state_dir, chat, wanted))
         if found is not None:
             return found
@@ -356,7 +365,7 @@ def resolve(env, chat, ref, records=None, *, allow_lead=False, allow_external=Fa
             raise ValueError(refusal)
         raise ValueError(f"用户的私聊里没有话题 T{wanted}")
     if ref in records:
-        return ref, records[ref]
+        return ref, with_archived(env, ref, records[ref])
     if allow_lead:
         lead = _lead_resolve(env, chat, ref)
         if lead is not None:
@@ -456,14 +465,38 @@ def topics_list(env, request):
         rows.append(row)
     order = {name: index for index, name in enumerate((*GROUPS, ""))}
     rows.sort(key=lambda row: (order[row["group"]], -row["moved"]))
+    unread = 0
+    if wanted == "all":
+        archived, unread = archived_rows(env, chat, set(records) | set(questions), query, limit - len(rows), unseen, now)
+        rows += archived
+    total = len(rows) + unread
     shown = rows[:limit]
     if not shown:
         return reply(True, f"没有{GROUP_NAMES.get(wanted, '')}的话题" + (f"（过滤：{query}）" if query else "") + "。",
                      total=0)
     lines = [f"{row['label']} · {row['title'][:40]} · {GROUP_NAMES[row['group']]} · {row['workspace'] or '—'} · "
              f"{row['harness'] or '—'} · {row['said']} · 更新 {stamp(row['moved'])} · {row['topic_id']}" for row in shown]
-    more = f"\n（共 {len(rows)} 个，只列了前 {len(shown)} 个）" if len(rows) > len(shown) else ""
-    return reply(True, "\n".join(lines) + more, total=len(rows), shown=len(shown))
+    more = f"\n（共 {total} 个，只列了前 {len(shown)} 个）" if total > len(shown) else ""
+    return reply(True, "\n".join(lines) + more, total=total, shown=len(shown))
+
+
+def archived_rows(env, chat, listed, query, room, unseen, now) -> tuple[list, int]:
+    """(rows, how many more) of topics_list's group all for ``chat``'s topics quiet a month whose records all went to
+    jobs/archive/ (core/job_archive.py), the newest first, those in ``listed`` left out: the first ``room`` of those that match
+    ``query`` as rows, each with its latest turn read where it is, and how many others match (told from topic.json alone)."""
+    rows, count = [], 0
+    for topic_id, _ in sorted(job_archive.topics_of(env.state_dir, {chat}).items(), key=lambda item: -item[1][1]):
+        if topic_id in listed or butler.is_butler_topic(topic_id, chat):
+            continue
+        data = topic_data(env, topic_id)
+        if query and query not in " ".join((label(env, topic_id, data), title(env, topic_id),
+                                            str(data.get("workspace_name") or ""))).lower():
+            continue
+        count += 1
+        if len(rows) < room:
+            latest = next(topic_turns(env.state_dir, topic_id), None)
+            rows.append(topic_row(env, topic_id, [latest] if latest else [], [], unseen, now)[0])
+    return rows, count - len(rows)
 
 
 def question_lines(question):

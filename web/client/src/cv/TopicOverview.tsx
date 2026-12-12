@@ -11,8 +11,7 @@ import { registerArtifactMeta } from './docCache';
 import { artifactDocPath, artifactRefKey } from './docRoute';
 import { useSplitViewport } from './splitLayout';
 import './artifacts.css';
-import { DraftLines, LaterLine, useHasRevisit } from './LaterBits';
-import { BgCommandList, useHasBgCommands } from './BgCommandBits';
+import { DraftLines } from './LaterBits';
 import { useTick } from './ui';
 import {
   isFailedTurn,
@@ -96,26 +95,21 @@ export const SegBar: React.FC<{ done: number; total: number; state: SegState; cl
   );
 };
 
-/** 话题页顶部轻提示带：不再常驻重复截断的「目标 + 最新结论 + 现在」大框卡；
- *  仅当话题有活跃本机长命令、到点回来看或显式开启只读代发草稿时露一条轻巧无框提示带，无则零占位。 */
+/** 话题页顶部轻提示带：活跃长命令与定时/条件回看已迁至输入框上方常驻守候条（TopicAutoWakeBar），
+ *  顶部仅在显式开启旧版只读代发草稿时露一条轻巧无框提示带，其余话题保持零占位直进对话流。 */
 export const TopicOverview: React.FC<{ topicKey: string; mobile?: boolean; showDrafts?: boolean }> = ({ topicKey, mobile, showDrafts = false }) => {
   const { data } = useTurns(topicKey);
   const { data: snap } = useSnapshot();
   const t: SnapshotTopic | undefined = snap?.topics.find((x: SnapshotTopic) => x.key === topicKey) ?? (data?.topic as SnapshotTopic | undefined);
-  const hasBg: boolean = useHasBgCommands(t);
-  const hasRevisit: boolean = useHasRevisit(t);
   const hasDrafts: boolean = Boolean(showDrafts && t?.owner_send?.length);
-  if (!t || (!hasBg && !hasRevisit && !hasDrafts)) return null;
+  if (!t || !hasDrafts) return null;
   return (
     <section
       className={`topic-wait-strip${mobile ? ' m' : ''}`}
-      aria-label="在等什么"
+      aria-label="代发草稿"
       data-testid="topic-wait-strip"
     >
-      {hasBg || hasRevisit ? <div className="ov2-later-head">在等什么</div> : null}
-      <BgCommandList t={t} />
-      <LaterLine t={t} />
-      {hasDrafts ? <DraftLines drafts={t.owner_send} /> : null}
+      <DraftLines drafts={t.owner_send} />
     </section>
   );
 };

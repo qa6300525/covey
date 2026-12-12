@@ -218,7 +218,8 @@ class PolishTextTest(unittest.TestCase):
         self.assertEqual(out_long.text, raw)
         self.assertEqual(out_long.reason, "fact_check:too_long")
         self.assertEqual(len(calls_long), 2)
-        self.assertIn("改写稿反而膨胀", calls_long[1])
+        self.assertIn("超过上限 520 字（目标 400 字以内）", calls_long[1])
+        self.assertIn("正文不超过 400 字", calls_long[1])
         self.assertTrue(any("after_retry=1 retry_error=assist:timeout" in line for line in self.logs))
 
         # 3. If the first pass already exhausts the total safety cap, skip retry and revert immediately.
@@ -253,52 +254,109 @@ class PolishTextTest(unittest.TestCase):
         self.assertEqual(captured["feature"], assist.REPLY_POLISH)
         self.assertEqual(captured["limit"], reply_polish.POLISH_TIMEOUT_SECONDS)
         self.assertIn("为什么通过率变了", captured["data"])
-        self.assertIn("【分诊标出的可读性问题】", captured["data"])
+        self.assertIn("【简版要求】", captured["data"])
+        self.assertIn("简版正文压到 400 字以内", captured["data"])
         self.assertFalse(out.text.startswith("好的"))
         self.assertIn("55.6%", out.text)
 
-    def test_build_polish_payload_names_the_tier_and_where_it_runs_long_not_a_length_to_hit(self):
-        """A fixed length and a quota of brackets made short replies pad out and every reply read the same: the payload
-        says which tier the reply is in and where it runs long, the system prompt says what to keep."""
+    def test_the_request_names_what_the_check_counts_and_a_retry_hears_every_loss(self):
+        """A model told only not to invent drops commit ids and case numbers first: the request names what the check
+        will count (reply_check.digest_keep), and a retry is told every loss at once."""
+        raw = _dense_reply()
+        keep = reply_polish.reply_check.digest_keep(raw)
+        self.assertEqual((keep.need, keep.lead_need), (2, 3))
+        payload = reply_polish.build_polish_payload("讲清楚", raw, reply_polish.reply_check.triage_reply(raw))
+        self.assertIn("2. 这些要原样带上：至少一个提交短号（如 ea0e3433）；至少一个题号（如 case027）；"
+                      "开头结论里的 55.6%、60%、4.4pp、14/18 等数字至少带 3 个\n", payload)
+
+        many = raw + "\n\n见 T2182。\n" + "".join(f"- 第 {i} 组 {i}.5%。\n" for i in range(10, 30))
+        self.assertEqual(reply_polish.reply_check.digest_keep(many).need, 5)
+        many_payload = reply_polish.build_polish_payload("讲清楚", many, reply_polish.reply_check.triage_reply(many))
+        self.assertIn("至少一个题号（如 T2182）", many_payload)  # A topic over a case number.
+        self.assertIn("原稿的百分比、分数和提交短号合计至少留 5 个", many_payload)
+
+        # Asked for once: one commit id covers the one figure it is, an opening with one figure asks nothing of it.
+        lone = "**结论：已合入，提交 ea0e3433。**\n\n" + "\n".join(f"- 第 {i} 项核对完成，结果和预期一致。" for i in range(1, 80))
+        lone_payload = reply_polish.build_polish_payload("讲清楚", lone, reply_polish.reply_check.triage_reply(lone))
+        self.assertIn("2. 这些要原样带上：至少一个提交短号（如 ea0e3433）\n", lone_payload)
+
+        no_ids = (_clean_polished().replace("改动在提交 `ea0e3433` 里，压测", "压测")
+                  .replace("case027（仿真缺行人）和 case036（配置缺失）", "两道代表题"))
+        calls: list[str] = []
+
+        def fake_ask(_f, _s, data, **_kw):
+            calls.append(data)
+            return _envelope(no_ids if len(calls) == 1 else _clean_polished())
+
+        with mock.patch("covey.app.assist.route", return_value=_route_ready()), \
+                mock.patch("covey.app.assist.ask", side_effect=fake_ask):
+            out = reply_polish.polish_text(raw, owner_request="讲清楚", topics=self.topics,
+                                           state_dir=self.state, log=self.logs.append)
+        self.assertTrue(out.applied, out.reason)
+        self.assertEqual(len(calls), 2)
+        for told in ("提交短号全部丢失", "原稿关键题号/标识全部丢失", "一并修正"):
+            self.assertIn(told, calls[1])
+        self.assertTrue(any("reply polish retry reason=commits_loss" in line and "题号/标识全部丢失" in line
+                            for line in self.logs))
+
+    def test_build_polish_payload_names_the_digests_length_and_only_the_words_to_say_plainly(self):
+        """The digest is one screen whatever the draft: the payload names how long it may be by the draft's length
+        (core/reply_check.py plain_budget) and passes on only the words triage found; a wide table or a long block is
+        left in the full draft, not fixed in the digest."""
         mid_raw = (
             "**结论：这一轮核验 0 报错。**\n\n"
             "详细记录见 [report.md](file:///abs/runs/demo/report.md)。\n\n"
             + ("\n".join(f"- 第 {i} 条补充事实说明，交代范围和来源，方便继续追踪核对。" for i in range(1, 48)))
         )
-        self.assertTrue(1200 < len(mid_raw) <= 2200)
         mid_payload = reply_polish.build_polish_payload("讲清楚结论", mid_raw, reply_polish.reply_check.triage_reply(mid_raw))
-        self.assertIn(f"原稿 {len(mid_raw)} 字，属中长稿", mid_payload)
+        self.assertIn(f"原稿约 {reply_polish.reply_check.plain_zi(mid_raw)} 字，简版正文压到 400 字以内", mid_payload)
+        self.assertIn("“0/零+故障词”", mid_payload)
         self.assertIn("本地文件链接", mid_payload)
-        self.assertNotIn("超长位置", mid_payload)  # No item or paragraph of it runs long.
+        self.assertNotIn("这些要原样带上", mid_payload)  # Nothing to carry over, nothing asked.
 
-        long_item = "- " + "这一条把好几件事挤在一起说，" * 9
-        long_raw = mid_raw + "\n" + long_item + "\n\n" + ("附表细账记录行内容。" * 100)
-        self.assertTrue(2200 < len(long_raw) <= 5000)
-        long_payload = reply_polish.build_polish_payload("讲清楚结论", long_raw, reply_polish.reply_check.triage_reply(long_raw))
-        self.assertIn("属长稿", long_payload)
-        self.assertIn("超长位置：“这一条把好几件事挤在一起…”（126 字）；“附表细账记录行内容。附表…”（1000 字）", long_payload)
+        long_raw = mid_raw + "\n- " + "这一条把好几件事挤在一起说，" * 9 + "\n\n" + ("附表细账记录行内容。" * 150)
+        long_triage = reply_polish.reply_check.triage_reply(long_raw)
+        self.assertIn("long_block", {sig.kind for sig in long_triage.signals})
+        long_payload = reply_polish.build_polish_payload("讲清楚结论", long_raw, long_triage)
+        self.assertIn("简版正文压到 550 字以内", long_payload)
+        self.assertNotIn("长段落", long_payload)
+        self.assertNotIn("超长位置", long_payload)
 
         huge_raw = mid_raw + "\n\n" + ("附表细账记录行内容。" * 420)
-        self.assertGreater(len(huge_raw), 5000)
         huge_payload = reply_polish.build_polish_payload("讲清楚结论", huge_raw, reply_polish.reply_check.triage_reply(huge_raw),
                                                          retry_note="修正错号 case250")
-        self.assertIn("属多方案或多模块大稿：可留一张三四列精简对比表", huge_payload)
+        self.assertIn("简版正文压到 700 字以内", huge_payload)
         self.assertIn("本次重试请重点修正", huge_payload)
         self.assertIn("修正错号 case250", huge_payload)
+        self.assertTrue(huge_payload.rstrip().endswith(huge_raw.rstrip()))
 
         for payload in (mid_payload, long_payload, huge_payload, reply_polish.POLISH_SYSTEM):
-            self.assertNotIn("raw-reply.md", payload)  # The model no longer names the archived file; the line under it is the code's.
-            for quota in ("35 到 70", "1,300 到 1,800", "1,600 到 2,200", "1.15 倍", "每行最多 1 组括号", "段落不超", "组/千字"):
-                self.assertNotIn(quota, payload)
+            self.assertNotIn("raw-reply.md", payload)  # The model never names the archived file; the line under it is the code's.
 
         img_only = mid_raw.replace("[report.md](file:///abs/runs/demo/report.md)", "![chart](/abs/runs/demo/chart.png)")
         img_payload = reply_polish.build_polish_payload("讲清楚结论", img_only, reply_polish.reply_check.triage_reply(img_only))
         self.assertNotIn("本地文件链接", img_payload)
-        for kept in ("同一列单位必须统一", "file://", "引号里专门讨论的原词原样保留", "限定条件和待确认事项照原稿",
-                     "不改否定和主语", "本来就短的句子不补字"):
+        # The shape is spelled out, whichever Harness writes the digest.
+        for kept in ("一屏扫完", "第一行单独一行、加粗", "3 到 5 条短列表", "下一步", "待你定", "表格、文件清单、逐项细节",
+                     "<details> 折叠块也不带", "不编造、不重算", "不改否定和主语", "```figure", "本机文件链接", "不用感叹号"):
             self.assertIn(kept, reply_polish.POLISH_SYSTEM)
-        self.assertNotIn("最多 3 个小节", reply_polish.POLISH_SYSTEM)
-        self.assertNotIn("不超过 14 条", reply_polish.POLISH_SYSTEM)
+
+    def test_a_clean_long_reply_is_condensed_too_and_a_short_one_never_asks(self):
+        """A long reply that reads cleanly used to go out whole: the digest is for every reply past one screen."""
+        clean = "**结论：这一轮核验通过。**\n\n" + "\n".join(f"- 第 {i} 项核对完成，结果和预期一致。" for i in range(1, 80))
+        triaged = reply_polish.reply_check.triage_reply(clean)
+        self.assertFalse(triaged.signals)
+        self.assertEqual(triaged.skipped_reason, "")
+        digest = "**结论：这一轮核验通过。**\n\n" + "- 每一项核对完成，结果和预期一致，没有要你处理的。\n" * 5
+        with mock.patch("covey.app.assist.route", return_value=_route_ready()), \
+                mock.patch("covey.app.assist.ask", return_value=_envelope(digest)) as ask_mock:
+            out = reply_polish.polish_text(clean, owner_request="核验完了吗", topics=self.topics,
+                                           state_dir=self.state, log=self.logs.append)
+            short = reply_polish.polish_text(clean[:1000], owner_request="核验完了吗", topics=self.topics,
+                                             state_dir=self.state, log=self.logs.append)
+        self.assertTrue(out.applied, out.reason)
+        self.assertEqual(ask_mock.call_count, 1)
+        self.assertEqual(short.reason, "skipped:short")
 
     def test_a_rewrite_that_turns_a_negation_or_who_acts_round_is_not_taken(self):
         head = "**结论：改动已合入主干。**\n\n" + "- 背景说明一句话，交代这次为什么要改。\n" * 6

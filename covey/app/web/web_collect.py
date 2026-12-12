@@ -27,7 +27,7 @@ from covey.app.project import project_lead, project_loop
 from covey.app.proxy import owner_send
 from covey.cards.owner_send import PICKS as DRAFT_PICKS
 from covey.app.project.project_facts import checkpoint_next, progress_line, rebound
-from covey.core import agent_command, bg, board_read, butler_tracks, collab, collab_records, delivery_state, failure, file_cache, job_archive, look, memory_words, notes, project_actions, project_checklist, project_library, project_memory, project_proposals, projects, revisits, store, topic_first, topic_gist, turn_source, turn_words, waiting, web_sync
+from covey.core import agent_command, bg, board_read, butler_tracks, collab, collab_records, delivery_state, failure, file_cache, history_index, job_archive, look, memory_words, notes, project_actions, project_checklist, project_library, project_memory, project_proposals, projects, revisit_checks, revisits, schedules, store, topic_first, topic_gist, turn_source, turn_words, waiting, web_sync
 from covey.core import butler_settings, owner_send as owner_send_records
 from covey.core import worker_failover as pool_rules
 from covey.core import topic_pins
@@ -38,7 +38,7 @@ from covey.core.history_storage import history_lines
 from covey.core.butler import butler_topic_id, is_butler_root_or_track, is_butler_topic
 from covey.core.butler import enabled as butler_on
 from covey.core.checkpoint import current as current_checkpoint, upload_ledger
-from covey.core.jobs import job_key, records_dir, select_job_records, topic_job_records
+from covey.core.jobs import job_key, records_dir, select_job_records, topic_job_records, topic_turns, topic_window
 from covey.core.scheduler import is_answer_continuation, question_blocks_queue
 from covey.core.metrics import run_start, timings_of
 from covey.core.model_names import model_name
@@ -442,6 +442,8 @@ class Shared:
         # The groups whose topics go to the page beside the chat's (WebSync.group_scope, set before each look): chat_id -> its view,
         # {key, space, name, open_url, names, left}; {} (no group) for a page older than GROUPS_FROM or a config that says no.
         self.scope = {}
+        # Whether ``scope`` is the page's: not before the page's first answer of the process (WebSync.heard_answer), when it is {}.
+        self.scope_known = False
         self.page_figures = False  # Whether the page draws 图解 (data contract FIGURES_FROM), set with ``scope`` before each look.
         self.page_ui = False  # Whether the page draws ui blocks (data contract UI_FROM), set with ``page_figures``.
         self.page_canvas = False  # Whether the page renders verified sandbox figure canvases (data contract CANVAS_FROM).
@@ -1127,6 +1129,10 @@ class Collector:
         self.marks = frozenset()  # What the board's 要你处理 turns on, as the last quick look read its indexes (``board_marks``).
         # The full pass under way: the topics still to look at, and whether the last step ended it.
         self.pass_left, self.pass_done = [], False
+        # What the pass under way may delete at its end: None, every topic pushed that it did not see; a set, only those of it. A pass
+        # begun before the page's first answer (Shared.scope_known) read the chat's topics, in jobs/ and its archive, and no group's:
+        # the page may show one it did not read. The next pass, knowing the groups, deletes it if the page should not have it.
+        self.deletable = None
         self.urgent = 0  # How many of the last look's items, at its head, are the hot topics' (WebSync.push_once sends them first).
         self.groups = []  # The last look's items by whose they are: [(topic or "project:<id>", seq of its read, items)] (WebSync).
         self.projects_due = True  # The next quick looks build every project again, not only the ones that changed (a pass started).
@@ -1162,6 +1168,10 @@ class Collector:
         self.ask_receipt_cache = {}  # Folder-stamp and settled-record cache for build_ask_receipts.
         self._looked_projects = ([], [])  # (records, family) loaded by look_begins before look_inputs.
         self.bg_files, self.bg_stat_bucket = {}, -1
+        self.schedule_records = {}  # schedule id -> record (core/schedules.py), cached by folder stamp.
+        self._schedule_index = None  # Cached index_schedules(self.schedule_records) when ref unchanged.
+        self._schedule_index_src = None
+        self._bound_schedules_cache = {}  # (chat, topic, id(records), len(records)) -> bound schedules in this look.
         self.pinned = {}  # This look's 置顶 of the chat (core/topic_pins.py read): topic id -> when it was pinned.
         self.ended = {}  # This look's 终结 of the chat (core/web_ended.py): topic id -> end record.
         self.active_councils = set()  # Topics with an active multi-model council, read once per look.
@@ -1341,9 +1351,14 @@ class Collector:
         with self.shared.lock:
             if topic in self.shared.starters:
                 return self.shared.starters[topic]
-        records = sorted(topic_job_records(state, topic, chat_id=chat, readonly=True), key=board_read.job_number)
-        found = next((str(record.get("sender_id") or "") for record in records if record.get("sender_id")), "")
-        if records:
+        # Oldest first, from the archive too: a group's topic back after a month has its first turn there (core/jobs.py topic_turns).
+        seen, found = False, ""
+        for record in topic_turns(state, topic, oldest_first=True, chat_id=chat):
+            seen = True
+            if record.get("sender_id"):
+                found = str(record["sender_id"])
+                break
+        if seen:
             with self.shared.lock:
                 self.shared.starters[topic] = found
         return found
@@ -1414,7 +1429,7 @@ class Collector:
         chat = self.chat_for(topic, chat)  # A group's topic is read in its group (data contract v61).
         # As the store keeps them, not copies: a build only reads its records (the tests' readonly guard holds it to that), and a
         # running lead with hundreds of them is built every second (12-09: their copies were 6 % of the Bridge's CPU).
-        records = sorted(topic_job_records(state, topic, chat_id=chat, readonly=True), key=board_read.job_number)
+        records = topic_window(state, topic, chat_id=chat)
         self.at = topic
         inputs = self.inputs(state, chat, topic, records) if sent is not None else None
         if sent is not None and self.unchanged(topic, inputs, now, sent):
@@ -1624,23 +1639,13 @@ class Collector:
             for topic in self.fetched:  # A 直答话题 opened outside the owner's chats that the page fetched: read in its own chat.
                 outside = "" if topic in jobs else self.outside_of(topic)
                 if outside:
-                    jobs[topic] = sorted(topic_job_records(state, topic, chat_id=outside, readonly=True), key=board_read.job_number)
+                    jobs[topic] = topic_window(state, topic, chat_id=outside)
             # A pinned topic stays on the page however long it has been quiet (置顶, core/topic_pins.py), and so does one the page
             # fetched back: not only the TOPIC_DAYS ones. Daily job archiving keeps their newest TURNS_KEPT in jobs/; one whose jobs
-            # all left before it was pinned or fetched (or before a release that brings them back at 取回) has them revived here.
-            missing = [topic for topic in sorted({*self.pinned, *self.fetched}) if not jobs.get(topic)]
-            if missing:
-                for topic in missing:
-                    try:
-                        if job_archive.revive_topic(state, topic):
-                            chat_id = self.chat_for(topic, chat)
-                            revived = sorted(topic_job_records(state, topic, chat_id=chat_id, readonly=True),
-                                             key=board_read.job_number)
-                            if revived:
-                                jobs[topic] = revived
-                    except OSError as exc:
-                        if self.log is not None:
-                            self.log(f"web sync revive kept topic {topic[:12]} failed: {type(exc).__name__}")
+            # all left before it was pinned or fetched has them read where they are (topic_window), none moved back.
+            for topic in sorted({*self.pinned, *self.fetched}):
+                if not jobs.get(topic) and (found := topic_window(state, topic, chat_id=self.chat_for(topic, chat))):
+                    jobs[topic] = found
             # so does one the page fetched back from the 历史话题目录 (topic_fetch, core/web_sync.py fetched).
             self.pass_left = [topic for topic, records_ in jobs.items()
                               if topic in skip or topic in self.pinned or topic in self.fetched or self.recent(records_, now)]
@@ -1652,6 +1657,7 @@ class Collector:
             for topic, (chat_id, at) in job_archive.topics_of(state, {chat, *self.scope}).items():
                 if topic not in jobs and not is_butler_topic(topic, chat_id) and not collab.is_channel(topic):
                     self.archived[topic] = at
+            self.deletable = None if self.shared.scope_known else {("topic", topic) for topic in (*jobs, *self.archived)}
             # The topics only that pass looks at: once it ends they are forgotten as pushed, so the next pass does not delete them.
             self.backfill_extra = {("topic", topic) for topic in jobs if topic not in self.pass_left} if backfill else set()
             self.pass_left += [key for _, key in sorted(self.backfill_extra)]
@@ -1693,8 +1699,11 @@ class Collector:
                 family_kept = {("topic", topic) for topic in (*family, *known_leads)} & self.shared.pushed_topics
                 # A topic left out (its read stuck) is still on the page, and so is one the quick look builds: not deleted.
                 seen = self.shared.pass_seen | family_kept | {("topic", topic) for topic in out | skip | set(self.fetched)}
-                deleted += [{"type": kind, "key": key} for kind, key in sorted(self.shared.pushed_topics - seen)]
-                self.shared.pushed_topics = seen - self.backfill_extra
+                gone = self.shared.pushed_topics - seen
+                if self.deletable is not None:
+                    gone &= self.deletable
+                deleted += [{"type": kind, "key": key} for kind, key in sorted(gone)]
+                self.shared.pushed_topics = (self.shared.pushed_topics - gone | seen) - self.backfill_extra
                 for topic in [topic for topic in self.shared.prints if ("topic", topic) not in self.shared.pushed_topics]:
                     del self.shared.prints[topic]  # Deleted, or only a backfill looked at it: its next build is a whole one.
                 current = set(self.collab_now)
@@ -1726,6 +1735,7 @@ class Collector:
         self.active_councils = core_council.active_topic_ids(state)
         self.active_subagents = core_subagents.active_topic_ids(state)
         revisits_on = revisits.enabled()
+        schedules_on = schedules.enabled()
         owner_send_on = owner_send.enabled()
         proposals_on = project_proposals.enabled()
         self._owner_send_on = owner_send_on
@@ -1735,7 +1745,7 @@ class Collector:
             self._menu_rev_ref = menu
             self._menu_rev_val = web_sync.rev(menu)
         look_key = (
-            projects.enabled(), proposals_on, revisits_on, owner_send_on,
+            projects.enabled(), proposals_on, revisits_on, schedules_on, owner_send_on,
             turn_source.enabled(), pins.laid(), self.images is not None, self._menu_rev_val,
             self.shared.page_figures, self.shared.page_ui, self.shared.page_canvas, self.shared.page_canvas_native,
         )
@@ -1744,6 +1754,11 @@ class Collector:
             self.look_rev = web_sync.rev(list(look_key))
         self.later = self.folder(Path(state) / revisits.FOLDER, stamps_by_name) if revisits_on else {}
         self.bg_files = self.folder(Path(state) / bg.FOLDER, stamps_by_name)
+        self.schedule_records = self.folder(Path(state) / schedules.FOLDER, schedule_records_from_files) if schedules_on else {}
+        if self.schedule_records is not self._schedule_index_src:
+            self._schedule_index_src = self.schedule_records
+            self._schedule_index = index_schedules(self.schedule_records) if self.schedule_records else None
+        self._bound_schedules_cache.clear()
         self.drafts = self.folder(owner_send_records.folder(state), drafts_by_topic) if owner_send_on else {}
         self._later_ready = True
         pool_stamp = file_stamp(butler_settings.path(state))  # Read again only when main-thread.json changed.
@@ -1861,6 +1876,24 @@ class Collector:
         self._state_stores = (key, jobs_store, q_store)
         return jobs_store, q_store
 
+    def _bound_schedules(self, topic: str, records: list, chat: str) -> list[dict]:
+        """Indexed, per-look cached ``bound_schedules_of`` for ``inputs``, ``hot_inputs``, and ``topic_items``."""
+        if not self.schedule_records or not topic or topic == butler_topic_id(chat):
+            return []
+        if self.schedule_records is not self._schedule_index_src:
+            self._schedule_index_src = self.schedule_records
+            self._schedule_index = index_schedules(self.schedule_records)
+            self._bound_schedules_cache.clear()
+        key = (chat, topic, id(records), len(records))
+        cached = self._bound_schedules_cache.get(key)
+        if cached is not None:
+            return cached
+        bound = bound_schedules_of(self.schedule_records, topic, records, chat, index=self._schedule_index)
+        if len(self._bound_schedules_cache) > 4096:
+            self._bound_schedules_cache.clear()
+        self._bound_schedules_cache[key] = bound
+        return bound
+
     def inputs(self, state, chat, topic, records):
         """What ``topic``'s items are built from (``topic_items``), as cheaply as it can be read: its job and question
         store stamps (no record copy or JSON rev), a stat of each file of its own the build reads (history.jsonl,
@@ -1931,6 +1964,10 @@ class Collector:
             topic in self.unseen,
             self.later.get(topic),
             (bg_stamp, int(self.now // BG_STAT_SECONDS)) if bg_stamp else None,
+            tuple(
+                (s["id"], s["enabled"], s["next_at"], s.get("running", False), s["rule_text"], s["title"], s.get("paused_why", ""))
+                for s in self._bound_schedules(topic, records, chat)
+            ) if self.schedule_records else (),
             self.drafts.get(topic),
             self._handover_rev(topic),
             self.pinned.get(topic),
@@ -1995,6 +2032,7 @@ class Collector:
                              self.board.get(topic, "") if self.board is not None else None, topic in self.unseen,
                              self.later.get(topic),
                              (self.bg_files.get(topic), int(self.now // BG_STAT_SECONDS)) if self.bg_files.get(topic) else None,
+                             self._bound_schedules(topic, records, chat) if self.schedule_records else None,
                              self.drafts.get(topic),
                              self._handover_rev(topic),
                              self.pinned.get(topic), self.look_rev,
@@ -2402,6 +2440,10 @@ class Collector:
                 bg_rows = bg_commands_of(state, topic, now=now)
                 if bg_rows:
                     body["bg_commands"] = bg_rows
+            if self.schedule_records:
+                bound = self._bound_schedules(topic, records, chat)
+                if bound:
+                    body["bound_schedules"] = bound
         # The page drops this topic's turns past it (data contract v12): a turn pushed as running at count + 1 whose answer came in
         # at a lower seq (the answer's row and a stale "running" row of the same task) was never replaced,
         # so the 专项报告 counted that task's tokens twice and drew it as still running.
@@ -2881,9 +2923,27 @@ class Collector:
 
     def _tail_turn(self, ctx: _TurnCtx, total: int, job, rows, wakes) -> dict | None:
         """Build the single trailing live, failed, unstarted, or launch-wait turn after settled history entries, or None."""
+        def _trigger_text_for(target_job) -> str:
+            if not target_job or not rows:
+                return ""
+            target_mid = str(target_job.get("message_id") or "")
+            for row in reversed(rows[-6:]):
+                if row.get("role") != "user":
+                    continue
+                row_mid = str(row.get("message_id") or "")
+                if target_mid and row_mid == target_mid:
+                    return str(row.get("content") or "")
+            last_row = rows[-1]
+            if not target_mid and last_row.get("role") == "user" and not last_row.get("message_id"):
+                return str(last_row.get("content") or "")
+            return ""
+
         if job is not None:
             cp = ctx.live_checkpoint if job is ctx.live_record else None
             live_item = self.live_turn(ctx.state, ctx.topic, total + 1, job, wakes, ctx.now, butler=ctx.butler, checkpoint=cp)
+            trigger = _trigger_text_for(job)
+            if trigger:
+                web_turns.put_source(live_item, job, trigger_text=trigger)
             self.mark_collab(live_item, job.get("message_id"))
             return live_item
         latest = ctx.latest
@@ -2897,7 +2957,7 @@ class Collector:
             if fail:  # A stop the owner did not make (官方拒绝, a guard) did not succeed either (data contract v10).
                 ended["failure"], ended["status"] = fail, "failed"
             self.room_fields(ctx.state, ended, latest, butler=ctx.butler, lead=ctx.project is not None)
-            web_turns.put_source(ended, latest)
+            web_turns.put_source(ended, latest, trigger_text=_trigger_text_for(latest))
             self.mark_collab(ended, latest.get("message_id"))
             return ended
         if (ctx.records and ctx.records[-1].get("status") == "cancelled" and ctx.records[-1].get("never_started")
@@ -2984,16 +3044,36 @@ class Collector:
         tail_referenced = False
         now_val = ctx.now or time.time()
         next_due_at = math.inf
+        wake_by_mid: dict[str, dict] = {}
+        prev_owner_wake: tuple[str, dict] | None = None
         for seq, (at, data, entry_job) in enumerate(entries, 1):
             if seqs is not None and entry_job is not None and data.get("role") == "agent":
                 seqs[str(entry_job.get("job_id") or "")] = seq
             if entry_job is not None and entry_job.get("status") not in ENDED:
                 tail_referenced = True
+            if data.get("role") == "owner":
+                owner_wake = data.get("auto_wake")
+                owner_mid = str(data.get("message_id") or "")
+                if isinstance(owner_wake, dict):
+                    if owner_mid:
+                        wake_by_mid[owner_mid] = owner_wake
+                    prev_owner_wake = (owner_mid, owner_wake)
+                else:
+                    prev_owner_wake = None
             if seq <= total - TURNS_KEPT:
                 continue
             turn = {"topic_key": ctx.topic, "seq": seq, **data}
             self.dress(ctx.state, ctx.topic, turn, entry_job, recent=seq > total - EXTRA_TURNS, before=before, wakes=wakes,
                        butler=ctx.butler, lead=ctx.project is not None)
+            if turn.get("role") == "agent":
+                if turn.get("auto") and entry_job is not None:
+                    job_mid = str(entry_job.get("message_id") or "")
+                    matched_wake = wake_by_mid.get(job_mid) if job_mid else None
+                    if matched_wake is None and prev_owner_wake is not None and (not job_mid or not prev_owner_wake[0] or prev_owner_wake[0] == job_mid):
+                        matched_wake = prev_owner_wake[1]
+                    if matched_wake is not None:
+                        turn["auto_wake"] = dict(matched_wake)
+                prev_owner_wake = None
             if entry_job is not None and turn.get("role") == "agent":
                 ak = (job_key(entry_job.get("message_id"), entry_job.get("job_id")), str(entry_job.get("updated_at")))
                 artifact_cache_keys.append(ak)
@@ -4436,6 +4516,119 @@ def _ask_records_from_files(files) -> list:
     return out
 
 
+def schedule_records_from_files(files) -> dict:
+    """Load valid schedule JSON records indexed by schedule id."""
+    out: dict[str, dict] = {}
+    for file in files:
+        record = read_object(file)
+        sid = str(record.get("id") or "") if isinstance(record, dict) else ""
+        if sid and schedules.ID.fullmatch(sid):
+            out[sid] = record
+    return out
+
+
+BOUND_SCHEDULES_MAX = 8
+SCHEDULE_RUNS_CHECKED = 10
+
+
+def _schedule_entry_base(rec: dict) -> tuple[dict, frozenset[str]]:
+    """Precompute static display fields and recent run message ids for one schedule record."""
+    current = rec.get("current") if isinstance(rec.get("current"), dict) else {}
+    runs = [r for r in (rec.get("runs") or [])[:SCHEDULE_RUNS_CHECKED] if isinstance(r, dict)]
+    sched_mids = frozenset(
+        m for m in ({str(current.get("message") or "")} | {str(r.get("message") or "") for r in runs}) if m
+    )
+    rule = rec.get("rule") if isinstance(rec.get("rule"), dict) else {}
+    enabled = bool(rec.get("enabled"))
+    next_raw = rec.get("next_at") if enabled else None
+    next_at = round(float(next_raw)) if isinstance(next_raw, (int, float)) and not isinstance(next_raw, bool) and next_raw > 0 else None
+    rule_text = ""
+    if rule and rule.get("every") and rule.get("at") is not None:
+        try:
+            rule_text = schedules.text(rule)
+        except (KeyError, TypeError, ValueError):
+            rule_text = ""
+    entry: dict = {
+        "id": str(rec["id"]),
+        "title": cut(rec.get("title") or "", 60),
+        "rule_text": rule_text,
+        "enabled": enabled,
+        "next_at": next_at,
+    }
+    paused = cut(rec.get("paused_why") or "", 120)
+    if paused:
+        entry["paused_why"] = paused
+    return entry, sched_mids
+
+
+def index_schedules(schedule_records: dict) -> dict:
+    """Pre-index schedule records by ``(chat, topic)`` and ``(chat, origin_message_id)`` for O(1) lookup per topic."""
+    by_topic: dict[tuple[str, str], list[str]] = {}
+    by_mid: dict[tuple[str, str], list[str]] = {}
+    bases: dict[str, tuple[dict, frozenset[str]]] = {}
+    for rec in schedule_records.values():
+        if not isinstance(rec, dict) or not rec.get("id"):
+            continue
+        sid = str(rec["id"])
+        chat_id = str(rec.get("chat_id") or "")
+        base_entry, sched_mids = _schedule_entry_base(rec)
+        bases[sid] = (base_entry, sched_mids)
+        topics_hit: set[str] = set()
+        target = rec.get("target")
+        if isinstance(target, dict) and target.get("kind") == "topic" and target.get("topic_id"):
+            topics_hit.add(str(target["topic_id"]))
+        current = rec.get("current") if isinstance(rec.get("current"), dict) else {}
+        if current.get("topic_id"):
+            topics_hit.add(str(current["topic_id"]))
+        for r in (rec.get("runs") or [])[:SCHEDULE_RUNS_CHECKED]:
+            if isinstance(r, dict) and r.get("topic_id"):
+                topics_hit.add(str(r["topic_id"]))
+        for tid in topics_hit:
+            by_topic.setdefault((chat_id, tid), []).append(sid)
+        for mid in sched_mids:
+            by_mid.setdefault((chat_id, mid), []).append(sid)
+    return {"by_topic": by_topic, "by_mid": by_mid, "bases": bases}
+
+
+def bound_schedules_of(schedule_records: dict, topic: str, records: list, chat: str, *, index: dict | None = None) -> list[dict]:
+    """Schedules deterministically associated with ``topic`` via explicit target, direct run topic_id, or handed-on origin."""
+    if not schedule_records or not topic or topic == butler_topic_id(chat):
+        return []
+    idx = index if index is not None else index_schedules(schedule_records)
+    matched_ids: set[str] = set(idx["by_topic"].get((chat, topic), ()))
+    by_mid = idx["by_mid"]
+    if by_mid:
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            mid = str(turn_source.origin(rec).get("message_id") or "")
+            if mid:
+                sids = by_mid.get((chat, mid))
+                if sids:
+                    matched_ids.update(sids)
+    if not matched_ids:
+        return []
+    running_mids = {
+        str(turn_source.origin(r).get("message_id") or "")
+        for r in records
+        if isinstance(r, dict) and r.get("status") in NOT_ENDED
+    }
+    running_mids.discard("")
+    matched: list[dict] = []
+    bases = idx["bases"]
+    for sid in matched_ids:
+        base_pair = bases.get(sid)
+        if base_pair is None:
+            continue
+        base_entry, sched_mids = base_pair
+        entry = dict(base_entry)
+        if running_mids and sched_mids and (running_mids & sched_mids):
+            entry["running"] = True
+        matched.append(entry)
+    matched.sort(key=lambda item: (not item["enabled"], item["next_at"] if item["next_at"] is not None else math.inf, item["id"]))
+    return matched[:BOUND_SCHEDULES_MAX]
+
+
 def _ask_settled(record: dict, now: float, done_jobs: set | None = None) -> bool:
     """Whether a handover record can no longer emit a changing live_receipt."""
     if str(record.get("state") or "") != "sent":
@@ -4875,7 +5068,8 @@ def draft_view(row: dict) -> dict:
 
 
 def later_and_drafts(state, topic) -> dict:
-    """A topic's ``revisit`` {at, what, set_at, running}: its 定时回看 (core/revisits.py, COVEY_REVISIT=1, state pending or, ``running``, fired: Covey's turn is out), and its
+    """A topic's ``revisit`` {at, what, set_at, running, look?, round?, check?, hit?, note?}: its 定时回看
+    (core/revisits.py, COVEY_REVISIT=1, state pending or, ``running``, fired: Covey's turn is out), and its
     ``owner_send``: the active 代发 drafts (drafted / choose / unsent / sending, plus recent uncertain within 24 h) with full
     web-confirmation fields (data contract v79), newest first, at most DRAFTS_SHOWN. {} for neither."""
     out = {}
@@ -4885,8 +5079,54 @@ def later_and_drafts(state, topic) -> dict:
         # shown; the Bridge's thread removes it).
         if (found.get("state") in (revisits.PENDING, revisits.FIRED) and isinstance(found.get("due_at"), (int, float))
                 and revisit_rules.may_revisit(state, topic, str(found.get("chat_id") or ""))):
-            out["revisit"] = {"at": round(found["due_at"]), "what": revisits.shown_look(found)[:200],
-                              "set_at": found.get("set_at"), "running": found.get("state") == revisits.FIRED}
+            what = cut(revisits.shown_look(found), 200)
+            revisit_item: dict = {
+                "at": round(found["due_at"]),
+                "what": what,
+                "set_at": found.get("set_at"),
+                "running": found.get("state") == revisits.FIRED,
+            }
+            raw_look = cut(found.get("look") or "", 200)
+            if raw_look and raw_look != what:
+                revisit_item["look"] = raw_look
+            round_raw = found.get("round")
+            if isinstance(round_raw, int) and not isinstance(round_raw, bool) and round_raw > 1:
+                revisit_item["round"] = round_raw
+            check_raw = found.get("check")
+            if isinstance(check_raw, dict) and check_raw.get("run"):
+                every_raw = check_raw.get("every")
+                every_min = int(every_raw) if isinstance(every_raw, int) and not isinstance(every_raw, bool) and every_raw > 0 else revisit_checks.EVERY_DEFAULT
+                check_item: dict = {
+                    "every": every_min,
+                    "when": "changed" if check_raw.get("when") == revisit_checks.CHANGED else revisit_checks.OK,
+                    "run_text": cut(no_paths(history_index.scrub(revisit_checks.shown(check_raw["run"], 2000))), 160),
+                    "runs": int(check_raw.get("runs") or 0),
+                    "errors": int(check_raw.get("errors") or 0),
+                }
+                next_raw = check_raw.get("next_at")
+                if isinstance(next_raw, (int, float)) and not isinstance(next_raw, bool) and next_raw > 0:
+                    check_item["next_at"] = round(float(next_raw))
+                last_raw = check_raw.get("last")
+                if isinstance(last_raw, dict) and isinstance(last_raw.get("at"), (int, float)) and last_raw["at"] > 0:
+                    check_item["last"] = {
+                        "at": round(float(last_raw["at"])),
+                        "found": str(last_raw.get("found") or ""),
+                        "said": cut(no_paths(history_index.scrub(str(last_raw.get("said") or ""))), 120),
+                    }
+                revisit_item["check"] = check_item
+            hit_raw = found.get("hit")
+            if isinstance(hit_raw, dict) and hit_raw.get("why"):
+                hit_item: dict = {
+                    "why": str(hit_raw["why"]),
+                    "said": cut(no_paths(history_index.scrub(str(hit_raw.get("said") or ""))), 120),
+                }
+                if isinstance(hit_raw.get("at"), (int, float)) and not isinstance(hit_raw.get("at"), bool) and hit_raw["at"] > 0:
+                    hit_item["at"] = round(float(hit_raw["at"]))
+                revisit_item["hit"] = hit_item
+            note_raw = cut(found.get("note") or "", 120)
+            if note_raw:
+                revisit_item["note"] = note_raw
+            out["revisit"] = revisit_item
     if owner_send.enabled():
         now = time.time()
         drafts = []
@@ -4929,7 +5169,7 @@ def bg_commands_of(state, topic, now=None) -> list[dict]:
             log_act["size_bytes"] = int(act.size_bytes)
             if act.mtime is not None:
                 log_act["mtime"] = round(float(act.mtime), 1)
-        cmd_text = " ".join(web_images.scrub(item.command_text or " ".join(item.command)).split())
+        cmd_text = " ".join(web_images.scrub(history_index.scrub(item.command_text or " ".join(item.command))).split())
         if len(cmd_text) > BG_CMD_CHARS:
             cmd_text = cmd_text[:BG_CMD_CHARS - 1] + "…"
         log_path = web_images.scrub(item.log_path).strip()
@@ -4954,6 +5194,14 @@ def bg_commands_of(state, topic, now=None) -> list[dict]:
             entry["rc"] = int(item.rc)
         if item.end_reason:
             entry["end_reason"] = str(item.end_reason)
+        if item.timeout_hook_seconds and item.timeout_hook_seconds > 0:
+            entry["timeout_hook_seconds"] = int(item.timeout_hook_seconds)
+        if item.hook_count and item.hook_count > 0:
+            entry["hook_count"] = int(item.hook_count)
+        if item.last_hook_at is not None and item.last_hook_at > 0:
+            entry["last_hook_at"] = round(float(item.last_hook_at))
+        if item.hook_due_at is not None and item.hook_due_at > 0:
+            entry["hook_due_at"] = round(float(item.hook_due_at))
         rows.append(entry)
     return rows
 

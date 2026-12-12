@@ -900,6 +900,100 @@ class AntigravityTests(unittest.TestCase):
         self.assertEqual((result.is_error, result.outcome.error_code), (True, "server_fault"))
         self.assertIn("NOT_FOUND", result.backend_said)
 
+    def test_a_bare_invalid_argument_midway_goes_on_once_then_ends_the_turn_unretried(self):
+        """2026-12-12: the fifth model request of a lead's turn ended INVALID_ARGUMENT (code 400) with no reason, its
+        answer already streaming; the turn failed root_failed and its conversation of 3000 steps was left. One such
+        request lost goes on once in the same conversation, the model told what came back; a second ends the turn as
+        root_failed, which nothing retries later (each retry would send the whole context again), and its card has the
+        failed request's error_id."""
+        result, events, runs = self.run_watched("bare-400")
+        self.assertFalse(result.is_error, result.text)
+        self.assertEqual((result.text, result.session_id), ("完成", SID))
+        self.assertEqual(len(runs), 2)
+        self.assertEqual(runs[1]["argv"][runs[1]["argv"].index("--conversation") + 1], SID)
+        message = json.loads(runs[1]["stdin"])["message"]["content"]
+        self.assertTrue(message.startswith("（刚才那次模型请求被 Antigravity 的服务端回了 INVALID_ARGUMENT（400，没说原因）"),
+                        message)
+        notes = [d["text"] for k, d in events if k == "progress_note" and d.get("id") == "agy-lost-1"]
+        self.assertEqual(notes, ["Antigravity 服务端对一次模型请求回了 INVALID_ARGUMENT（400，没说原因），在同一个会话里接着做"])
+        (self.root / "record.json.all").unlink()
+        result, _events, runs = self.run_watched("bare-400-always")
+        self.assertEqual(len(runs), 2)
+        self.assertEqual((result.is_error, result.outcome.error_code), (True, "root_failed"))
+        self.assertEqual(result.backend_error_id, "6105fd4f-0000-4000-8000-000000000000-3017")
+        self.assertIn("INVALID_ARGUMENT", result.backend_said)
+
+    def test_only_a_400_that_names_no_reason_counts_as_a_request_lost(self):
+        """The bare sentence alone, as agy wrote it on 2026-12-12 (its ``error:`` line with "(response may be truncated)",
+        its AGY_ERROR's short_error, its result's error), and only once the conversation began and not at a stop. A 400
+        that names its reason would fail again as it is and stays what it was: a tool's schema (T839, 11-26), a context
+        over the window (11-30), a region (11-23), a file type a gateway refused (12-11)."""
+        from types import SimpleNamespace
+        from covey.backends.agy.errors import BARE_400, error_id, lost_midway, outcome
+        error = "INVALID_ARGUMENT (code 400): Request contains an invalid argument."
+        stderr = (f"error: {error} (response may be truncated)\n"
+                  f'AGY_ERROR: {{"short_error":"{error}","status":"INVALID_ARGUMENT","error_code":400,"code_kind":"http",'
+                  '"retryable":false,"error_id":"6105fd4f-a282-440a-954d-0e9139635948-3017"}')
+        running, stopped = threading.Event(), threading.Event()
+        stopped.set()
+        midway = SimpleNamespace(result={"status": "ERROR", "error": error}, invalid=False, sid=SID)
+        self.assertEqual(lost_midway(midway, stderr), BARE_400)
+        self.assertEqual(outcome(midway, 0, stderr, running), ("failed", "root_failed"))  # Not a fault retried later.
+        self.assertEqual(error_id(stderr), "6105fd4f-a282-440a-954d-0e9139635948-3017")
+        self.assertEqual(lost_midway(SimpleNamespace(result={"status": "ERROR", "error": ""}, invalid=False, sid=SID),
+                                     stderr), BARE_400)  # Said on stderr alone.
+        self.assertEqual(lost_midway(SimpleNamespace(result=None, invalid=False, sid=None), stderr), "")
+        named = {
+            "schema": "INVALID_ARGUMENT (code 400): * GenerateContentRequest.tools[0].function_declarations[27]"
+                      ".parameters.properties[items].items.properties[waiting_on].enum[1]: cannot be empty",
+            "window": "INVALID_ARGUMENT (code 400): The input token count (1088617) exceeds the maximum number of tokens "
+                      "allowed (1048576).",
+            "region": "FAILED_PRECONDITION (code 400): User location is not supported for the API use.",
+            "file type": "INVALID_ARGUMENT (code 400): Upstream error (400): {\"error\":{\"code\":\"InvalidParameter\","
+                         "\"message\":\"Unsupported mime_type 'video/mp4' in document content.\"}}",
+            "more after it": "INVALID_ARGUMENT (code 400): Request contains an invalid argument. tools[3].name: bad",
+            "beside a named one": f"{error}\nINVALID_ARGUMENT (code 400): * GenerateContentRequest.contents: empty",
+        }
+        for why, words in named.items():
+            with self.subTest(why=why):
+                rows = SimpleNamespace(result={"status": "ERROR", "error": words}, invalid=False, sid=SID)
+                said = f"error: {words.splitlines()[0]} (response may be truncated)"
+                self.assertEqual(lost_midway(rows, said), "")
+                self.assertNotEqual(outcome(rows, 0, said, running)[1], "server_fault")
+
+    def test_an_upstream_error_400_is_no_server_fault(self):
+        """2026-12-11: a gateway's "Upstream error (400)" (its upstream refused a .mp4 the model read) was read as a
+        server fault for "stream error" in "Upstream error" and queued for an automatic retry that would send it again.
+        A stream's own error stays a fault."""
+        from types import SimpleNamespace
+        from covey.backends.agy.errors import error_code, outcome
+        said = ('error: Upstream error (400): {"error":{"code":"InvalidParameter","message":"{\\"error\\":{\\"message\\":'
+                '\\"Unsupported mime_type \'video/mp4\' in document content.\\",\\"code\\":\\"invalid_request\\"}}",'
+                '"param":"","type":"BadRequest"}} (response may be truncated)')
+        rows = SimpleNamespace(result={"status": "ERROR", "error": ""}, invalid=False, sid=SID)
+        self.assertEqual(outcome(rows, 0, said, threading.Event()), ("failed", "root_failed"))
+        for fault in ("stream error: stream ID 5; INTERNAL_ERROR", "http2: stream closed", "upstream stream error"):
+            with self.subTest(fault=fault):
+                self.assertEqual(error_code(fault), "server_fault")
+
+    def test_a_long_agy_error_line_keeps_its_end_in_the_log(self):
+        """An AGY_ERROR whose short_error is long (a gateway's whole JSON) lost its retryable and error_id to the log's
+        400 characters (2026-12-11): its middle gives way, marked, and its end stays."""
+        from covey.app.turns.runs import log_backend_failure
+        from covey.backends.agy.errors import stderr_lines
+        line = ('AGY_ERROR: {"short_error":"INVALID_ARGUMENT (code 400): Upstream error (400): ' + "x" * 600 + '",'
+                '"status":"INVALID_ARGUMENT","error_code":400,"code_kind":"http","retryable":false,'
+                '"error_id":"5b2fbc50-9a0e-4c1d-8b5e-1f2a3b4c5d6e-3017"}')
+        [kept] = stderr_lines(line)
+        self.assertTrue(kept.startswith('AGY_ERROR: {"short_error":"INVALID_ARGUMENT (code 400)'), kept)
+        self.assertTrue(kept.endswith('"retryable":false,"error_id":"5b2fbc50-9a0e-4c1d-8b5e-1f2a3b4c5d6e-3017"}'), kept)
+        self.assertIn("中间省略", kept)
+        self.assertLess(len(kept), 440)
+        logged = []
+        log_backend_failure(logged.append, 7, {"status": "failed", "code": "root_failed", "stderr": [kept, "y" * 900]})
+        self.assertIn(f"backend stderr job=#7 | {kept}", logged)  # Already bounded: as it is.
+        self.assertTrue(logged[-1].endswith("y" * 120) and "中间省略" in logged[-1], logged[-1])
+
     def test_a_subagent_lost_to_not_found_is_sent_again_once(self):
         """agy ends a subagent whose request comes back NOT_FOUND and never sends it again (2026-12-11): the turn's rules
         say to send the same task once more, then go on without it and say so."""
@@ -1990,6 +2084,70 @@ class EagerNamesTests(unittest.TestCase):
         # Skipped, it takes none of the room: the three small ones fill it exactly.
         self.assertEqual(home.eager_names(tools, home.tool_size(small("a")) * 3), ["a", "b", "c"])
         self.assertEqual(home.eager_names(tools, 0), [])
+
+
+class ToolListTests(unittest.TestCase):
+    """2026-12-12: the Bridge's server listed nothing before a lead's turn (it took longer than LIST_SECONDS, said
+    nowhere), so all 23 of its tools were lazy; the model called one by its name, got "unknown tool" and went round
+    through call_mcp_tool. A server that does not list its tools is said in the log, and has the ones it listed last
+    with the same command and environment, a new job's key or not."""
+
+    TOOLS = [{"name": "project_checklist", "description": "清单", "inputSchema": {"type": "object"}},
+             {"name": "project_topic_start", "description": "开话题", "inputSchema": {"type": "object"}}]
+
+    def server(self, job, release="/absolute/release-a"):
+        from covey.core import env as cenv
+        env = {"COVEY_PROJECT_LEAD": "p1"}
+        cenv.put(env, "COVEY_BUTLER_JOB", job)
+        return {"mcpServers": {"bridge": {"command": "python3", "args": ["-B", f"{release}/bin/covey_butler_mcp.py"],
+                                          "env": env}}}
+
+    def listing(self):
+        answer = json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"tools": self.TOOLS}})
+        return subprocess.CompletedProcess([], 0, stdout=answer + "\n", stderr="")
+
+    def test_a_server_that_does_not_list_its_tools_in_time_has_the_ones_it_listed_last(self):
+        from covey.backends.agy import home
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / home.KEPT_DIR
+            with mock.patch.object(home.subprocess, "run", return_value=self.listing()):
+                servers, listed = home.agy_servers(self.server("main-1"), {}, role_scope="lead", cache=cache)
+            self.assertEqual(listed["bridge"], ["project_checklist", "project_topic_start"])
+            self.assertEqual(len(list(cache.glob("*.json"))), 1)
+            slow = subprocess.TimeoutExpired(["python3"], home.LIST_SECONDS)
+            with mock.patch.object(home.subprocess, "run", side_effect=slow), \
+                    self.assertLogs("covey.backends.agy.home", level="WARNING") as logs:
+                again, listed = home.agy_servers(self.server("main-2"), {}, role_scope="lead", cache=cache)
+            said = "\n".join(logs.output)
+            self.assertIn("agy MCP server bridge listed no tools before the turn (no answer in 10 s)", said)
+            self.assertIn("its 2 tools as it listed them last", said)
+            self.assertEqual(listed["bridge"], ["project_checklist", "project_topic_start"])
+            self.assertEqual(again["bridge"]["tools"], servers["bridge"]["tools"])
+            self.assertTrue(again["bridge"]["tools"])
+            # Another release is another command: nothing of the old one's, said so.
+            with mock.patch.object(home.subprocess, "run", side_effect=slow), \
+                    self.assertLogs("covey.backends.agy.home", level="WARNING") as logs:
+                other, listed = home.agy_servers(self.server("main-3", "/absolute/release-b"), {}, role_scope="lead",
+                                                 cache=cache)
+            self.assertIn("none kept: its tools are all lazy this turn", "\n".join(logs.output))
+            self.assertEqual((listed["bridge"], other["bridge"].get("tools")), ([], None))
+
+    def test_a_server_that_ends_without_listing_says_its_exit_code_and_first_line_of_stderr(self):
+        from covey.backends.agy import home
+        broken = subprocess.CompletedProcess([], 1, stdout="", stderr="\nImportError: no module named covey\nmore\n")
+        with mock.patch.object(home.subprocess, "run", return_value=broken):
+            with self.assertRaises(home.Unlisted) as raised:
+                home.listed_tools({"command": "python3", "args": []}, {})
+        self.assertIn("exit code 1", str(raised.exception))
+        self.assertIn("stderr: ImportError: no module named covey", str(raised.exception))
+        with mock.patch.object(home.subprocess, "run", side_effect=FileNotFoundError(2, "No such file")):
+            with self.assertRaises(home.Unlisted) as raised:
+                home.listed_tools({"command": "missing", "args": []}, {})
+        self.assertIn("not started", str(raised.exception))
+        # A server that lists no tools at all did list them.
+        empty = subprocess.CompletedProcess([], 0, stdout=json.dumps({"id": 2, "result": {"tools": []}}) + "\n", stderr="")
+        with mock.patch.object(home.subprocess, "run", return_value=empty):
+            self.assertEqual(home.listed_tools({"command": "python3", "args": []}, {}), [])
 
 
 class AccountHomeCacheKeyTests(unittest.TestCase):

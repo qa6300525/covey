@@ -31,6 +31,8 @@ export const OP_EVENTS: readonly OpEvent[] = ['posted', 'lost', 'queued', 'timeo
 export const PENDING_OP_TTL_MS = 24 * 60 * 60 * 1000;
 /** 回执已确认（done）但服务端快照尚未对齐时的最长过渡保护时长 */
 export const DONE_HOLD_MS = 60_000;
+/** 已确认答题气泡在题已关且话题持续运行时等待回答轮次推回的最长过渡保护时长（10 分钟） */
+export const ANSWER_RUNNING_HOLD_MS = 10 * 60_000;
 
 /** Covey 已经下了结论（办好或拒收）：只认第一次，之后晚到、重复、乱序的回执都不再改它 */
 export const isVerdictPhase = (phase: PendingOpPhase): boolean => phase === 'done' || phase === 'failed';
@@ -89,11 +91,12 @@ export const isFailedPhase = (phase: PendingOpPhase): boolean => phase === 'fail
 type Timed = Pick<PendingOp, 'phase' | 'createdAt' | 'updatedAt' | 'doneAt'>;
 
 const doneAge = (op: Timed, nowMs: number): number => nowMs - (op.doneAt ?? op.updatedAt);
+const doneHoldMs = (extendedHold: boolean): number => (extendedHold ? ANSWER_RUNNING_HOLD_MS : DONE_HOLD_MS);
 
-/** 现在还叠不叠到视图上：办好的只再叠 DONE_HOLD_MS（等快照跟上），其余叠到 24 小时 */
-export function overlayFresh(op: Timed, nowMs: number): boolean {
+/** 现在还叠不叠到视图上：办好的默认再叠 DONE_HOLD_MS，答题运行中扩展上限为 ANSWER_RUNNING_HOLD_MS，其余叠到 24 小时 */
+export function overlayFresh(op: Timed, nowMs: number, extendedHold = false): boolean {
   if (!isOverlayPhase(op.phase)) return false;
-  if (op.phase === 'done') return doneAge(op, nowMs) < DONE_HOLD_MS;
+  if (op.phase === 'done') return doneAge(op, nowMs) < doneHoldMs(extendedHold);
   return nowMs - op.createdAt < PENDING_OP_TTL_MS;
 }
 
@@ -102,12 +105,12 @@ export function overlayFresh(op: Timed, nowMs: number): boolean {
  * pendingOps.ts 的 isConvergedBySnapshot、isConvergedByTurns）。
  * - 拒收、没送到的气泡对账不收，等你删掉或重发（过期另算，见 opExpired）；
  * - 发出去还没确认的，不到 24 小时、服务端也还没对上，一直留着，乐观状态不闪回；
- * - 办好的最多再留 DONE_HOLD_MS；服务端对上了马上收。
+ * - 办好的默认最多再留 DONE_HOLD_MS（1 分钟），题已关且话题仍在做的答题气泡放宽到 ANSWER_RUNNING_HOLD_MS（10 分钟）；服务端对上了马上收。
  */
-export function retainOp(op: Timed, nowMs: number, converged: boolean): boolean {
+export function retainOp(op: Timed, nowMs: number, converged: boolean, extendedHold = false): boolean {
   if (isFailedPhase(op.phase)) return true;
   if (nowMs - op.createdAt >= PENDING_OP_TTL_MS) return false;
-  if (op.phase === 'done' && doneAge(op, nowMs) >= DONE_HOLD_MS) return false;
+  if (op.phase === 'done' && doneAge(op, nowMs) >= doneHoldMs(extendedHold)) return false;
   return !converged;
 }
 

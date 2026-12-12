@@ -22,7 +22,9 @@ class FastPushAndLightPatchTest(WebCase):
         for kind in ("switch", "queue_edit", "recover", "stop"):
             self.assertIn(kind, app_web.PATCHES, f"{kind} should push topic patch before ack")
 
-    def test_answer_and_restore_push_question_and_topic_with_ack(self):
+    def test_answer_and_restore_push_only_the_question_with_ack_and_touch_the_topic(self):
+        """The page reads the question when it sees done; its topic, built from the network disk (the push before the ack
+        took 1.8 s at the median on 2026-12-12, 10.6 s at most, with it), goes up with the touch that starts beside the ack."""
         self.topic(lines=())
         self.sync.push_once(T0)
         token = "q" * 12
@@ -40,8 +42,7 @@ class FastPushAndLightPatchTest(WebCase):
         self.web.writes_acks = True
         self.sync.ack_items = True
 
-        # restore flips status back to pending; push_question must NOT filter it out,
-        # and do_op must bundle both question + topic on the ack.
+        # restore flips status back to pending; push_question must NOT filter it out.
         def fake_restore(ctx, chat, tok, event):
             write_json(q_path, {
                 "token": tok,
@@ -60,9 +61,12 @@ class FastPushAndLightPatchTest(WebCase):
         ack_items = self.web.ack_items[-1] if self.web.ack_items else []
         types = {it["type"] for it in ack_items}
         self.assertIn("question", types, f"restore must push open question with ack, got {ack_items}")
-        self.assertIn("topic", types, f"answer/restore must also push topic with ack, got {ack_items}")
+        self.assertNotIn("topic", types, f"the topic is the touch's to push, got {ack_items}")
         q_item = next(it for it in ack_items if it["type"] == "question")
         self.assertEqual(q_item["data"]["state"], "open")
+        self.assertIn(TOPIC, self.sync.touch_due)
+        self.assertGreater(self.sync.touch_once(T0 + 1), 0)
+        self.assertTrue(any(line.startswith("web op answer seq=1 touch=") for line in self.logs))
 
     def test_launch_pushes_new_topic_with_ack(self):
         self.sync.push_once(T0)

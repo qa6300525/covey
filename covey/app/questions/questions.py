@@ -23,7 +23,7 @@ from covey.app import butler_reactions
 from covey.app.project import project_approvals, project_context
 from covey.app.memory import memory_proof
 from covey.app.nodes import device_files
-from covey.app.card_lanes import after_ack, in_collecting
+from covey.app.card_lanes import after_ack, deferring, in_collecting
 from covey.core.turn_words import retry_hint
 from covey.app.turns.outbox import AUDIT_REFUSED_NOTE
 from covey.core.jobs import (find_job_record, list_job_records, settle_ended_job_questions,
@@ -499,16 +499,17 @@ class Questions:
         retried = original.get("policy_retry") if isinstance(original.get("policy_retry"), dict) else None
         # The answered task goes on as the task of whoever sent its message (app/access.py owner_turn).
         sender = str(original.get("sender_id") or "")
-        # Persist submitting before ack for concurrency idempotency; defer continuation and single settled repaint.
+        # Persist submitting before ack for concurrency idempotency; the continuation after it.
         self.answering.add(token)
-        if in_collecting():
-            # Under collecting(), primary follow-ups run before beside repaints so web push need not wait on Feishu cards.
-            after_ack(functools.partial(self._queue_continuation, ctx, chat, token, record, path, answers, feedback,
-                                        prior, title, retried, sender, **({"top": top} if top else {}), paint=False))
+        after_ack(functools.partial(self._queue_continuation, ctx, chat, token, record, path, answers, feedback,
+                                    prior, title, retried, sender, **({"top": top} if top else {}), paint=not in_collecting()))
+        if deferring():
+            # A click's card says the answer is saved and being sent right after the ack, beside the continuation: before the
+            # new turn is queued the answered task's record turns continued, a write in the jobs folder that waited 33 s on a
+            # busy network disk (2026-12-12), and the card used to stay as clicked all that time. The continuation then paints
+            # what came of it. A web answer's card is painted once, after its continuation (collecting() runs the follow-ups
+            # before the ``beside`` ones): the page folded the question at the click already.
             self.paint_later(ctx, path)
-        else:
-            after_ack(functools.partial(self._queue_continuation, ctx, chat, token, record, path, answers, feedback,
-                                        prior, title, retried, sender, **({"top": top} if top else {}), paint=True))
 
     def _device_message(self, ctx, chat, job, token, record, text, delivered):
         """(text, delivered) of an answer to a running task on a device with the files they name put there: the answer

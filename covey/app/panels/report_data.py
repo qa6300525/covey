@@ -1,4 +1,7 @@
-"""用量战报的数：从任务记录（jobs/ 和按月归档）和问题记录算出一期的脱敏快照，六个周期一次读完。
+"""用量战报的数：从任务记录（jobs/ 和按月归档）和问题记录算出一期的脱敏数，一次读完（``scan``）各期共用。
+
+v2 只有日报和近 7 天周报两期（``figures``、``report_day``，文末一节），只出大白话的数；下面说的六期快照（``snapshot``）
+是 v1 的，只留给网页战报工坊读，网页换到 v2 后连同 core/report_style.py 一起删。
 
 脱敏在源头：每条任务记录进来先投影成 ``Run``，只留时间、状态、步数、token 计数、引擎和模型这几样，话题、标题、原话、
 回复、路径和账号一律不读出来；引擎只认 Claude Code、Codex、Antigravity 三家，其余并成“其他引擎”；模型名去掉日期尾巴
@@ -41,11 +44,8 @@ from covey.core.state import epoch_seconds
 from covey.core.statuses import NOT_ENDED
 from covey.core.store import directory_store
 
+# compat: web UsageReportStudio (v1 six periods) until the v2 studio lands
 PERIODS = ("today", "yesterday", "week", "last_week", "7d", "30d")
-# 飞书 /report 和管家后面跟的周期写法。
-ALIASES = {"今日": "today", "今天": "today", "昨日": "yesterday", "昨天": "yesterday", "本周": "week", "这周": "week",
-           "上周": "last_week", "7天": "7d", "七天": "7d", "近7天": "7d", "30天": "30d", "近30天": "30d", "本月": "30d",
-           "一个月": "30d", **{name: name for name in PERIODS}}
 NIGHT_END = 7  # 凌晨按 0–7 点算。
 QUARTERS = 96
 MODEL_FLOOR = 0.002  # 占比不到 0.2% 的模型并进“其他模型”。
@@ -294,3 +294,117 @@ def snapshot(period, now, found) -> dict:
     }
     snap["facts"], snap["words"] = report_style.facts_words(snap)
     return snap
+
+
+# v2：日报和近 7 天周报 -----------------------------------------------------------------------------------------------
+
+V2_PERIODS = ("daily", "weekly_7d")
+WEEK_DAYS = 7
+MIN_DAY_HOURS = 1.0  # 日报：一天至少这么多工时才算能看的一期；今天实时不到这个数先看最近一天的收版。
+LOOKBACK_DAYS = 7  # 找最近一天收版最多往回看几天。
+# 极端值降级：凌晨不到 2 小时不提夜班，峰值不到 2 不提并行，连跑不到 2 天不提连跑。
+NIGHT_FLOOR, PEAK_FLOOR, STREAK_FLOOR = 2.0, 2, 2
+WEEKDAYS = "一二三四五六日"
+
+
+def clipped(run, start, end, now) -> tuple | None:
+    """一轮在 [start, end) 里跑的那一段；没跑过或不在这段里是 None。"""
+    if run.start is None:
+        return None
+    s, e = max(run.start, start), min(run.end if run.end is not None else now, end)
+    return (s, e) if e > s else None
+
+
+def hours_in(found, start, end, now) -> float:
+    return sum(e - s for s, e in filter(None, (clipped(run, start, end, now) for run in found.runs))) / 3600
+
+
+def report_day(now, found, live) -> tuple:
+    """日报看哪一天：(那天零点, 是不是今天实时, 退回的说明)。``live`` 看今天，今天不到 MIN_DAY_HOURS 就退回收版并说明；
+    收版是往回 LOOKBACK_DAYS 天里最近一个工时够数的完整天（周一早上看到的是上周五，不是没活的周日），都不够就是昨天。"""
+    today = local(now)
+    if live and hours_in(found, today, now, now) >= MIN_DAY_HOURS:
+        return today, True, ""
+    day = local(now, -1)
+    for back in range(1, LOOKBACK_DAYS + 1):
+        if hours_in(found, local(now, -back), local(now, 1 - back), now) >= MIN_DAY_HOURS:
+            day = local(now, -back)
+            break
+    return day, False, ("今天还不到 1 小时，先看最近一天的收版" if live else "")
+
+
+def figures(period, now, found, day=None) -> dict:
+    """v2 一期的数（数据契约见 assets/usage_report/v2/README.md）。``period`` 是 daily 时 ``day`` 是那天零点
+    （``report_day``）；weekly_7d 是到现在为止的近 7 天，刚用不满 7 天的从第一天有任务记录的那天起，少几天就是几天。
+
+    ``metrics`` 只有大白话的数：累计干活小时和折合工作日（8 小时一天）、峰值同时开动数和时刻、0–7 点睡后加班、完成轮次和
+    一次跑通率（做完 ÷（做完 + 停住了），主动停的不算）、每 N 轮问 1 次、主力工具占比（按工时）、连跑天数、最猛的一天。
+    ``hidden`` 是降级藏起来不提的几项，``series`` 是画图用的 24 小时、逐日和逐日逐时的工时。"""
+    if period == "daily":
+        start, end = day, min(local(day, 1), now)
+    else:
+        start, end = local(now, -(WEEK_DAYS - 1)), now
+        first = min(found.days, default="")
+        if first:
+            start = min(max(start, local(time.mktime(time.strptime(first, "%Y-%m-%d")) + 43200)), local(now))
+    midnights = [start]
+    while (midnight := local(start, len(midnights))) < end:
+        midnights.append(midnight)
+    starts = [local(midnight, 0, hour) for midnight in midnights for hour in range(24)]
+    buckets = [0.0] * len(starts)
+    spans, tools = [], collections.Counter()
+    for run in found.runs:
+        span = clipped(run, start, end, now)
+        if span is None:
+            continue
+        spans.append(span)
+        s, e = span
+        tools[run.engine] += (e - s) / 3600
+        q = max(0, bisect.bisect_right(starts, s) - 1)
+        while q < len(starts) and starts[q] < e:
+            top = starts[q + 1] if q + 1 < len(starts) else local(midnights[-1], 1)
+            buckets[q] += max(0.0, min(e, top) - max(s, starts[q])) / 3600
+            q += 1
+    lines = sweep(spans, start, end, midnights)
+    tasks = [run for run in found.runs if run.counted and run.created is not None and start <= run.created < end]
+    outcome = collections.Counter(run.ended for run in tasks)
+    done_by_day = collections.Counter(bisect.bisect_right(midnights, run.created) - 1 for run in tasks if run.ended == "done")
+    matrix = [[round(h, 3) for h in buckets[n * 24:(n + 1) * 24]] for n in range(len(midnights))]
+    days = []
+    for n, midnight in enumerate(midnights):
+        noon = time.localtime(midnight + 43200)
+        days.append({"date": time.strftime("%Y-%m-%d", noon), "weekday": "周" + WEEKDAYS[noon.tm_wday],
+                     "hours": round(sum(matrix[n]), 3), "done": done_by_day[n], "night": round(sum(matrix[n][:NIGHT_END]), 3),
+                     "peak": lines["day_peaks"][n], "weekend": noon.tm_wday >= 5})
+    hourly = [round(sum(row[hour] for row in matrix), 3) for hour in range(24)]
+    hours, night = sum(buckets), sum(sum(row[:NIGHT_END]) for row in matrix)
+    questions = sum(1 for at in found.asked if start <= at < end)
+    settled = outcome["done"] + outcome["stopped"]
+    run_days, _ = streak(found.days, days[-1]["date"], now)
+    best = max(days, key=lambda each: each["hours"])
+    used = shares(tools)  # 按工时大小排，“其他引擎”不压到最后：它最多时主力工具就不提，不把小份额的写成主力。
+    peak_at = lines["peak_at"]
+    metrics = {
+        "hours": round(hours, 1), "workdays": round(hours / 8, 1),
+        "peak": lines["peak"],
+        "peak_at": None if peak_at is None else
+        time.strftime("%H:%M", time.localtime(peak_at)) if period == "daily" else
+        days[max(0, bisect.bisect_right(midnights, peak_at) - 1)]["weekday"] + time.strftime(" %H:%M", time.localtime(peak_at)),
+        "night_hours": round(night, 1), "night_days": sum(1 for each in days if each["night"] > 0),
+        "weekend_hours": round(sum(each["hours"] for each in days if each["weekend"]), 1),
+        "created": len(tasks), "done": outcome["done"], "stopped": outcome["stopped"], "settled": settled,
+        "pass_rate": round(outcome["done"] / settled, 4) if settled else None,
+        "questions": questions, "ask_every": round(len(tasks) / questions, 1) if questions else None,
+        "tools": used, "top_tool": used[0] if used and used[0]["name"] != OTHER_ENGINE else None,
+        "streak": run_days, "days": len(days), "active_days": sum(1 for each in days if each["hours"] > 0),
+        "best_day": {"date": best["date"], "weekday": best["weekday"], "hours": round(best["hours"], 1)},
+        "hot_hour": max(range(24), key=lambda hour: hourly[hour]) if hours else None,
+    }
+    hidden = [key for key, off in (("night_hours", night < NIGHT_FLOOR), ("peak", lines["peak"] < PEAK_FLOOR),
+                                   ("ask_every", not questions), ("pass_rate", not settled),
+                                   ("streak", run_days < STREAK_FLOOR), ("top_tool", metrics["top_tool"] is None)) if off]
+    partial = end >= now
+    return {"since": days[0]["date"], "until": days[-1]["date"], "partial": partial,
+            "cutoff": time.strftime("%H:%M", time.localtime(end)) if partial else "24:00",
+            "metrics": metrics, "hidden": hidden, "no_interrupt": not questions and bool(tasks),
+            "series": {"hourly": hourly, "days": days, "matrix": matrix}}

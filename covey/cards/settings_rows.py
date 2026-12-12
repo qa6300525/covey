@@ -2,7 +2,7 @@
 (core/butler_settings.py) is called, what it offers and what it shows chosen. The sections are 新话题 (what every new topic is
 preselected with, the launch card's and the topics the butler opens alike: Harness, 供应商, 模型, 思考预算), 管家 (the same four
 and when to compact; titled 管家和负责人 with COVEY_PROJECTS=1: a project's lead runs on the same, app/project/lead_harness.py),
-辅助模型, 管家与负责人备用 and the bot-wide rows (子 Agent, 长回答, 早晚汇总, 夜间免打扰, 夜间自动推进, 定时自动升级). The Harness, 供应商, 模型 and 思考预算
+辅助模型, 管家与负责人备用 and the bot-wide rows (子 Agent, 早晚汇总, 夜间免打扰, 夜间自动推进, 定时自动升级). The Harness, 供应商, 模型 and 思考预算
 rows offer what the launch card's do (core/menu_choice.py tiers, budget_options), so they are cards/launch_config.py Settings.
 
 Each row's ``kind`` is how the page names the row it changes (app/web/web_settings.py ``change_row``): the names the Feishu 设置
@@ -15,8 +15,9 @@ from __future__ import annotations
 from covey.cards.launch_config import DEFAULT, Setting, harness_setting, known, tier_rows
 from covey.core.menu_choice import butler_harnesses, default_entry, entry_of, models_of, tiers
 from covey.core import night_auto_advance
-from covey.core.butler_settings import (BUSY_WAIT_MINUTES, MAX_PER_TOPIC, NIGHT_AUTO_MINUTES, REPLY_DOCS,
-                                        SUBAGENTS as SUBAGENT_MODES)
+from covey.core.progress import minutes_words
+from covey.core.butler_settings import (BUSY_WAIT_MINUTES, MAX_PER_TOPIC, NIGHT_AUTO_MINUTES,
+                                        SUBAGENTS as SUBAGENT_MODES, WAIT_REMIND_MINUTES)
 
 ENABLE = 'bridge_main_enable'  # Retired (MODE_KINDS): an older card's 开启/关闭 of the butler and the mode's 确定改.
 MODEL = 'bridge_main_model'
@@ -29,7 +30,6 @@ TOPIC_PROVIDER = 'bridge_main_topic_provider'
 TOPIC_MODEL = 'bridge_main_topic_model'
 TOPIC_EFFORT = 'bridge_main_topic_effort'
 SUBAGENTS = 'bridge_main_subagents'
-REPLY_DOC = 'bridge_main_reply_doc'  # 长回答 (core/butler_settings.py REPLY_DOCS), bot-wide.
 # Bot-wide personal preferences in main-thread.json.
 DIGEST_TIMES = 'bridge_main_digest_times'
 QUIET_HOURS = 'bridge_main_quiet_hours'
@@ -41,6 +41,9 @@ AUTONOMY_MODE = 'bridge_main_autonomy_mode'
 BUSY_WAIT = 'bridge_main_busy_wait'
 AUTO_CAP = 'bridge_main_auto_max_per_topic'
 AUTONOMY_KINDS = frozenset({AUTONOMY_MODE, BUSY_WAIT, AUTO_CAP})
+# 超时提醒 (core/wait_remind.py): a card waiting for the owner that will not go on by itself is told of once after these minutes
+# ('off' or 15..480); on the 托管与等待 page beside 托管模式's rows (app/web/web_settings.py ``autonomy``).
+WAIT_REMIND = 'bridge_main_wait_remind'
 # Optional backup scheduler model for butler and project leads (default off).
 BACKUP_HARNESS = 'bridge_main_backup_harness'
 BACKUP_PROVIDER = 'bridge_main_backup_provider'
@@ -80,6 +83,9 @@ LEAD_PROVIDER = 'bridge_main_lead_provider'
 LEAD_MODEL = 'bridge_main_lead_model'
 LEAD_EFFORT = 'bridge_main_lead_effort'
 LEAD_KINDS = frozenset({LEAD_HARNESS, LEAD_PROVIDER, LEAD_MODEL, LEAD_EFFORT})
+# Retired (docs/legacy.md 长回答): a long reply went into a cloud document with its conclusion on the card. Its digest goes out
+# beside the full draft now (app/turns/reply_polish.py): a page drawn before that sends this row is told REPLY_DOC_RETIRED.
+REPLY_DOC = 'bridge_main_reply_doc'
 # 辅助模型 (core/butler_settings.py AssistChoice, app/assist.py): which Harness the background model calls go through.
 ASSIST = 'bridge_main_assist_harness'
 # With a Harness named there, its 供应商, 模型 and 思考预算 as the sections above (one setting for every background call).
@@ -110,10 +116,6 @@ TOPIC_NOTE = '你自己开的、管家开的话题都照这些预选；启动卡
 # takes_effect, and the page's receipt).
 SUBAGENT_NOTE = '主模型派出去分头搜代码、查资料的子 Agent 用哪个模型；改文件和拿主意仍由主模型做。'
 SUBAGENT_LABEL = 'Claude Code 子 Agent'  # Only Claude Code turns have them (backends/claude/subagents.py).
-REPLY_DOC_LABEL = '长回答'
-REPLY_DOC_LABELS = {'card': '整段显示在卡片上', 'doc': '超过 3000 字转成云文档'}  # core/butler_settings.py REPLY_DOCS.
-REPLY_DOC_NOTE = ('长回答：转成云文档时，卡上只留结论和要你定的，最后一行打开全文；群里的文档本群成员能看，'
-                  '私聊的只有你能看。建不成文档时照旧整段显示。')
 # The line under the 管家和负责人 section's rows with COVEY_PROJECTS=1 (app/project/lead_harness.py follow).
 ROLES_NOTE = ('管家和各专项的负责人都用这一套，改了下一轮起生效（换 Harness 等手上那一轮做完、开新会话）；'
               '专项卡上单独「换配置」过的负责人，下次改这里时一起跟上。')
@@ -122,6 +124,8 @@ LEAD_RETIRED = '「专项负责人」一段已并进「管家和负责人」：�
 ASSIST_NOTE = ('分流、整理专项、自动记记忆共用此配置；选“自动”则跟随管家（Harness、模型、思考预算），'
                '手动指定后仅使用所选模型，不可用时不调模型并说明原因。')
 MODE_RETIRED = '「私聊顶层的消息」这一项已下线：私聊顶层的消息一律交给管家，这次点击没有改设置。'
+REPLY_DOC_RETIRED = ('「长回答」这一项已下线：长回答在飞书上先发一屏简版，完整原稿到网页工作台看；'
+                     '要存成飞书文档，用网页回答下方的「分享这条对话」。这次点击没有改设置。')
 # The pages' last line where the butler cannot change them (ACCEPT-325 问题 3), once a page.
 LOCKED = '这些只有你能改，管家自己改不了。'
 
@@ -196,12 +200,6 @@ QUIET_CHOICES = (('', '跟随早晚汇总（默认）'), ('22:00-09:00', '22:00�
 AUTO_UPGRADE_CHOICES = (('', '关闭'), ('04:00', '每天 04:00'), ('05:00', '每天 05:00'), ('06:00', '每天 06:00'))
 
 
-def reply_doc_setting(settings):
-    """The 长回答 row (core/butler_settings.py REPLY_DOCS), bot-wide: how every long reply goes out (app/turns/reply_docs.py)."""
-    return Setting('reply_doc', REPLY_DOC_LABEL, REPLY_DOC, settings.reply_doc,
-                   [(mode, REPLY_DOC_LABELS[mode]) for mode in REPLY_DOCS])
-
-
 def digest_times_setting(settings):
     """早晚汇总 schedule row for web settings, keeping any custom migrated time."""
     current = settings.digest_times
@@ -231,6 +229,9 @@ def night_auto_advance_setting(settings, now):
 
 AUTONOMY_CHOICES = (('manual', '严格手动（默认）'), ('night', '夜间托管'), ('busy_2h', '忙碌 2 小时'),
                     ('busy_4h', '忙碌 4 小时'), ('busy_today', '忙碌到今天结束'))
+# What the mode row takes beside its choices: ``busy`` (its current value under 忙碌托管, which changes nothing) and 「+1 小时」 of
+# 忙碌托管 that is on (core/night_auto_advance.py BUSY_EXTEND, a button of the page, not a choice of the row).
+AUTONOMY_OPTIONS = frozenset({*dict(AUTONOMY_CHOICES), night_auto_advance.BUSY, night_auto_advance.BUSY_EXTEND})
 
 
 def autonomy_words(settings, now):
@@ -265,6 +266,18 @@ def auto_cap_setting(settings):
     choices = [(str(n), f'每个话题每段最多 {n} 次' + ('（默认）' if n == night_auto_advance.MAX_PER_TOPIC_DEFAULT else ''))
                for n in MAX_PER_TOPIC]
     return Setting('auto_cap', '单话题上限', AUTO_CAP, str(cap), known(choices, str(cap), f'每个话题每段最多 {cap} 次'))
+
+
+WAIT_REMIND_CHOICES = (('off', '关闭（默认）'), *((str(n), f'等你超过 {minutes_words(n * 60)}就提醒一次') for n in WAIT_REMIND_MINUTES))
+
+
+def wait_remind_setting(settings):
+    """超时提醒's row (core/wait_remind.py): off, or how many minutes a card waits for the owner before he is told once; a value
+    the page's own minutes or a hand edit wrote is kept."""
+    minutes = settings.wait_remind_minutes or 0
+    current = str(minutes) if minutes else 'off'
+    return Setting('wait_remind', '超时提醒', WAIT_REMIND, current,
+                   known(list(WAIT_REMIND_CHOICES), current, f'等你超过 {minutes_words(minutes * 60)}就提醒一次'))
 
 
 def auto_upgrade_setting(settings):

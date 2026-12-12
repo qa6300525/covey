@@ -6,6 +6,20 @@ import unittest
 from covey.core import reply_check
 
 
+def _keep_draft() -> str:
+    """A draft whose opening holds six figures (a commit among them) and whose body, past the opening, twelve more."""
+    opening = "结论：通过率 55.6% 提到 60.0%，错杀 4.2%，对照 14/18，回归 2/40，提交 ea0e3433，见 T2182。\n\n"
+    rows = "".join(f"- 第 {i} 组通过率 {i}.5%，说明一句。\n" for i in range(10, 22))
+    return opening + "补充背景与核对过程。" * 90 + "\n\n" + rows
+
+
+def _keep_digest(head: str, point: str) -> str:
+    filler = ("- 改动只碰分诊和校验两处，别的模块没动。\n- 网页和飞书两边先看简版，原稿一点就开。\n"
+              "- 改写失败时照旧回落到原稿，不会卡住回复。\n- 老消息不受影响，只管以后的长回复。\n"
+              "- 下一步：等你看完再合。")
+    return f"{head}\n\n{point}\n{filler}"
+
+
 class GuardsTest(unittest.TestCase):
     def test_clean_prose_exempts_code_quotes_urls_paths_and_identifiers(self):
         text = (
@@ -378,29 +392,109 @@ class FactPreservationTest(unittest.TestCase):
         self.assertFalse(r_fig.ok)
         self.assertEqual(r_fig.reason, "rich_block_lost")
 
-    def test_mid_length_growth_allowance_and_parallel_version_numbers(self):
-        mid_orig = "**结论：线上核验通过，版本通过率 93.3%。**\n\n" + ("- 本条交代实测数字与核验依据，方便手机快速查看。\n" * 68)
-        self.assertTrue(1750 <= len(mid_orig) <= 1900)
-        # Expanding by ~470 chars (e.g. splitting long lists/parens) stays inside mid-length max(1.25x, +500).
-        mid_cand_ok = mid_orig + ("- 拆成更短的一句补充说明。\n" * 32)
-        self.assertTrue(400 < len(mid_cand_ok) - len(mid_orig) < 500)
-        self.assertTrue(reply_check.check_fact_preservation(mid_orig, mid_cand_ok).ok)
+    def test_a_digest_is_held_to_one_screen_by_the_drafts_length(self):
+        """The polished reply is a one-screen digest: it may grow only to its tier's target with a model's loose count over
+        it (PLAIN_SLACK), never past PLAIN_MAX_ZI, nor past PLAIN_MAX_RATIO of a long draft. A digest that only tidied the
+        draft up, as before, is turned down."""
+        head = "**结论：线上核验通过，版本通过率 93.3%。**\n\n"
+        line = "- 本条交代实测数字与核验依据，方便手机快速查看。\n"
+        for lines, target in ((60, 400), (120, 550), (260, 700)):
+            draft = head + line * lines
+            with self.subTest(lines=lines):
+                self.assertEqual(reply_check.plain_budget(draft), target)
+                cap = min(reply_check.PLAIN_MAX_ZI, round(target * reply_check.PLAIN_SLACK))
+                fits = head + "- 一句话的要点。\n" * ((cap - 30) // 9)
+                self.assertLessEqual(reply_check.plain_zi(fits), cap)
+                self.assertTrue(reply_check.check_fact_preservation(draft, fits).ok)
+                over = fits + "- 一句话的要点。\n" * 10
+                self.assertGreater(reply_check.plain_zi(over), cap)
+                found = reply_check.check_fact_preservation(draft, over)
+                self.assertEqual(found.reason, "too_long")
+                self.assertIn(f"超过上限 {cap} 字（目标 {target} 字以内）", found.detail)
+        self.assertLessEqual(round(reply_check.PLAIN_TOP * reply_check.PLAIN_SLACK), reply_check.PLAIN_MAX_ZI + 10)
 
-        mid_cand_too_long = mid_orig + ("- 额外展开的冗余说明。\n" * 50)
-        res_mid_long = reply_check.check_fact_preservation(mid_orig, mid_cand_too_long)
-        self.assertFalse(res_mid_long.ok)
-        self.assertEqual(res_mid_long.reason, "too_long")
+        # The old allowance let a 1,800-character draft come back as long as it went in: now that is turned down.
+        draft = head + line * 68
+        self.assertTrue(1750 <= len(draft) <= 1900)
+        self.assertEqual(reply_check.check_fact_preservation(draft, draft).reason, "too_long")
 
-        # Over-2200 originals keep the stricter 1.15x / +400 growth cap.
-        long_orig = "**结论：线上核验通过，版本通过率 93.3%。**\n\n" + ("- 本条交代实测数字与核验依据，方便手机快速查看。\n" * 100)
-        self.assertGreater(len(long_orig), reply_check.FACT_MID_MAX_CHARS)
-        long_cand_bloat = long_orig + ("- 额外展开的冗余说明。\n" * 38)
-        self.assertGreater(len(long_cand_bloat), max(int(len(long_orig) * 1.15), len(long_orig) + 400))
-        self.assertLess(len(long_cand_bloat), int(len(long_orig) * 1.25))
-        res_long = reply_check.check_fact_preservation(long_orig, long_cand_bloat)
-        self.assertFalse(res_long.ok)
-        self.assertEqual(res_long.reason, "too_long")
+        # A long draft of mostly half-width words (paths, ids, English) is short to read: the digest stays well under it.
+        ascii_draft = "**结论：通过率 93.3%。**\n\n" + "- run step ok, see build log for the numbers here.\n" * 30
+        self.assertGreater(len(ascii_draft), reply_check.TRIAGE_MIN_CHARS)
+        cap = round(reply_check.plain_zi(ascii_draft) * reply_check.PLAIN_MAX_RATIO)
+        self.assertLess(cap, round(400 * reply_check.PLAIN_SLACK))
+        self.assertEqual(reply_check.check_fact_preservation(ascii_draft, head + "- 要点一句。\n" * (cap // 6)).reason,
+                         "too_long")
 
+    def test_what_a_reader_reads_is_counted_not_figures_images_or_link_targets(self):
+        words = "**结论：改好了。**\n\n- 看 [网页](https://example.invalid/a/b/c/d/e/f)。"
+        drawn = (words + "\n\n```figure\n{\"title\": \"一张很长的图解数据\", \"rows\": [1, 2, 3, 4, 5, 6, 7, 8]}\n```\n"
+                 "\n![图](/abs/chart.png)\n\n```ui\n{\"kind\": \"table\"}\n```")
+        self.assertEqual(reply_check.plain_zi(drawn), reply_check.plain_zi(words))
+        self.assertEqual(reply_check.plain_zi("中文12"), 3)
+
+    def test_a_digest_keeps_what_decides_and_leaves_details_and_code_behind(self):
+        opening = "结论：通过率 55.6% 提到 60.0%，错杀 4.2%，对照 14/18，回归 2/40，提交 ea0e3433。\n\n"
+        folded = ("<details><summary>明细</summary>\n\n| 题 | 通过率 |\n| --- | --- |\n"
+                  + "".join(f"| 第 {i} 题 | {i}.5% |\n" for i in range(10, 40)) + "\n</details>\n\n"
+                  "```\ncommit 1f2e3d4c5b\n```\n")
+        draft = opening + folded + "补充背景与核对过程。" * 80
+        points = ("- 改动只碰分诊和校验两处，别的模块没动。\n- 网页和飞书两边先看简版，原稿一点就开。\n"
+                  "- 改写失败时照旧回落到原稿，不会卡住回复。\n- 老消息不受影响，只管以后的长回复。\n- 下一步：等你看完再合。")
+        ok = "**结论：通过率从 55.6% 提到 60.0%，错杀 4.2%。**\n\n- 提交 `ea0e3433`。\n" + points
+        found = reply_check.check_fact_preservation(draft, ok)
+        self.assertTrue(found.ok, found.detail)  # The 30 figures in <details> and the commit in code are not counted.
+        self.assertEqual(found.total_anchors, 6)
+
+        no_commit = ok.replace("- 提交 `ea0e3433`。\n", "- 对照批通过 14/18，回归 2/40。\n")
+        self.assertEqual(reply_check.check_fact_preservation(draft, no_commit).reason, "commits_loss")
+
+        two_of_opening = "**结论：这一轮通过率提到了 60.0%。**\n\n- 提交 `ea0e3433` 里改的就是这件事。\n" + points
+        found = reply_check.check_fact_preservation(draft, two_of_opening)
+        self.assertEqual(found.reason, "lead_loss")
+        self.assertIn("至少要 3 个", found.detail)
+
+        # What it says must still be in the draft, <details> and code included.
+        self.assertTrue(reply_check.check_fact_preservation(draft, ok + "\n- 第 12 题 12.5%，提交 1f2e3d4c5b。").ok)
+        self.assertEqual(reply_check.check_fact_preservation(draft, ok.replace("4.2%", "4.8%")).reason, "mutated_numbers")
+
+    def test_digest_keep_is_the_rule_the_check_holds_a_digest_to(self):
+        """The request names what digest_keep asks for and the check counts the same: a digest keeping exactly that
+        passes, one figure short of it does not."""
+        draft = _keep_draft()
+        keep = reply_check.digest_keep(draft)
+        self.assertEqual(keep.lead, ("55.6%", "60%", "4.2%", "14/18", "2/40", "ea0e3433"))
+        self.assertEqual((len(keep.critical), keep.need, keep.lead_need), (18, 4, 3))
+        self.assertEqual((keep.commits, keep.ids), (("ea0e3433",), ("T2182",)))
+
+        exact = _keep_digest("**结论：T2182（标签栏）通过率 55.6% 提到 60.0%，提交 `ea0e3433`。**", "- 第 10 组 10.5%。")
+        self.assertTrue(reply_check.check_fact_preservation(draft, exact).ok)
+        short = reply_check.check_fact_preservation(draft, exact.replace("- 第 10 组 10.5%。", "- 第 10 组也涨了。"))
+        self.assertEqual(short.reason, "critical_loss")
+        self.assertIn(f"保留 3/18，至少要 {keep.need} 个", short.detail)
+        self.assertIn("等 15 个", short.detail)  # The missing list is cut at five and says how many there are.
+
+        nothing = reply_check.digest_keep("**结论：这一轮核验没有问题。**\n\n" + "- 背景说明一句话，交代为什么要改。\n" * 80)
+        self.assertEqual(nothing, reply_check.DigestKeep())
+
+    def test_every_loss_is_reported_at_once_so_a_retry_does_not_mend_one_and_drop_another(self):
+        draft = _keep_draft()
+        no_ids = _keep_digest("**结论：通过率 55.6% 提到 60.0%，错杀 4.2%。**", "- 第 10 组 10.5%。")
+        found = reply_check.check_fact_preservation(draft, no_ids)
+        self.assertEqual(found.reason, "commits_loss")
+        self.assertIn("提交短号全部丢失", found.detail)
+        self.assertIn("原稿关键题号/标识全部丢失", found.detail)
+        self.assertEqual(found.missing, ("ea0e3433", "T2182"))
+
+        bare = _keep_digest("**结论：通过率提到了 60.0%，但还没部署。**", "- 第 10 组到第 21 组也都涨了，说明改动有效。")
+        found = reply_check.check_fact_preservation(draft.replace("见 T2182。", "见 T2182，还没部署。"),
+                                                    bare.replace("但还没部署", "已部署"))
+        self.assertEqual(found.reason, "critical_loss")
+        for told in ("核心实测数字/提交号丢失过多", "提交短号全部丢失", "开头结论核心数字丢失过多", "题号/标识全部丢失", "改反了意思"):
+            self.assertIn(told, found.detail)
+        self.assertEqual(found.detail.count("；"), 4)
+
+    def test_parallel_version_numbers_and_ratios_said_in_words(self):
         # Parallel 3+ digit version numbers (e.g. 314/316) rewritten as "314 和 316" count as preserved.
         ver_orig = (
             "官方通报没有提供 CLI 314/316 被植入后门的证据，建议开发机先验证 317。\n"

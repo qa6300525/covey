@@ -22,7 +22,7 @@ const readCv = (name) => readFileSync(join(CV, name), 'utf8');
 test('工作标签栏：解析路由、增删标签、关闭激活标签回落相邻项、上限裁剪与快照清理', () => {
   assert.deepEqual(WT.parseWorkRoute('/topics/t1'), { type: 'topic', key: 't1' });
   assert.deepEqual(WT.parseWorkRoute('/projects/p1/memory'), { type: 'project', key: 'p1' });
-  assert.equal(WT.parseWorkRoute('/'), null);
+  assert.deepEqual(WT.parseWorkRoute('/'), { type: 'board', key: 'board' });
   assert.equal(WT.parseWorkRoute('/settings/workspace'), null);
   assert.equal(WT.isSettingsPath('/settings/workspace'), true);
   assert.equal(WT.isSettingsPath('/topics/t1'), false);
@@ -33,19 +33,19 @@ test('工作标签栏：解析路由、增删标签、关闭激活标签回落�
   tabs = WT.addTab(tabs, { type: 'topic', key: 't2' });
   // 重复加入不改原顺序
   assert.deepEqual(WT.addTab(tabs, { type: 'project', key: 'p1' }), tabs);
-  // 关标签走窗格分组状态机：关闭非当前标签不切页，关闭当前标签切到相邻项，全关后回看板 /
+  // 关标签走窗格分组状态机：看板默认保留在窗格里，关闭非当前标签不切页，关闭当前标签切到相邻项，其余全关后回到看板 /
   let st = SL.createInitialPaneLayout();
   for (const t of tabs) st = SL.openTabPure(st, t).state;
   const at = (state) => SL.paneTargetPath(SL.focusedPaneOf(state).target);
   assert.equal(at(st), '/topics/t2');
   const r1 = SL.closeTabPure(st, 'project:p1');
   assert.equal(at(r1), '/topics/t2');
-  assert.deepEqual(SL.allTabsOf(r1).map(WT.tabId), ['topic:t1', 'topic:t2']);
+  assert.deepEqual(SL.allTabsOf(r1).map(WT.tabId), ['board', 'topic:t1', 'topic:t2']);
   const r2 = SL.closeTabPure(r1, 'topic:t2');
   assert.equal(at(r2), '/topics/t1');
   const r3 = SL.closeTabPure(r2, 'topic:t1');
   assert.equal(at(r3), '/');
-  assert.deepEqual(SL.allTabsOf(r3), []);
+  assert.deepEqual(SL.allTabsOf(r3), [{ type: 'board', key: 'board' }]);
   // 上限裁剪
   let many = [];
   for (let i = 1; i <= 15; i += 1) many = WT.addTab(many, { type: 'topic', key: `t${i}` }, 12);
@@ -180,13 +180,31 @@ test('顶部标签页快捷键：Ctrl+Tab、Cmd+1..9、macOS Option 物理键 e.
   assert.deepEqual(WT.matchTabShortcut({ key: '“', code: 'BracketLeft', ctrlKey: false, metaKey: false, altKey: true, shiftKey: false }, tabs, id0, true), { type: 'switch', tab: tabs[9] });
   assert.deepEqual(WT.matchTabShortcut({ key: '‘', code: 'BracketRight', ctrlKey: false, metaKey: false, altKey: true, shiftKey: false }, tabs, id0, true), { type: 'switch', tab: tabs[1] });
   assert.deepEqual(WT.matchTabShortcut({ key: '∑', code: 'KeyW', ctrlKey: false, metaKey: false, altKey: true, shiftKey: false }, tabs, id0, true), { type: 'close', tab: tabs[0] });
+  // 全平台 Ctrl+1..9：1..8 切第 1..8 张，9 跳最后一张（macOS 与非 macOS 均生效，输入框聚焦时仍可切签）
+  for (const mac of [true, false]) {
+    assert.deepEqual(WT.matchTabShortcut({ key: '1', code: 'Digit1', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }, tabs, id9, mac, true), { type: 'switch', tab: tabs[0] });
+    assert.deepEqual(WT.matchTabShortcut({ key: '3', code: 'Digit3', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }, tabs, id0, mac, false), { type: 'switch', tab: tabs[2] });
+    assert.deepEqual(WT.matchTabShortcut({ key: '8', code: 'Digit8', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }, tabs, id0, mac, false), { type: 'switch', tab: tabs[7] });
+    assert.deepEqual(WT.matchTabShortcut({ key: '9', code: 'Digit9', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }, tabs, id0, mac, false), { type: 'switch', tab: tabs[9] });
+    assert.equal(WT.mightBeWorkBarShortcut({ key: '1', code: 'Digit1', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }, mac), true);
+    assert.equal(WT.matchTabShortcut({ key: '1', code: 'Digit1', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, isComposing: true }, tabs, id9, mac, true), null);
+    assert.equal(WT.matchTabShortcut({ key: '1', code: 'Digit1', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }, tabs, id9, mac, false, true), null);
+  }
+  // 锁定选项卡受关闭快捷键保护，返回 close-locked
+  const lockedTabs = [{ type: 'board', key: 'board', pinned: true }, tabs[0], tabs[1]];
+  assert.deepEqual(WT.matchTabShortcut({ key: '∑', code: 'KeyW', ctrlKey: false, metaKey: false, altKey: true, shiftKey: false }, lockedTabs, 'board', true, false), { type: 'close-locked', tab: lockedTabs[0] });
+  assert.deepEqual(WT.matchTabShortcut({ key: 'w', code: 'KeyW', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }, lockedTabs, 'board', true, true), { type: 'close-locked', tab: lockedTabs[0] });
+  // 恢复关闭的选项卡：macOS Cmd+Shift+T、全平台 Ctrl+Shift+T 与备用键 Option/Alt+Shift+T
+  assert.deepEqual(WT.matchTabShortcut({ key: 'T', code: 'KeyT', ctrlKey: false, metaKey: true, altKey: false, shiftKey: true }, tabs, id0, true, false), { type: 'reopen-closed' });
+  assert.deepEqual(WT.matchTabShortcut({ key: 'T', code: 'KeyT', ctrlKey: true, metaKey: false, altKey: false, shiftKey: true }, tabs, id0, false, false), { type: 'reopen-closed' });
+  assert.deepEqual(WT.matchTabShortcut({ key: 'ˇ', code: 'KeyT', ctrlKey: false, metaKey: false, altKey: true, shiftKey: true }, tabs, id0, true, true), { type: 'reopen-closed' });
   // 输入法组词中一律不拦截
   assert.equal(WT.matchTabShortcut({ key: '¡', code: 'Digit1', ctrlKey: false, metaKey: false, altKey: true, shiftKey: false, isComposing: true }, tabs, id9, true), null);
   // 悬停提示文案
-  assert.equal(WT.tabShortcutHint(0, 10, true), '（⌥1）');
-  assert.equal(WT.tabShortcutHint(9, 10, true), '（⌥9）');
+  assert.equal(WT.tabShortcutHint(0, 10, true), '（Ctrl+1 / ⌥1）');
+  assert.equal(WT.tabShortcutHint(9, 10, true), '（Ctrl+9 / ⌥9）');
   assert.equal(WT.tabShortcutHint(8, 10, true), '');
-  assert.equal(WT.tabShortcutHint(0, 5, false), '（Alt+1）');
+  assert.equal(WT.tabShortcutHint(0, 5, false), '（Ctrl+1 / Alt+1）');
 });
 
 test('浮层安全边界定位 anchorPop：桌面 1440 / 窄屏 1000 / 手机 390 下自动翻转夹紧，不被侧栏或屏幕裁切', () => {
@@ -352,7 +370,7 @@ test('工作标签栏菜单操作与拖拽排序纯函数（关闭其他/右侧/
   assert.equal(SL.closeTabsToRightInGroupPure(unchanged, 'g1', 'topic:t3'), unchanged, '已在末尾时原样返回');
 
   const all = SL.closeTabsPure(group('topic:t2'), base.map(WT.tabId));
-  assert.deepEqual(SL.allTabsOf(all), []);
+  assert.deepEqual(SL.allTabsOf(all), [{ type: 'board', key: 'board' }]);
   assert.equal(at(all), '/');
 
   // 组件与样式防回归：去掉裸字“清其余”，换成 Base UI 图标菜单 + 右键菜单 + 双击固定 + 滚轮横滑
@@ -1087,7 +1105,7 @@ test('管家与全部分组统一减法规则（活的全露、最近 3 条微�
   assert.equal(WT.pruneTabs([{ type: 'butler', key: 'butler' }], new Set(), new Set(), undefined, true).length, 1);
   assert.equal(WT.pruneTabs([{ type: 'butler', key: 'butler' }], new Set(), new Set(), undefined, false).length, 0);
   const shell = readCv('Shell.tsx');
-  assert.match(shell, /parsed && parsed\.type !== 'butler' && parsed\.type !== 'activity' \? tabId\(parsed\) : null/u);
+  assert.match(shell, /parsed && parsed\.type !== 'board' && parsed\.type !== 'butler' && parsed\.type !== 'activity' \? tabId\(parsed\) : null/u);
 
   // 9. 关键界面接线：统一分组、去除 /topics?scope=butler 跳转、保留管家页头与新话题草稿、补齐范围筛选与一键折叠
   const side = readCv('Sidebar.tsx');

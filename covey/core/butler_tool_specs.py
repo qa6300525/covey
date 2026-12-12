@@ -233,11 +233,12 @@ TOOLS = (
          "basis": {"type": "string", "description": "用户要换配置的原话片段，Bridge 会核对"}}}},
     # 用量战报 (app/panels/usage_report.py): the same picture /report sends.
     {"name": "usage_report_send",
-     "description": "出一张用量战报图发到当前会话（“发本周战报”“生成今日战报”）；图直接发出，回复里不用再贴数。",
+     "description": "出一张用量战报图（日报或近 7 天周报）发到当前会话；图直接发出，回复里不用再贴数。",
      "input_schema": {"type": "object", "properties": {
-         "period": {"type": "string", "enum": ["today", "yesterday", "week", "last_week", "7d", "30d"],
-                    "description": "默认 today"},
-         "seed": {"type": "string", "description": "可选，字母数字，用户要换一套配色文案时给"}}}},
+         "period": {"type": "string", "enum": ["daily", "weekly_7d"], "description": "默认 daily"},
+         "live": {"type": "boolean", "description": "日报看今天实时"},
+         "reroll": {"type": "boolean", "description": "换一张样式"},
+         "hide_name": {"type": "boolean", "description": "不署名"}}}},
     *SCHEDULE_TOOLS,
 )
 

@@ -8,7 +8,7 @@ import type {
 import { ABOUT_TAB, aboutOf } from './about';
 import { formatModelName, formatModelSentence } from './modelName';
 import { PLUGIN_AUTH_META, PLUGIN_CAP_LABEL, PLUGIN_SOURCE_LABEL, PLUGIN_STATUS_META, PLUGINS_TAB, PLUGINS_TO } from './plugins';
-import { GENERAL_TAB, aboutTargetPath } from './settingsNav';
+import { AUTONOMY_TAB, GENERAL_TAB, aboutTargetPath } from './settingsNav';
 
 /** 一段怎么画：模型分组、单行下拉、时间行、扩展卡、群、白名单、代答开关、快捷跳转链接 */
 type GroupLook = 'topic' | 'main' | 'backup' | 'lead' | 'assist' | 'proxy' | 'line' | 'time' | 'ext' | 'groups' | 'contacts' | 'proxy-switch' | 'links';
@@ -50,15 +50,25 @@ const rows = (list: SettingsRow[] | undefined): SearchItem[] =>
   (list ?? []).map((r: SettingsRow) => ({ kind: 'row' as const, key: r.key, row: r, hay: rowHay(r) }));
 
 const AUTONOMY_SEARCH_NOTE =
-  '托管模式 严格手动 夜间托管 忙碌托管 忙碌 2 小时 4 小时 到今天结束 忙碌托管等待 单话题上限 自动推进 夜间自动推进 回落 到期 免打扰';
+  '托管与等待 托管模式 严格手动 夜间托管 忙碌托管 开会 外出 2 小时 4 小时 到今天结束 延长 忙碌托管等待 单话题上限 自动推进 夜间自动推进 近期自动推进 停下来 改选 回落 到期 免打扰 放行边界 超时提醒 未回复 飞书提醒';
 
-const autonomySearchItems = (aut: NonNullable<SettingsConfigPage['autonomy']>): SearchItem[] => {
+const autonomySearchItems = (
+  aut: NonNullable<SettingsConfigPage['autonomy']>,
+  nightRow?: SettingsRow,
+): SearchItem[] => {
   const extraByKey: Record<string, string> = {
-    autonomy: `托管模式 严格手动 夜间托管 忙碌托管 忙碌 2 小时 4 小时 到今天结束 自动推进 夜间自动推进 回落 到期 ${aut.words ?? ''}`,
-    busy_wait: '忙碌托管 忙碌托管等待 等待分钟数 自动推进 托管模式',
+    autonomy: `托管与等待 托管模式 严格手动 夜间托管 忙碌托管 开会 外出 2 小时 4 小时 到今天结束 延长 自动推进 夜间自动推进 回落 到期 ${aut.words ?? ''}`,
+    busy_wait: '忙碌托管 忙碌托管等待 等待分钟数 自定义 自动推进 托管模式',
     auto_cap: '单话题上限 每段上限 次数 自动推进 托管模式',
+    night_auto_advance: '夜间自动推进 夜间托管 夜间无人回复等待 等待时长 自动推进',
+    wait_remind: '超时提醒 等你回复 未回复 飞书提醒 等待提醒',
   };
-  return (aut.rows ?? []).map((r: SettingsRow) => ({
+  const list: SettingsRow[] = [
+    ...(aut.rows ?? []),
+    ...(nightRow ? [nightRow] : []),
+    ...(aut.wait_remind ? [aut.wait_remind] : []),
+  ];
+  return list.map((r: SettingsRow) => ({
     kind: 'row' as const,
     key: r.key,
     row: r,
@@ -78,11 +88,12 @@ export function searchGroups(
   const cfg = isPage<SettingsConfigPage>(data.config) ? data.config : null;
   const genLabel: string | null = label(GENERAL_TAB.key);
   const cfgLabel: string | null = label('config');
+  const autLabel: string | null = label(AUTONOMY_TAB.key);
   const pxLabel: string | null = label('proxy');
   const upLabel: string | null = label('upgrade');
   const aboutLabel: string | null = label(ABOUT_TAB.key);
 
-  // 1) 通用：外观、话题排序、提醒与定时（早晚汇总、夜间免打扰、定时自动升级）、对话行为（长回答）
+  // 1) 通用：外观、话题排序、对话行为（长回答）、定时自动升级（存在「托管与等待」独立页签时，托管与早晚汇总/免打扰迁出）
   if (genLabel) {
     out.push({
       id: 'general:look',
@@ -98,34 +109,46 @@ export function searchGroups(
       ],
     });
     if (cfg) {
-      const hasAutonomy: boolean = Boolean(cfg.autonomy && Array.isArray(cfg.autonomy.rows) && cfg.autonomy.rows.length > 0);
-      if (hasAutonomy && cfg.autonomy) {
+      if (!autLabel) {
+        const hasAutonomy: boolean = Boolean(cfg.autonomy && Array.isArray(cfg.autonomy.rows) && cfg.autonomy.rows.length > 0);
+        if (hasAutonomy && cfg.autonomy) {
+          out.push({
+            id: 'general:autonomy',
+            tab: GENERAL_TAB.key,
+            tabLabel: genLabel,
+            title: '托管模式',
+            look: 'line',
+            note: AUTONOMY_SEARCH_NOTE,
+            items: autonomySearchItems(cfg.autonomy),
+          });
+        }
+        const timeRows: SettingsRow[] = [
+          ...(cfg.reminders ?? []),
+          ...(!hasAutonomy && cfg.night_auto_advance ? [cfg.night_auto_advance] : []),
+          ...(cfg.auto_upgrade ? [cfg.auto_upgrade] : []),
+        ];
+        if (timeRows.length) {
+          out.push({
+            id: 'general:reminders',
+            tab: GENERAL_TAB.key,
+            tabLabel: genLabel,
+            title: '提醒与定时',
+            look: 'time',
+            note: hasAutonomy
+              ? '早晚汇总 夜间免打扰 安静时段 提醒 定时自动升级 自动更新'
+              : '早晚汇总 夜间免打扰 安静时段 夜间自动推进 自动推进 提醒 定时自动升级 自动更新',
+            items: rows(timeRows),
+          });
+        }
+      } else if (cfg.auto_upgrade) {
         out.push({
-          id: 'general:autonomy',
+          id: 'general:auto_upgrade',
           tab: GENERAL_TAB.key,
           tabLabel: genLabel,
-          title: '托管模式',
-          look: 'line',
-          note: AUTONOMY_SEARCH_NOTE,
-          items: autonomySearchItems(cfg.autonomy),
-        });
-      }
-      const timeRows: SettingsRow[] = [
-        ...(cfg.reminders ?? []),
-        ...(!hasAutonomy && cfg.night_auto_advance ? [cfg.night_auto_advance] : []),
-        ...(cfg.auto_upgrade ? [cfg.auto_upgrade] : []),
-      ];
-      if (timeRows.length) {
-        out.push({
-          id: 'general:reminders',
-          tab: GENERAL_TAB.key,
-          tabLabel: genLabel,
-          title: '提醒与定时',
+          title: '定时自动升级',
           look: 'time',
-          note: hasAutonomy
-            ? '早晚汇总 夜间免打扰 安静时段 提醒 定时自动升级 自动更新'
-            : '早晚汇总 夜间免打扰 安静时段 夜间自动推进 自动推进 提醒 定时自动升级 自动更新',
-          items: rows(timeRows),
+          note: '定时自动升级 每天 自动更新 升级 检查更新',
+          items: rows([cfg.auto_upgrade]),
         });
       }
       const topicRowsAll: SettingsRow[] = Array.isArray(cfg.topic?.rows) ? cfg.topic.rows : [];
@@ -219,16 +242,16 @@ export function searchGroups(
         ],
       });
     }
-    // 当没有“通用”页签（旧单测仅传 config/proxy）时，托管模式与提醒仍归 config 下可搜
+    // 当没有“通用”和“托管与等待”页签（旧单测仅传 config/proxy）时，托管模式与提醒仍归 config 下可搜
     const hasFallbackAutonomy: boolean = Boolean(cfg.autonomy && Array.isArray(cfg.autonomy.rows) && cfg.autonomy.rows.length > 0);
-    if (!genLabel && hasFallbackAutonomy && cfg.autonomy) {
+    if (!genLabel && !autLabel && hasFallbackAutonomy && cfg.autonomy) {
       add('autonomy', '托管模式', 'line', AUTONOMY_SEARCH_NOTE, autonomySearchItems(cfg.autonomy));
     }
     const fallbackReminders: SettingsRow[] = [
       ...(cfg.reminders ?? []),
       ...(!hasFallbackAutonomy && cfg.night_auto_advance ? [cfg.night_auto_advance] : []),
     ];
-    if (!genLabel && fallbackReminders.length) {
+    if (!genLabel && !autLabel && fallbackReminders.length) {
       add(
         'reminders',
         '提醒与汇总',
@@ -236,6 +259,44 @@ export function searchGroups(
         hasFallbackAutonomy ? '早晚汇总 夜间免打扰 安静时段 提醒' : '早晚汇总 夜间免打扰 安静时段 夜间自动推进 自动推进 提醒',
         rows(fallbackReminders),
       );
+    }
+  }
+
+  // 2.5) 托管与等待（autonomy）：专注速启、近期自动推进、夜间托管与免打扰、等待与超时提醒、早晚汇总
+  if (autLabel && cfg) {
+    const hasAutonomy: boolean = Boolean(cfg.autonomy && Array.isArray(cfg.autonomy.rows) && cfg.autonomy.rows.length > 0);
+    if (hasAutonomy && cfg.autonomy) {
+      out.push({
+        id: 'autonomy:mode',
+        tab: AUTONOMY_TAB.key,
+        tabLabel: autLabel,
+        title: '托管与等待',
+        look: 'line',
+        note: AUTONOMY_SEARCH_NOTE,
+        items: autonomySearchItems(cfg.autonomy, cfg.night_auto_advance),
+      });
+    } else if (cfg.night_auto_advance) {
+      out.push({
+        id: 'autonomy:night',
+        tab: AUTONOMY_TAB.key,
+        tabLabel: autLabel,
+        title: '夜间自动推进',
+        look: 'line',
+        note: '夜间自动推进 夜间托管 夜间无人回复等待 自动推进',
+        items: rows([cfg.night_auto_advance]),
+      });
+    }
+    const autReminders: SettingsRow[] = cfg.reminders ?? [];
+    if (autReminders.length) {
+      out.push({
+        id: 'autonomy:reminders',
+        tab: AUTONOMY_TAB.key,
+        tabLabel: autLabel,
+        title: '免打扰与早晚汇总',
+        look: 'time',
+        note: '夜间免打扰 生效时段 安静时段 早晚汇总 汇总卡片 提醒 账单',
+        items: rows(autReminders),
+      });
     }
   }
 
@@ -399,9 +460,9 @@ export function searchGroups(
       title: '用量统计',
       look: 'links',
       go: '看用量',
-      note: '用量 token 消耗 缓存命中 每日明细 统计',
+      note: '用量 token 消耗 缓存命中 每日明细 统计 战报 海报 导图',
       items: [
-        { kind: 'link', key: 'usage:overview', label: '用量与明细', value: '按日、话题、专项和模型统计消耗', to: '/settings/usage', hay: norm('用量 token 消耗 每日明细 缓存命中 统计') },
+        { kind: 'link', key: 'usage:overview', label: '用量战报与明细', value: '导出 2 倍高清战报，按日、话题、专项和模型查明细', to: '/settings/usage', hay: norm('用量 token 消耗 每日明细 缓存命中 统计 战报 海报 导图 色盘 口吻') },
       ],
     });
   }

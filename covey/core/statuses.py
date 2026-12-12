@@ -13,7 +13,7 @@ STATUS_BOUND_FIELDS = frozenset({
     'status', 'status_message', 'execution_status',
     'delivery_ok', 'question_delivery_ok', 'resumed_by',
     'interrupted_by', 'interrupted_at',
-    'failure_code', 'failure_detail', 'failure_said',
+    'failure_code', 'failure_detail', 'failure_said', 'failure_error_id',
     'verified_reply_authorized', 'verified_reply_state', 'result_retry_policy',
     'timings', 'latency_ms',
     'final_text', 'auto_retry_state', 'cancel_requested_at', 'cancel_requested_by',

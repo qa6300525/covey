@@ -235,6 +235,7 @@ QUESTION_KINDS = ("deploy", "delete", "spend", "send", "occupy", "owner_asked", 
 HIGH_RISK = frozenset({"deploy", "delete", "spend", "send", "occupy"})
 MUST_OWNER = HIGH_RISK | frozenset({"owner_asked"})
 OTHER = "other"
+BLOCKED = "blocked"  # Stuck without the owner's word: 托管's 信任 level may pick for it (core/night_auto_advance.py).
 # Explicit single-token kind aliases accepted by declared() without misclassifying compound snake_case names like release_notes.
 _DECLARED_ALIASES = {
     "deployment": "deploy",

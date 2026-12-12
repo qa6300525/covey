@@ -1,13 +1,17 @@
-"""夜间自动推进 at the Bridge (docs/usage.md 夜间自动推进, core/night_auto_advance.py): one thread that answers the topics' question
-cards stamped when they were asked, once their wait is over, with their recommended options, as the Bridge (party ``bridge``,
+"""托管's watcher at the Bridge (docs/usage.md 夜间自动推进, core/night_auto_advance.py): one thread that answers the topics' question
+cards stamped to go on by themselves, once their wait is over, with their recommended options, as the Bridge (party ``bridge``,
 channel ``auto``): the same answer path as the web page's (app/web/web_ops.py answer), never the owner's word.
 
-Every TICK seconds it first ends 忙碌托管 whose time is over (``expire``: main-thread.json back to the mode it was turned on
-from; the page's 设置 follows the file's stat, app/web/web_sync.py ``settings_items``), then reads the pending question records
-that carry a stamp. For each, the settings decide (``verdict``): its time come, it is answered, unless its topic already went on
-``cap`` times in the window (a night, one 忙碌托管); not yet, it waits; else (its mode turned off or over, the quiet hours over,
-the topic no longer one a card can answer) its stamp is dropped and its card painted again without the line. An answer that
-fails is tried again at the next look, MAX_TRIES times, then the stamp is dropped: the card waits for the owner as any.
+Every TICK seconds it first ends what is over (``expire``: 忙碌托管 of an older file back to the mode it was turned on from; the
+temporary window and 全部暂停 of a file with ``autonomy_v2``; the page's 设置 follows the file's stat, app/web/web_sync.py
+``settings_items``), then reads the pending question records that carry a stamp, and while a window is open with
+``retroactive_stamp`` on, those a window could stamp. For each stamped one, the settings decide (``verdict``): its time come, it
+is answered, unless its topic's cards went on ``cap`` times in the window or 信任's hours ran out (``limit``); not yet, it waits;
+its window goes on otherwise (another level or wait: MOVED), it is stamped again with its whole wait from now, or loses its stamp
+when the new level does not allow it; else (paused, out of 范围, its window over, the topic no longer one a card can answer) its
+stamp is dropped. A card already waiting for the owner when a window opens is stamped with its whole wait from now. Either way
+its card is painted again. An answer that fails is tried again at the next look, MAX_TRIES times, then the stamp is dropped
+and the card marked (``FAILED``): it waits for the owner as any, never stamped again.
 """
 from __future__ import annotations
 
@@ -16,11 +20,11 @@ import time
 from pathlib import Path
 
 from covey.app.answers import AUTO, AnswerBy
-from covey.core import butler_settings, night_auto_advance, turn_source
+from covey.core import butler_settings, night_auto_advance, turn_source, waiting
 from covey.core.loops import every
 from covey.core.store import directory_store, update_question
 
-TICK = 30  # Seconds between looks: a card goes on at most this late.
+TICK = 30  # Seconds between looks: a card goes on at most this late, and a change of the settings shows on its card as late.
 START_WAIT = 30  # Seconds after the Bridge starts before the first.
 MAX_TRIES = 3
 EVENT_PREFIX = "night-auto-"  # The answer's event id: its question's token after it.
@@ -47,55 +51,74 @@ class NightAutoAdvance:
         state = Path(ctx.state_dir)
         now = time.time() if now is None else now
         settings = self.expire(state, now)
-        rows = directory_store(state / "questions").query(
-            lambda record: night_auto_advance.plan(record) is not None, status="pending")
-        self.tries = {token: n for token, n in self.tries.items() if any(row.get("token") == token for _, row in rows)}
-        if not rows:
-            return []
+        opened = night_auto_advance.window(settings, now)
+        retro = opened is not None and night_auto_advance.autonomy_of(settings).retroactive_stamp
         store = directory_store(state / "questions")
-        cap = night_auto_advance.cap(settings)
-        counts: dict[tuple, int] = {}  # (topic, window) -> how many of its cards went on in it.
+        rows = store.query(lambda record: night_auto_advance.plan(record) is not None
+                           or (retro and night_auto_advance.stampable(record)), status="pending")
+        tokens = {row.get("token") for _, row in rows}
+        self.tries = {token: n for token, n in self.tries.items() if token in tokens}
+        pasts: dict[str, list] = {}  # A topic's answered cards, read once a look; dropped once one of its cards is answered.
         answered = []
-        for path, record in sorted(rows, key=lambda row: night_auto_advance.plan(row[1])["at"]):
+        for path, record in sorted(rows, key=lambda row: (night_auto_advance.plan(row[1]) or {"at": now})["at"]):
             if self.runtime.shutdown.is_set():
                 break
+            found, topic = night_auto_advance.plan(record), str(record.get("topic_id") or "")
+            if found is None:
+                self.stamp_waiting(state, store, pasts, path, record, opened, now)
+                continue
             said = night_auto_advance.verdict(record, settings, now)
             if said == night_auto_advance.WAIT:
                 continue
             target = self.target(state, record)
             if target is None:
-                said = "话题已结束或不能在卡上作答"
-            found = night_auto_advance.plan(record)
-            span = night_auto_advance.span(found, settings, now) if said == night_auto_advance.DUE else None
-            topic_id = str(record.get("topic_id") or "")
-            key = (topic_id, span)
-            if span is not None and topic_id:
-                if key not in counts:
-                    past = [row for _, row in store.query(topic_id=topic_id, status="answered", readonly=True)]
-                    counts[key] = night_auto_advance.topic_window_count(past, topic_id, *span)
-                if counts[key] >= cap:
-                    busy = night_auto_advance.stamped_mode(found) == night_auto_advance.BUSY
-                    said = f"{'这次忙碌托管' if busy else '本晚'}已自动推进 {cap} 次"
-            if said != night_auto_advance.DUE:
-                self.drop(path, record, target, said)
+                self.drop(path, record, None, "话题已结束或不能在卡上作答")
+                continue
+            current = night_auto_advance.holding(found, settings, now)
+            if said == night_auto_advance.MOVED:
+                why = night_auto_advance.admission(record, current, now, self.past(store, pasts, topic))
+                if why:
+                    self.drop(path, record, target, why)
+                else:
+                    self.restamp(path, record, target, current, now, "托管设置变了，从现在重新起算等待")
+                continue
+            why = said if said != night_auto_advance.DUE else night_auto_advance.limit(
+                record, current, now, self.past(store, pasts, topic))
+            if why:
+                self.drop(path, record, target, why)
             elif self.answer(path, record, target, now):
-                # Every window of the topic counted so far that holds now takes it (a night and a 忙碌托管 at once); one
-                # counted later reads it from the record, answered now.
-                for each in [each for each in counts if each[0] == topic_id and each[1] and each[1][0] <= now < each[1][1]]:
-                    counts[each] += 1
+                pasts.pop(topic, None)
                 answered.append(record["token"])
         return answered
 
+    def past(self, store, pasts, topic) -> list:
+        """``topic``'s answered cards, read once a look (``pasts``)."""
+        if topic not in pasts:
+            pasts[topic] = [row for _, row in store.query(topic_id=topic, status="answered", readonly=True)] if topic else []
+        return pasts[topic]
+
+    def stamp_waiting(self, state, store, pasts, path, record, opened, now) -> None:
+        """``record``, a card already waiting for the owner when the window ``opened`` is open (``retroactive_stamp``), stamped
+        with its whole wait from ``now`` when it may go on in it (``admission``) and its topic is one a card can answer."""
+        if (night_auto_advance.refusal(record, opened) or not waiting.classify_question(record).asks_owner
+                or night_auto_advance.admission(record, opened, now,
+                                                self.past(store, pasts, str(record.get("topic_id") or "")))):
+            return
+        target = self.target(state, record)
+        if target is not None:
+            self.restamp(path, record, target, opened, now, "开窗时已在等你，从现在起算等待")
+
     def expire(self, state, now):
-        """The butler's settings at ``now``, 忙碌托管 ended first when its time is over (core/night_auto_advance.py ``expired``,
-        written under the settings' lock only while the file still says it, core/butler_settings.py ``revise``)."""
+        """The butler's settings at ``now``, what is over ended first (core/night_auto_advance.py ``expired``, written under the
+        settings' lock only while the file still says it, core/butler_settings.py ``revise``)."""
         settings = butler_settings.load(state)
         if not night_auto_advance.expired(settings, now):
             return settings
         after = butler_settings.revise(state, lambda current: night_auto_advance.expired(current, now))
         if after is None:
             return butler_settings.load(state)
-        self.runtime.log(f"busy autonomy over: back to {after.autonomy_mode}")
+        self.runtime.log(f"autonomy over: temporary window or pause ended, or a window's end brought back, "
+                         f"mode {after.autonomy_mode}")
         return after
 
     def target(self, state, record):
@@ -108,12 +131,37 @@ class NightAutoAdvance:
         app, ctx, _ = found
         return app, dataclasses.replace(ctx, topic_id=topic)
 
-    def drop(self, path, record, target, why) -> None:
-        """``record``'s stamp dropped (it waits for the owner as any card) and its card painted again without the line."""
+    def restamp(self, path, record, target, found, now, why) -> None:
+        """``record`` stamped to go on in the window ``found`` with its whole wait from ``now``, under its lock only while
+        its stamp is still the one this look read and the owner did not hold it; its card painted again."""
+        seen = night_auto_advance.plan(record)
+        stamp = {night_auto_advance.RECORD: night_auto_advance.planned(found, now)}
+
+        def change(current):
+            if (night_auto_advance.plan(current) != seen or current.get(night_auto_advance.HELD) is True
+                    or current.get(night_auto_advance.FAILED) is True):
+                return None
+            return {**current, **stamp}
+        stamped = update_question(path, change, expected={"pending"})
+        if stamped is None:
+            return
+        self.runtime.log(f"night auto-advance stamped token={str(record.get('token') or '')[:10]} "
+                         f"level={found.level} at=+{found.wait}s: {why}")
+        app, ctx = target
+        app.questions.paint_question_state(ctx, stamped)
+
+    def drop(self, path, record, target, why, failed=False) -> None:
+        """``record``'s stamp dropped (it waits for the owner as any card; ``failed``: marked never to be stamped again) and
+        its card painted again without the line."""
         token = str(record.get("token") or "")
         self.tries.pop(token, None)
-        dropped = update_question(path, lambda current: night_auto_advance.dropped(current)
-                                  if night_auto_advance.plan(current) is not None else None, expected={"pending"})
+
+        def change(current):
+            if night_auto_advance.plan(current) is None:
+                return None
+            left = night_auto_advance.dropped(current)
+            return {**left, night_auto_advance.FAILED: True} if failed else left
+        dropped = update_question(path, change, expected={"pending"})
         self.runtime.log(f"night auto-advance dropped token={token[:10]}: {why}")
         if dropped is not None and target is not None:
             app, ctx = target
@@ -133,7 +181,7 @@ class NightAutoAdvance:
             self.tries[token] = tries
             self.runtime.log(f"night auto-advance failed token={token[:10]} try={tries}: {type(exc).__name__}: {exc}")
             if tries >= MAX_TRIES:
-                self.drop(path, record, target, f"试了 {tries} 次没答上")
+                self.drop(path, record, target, f"试了 {tries} 次没答上", failed=True)
             return False
         self.tries.pop(token, None)
         self.runtime.log(f"night auto-advance answered token={token[:10]} topic={str(record.get('topic_id'))[:12]} "

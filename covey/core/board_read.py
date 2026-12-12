@@ -51,9 +51,10 @@ import functools
 import re
 import types
 from collections.abc import Mapping
+from itertools import islice
 from pathlib import Path
 
-from covey.core.jobs import find_job_record, records_dir, select_job_records, topic_job_records
+from covey.core.jobs import find_job_record, records_dir, select_job_records, topic_job_records, topic_turns
 from covey.core import avatars, file_cache, look, projects, turn_words, waiting
 from covey.core import progress as turn_progress
 from covey.core.butler import is_butler_topic, traits
@@ -449,15 +450,16 @@ def previous_start(state, topic_id, job_id):
         records = topic_job_records(Path(state), str(topic_id), readonly=True) if topic_id and current else []
     except (OSError, ValueError):  # The records cannot be read: no previous turn to say changes since.
         return None
-    starts = []
-    for record in records:
+    def begun_before(record):
         try:
             number = int(record.get("job_id") or 0)
         except (TypeError, ValueError):
-            continue
-        begun = run_start(timings_of(record))
-        if number < current and begun is not None:
-            starts.append(begun)
+            return None
+        return run_start(timings_of(record)) if number < current else None
+    starts = [begun for begun in map(begun_before, records) if begun is not None]
+    if not starts and topic_id and current:
+        # Quiet a month: the topic's earlier turns are all in the archive (core/jobs.py topic_turns); its latest one says.
+        starts = [begun for begun in islice(filter(None, map(begun_before, topic_turns(Path(state), str(topic_id)))), 1)]
     return max(starts, default=None)
 
 

@@ -396,95 +396,49 @@
     flex: none;
   }
 
-  /* ---------- 设置「通用」页：托管模式分组 ---------- */
-  .cv .aut-ctrl {
+  /* ---------- 自动推进反悔按钮（停下来 / 改选）：设置页账本与话题页结算卡共用 ---------- */
+  .cv .aut-ctl-wrap {
     display: flex;
     flex-direction: column;
     align-items: flex-end;
-    gap: var(--sp-2);
-    position: relative;
-    max-width: 100%;
+    gap: var(--sp-1);
+    flex: none;
   }
 
-  .cv .aut-spans {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 6px;
-  }
-
-  .cv .aut-spans-lbl {
-    font-size: var(--fs-xs);
-    color: var(--ui-ink-3);
-    margin-right: 2px;
-  }
-
-  .cv .aut-span-chip {
+  .cv .aut-ctl-btns {
     display: inline-flex;
     align-items: center;
-    justify-content: center;
-    height: var(--ui-ctl-sm);
-    padding: 0 10px;
-    border: 1px solid var(--ui-line-strong);
-    border-radius: var(--ui-r-chip);
-    background: var(--ui-surface);
-    color: var(--ui-ink-2);
-    font-size: var(--fs-xs);
-    font-weight: var(--fw-medium);
-    cursor: pointer;
-    transition:
-      background-color var(--ui-dur-color) var(--ui-ease),
-      border-color var(--ui-dur-color) var(--ui-ease),
-      color var(--ui-dur-color) var(--ui-ease);
-  }
-
-  .cv .aut-span-chip:hover:not(:disabled) {
-    border-color: var(--ui-warn);
-    background: var(--ui-warn-tint);
-    color: var(--ui-warn-ink);
-  }
-
-  .cv .aut-span-chip.is-on {
-    border-color: var(--ui-warn);
-    background: var(--ui-warn-tint);
-    color: var(--ui-warn-ink);
-    font-weight: var(--fw-semibold);
-  }
-
-  .cv .aut-span-chip:focus-visible {
-    outline: 2px solid var(--ui-ring);
-    outline-offset: 1px;
-  }
-
-  .cv .aut-status-busy,
-  .cv .aut-quiet-warn {
-    display: flex;
-    align-items: flex-start;
     gap: 6px;
-    margin-top: var(--sp-2);
-    padding: var(--sp-2) 10px;
-    border-radius: var(--ui-r-chip);
-    background: var(--ui-warn-tint);
-    color: var(--ui-warn-ink);
-    font-size: var(--fs-xs);
-    line-height: 1.5;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .cv .aut-status-busy svg,
-  .cv .aut-quiet-warn svg {
-    width: 14px;
-    height: 14px;
     flex: none;
-    margin-top: 2px;
   }
 
-  .cv .aut-boundary {
-    margin-top: var(--sp-2);
+  .cv .aut-ctl-btn {
+    border-radius: var(--ui-r-chip);
+    height: 26px;
+    padding: 0 10px;
     font-size: var(--fs-xs);
-    line-height: 1.55;
+    color: var(--ui-ink-2);
+  }
+
+  .cv .aut-ctl-btn.is-override:hover:not(:disabled) {
+    color: var(--ui-brand-ink);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--ui-brand) 48%, var(--ui-line));
+  }
+
+  .cv .aut-ctl-btn.is-stop:hover:not(:disabled) {
+    background: var(--ui-err-tint);
+    color: var(--ui-err-ink);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--ui-err) 50%, var(--ui-line));
+  }
+
+  .cv .aut-ctl-msg {
+    font-size: var(--fs-badge);
+    line-height: 1.45;
     color: var(--ui-ink-3);
+  }
+
+  .cv .aut-ctl-msg.is-err {
+    color: var(--ui-err-ink);
   }
 
   /* ---------- 问题卡倒计时与已自动推进结算态 ---------- */
@@ -593,6 +547,53 @@
     margin-right: 6px;
   }
 
+  .cv .q-auto-st-tag {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: var(--ui-r-chip);
+    background: var(--ui-field);
+    color: var(--ui-ink-2);
+    font-size: var(--fs-badge);
+    font-weight: var(--fw-medium);
+    line-height: 1;
+  }
+
+  .cv .q-auto-st-tag.is-running {
+    background: var(--ui-brand-tint);
+    color: var(--ui-brand-ink);
+  }
+
+  .cv .q-auto-st-tag.is-done {
+    background: var(--ui-ok-tint);
+    color: var(--ui-ok-ink);
+  }
+
+  .cv .q-auto-st-tag.is-stopped,
+  .cv .q-auto-st-tag.is-overridden {
+    background: var(--ui-warn-tint);
+    color: var(--ui-warn-ink);
+  }
+
+  .cv .q-auto-st-tag.is-failed {
+    background: var(--ui-err-tint);
+    color: var(--ui-err-ink);
+  }
+
+  .cv .q-auto-settled-foot {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: var(--sp-3);
+    flex-wrap: wrap;
+  }
+
+  .cv .q-auto-settled-foot .q-auto-boundary {
+    flex: 1 1 220px;
+    min-width: 0;
+  }
+
   /* ---------- 看板 ActCard 内嵌托管倒计时条 ---------- */
   .cv .nb-auto-row {
     display: flex;
@@ -643,8 +644,7 @@
   @media (prefers-reduced-motion: reduce) {
     .cv .aut-cap-pill,
     .cv .aut-opt,
-    .cv .aut-span-btn,
-    .cv .aut-span-chip {
+    .cv .aut-span-btn {
       transition: none;
     }
   }
@@ -688,27 +688,34 @@
     font-size: var(--fs-sm);
   }
 
-  /* 手机设置页：三档分段与忙碌快捷时长铺满列宽、触控真高 44px */
-  .cv.m .aut-ctrl {
+  /* 手机自动推进反悔按钮（停下来 / 改选）：全宽 44px 热区 */
+  .cv.m .aut-ctl-wrap {
     align-items: stretch;
     width: 100%;
   }
 
-  .cv.m .aut-spans {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+  .cv.m .aut-ctl-btns {
+    display: flex;
+    justify-content: flex-end;
     gap: var(--hit-gap);
   }
 
-  .cv.m .aut-spans-lbl {
-    grid-column: 1 / -1;
-    margin-right: 0;
+  .cv.m .aut-ctl-btn {
+    min-height: var(--hit);
+    height: var(--hit);
+    padding: 0 var(--sp-3);
+    font-size: var(--fs-sm);
   }
 
-  .cv.m .aut-span-chip {
-    height: var(--hit);
-    min-height: var(--hit);
-    font-size: var(--fs-sm);
+  .cv.m .q-auto-settled-foot {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    align-items: stretch;
+    gap: var(--sp-2);
+  }
+
+  .cv.m .q-auto-settled-foot .q-auto-boundary {
+    flex: 0 0 auto;
   }
 
   /* 手机看板与问题卡的「先等我」按钮真高 44px，禁用伪元素热区叠加 */
@@ -720,30 +727,31 @@
     font-size: var(--fs-sm);
   }
 
-  .cv.m :is(.aut-cap, .aut-opt, .aut-span-btn, .aut-span-chip, .aut-pop-link, .nb-auto-hold, .q-auto-bar .btn)::after {
+  .cv.m :is(.aut-cap, .aut-opt, .aut-span-btn, .aut-pop-link, .nb-auto-hold, .q-auto-bar .btn)::after {
     content: none;
   }
 
   @media (max-width: 767px) {
-    .cv .aut-ctrl {
+    .cv .q-auto-settled-foot {
+      flex-direction: column;
+      flex-wrap: nowrap;
+      align-items: stretch;
+      gap: var(--sp-2);
+    }
+
+    .cv .q-auto-settled-foot .q-auto-boundary {
+      flex: 0 0 auto;
+    }
+
+    .cv .aut-ctl-wrap {
       align-items: stretch;
       width: 100%;
     }
 
-    .cv .aut-spans {
-      display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: var(--hit-gap);
-    }
-
-    .cv .aut-spans-lbl {
-      grid-column: 1 / -1;
-      margin-right: 0;
-    }
-
-    .cv .aut-span-chip {
-      height: var(--hit);
+    .cv .aut-ctl-btn {
       min-height: var(--hit);
+      height: var(--hit);
+      padding: 0 var(--sp-3);
       font-size: var(--fs-sm);
     }
   }

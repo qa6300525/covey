@@ -56,7 +56,8 @@ RECOVERY = {
                      "- 点“看原因”先排查异常压缩或重复失败的环节（常见于模型上下文窗口或压缩阈值异常）。\n"
                      "- 点任务卡上的“换配置”换一个模型，或在本话题直接发一条消息开新会话接着做。"),
 }
-RECOVERY_DEFAULT = "未取得可交付的已验证公开回复，原生会话不可续接。"
+RECOVERY_DEFAULT = ("这一轮没有可以发出的回复。需要继续时，在本话题再发一条消息（例如“继续”）：会开一个新会话，"
+                    "带上本话题最近的对话接着做。")
 # The line before a saved reply sent despite the failure, where the default wording misleads.
 NOTICE = {
     "background_timeout": ("以下是本轮最后一条完整回复。需要继续时，在本话题发一条消息：会开一个新会话，"
@@ -87,7 +88,7 @@ DETAILS = {
     "child_aborted": "至少一个子任务已中止。",
     "child_unknown": "部分子任务的结束状态无法确认。",
     "settle_timeout": "主任务结束后的等待时间已到，子任务或后续处理未全部结束。",
-    "root_failed": "主任务收尾时出错了。",
+    "root_failed": "主任务中途出错了。",  # Whenever in the turn: core/failure.py UNFINISHED says it so on the card.
     "root_incomplete": "主任务的完整结束状态无法确认。",
     "policy_refusal": "模型服务明确拒绝了本轮内容，已停止自动继续。",
     "policy_fallback": "模型服务报告了明确降级，已停止自动继续。",

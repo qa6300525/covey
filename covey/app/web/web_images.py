@@ -115,11 +115,12 @@ def _scrubbed(text: str) -> str:
         head = line.strip()
         if head in (ATTACHMENTS_HEADER, FAILED_HEADER):
             images = files = failed = 0
+            gap = False  # blank lines just before what ends the block: kept, so an answer's 用户补充说明 stays its own paragraph
             i += 1
             while i < len(lines):
                 item = lines[i].strip()
                 if not item:
-                    i += 1
+                    gap, i = True, i + 1
                     continue
                 if head == ATTACHMENTS_HEADER and (match := ATTACHMENT_LINE_RE.fullmatch(item)):
                     images, files = (images + 1, files) if match[1] == "图片" else (images, files + 1)
@@ -129,11 +130,13 @@ def _scrubbed(text: str) -> str:
                     failed += 1
                 else:
                     break
-                i += 1
+                gap, i = False, i + 1
             summary = attachment_summary(images, files, failed)
             before = next((each for each in reversed(out) if each.strip()), "")
             if summary and not (head == ATTACHMENTS_HEADER and before.startswith("附件：")):
                 out.append(f"附件：{summary}")
+            if gap and i < len(lines):
+                out.append("")
             continue
         out.append(PATH_RE.sub(IMAGE_WORD, line))
         i += 1

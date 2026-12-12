@@ -22,6 +22,7 @@ import {
   Pin,
   Play,
   Plus,
+  RotateCcw,
   Rows2,
   Share2,
   UserPlus,
@@ -129,8 +130,12 @@ export interface PaneGroupMenuActions {
   canMerge: boolean;
   mergeDisabledReason?: string;
   onMergeGroup: () => void;
+  canReopenClosed?: boolean;
+  reopenTitle?: string;
+  onReopenClosed?: () => void;
   canCloseOthers: boolean;
   onCloseOthers: () => void;
+  canCloseGroup?: boolean;
   onCloseGroup: () => void;
 }
 
@@ -925,6 +930,23 @@ export const SplitPaneMoreMenu: React.FC<{
                       ) : null}
                     </>
                   ) : null}
+                  {groupActions.onReopenClosed ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="wt-mi sp-more-item"
+                      data-testid="split-more-reopen"
+                      disabled={!groupActions.canReopenClosed}
+                      title={groupActions.reopenTitle}
+                      onClick={() => {
+                        close();
+                        groupActions.onReopenClosed?.();
+                      }}
+                    >
+                      <RotateCcw className="sp-more-ic" aria-hidden="true" />
+                      <span className="sp-more-tx">撤销关闭</span>
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     role="menuitem"
@@ -943,6 +965,7 @@ export const SplitPaneMoreMenu: React.FC<{
                     role="menuitem"
                     className="wt-mi sp-more-item danger"
                     data-testid="split-more-close-group"
+                    disabled={groupActions.canCloseGroup === false}
                     onClick={() => {
                       close();
                       groupActions.onCloseGroup();

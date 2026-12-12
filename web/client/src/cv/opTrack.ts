@@ -198,6 +198,12 @@ export function pullPlan(body: Pick<OutboxRequest, 'kind' | 'topic_key' | 'paylo
   }
   // 专项的状态都在快照里：回执后取快照，没看到新状态就接着取快照（不带话题，own 是空的，以前 follow 为空取一次就停）
   if (kind === 'reopen' || kind === 'project_stop' || kind === 'project_finish') return { all: [{ t: 'snapshot' }], follow: [{ t: 'snapshot' }] };
+  // 停下来 / 改选自动推进的问题卡：同步刷新话题轮次、快照与设置页「近期自动推进」账本
+  if (kind === 'answer' && (body.payload?.stop_auto === true || body.payload?.override_auto === true)) {
+    const all: Pull[] = [...own, { t: 'snapshot' }, { t: 'settings' }];
+    const follow: Pull[] = turnsActive && own.length ? [...own, { t: 'settings' }] : [{ t: 'snapshot' }, { t: 'settings' }];
+    return { all, follow, done: [{ t: 'snapshot' }, { t: 'settings' }] };
+  }
   // stop、提交回答：轮次里看到新状态后再补取一次快照，及时更新页头和侧栏状态
   if (
     turnsActive
@@ -264,6 +270,23 @@ export function expectation(
         return (v: View): boolean => {
           const q = v.turns?.question?.token === token ? v.turns.question : v.snap?.questions.find((x) => x.token === token);
           return !!q && q.auto_advance_holdable !== true;
+        };
+      }
+      if (p?.stop_auto === true) {
+        return (v: View): boolean => {
+          if (!v.turns) return true;
+          const q = v.turns.question;
+          if (!q || q.token !== token) return true;
+          return q.auto_control?.can_stop !== true;
+        };
+      }
+      if (p?.override_auto === true) {
+        return (v: View): boolean => {
+          if (!v.turns) return true;
+          const q = v.turns.question;
+          if (!q) return false;
+          if (q.token !== token && q.state === 'open') return true;
+          return q.token === token && q.auto_control?.can_override !== true;
         };
       }
       const echoed = (turns: ReadonlyArray<{ key: string; role: string; source_op?: string; message_id?: string }> | undefined): boolean =>
@@ -518,7 +541,7 @@ export function optimisticTopic(body: Pick<OutboxRequest, 'kind'> & Partial<Pick
   }
   if (body.kind === 'answer') {
     const p: Record<string, unknown> = (body.payload ?? {}) as Record<string, unknown>;
-    if (p.hold_auto === true) return null;
+    if (p.hold_auto === true || p.stop_auto === true || p.override_auto === true) return null;
     if (p.restore === true) {
       if (t.tone === 'waiting' && t.state === '等你') return null;
       return { ...t, tone: 'waiting', state: '等你', board: t.board || 'waiting' };
@@ -605,7 +628,13 @@ export function applyOptimistic(snap: SnapshotResponse | undefined, body: Pick<O
   const placed: SnapshotTopic | null = was ? optimisticTopic(body, was) : null;
   let removedQuestion: QuestionView | undefined;
   let nextQuestions: QuestionView[] | undefined;
-  if (body.kind === 'answer' && body.payload?.restore !== true && body.payload?.hold_auto !== true) {
+  if (
+    body.kind === 'answer'
+    && body.payload?.restore !== true
+    && body.payload?.hold_auto !== true
+    && body.payload?.stop_auto !== true
+    && body.payload?.override_auto !== true
+  ) {
     const token: unknown = body.payload?.token;
     if (typeof token === 'string' && token) {
       const q: QuestionView | undefined = snap.questions.find((x: QuestionView) => x.token === token);
@@ -660,20 +689,26 @@ export function undoOptimistic(snap: SnapshotResponse | undefined, mark: Optimis
 /** 回执以后要不要改回：只有服务端明确拒绝（failed）才回滚；等满没回音（timeout）进入“等 Covey 确认”不静默回滚，防止按钮和状态闪跳 */
 export const shouldUndo = (phase: TrackResult['phase'], _gone = false): boolean => phase === 'failed';
 
-/** 一条 answer 发件是哪种动作：提交回答、不处理（aside）、撤销不处理（restore）、先等我（hold_auto） */
-export const answerAct = (o: Pick<OutboxView, 'payload'>): 'answer' | 'aside' | 'restore' | 'hold_auto' =>
-  o.payload?.hold_auto === true ? 'hold_auto' : o.payload?.restore === true ? 'restore' : o.payload?.aside === true ? 'aside' : 'answer';
+/** 一条 answer 发件是哪种动作：提交回答、不处理（aside）、撤销不处理（restore）、先等我（hold_auto）、停下来（stop_auto）、改选（override_auto） */
+export const answerAct = (o: Pick<OutboxView, 'payload'>): 'answer' | 'aside' | 'restore' | 'hold_auto' | 'stop_auto' | 'override_auto' =>
+  o.payload?.override_auto === true ? 'override_auto'
+    : o.payload?.stop_auto === true ? 'stop_auto'
+    : o.payload?.hold_auto === true ? 'hold_auto'
+    : o.payload?.restore === true ? 'restore'
+    : o.payload?.aside === true ? 'aside'
+    : 'answer';
 
 /**
  * 这道题已经在网页上交过、Covey 的新状态还没推来时的那条发件（T837）：这个话题的发件行（取轮次时带的最近 20 条）里，对这道题
- * （payload.token）最新的一条 answer，还在等 Covey（new）或者 Covey 办成了（done）。最新的是“撤销不处理”、“先等我”或没办成（failed）就是 null，
+ * （payload.token）最新的一条 answer，还在等 Covey（new）或者 Covey 办成了（done）。最新的是“撤销不处理”、“先等我”、“停下来”、“改选”或没办成（failed）就是 null，
  * 题照常能答。题面锁不锁由它定，不只看这个组件自己发过什么：刷新、换页面回来、在另一个窗口打开，交过的题都锁着，不会让人以为
  * 没发出去再点一次（11-26 T732：回答 18:17 已交给任务，网页 3 分半后才收到新状态，其间又点了“不处理”，回“这题你已经答过了”）。
  */
 export function priorAnswer(ops: ReadonlyArray<OutboxView>, token: string): OutboxView | null {
   let last: OutboxView | null = null;
   for (const o of ops) if (o.kind === 'answer' && o.payload?.token === token && (!last || o.seq > last.seq)) last = o;
-  if (!last || answerAct(last) === 'restore' || answerAct(last) === 'hold_auto' || (last.state !== 'new' && last.state !== 'done')) return null;
+  const act = last ? answerAct(last) : null;
+  if (!last || act === 'restore' || act === 'hold_auto' || act === 'stop_auto' || act === 'override_auto' || (last.state !== 'new' && last.state !== 'done')) return null;
   return last;
 }
 

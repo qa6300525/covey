@@ -11,6 +11,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 import unittest
@@ -304,7 +305,7 @@ class ContractTest(WebCase):
         from covey.app.web import web_plugins
         from covey.app.web.web_settings import page_ops
 
-        self.assertEqual(web_sync.CONTRACT_VERSION, 99)
+        self.assertEqual(web_sync.CONTRACT_VERSION, 101)
         self.assertEqual(web_sync.LEDGER_FROM, 98)
         self.assertEqual(web_sync.REPORT_FROM, 99)
         self.assertEqual(web_sync.BROWSER_FROM, 94)
@@ -506,6 +507,7 @@ class PushTest(WebCase):
 
         self.sync.push_once(T0)
         self.sync.shared.pushed_topics.add(("topic", "e" * 32))
+        self.sync.shared.scope_known = True  # What pass_once sets before a step once the page answered (T0's push): the groups known.
         self.assertIn(("topic", BUTLER), self.sync.shared.pushed_topics)
         self.assertIn(("topic", LEAD), self.sync.shared.pushed_topics)
 
@@ -1760,6 +1762,177 @@ class FilesTest(WebCase):
         [saved] = (self.state / "topics" / BUTLER / "incoming_media").iterdir()
         self.assertEqual(text, f"这张图\n\n收到的附件（已下载到本地）：\n- 图片 1: `{saved}`\n请在需要理解图片或文件内容时读取上述本地路径。")
 
+
+class AnswerFilesTest(WebCase):
+    """问题卡里带的图片和文件（data contract v100）: an ``answer`` takes ``files`` and ``reuse_images`` as a ``say`` does, saved in
+    the question's topic and listed for the model apart from the words; files alone answer one question; a file that cannot
+    be taken fails the whole answer and the question waits on."""
+
+    upload = FilesTest.upload
+
+    def media(self, topic=TOPIC):
+        folder = self.state / "topics" / topic / "incoming_media"
+        return sorted(folder.iterdir()) if folder.is_dir() else []
+
+    def free_question(self, topic=TOPIC):
+        self.question(topic_id=topic, questions=[{"id": "q1", "header": "哪里不对", "question": "页面哪里不对？", "options": []}])
+
+    def test_an_image_alone_answers_its_one_question_with_its_line_and_the_model_gets_the_path(self):
+        self.topic()
+        self.free_question()
+        image = self.upload("a" * 32, "截图.png", "image/png", b"\x89PNG" + b"x" * 64)
+        self.web.op("answer", 1, "op-a1", TOPIC, token=TOKEN, answers={}, note="", files=[image])
+        self.sync.inbox_once()
+        self.assertEqual([(r["state"], r["message"]) for r in self.web.acks], [("done", "答案已交给任务")])
+        [(topic, token, fields, event)] = self.app.answers
+        [saved] = self.media()
+        self.assertEqual((topic, token, event), (TOPIC, TOKEN, "web-op-a1"))
+        self.assertEqual(fields["answer_0"], "附件：图片 1 张")
+        self.assertEqual(fields[answer_words.ATTACHMENTS],
+                         f"收到的附件（已下载到本地）：\n- 图片 1: `{saved}`\n请在需要理解图片或文件内容时读取上述本地路径。")
+        self.assertEqual(saved.read_bytes(), b"\x89PNG" + b"x" * 64)
+
+    def test_words_an_image_and_a_text_file_answer_together(self):
+        self.topic()
+        self.free_question()
+        image = self.upload("b" * 32, "a.png", "image/png", b"png-bytes")
+        doc = self.upload("c" * 32, "复现步骤.md", "text/markdown", "1. 打开\n2. 点击\n".encode(), parts=3)
+        self.web.op("answer", 1, "op-a2", TOPIC, token=TOKEN, answers={"q1": "标题和按钮错位"}, files=[image, doc])
+        self.sync.inbox_once()
+        self.assertEqual(self.web.acks[0]["state"], "done")
+        [(_, _, fields, _)] = self.app.answers
+        image_path, doc_path = self.media()
+        self.assertEqual(fields["answer_0"], "标题和按钮错位")
+        self.assertIn(f"- 图片 1: `{image_path}`", fields[answer_words.ATTACHMENTS])
+        self.assertIn(f"- 文件 1（复现步骤.md）: `{doc_path}`", fields[answer_words.ATTACHMENTS])
+        self.assertEqual(doc_path.read_text(), "1. 打开\n2. 点击\n")
+        self.assertNotIn("incoming_media", fields["answer_0"])
+
+    def test_several_questions_carry_the_files_with_their_answers_and_files_alone_do_not_answer_them(self):
+        self.topic()
+        two = [{"id": "q1", "question": "用哪个库？", "options": [{"label": "A"}, {"label": "B"}]},
+               {"id": "q2", "question": "放哪？", "options": []}]
+        self.question(questions=two)
+        image = self.upload("d" * 32, "a.png", "image/png", b"png")
+        self.web.op("answer", 1, "op-a3", TOPIC, token=TOKEN, answers={}, files=[image])
+        self.web.op("answer", 2, "op-a4", TOPIC, token=TOKEN, answers={"q1": "B", "q2": "放 utils"}, files=[image])
+        self.web.op("answer", 3, "op-a5", TOPIC, token=TOKEN, skip=True, note="", files=[image])
+        self.sync.inbox_once()
+        self.assertEqual([r["state"] for r in self.web.acks], ["failed", "done", "done"])
+        self.assertIn("每题都要答", self.web.acks[0]["message"])
+        self.assertEqual(self.web.acks[2]["message"], "附件已交给任务（题目算没答）")
+        several, skipped = (fields for _, _, fields, _ in self.app.answers)
+        block = several[answer_words.ATTACHMENTS]
+        self.assertEqual({key: value for key, value in several.items() if key != answer_words.ATTACHMENTS},
+                         {"option_0": "1", "answer_1": "放 utils", "supplement": ""})
+        self.assertEqual(skipped, {"skip_0": True, "skip_1": True, "supplement": "附件：图片 1 张", answer_words.ATTACHMENTS: block})
+
+    def test_a_file_that_cannot_be_taken_fails_the_whole_answer_and_leaves_nothing_behind(self):
+        self.topic()
+        self.free_question()
+        before = (self.state / "topics" / TOPIC / "history.jsonl").read_text()
+        image = self.upload("e" * 32, "a.png", "image/png", b"png")
+        gone = {"id": "f" * 32, "name": "过期.pdf", "mime": "application/pdf", "size": 3}
+        with mock.patch.object(web_ops.project_context, "owner_files") as library:
+            self.web.op("answer", 1, "op-a6", TOPIC, token=TOKEN, answers={"q1": "看附件"}, files=[image, gone])
+            self.web.op("answer", 2, "op-a7", TOPIC, token=TOKEN, answers={}, files=[{"id": "../x", "name": "a"}])
+            self.sync.inbox_once()
+        self.assertEqual([(r["state"], r["message"]) for r in self.web.acks],
+                         [("failed", "附件 过期.pdf 取不到：已过期或没传完"), ("failed", "附件的编号不对")])
+        self.assertEqual(self.app.answers, [])
+        library.assert_not_called()
+        record = read_object(self.state / "questions" / f"{TOKEN}.json")
+        self.assertEqual((record["status"], record.get("answers"), record.get("attachments")), ("pending", None, None))
+        self.assertEqual((self.state / "topics" / TOPIC / "history.jsonl").read_text(), before)
+        self.assertEqual(self.media(), [])  # The image taken before the one that failed went again.
+
+    def test_a_form_that_is_no_answer_keeps_none_of_its_files_and_a_gone_image_says_so(self):
+        self.topic()
+        two = [{"id": "q1", "question": "用哪个库？", "options": [{"label": "A"}, {"label": "B"}]},
+               {"id": "q2", "question": "放哪？", "options": []}]
+        self.question(questions=two)
+        kept = self.state / "topics" / TOPIC / "incoming_media" / "om_1-1-earlier.png"
+        kept.parent.mkdir(parents=True)
+        kept.write_bytes(b"earlier")
+        image = self.upload("6" * 32, "a.png", "image/png", b"png")
+        with mock.patch("covey.app.web.web_images.resolve_local_files", return_value=[]):
+            self.web.op("answer", 1, "op-c1", TOPIC, token=TOKEN, answers={}, files=[image])
+            self.web.op("answer", 2, "op-c2", TOPIC, token=TOKEN, answers={"q1": "A", "q2": "放 utils"},
+                        reuse_images=["7" * 32])
+            self.sync.inbox_once()
+        self.assertEqual([(r["state"], r["message"][:6]) for r in self.web.acks], [("failed", "每题都要答，"), ("failed", "附件取不到：")])
+        self.assertIn("复用的历史图片已经不在了", self.web.acks[1]["message"])
+        self.assertEqual((self.app.answers, self.media()), ([], [kept]))  # What was there before stays.
+
+    def test_a_delegation_that_cannot_be_is_refused_before_its_files_are_taken(self):
+        self.topic()
+        self.free_question()
+        image = self.upload("8" * 32, "a.png", "image/png", b"png")
+        self.web.op("answer", 1, "op-c3", TOPIC, token=TOKEN, delegate=True, note="", files=[image])
+        self.sync.inbox_once()
+        self.assertEqual(self.web.acks[0]["state"], "failed")
+        self.assertEqual([path for _, path, _ in self.web.seen if "8" * 32 in path], [])  # Never fetched.
+        self.assertEqual((self.app.answers, self.media()), ([], []))
+
+    def test_an_answered_question_takes_its_own_files_again_as_done_and_more_files_as_another_answer(self):
+        self.topic()
+        self.free_question()
+        image = self.upload("4" * 32, "a.png", "image/png", b"png")
+        other = self.upload("5" * 32, "b.png", "image/png", b"png2")
+        self.web.op("answer", 1, "op-d1", TOPIC, token=TOKEN, answers={}, files=[image])
+        self.sync.inbox_once()
+        [(_, _, fields, _)] = self.app.answers
+        qfile = self.state / "questions" / f"{TOKEN}.json"
+        answers, response = answer_words.submitted_answer(read_object(qfile), fields)
+        write_json(qfile, {**read_object(qfile), "status": "answered", "answers": answers, **response})
+        self.web.op("answer", 2, "op-d2", TOPIC, token=TOKEN, answers={}, files=[image])  # The same click again.
+        self.web.op("answer", 3, "op-d3", TOPIC, token=TOKEN, answers={}, files=[image, other])
+        self.sync.inbox_once()
+        self.assertEqual([r["state"] for r in self.web.acks], ["done", "done", "failed"])
+        self.assertIn("答过同样的答案", self.web.acks[1]["message"])
+        write_json(qfile, {**read_object(qfile), "answers": {"q1": {"answers": ["标题错位"]}}, "attachments": ""})
+        self.web.op("answer", 4, "op-d4", TOPIC, token=TOKEN, answers={"q1": "标题错位"})
+        self.web.op("answer", 5, "op-d5", TOPIC, token=TOKEN, answers={"q1": "标题错位"}, files=[image])
+        self.sync.inbox_once()
+        self.assertEqual([r["state"] for r in self.web.acks[3:]], ["done", "failed"])  # Words answered alone: new files are new.
+        self.assertEqual(len(self.app.answers), 1)
+
+    def test_files_answering_a_leads_question_go_into_its_projects_library(self):
+        memory_on = mock.patch.dict(os.environ, {projects.MEMORY_ENV: "1"})
+        memory_on.start()
+        self.addCleanup(memory_on.stop)
+        topics = self.env.topics.target
+        self.env.topics.target = lambda state, topic, chat: (self.app, Ctx(topic, state), {}) if topic == LEAD else topics(state, topic, chat)
+        self.free_question(topic=LEAD)
+        doc = self.upload("1" * 32, "方案.md", "text/markdown", "方案 v1".encode())
+        self.web.op("answer", 1, "op-a8", LEAD, token=TOKEN, answers={"q1": "按这个来"}, files=[doc])
+        self.sync.inbox_once()
+        self.assertEqual(self.web.acks[0]["state"], "done")
+        [(topic, _, fields, _)] = self.app.answers
+        [saved] = self.media(LEAD)
+        self.assertEqual((topic, fields["answer_0"]), (LEAD, "按这个来"))
+        self.assertIn(f"`{saved}`", fields[answer_words.ATTACHMENTS])
+        [entry] = project_library.entries(self.state, PID)
+        self.assertEqual((entry["name"], entry["source"], entry["topic_id"]), ("方案.md", "owner_file", LEAD))
+
+    def test_a_delegation_carries_a_reused_image_too(self):
+        self.topic()
+        self.question(questions=[{"id": "q1", "question": "用哪种排版？", "options": [{"label": "表格"}, {"label": "列表"}]}])
+        earlier = self.state / "topics" / OTHER / "incoming_media" / "om_9-1-shot.png"
+        earlier.parent.mkdir(parents=True)
+        earlier.write_bytes(b"png-earlier")
+        ident = "3" * 32
+        with mock.patch("covey.app.web.web_images.resolve_local_files", return_value=[(ident, earlier)]) as resolve:
+            self.web.op("answer", 1, "op-a9", TOPIC, token=TOKEN, delegate=True, note="", reuse_images=[ident.upper()])
+            self.sync.inbox_once()
+        self.assertEqual([(r["state"], r["message"]) for r in self.web.acks], [("done", "已交给任务自行决定")])
+        resolve.assert_called_once_with(self.state, [ident])
+        [(_, _, fields, _)] = self.app.answers
+        [copied] = self.media()
+        self.assertEqual(copied.read_bytes(), b"png-earlier")
+        self.assertEqual(fields, {answer_words.DELEGATE_FIELD: True,
+                                  answer_words.ATTACHMENTS: f"收到的附件（已下载到本地）：\n- 图片 1: `{copied}`\n"
+                                                            "请在需要理解图片或文件内容时读取上述本地路径。"})
 
 class ButlerSayTest(WebCase):
     def test_say_to_the_butler_is_the_owners_top_level_message_and_reaches_it_once(self):
@@ -5256,13 +5429,15 @@ class AnswerBeforeAckTest(WebCase):
         self.sync.inbox_once()
         self.assertTrue(self.wait_for(lambda: not self.sync.op_lanes.lanes))
         sent = [(kind, body) for kind, body in self.requests()[len([p for _, p, _ in self.web.seen[:before] if p.startswith(("/sync/upsert", "/sync/ack"))]):]]
-        self.assertEqual([kind for kind, _ in sent], ["upsert", "ack"])  # Question and topic go up in one batch before ack.
+        self.assertEqual([kind for kind, _ in sent], ["upsert", "ack"])  # The question goes up before the ack.
         batch_items = sent[0][1]
         q_items = [each for each in batch_items if each["type"] == "question"]
         self.assertEqual(len(q_items), 1)
         item = q_items[0]
         self.assertEqual((item["type"], item["key"]), ("question", TOKEN))
-        self.assertTrue(any(each["type"] == "topic" and each["key"] == TOPIC for each in batch_items))
+        # Its topic is the touch's (built beside the ack): with it this push held the ack 1.8 s at the median (2026-12-12).
+        self.assertFalse(any(each["type"] == "topic" for each in batch_items))
+        self.assertIn(TOPIC, self.sync.touch_due)
         data = item["data"]
         self.assertEqual((data["state"], data["closed_by"], data["answer"], data["topic_key"], data["topic_number"], data["project_key"]),
                          ("answered", "owner", "B", TOPIC, 7, ""))
@@ -5842,3 +6017,46 @@ class WebAnswerEchoAndBesideTest(WebCase):
         self.assertGreaterEqual(events.count(("touch", False)), 2)
         release_beside.set()
         self.assertTrue(beside_done.wait(2.0))
+
+    def test_an_answers_new_turn_holds_its_topics_lane_no_longer_than_the_ack_and_a_stop_waits_for_it(self):
+        """Queuing an answer's new turn first marks the answered task continued, a write in the jobs folder that waited 33 s on
+        a busy network disk (2026-12-12), and every later operation of the topic waited as long. It is queued beside the
+        topic's lane now: the next operation is done and acknowledged meanwhile; a stop waits for it, so it stops that turn
+        rather than miss it; the touch after it says how long it took and when the new turn was on the page."""
+        self.topic()
+        self.question()
+        self.sync.push_once(T0)
+        queuing, release, order = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+
+        def submit(ctx, chat, token, fields, event, by=None):
+            def queue_turn():
+                queuing.set()
+                release.wait(5)
+                order.append("turn queued")
+            card_lanes.after_ack(queue_turn)
+            card_lanes.after_ack(lambda: order.append("card painted"), beside=True)
+
+        self.app.questions.submit_answer = submit
+        self.web.op("answer", 1, "op-ans", TOPIC, token=TOKEN, answers={"q1": "A"})
+        self.web.op("seen", 2, "op-seen", TOPIC)
+        self.sync.inbox_once()
+        self.assertTrue(queuing.wait(5))
+        self.assertTrue(_wait_until(lambda: len(self.web.acks) == 2))
+        self.assertEqual(order, [])  # Both acknowledged while the new turn is still being queued.
+
+        stopped = lambda state, chat, row, payload: order.append("stopped") or "已请 #7 停下"  # noqa: E731
+        with mock.patch.object(self.sync.ops, "stop", side_effect=stopped):
+            self.web.op("stop", 3, "op-stop", TOPIC)
+            inbox = threading.Thread(target=self.sync.inbox_once, daemon=True)
+            inbox.start()
+            time.sleep(0.3)
+            self.assertEqual(order, [])  # The stop waits for the turn it is about.
+            release.set()
+            inbox.join(10)
+            self.assertTrue(_wait_until(lambda: len(self.web.acks) == 3 and not self.sync.op_lanes.lanes))
+        self.assertLess(order.index("turn queued"), order.index("stopped"))
+        self.assertLess(order.index("turn queued"), order.index("card painted"))
+        self.sync.touch_once(T0 + 1)
+        self.assertTrue(any(re.fullmatch(r"web op answer seq=1 follow_up=\d+ms next=\d+ms", line) for line in self.logs),
+                        [line for line in self.logs if line.startswith("web op")])

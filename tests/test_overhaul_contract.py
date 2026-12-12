@@ -31,7 +31,7 @@ from covey.app.questions import question_dedup
 from covey.app.prompts import turn_tail
 from covey.backends.claude.bridge import CLAUDE_SPEC
 from covey.backends.claude.sessions import ClaudeSessionStore
-from covey.core import (avatars, gates, home, home_files, home_switch, memory_rank, memstore, notes, owner_send as owner_send_core, plugin_manifest, projects, quota, repomap, revisit_checks, role_rules, run_dir, schedules,
+from covey.core import (avatars, gates, home, home_files, home_switch, memory_rank, memstore, night_auto_advance, notes, owner_send as owner_send_core, plugin_manifest, projects, quota, repomap, revisit_checks, role_rules, run_dir, schedules,
                         topic_repos, web_sync)
 from covey.core.jobs import BridgeReplyJob as ReplyJob
 
@@ -163,6 +163,11 @@ class WebSyncContractTest(unittest.TestCase):
         self.assertEqual(len(whats), len(set(whats)))
         self.one_sided(set(web_settings.CHANGES), set(whats), COVEY_ONLY_WHATS, {}, "settings whats")
 
+    def test_the_autonomy_ops_are_the_same_on_both_sides(self):
+        # v101: the page's server lets an ``autonomy`` change through by its op (workbench.outbox-check.ts), Covey makes it
+        # (core/night_auto_advance.py edit): an op on one side alone is refused by the other.
+        self.assertEqual(ts_array("AUTONOMY_OPS"), list(night_auto_advance.OPS))
+
     def test_memory_edit_has_the_same_actions_and_batch_on_both_sides(self):
         self.assertEqual(list(web_memory.ACTIONS_V43), ts_array("MEMORY_EDIT_ACTIONS_V43"))
         self.assertEqual(list(web_memory.BATCH_ACTIONS), ts_array("MEMORY_BATCH_ACTIONS"))
@@ -178,6 +183,13 @@ class WebSyncContractTest(unittest.TestCase):
         self.assertIn("out.plain_body = clipBody(d.plain_body)", extras.group(0))
         self.assertRegex(API.read_text(encoding="utf-8"), r"(?m)^  plain_body\?: string;$")  # TurnView, what the page reads.
         self.assertEqual(web_sync.BODY_BYTES, ts_number("MAX_BODY_BYTES", UTIL_TS))  # Cut alike on both sides, as the body is.
+
+    def test_an_answers_files_line_reaches_the_page_from_either_server(self):
+        # v100: the answer turn's ``attachments`` (app/web/web_said.py answer_view) is one of the turn fields turnExtras hands on.
+        extras = re.search(r"^function turnExtras\(.*?^}", SNAPSHOT_TS.read_text(encoding="utf-8"), re.M | re.S)
+        self.assertIsNotNone(extras, "workbench.snapshot.ts has no turnExtras")
+        self.assertIn("out.attachments = attachments", extras.group(0))
+        self.assertRegex(API.read_text(encoding="utf-8"), r"(?m)^  attachments\?: string\[\];$")  # TurnView, what the page reads.
 
     def test_the_limits_written_twice_are_the_same(self):
         self.assertEqual((web_files.MAX_FILES, web_files.MAX_BYTES), (ts_number("UPLOAD_MAX_FILES"), ts_number("UPLOAD_MAX_BYTES")))

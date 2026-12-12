@@ -70,7 +70,7 @@ SCOPES = (
     ("drive:file:upload", "产物上传云空间"),
     ("space:folder:create", "产物上传云空间"),
     ("docs:permission.member:create", "产物文件夹给你权限"),
-    # 机器人单次导出云文档副本（全文文档 / 笔记机器人副本兜底）另需应用权限 docs:document:import，
+    # 机器人单次导出云文档副本（网页分享成飞书文档 / 笔记机器人副本兜底）另需应用权限 docs:document:import，
     # 属于按需能力，不列为必选权限；缺少时由接口报错并提示开通，或优先用本机 lark-cli 用户态建文档。
     ("application:application:self_manage", "检查应用配置"),
     # 私聊顶栏的「工作台」标签（网页的部署脚本 web/deploy 以机器人身份建；docs/web.md）。建和改两个接口
@@ -117,8 +117,8 @@ SLASH_COMMANDS = (
     SlashCommand("bridge_settings", "settings", "设置", "设置 · 配置、工作区、群聊与诊断", "Settings"),
     SlashCommand("project_talk_picker", "p", "负责人", "负责人 · 选专项发消息，或 /p 关键词 正文直达",
                  "Talk to project lead", icon_key="chat_outlined"),
-    # Not a menu item: app/panels/usage_report.py reads the period after it (/report 本周) and sends a picture.
-    SlashCommand("usage_report", "report", "战报", "战报 · 出一张用量战报图，可跟今日、昨日、本周、上周、7天、30天",
+    # Not a menu item: app/panels/usage_report.py reads the words after it (/report 周报 换一张) and sends a picture.
+    SlashCommand("usage_report", "report", "战报", "战报 · 出一张用量战报图，可跟今日、周报、换一张、隐藏姓名",
                  "Usage report picture"),
 )
 

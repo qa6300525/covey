@@ -48,7 +48,7 @@ const Chip: React.FC<{ a: Attachment; onRemove: () => void; onRetry: () => void;
 
 /**
  * 输入框的附件钩子：加号选文件、粘贴图片、拖入文件，以及附件小卡、看大图和发送前图片标注；
- * 答题时不带附件（noFiles 是对应说明）。
+ * 需要禁传附件的场景传入 noFiles 提示语。
  */
 export function useComposerFiles({ att, noFiles }: { att: ReturnType<typeof useAttachments>; noFiles: string }) {
   const [drag, setDrag] = useState<boolean>(false);

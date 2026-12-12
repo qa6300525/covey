@@ -279,11 +279,6 @@ def _made(state_dir, job, target, outcome, profile, log, facts, plain=False):
     topic = str(target.get("topic_id") or job_field(job, "topic_id"))
     picture = answer_cards.avatar(state_dir, topic, str(target.get("chat_id") or ""), profile, log)  # Its call, outside the lock.
     url = topic_url(state_dir, topic, card, profile)
-    if outcome == DONE_OUTCOME and facts.get("text"):  # 全文文档 (长回答): the topic's answer card's document.
-        from covey.app.turns import reply_docs  # A layer above app/butler: imported when used.
-
-        facts = {**facts, "text": reply_docs.shown(state_dir, profile, facts["text"], chat_id=str(target.get("chat_id") or ""),
-                                                   title=reply_docs.title_of(target.get("label"), facts["text"]), log=log)}
     if facts.get("text"):  # A figure's pictures go up first: the card draws their keys (feishu/outgoing_images.py).
         facts = {**facts, "text": figure_images(facts["text"], profile)}
     built, text = relay_card(target["label"], drawn, url=url, avatar=picture, **facts)

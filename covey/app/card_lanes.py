@@ -73,6 +73,12 @@ def in_collecting() -> bool:
     return bool(getattr(_click, "collecting", False))
 
 
+def deferring() -> bool:
+    """Whether ``after_ack`` on this thread keeps its work for after an acknowledgement (a card lane's click, ``collecting``)
+    rather than running it now (a typed answer, a test calling a handler)."""
+    return getattr(_click, "pending", None) is not None
+
+
 @contextmanager
 def collecting():
     """Off a card lane, the way a lane handles a click: inside this block ``after_ack`` keeps its work in the list it yields,

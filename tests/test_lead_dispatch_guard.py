@@ -26,7 +26,7 @@ from test_project_lead import CHAT, LEAD, PID, butler_topics_token
 from covey.app.answers import AnswerBy
 from covey.app.butler import relay_targets
 from covey.app.project import lead_thread, project_approvals, project_lead, project_tools
-from covey.core import butler, butler_opened, butler_tool_specs, deliveries, projects, revisits, turn_source
+from covey.core import butler, butler_opened, butler_tool_specs, deliveries, project_checklist, projects, revisits, turn_source
 from covey.core.jobs import job_key, upsert_job_record
 from covey.core.state import write_json
 from covey.core.topics import load_topic
@@ -107,6 +107,27 @@ class LeadDispatchGuardTest(lead_tests.ToolsCase):
                             text="再补一条", delivery="steer", reuse="fix")
         self.assertFalse(blocked["ok"])
         self.assertIn("本轮已补充 2 次", blocked["text"])
+
+    def test_a_send_marked_as_rework_is_logged_whole_and_counted_for_its_items(self):
+        data, _ = self._running_topic()
+        topic = data["topic_id"]
+        projects.update(self.state, PID, lambda record: record.update(checklist={"items": [
+            {"id": "c1", "criterion": "缓存映射查清", "topic": topic}, {"id": "c2", "criterion": "回归测试补齐", "topic": "f" * 32}]}))
+        plain = self.tool("project_topic_send", request_id="w0", thread=data["label"], text="下一轮再看一眼")
+        self.assertTrue(plain["ok"], plain)
+        self.assertEqual(project_checklist.reworks(self.state, PID), [])
+        for request_id, reuse in (("w1", "fix"), ("w2", "fix")):
+            sent = self.tool("project_topic_send", request_id=request_id, thread=data["label"], text="方向错了，改成查表 3",
+                             delivery="steer", reuse=reuse)
+            self.assertTrue(sent["ok"], sent)
+        self.assertFalse(self.tool("project_topic_send", request_id="w3", thread=data["label"], text="再补一条",
+                                   delivery="steer", reuse="fix")["ok"])
+        rows = project_checklist.reworks(self.state, PID)
+        self.assertEqual([(row.topic, row.items, row.reuse, row.job) for row in rows], [(topic, ("c1",), "fix", "lead-job")] * 2)
+        self.assertEqual(project_checklist.rework_counts(rows), {"c1": 2})
+        self.assertEqual(project_checklist.reworks(self.state, PID, since=rows[-1].at + 1), [])
+        acted = projects.read_record(self.state, PID)["acted"]
+        self.assertEqual([row.get("reuses") for row in acted if row["job"] == "lead-job"], [["fix", "fix"]])
 
     def test_heavy_topic_refusal_runs_before_take_in_approval_and_opened_ledger(self):
         from covey.app.topics import topic_target

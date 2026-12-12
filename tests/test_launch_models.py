@@ -7,6 +7,8 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import json
+import os
+import re
 import time
 import unittest
 from unittest import mock
@@ -18,7 +20,7 @@ from support.git import commit_all, init_git_repo
 from support.processes import leftover_check
 from support.world import TopicFixture, UnifiedCase
 
-from covey.core import butler_settings
+from covey.core import butler_settings, plugin_cache, plugin_manifest, plugin_store, providers
 from covey.core.jobs import context_for_job
 from covey.app.form_cards import save_record
 from covey.app.launch.launch import build_launch_card, card_token, chat_defaults_path, topic_budget
@@ -344,6 +346,87 @@ class ModelSettingsTest(TopicFixture, unittest.TestCase):
         self.assertEqual(saved["model"], "model-a")
         restored = self.app.submission.job_from_record(self.topic("om_a"), saved)
         self.assertEqual(restored.effort, "xhigh")
+
+
+NIMBUS = {
+    "manifest_version": 1, "id": "nimbus", "name": "Nimbus 网关", "version": "1.0.0", "description": "测试用的模型网关插件",
+    "publisher": "covey-test", "homepage": "", "license": "MIT", "official_protocol": True, "risk_notice": "",
+    "engines": {"covey": ">=0.3.0", "plugin_protocol": 1},
+    "contributes": {"model_gateways": [{"id": "nimbus", "display": "Nimbus", "prefix": "nimbus/",
+                                        "base_url": "https://api.nimbus.example",
+                                        "protocols": ["openai-responses", "anthropic-messages"], "secret_key": "api_key"}]},
+    "secrets": [{"key": "api_key", "title": "个人密钥", "description": "", "managed_by": "user", "required": False}],
+    "permissions": {"network_hosts": ["api.nimbus.example"], "local_data": False, "connections": [],
+                    "write_confirmation": "confirm_always", "risk_level": "low", "summary": ["调用 Nimbus 模型"]},
+}
+
+
+class OneMenuOneProviderTable(UnifiedCase):
+    """A task card, the web page's settings and every model select build the model menu (available_models). Each entry
+    worked out core/providers.py ``providers()`` again, each of those asked the plugin cache (core/plugin_cache.py) for the
+    gateways and the ACP agents, and a menu of 73 entries asked it 815 times: 0.6 s alone, 1-3 s on the Bridge's task card
+    (2026-12-12). It is worked out once a menu now; a slow menu says where its time went."""
+
+    def setUp(self):
+        super().setUp()
+        env = mock.patch.dict(os.environ, {'COVEY_DATA_HOME': str(self.root / 'data')})
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(plugin_cache.changed)
+        paths = plugin_store.resolve_paths()
+        plugin_store.ensure_layout(paths)
+        version_dir = paths.plugin_version_dir('nimbus', '1.0.0')
+        version_dir.mkdir(parents=True)
+        (version_dir / plugin_manifest.MANIFEST_FILENAME).write_text(json.dumps(NIMBUS), encoding='utf-8')
+        plugin_store.upsert_installed(paths, 'nimbus', {'id': 'nimbus', 'name': NIMBUS['name'], 'current_version': '1.0.0',
+                                                        'enabled': True})
+        for name, models in (('codex', {'gpt-6-astra': 'GPT-6 Astra', 'nimbus/gpt-6-luna': 'gpt-6-luna (Nimbus)'}),
+                             ('claude', {'opus': 'Opus 5.5', 'nimbus/claude-opus-5': 'Claude Opus 5 (Nimbus)'})):
+            write_private_text(self.ctx.state_dir / 'launch-models' / f'{name}.json', json.dumps({
+                'updated_at': time.time(), 'models': {m: {'display_name': n, 'levels': ['high'], 'default': ''}
+                                                      for m, n in models.items()}}))
+
+    def test_one_menu_works_out_the_providers_once_and_asks_the_plugin_cache_a_few_times(self):
+        available_models(self.app.topics, self.ctx)  # What the plugin cache keeps, built.
+        tables, uses = [], []
+        real_providers, real_kept = providers.providers, plugin_cache.kept
+
+        def table():
+            tables.append(1)
+            return real_providers()
+
+        def kept(key, build):
+            uses.append(key[0])
+            return real_kept(key, build)
+
+        with mock.patch.object(providers, 'providers', table), \
+                mock.patch('covey.app.launch_models.providers', table, create=True), \
+                mock.patch.object(plugin_cache, 'kept', kept):
+            menu = available_models(self.app.topics, self.ctx)
+        # The menu as before: the gateway's models under its name, the Harness's own under its own login.
+        self.assertEqual({key: (entry['label'], entry['provider_title']) for key, entry in menu.items()
+                          if key.split(':')[0] in ('codex', 'claude')}, {
+            'codex:gpt-6-astra': ('Codex · GPT-6 Astra', 'Codex 自带'),
+            'codex:nimbus/gpt-6-luna': ('Codex · Nimbus · GPT-6 Luna', 'Nimbus'),
+            'claude:opus': ('Claude Code · Opus 5.5', 'Claude 自带'),
+            'claude:nimbus/claude-opus-5': ('Claude Code · Nimbus · Opus 5', 'Nimbus')})
+        self.assertEqual(len(tables), 1, "providers() once a menu, not once an entry")
+        self.assertLess(len(uses), 10, f"the plugin cache asked a few times a menu, not hundreds: {uses}")
+
+    def test_a_slow_menu_says_where_its_time_went(self):
+        available_models(self.app.topics, self.ctx)  # What the plugin cache keeps, built.
+        with mock.patch('covey.app.launch_models.SLOW_MENU', 0.0):
+            menu = available_models(self.app.topics, self.ctx)
+        [line] = [line for line in self.logs if line.startswith('model menu built in ')]
+        found = re.fullmatch(r'model menu built in \d+ms: harnesses=(\d+) entries=(\d+) plugin_uses=(\d+) stats=\d+ '
+                             r'reused=\d+', line)
+        self.assertIsNotNone(found, line)
+        self.assertEqual((int(found[1]), int(found[2])), (len(self.app.topics.apps), len(menu)))
+        self.assertLess(int(found[3]), 10)
+        self.logs.clear()
+        with mock.patch('covey.app.launch_models.SLOW_MENU', 60.0):
+            available_models(self.app.topics, self.ctx)
+        self.assertEqual([line for line in self.logs if line.startswith('model menu built in ')], [])
 
 
 class ProviderNameTest(unittest.TestCase):

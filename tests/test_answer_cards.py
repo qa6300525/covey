@@ -1048,28 +1048,21 @@ class RedeliveryTest(Case):
         saved = read_object(answer_cards.record_path(self.state, self.key))
         self.assertEqual([entry["where"] for entry in saved["cards"]], ["answer"])  # Kept for the upload.
 
-    def test_with_long_replies_in_documents_a_long_answer_goes_again_with_the_same_document(self):
-        # 全文文档 (app/turns/reply_docs.py): the card keeps the conclusion and the link; a redelivery sends the card
-        # as kept, the document made once (rule 5: only saved words, nothing drawn anew); the web page's words stay whole.
-        from covey.app.turns import reply_docs
+    def test_an_old_files_reply_doc_no_longer_puts_a_long_answer_into_a_document(self):
+        # 长回答 is retired (docs/legacy.md): a main-thread.json that still says ``doc`` changes nothing. The card carries the
+        # reply as it was, Feishu's drive is never called, and a redelivery sends the same card.
         from covey.core import butler_settings
-        write_json(butler_settings.path(self.state),
-                   butler_settings.to_json(dataclasses.replace(butler_settings.Settings(), reply_doc="doc")))
+        write_json(butler_settings.path(self.state), {"schema_version": 1, "reply_doc": "doc"})
+        write_json(self.state / "owner-chat.json", {"owner": "ou_owner", "chat_id": "oc_dm"})  # Who a document was shared with.
         long = "## 结论\n按 C 做：预热池加排队时长双指标，晚高峰不再排队。\n\n## 细节\n" + "压测记录。" * 800
-        made = mock.Mock(return_value=("https://x/docx/doc1", False))
-        with mock.patch.object(reply_docs, "document", made):
+        made = {"folder_token": "fld", "url": "https://x/docx/doc1", "token": "doc1"}
+        with mock.patch("covey.feishu.drive.drive_call", return_value=made) as drive:
             first = self.first(long)
-            words = json.dumps(first[2], ensure_ascii=False)
-            self.assertIn("https://x/docx/doc1", words)
-            self.assertIn("按 C 做：预热池", words)
-            self.assertNotIn("压测记录", words)
             self.same(first, self.again())
-        self.assertEqual(made.call_count, 1)
-        # Feishu's card alone: the topic's history, which the web page draws the turn from (app/web/web_collect.py), keeps
-        # the whole reply.
-        rows = [json.loads(line) for line in Path(self.ctx.history_path).read_text(encoding="utf-8").splitlines() if line.strip()]
-        answers = [row["content"] for row in rows if row.get("role") == "assistant"]
-        self.assertEqual(answers[-1], long)
+        drive.assert_not_called()
+        words = json.dumps(first[2], ensure_ascii=False)
+        self.assertIn("压测记录", words)
+        self.assertNotIn("全文在云文档", words)
 
     def test_the_butlers_answer_goes_again_to_the_top_level_with_its_you_asked_block(self):
         from covey.core import placement

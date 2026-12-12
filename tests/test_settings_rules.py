@@ -43,7 +43,6 @@ class SettingsRulesTests(UnifiedCase):
             ((rows.TOPIC_HARNESS, 'claude'), lambda s: (s.topic_defaults.harness, s.topic_defaults.model,
                                                          s.topic_defaults.effort), ('claude', '', '')),
             ((rows.SUBAGENTS, 'same'), lambda s: s.subagents, 'same'),
-            ((rows.REPLY_DOC, 'doc'), lambda s: s.reply_doc, 'doc'),
         ]
         for (kind, option), field, expected in steps:
             self.assertTrue(self.pick(kind, option), kind)
@@ -96,7 +95,7 @@ class SettingsRulesTests(UnifiedCase):
 
     def test_an_option_no_longer_offered_is_none_and_saves_nothing(self):
         before = self.settings()
-        for kind, option in ((rows.SUBAGENTS, 'big'), (rows.REPLY_DOC, 'pages'), (rows.COMPACT, 'lots'),
+        for kind, option in ((rows.SUBAGENTS, 'big'), (rows.COMPACT, 'lots'),
                              (rows.TOPIC_HARNESS, 'nope'), (rows.MODEL, 'no-such-model'), (rows.HARNESS, 'nope')):
             self.assertIsNone(self.rules.changes(self.ctx, {}, {'kind': kind, 'option': option}), kind)
         self.assertIsNone(self.rules.changes(self.ctx, {}, {'kind': rows.MODEL, 'option': None}))
@@ -104,7 +103,7 @@ class SettingsRulesTests(UnifiedCase):
 
     def test_the_retired_rows_change_nothing(self):
         before = self.settings()
-        for kind in (*rows.RETIRED_KINDS, *rows.MODE_KINDS, *rows.LEAD_KINDS):
+        for kind in (*rows.RETIRED_KINDS, *rows.MODE_KINDS, *rows.LEAD_KINDS, rows.REPLY_DOC):
             self.assertEqual(self.rules.changes(self.ctx, {}, {'kind': kind, 'option': 'codex'}), {}, kind)
         self.assertEqual(self.settings(), before)
 

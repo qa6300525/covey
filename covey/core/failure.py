@@ -316,7 +316,10 @@ def failure_view(record, now=None):
         title, actions = f"{BROKE[code]}，已做的保留着；可以接着做，或先看原因", (CONTINUE, DIAGNOSE)
     elif code in UNFINISHED:
         later = _later(record, now, "自动接着做", 1) if code == "settle_timeout" else ""
-        title = ("这一轮没做完" + (f"（{UNFINISHED[code]}）" if UNFINISHED[code] else "") + "，已做的部分保留着；"
+        steps = record.get("tool_step_count")
+        # What it did before it stopped, as many as its 执行过程 lists: the owner sees the turn was not lost whole.
+        kept = (f"前面做的 {steps} 步保留着" if type(steps) is int and steps > 0 else "已做的部分保留着")
+        title = ("这一轮没做完" + (f"（{UNFINISHED[code]}）" if UNFINISHED[code] else "") + f"，{kept}；"
                  + (later if later else "可以在新会话里接着做，或先看原因"))
         actions = (CONTINUE, DIAGNOSE)
     else:
@@ -334,6 +337,9 @@ def failure_view(record, now=None):
     own = str(record.get("failure_said") or "").strip()
     if own:
         detail = "；".join(part for part in (detail, f"{HARNESS_NAMES[record['backend']] + ' ' if record.get('backend') in HARNESS_NAMES else '后端'}原话：{own}") if part)
+    ref = str(record.get("failure_error_id") or "").strip()
+    if ref:  # The failed request's own id, what the model service's side would look it up by.
+        detail = "；".join(part for part in (detail, f"报错号 {ref}") if part)
     return {"title": title, "detail": detail, "actions": list(actions)}
 
 

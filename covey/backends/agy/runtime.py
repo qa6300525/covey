@@ -1,6 +1,6 @@
 """One job's turn of agy processes over stream-json (``run_stream``): the first with the prompt, the next ones going on
-in the same conversation after a supplement, a hung model request, a model request lost to a NOT_FOUND or, in another
-environment, a failure."""
+in the same conversation after a supplement, a hung model request, a model request lost to a NOT_FOUND or to an
+INVALID_ARGUMENT with no reason or, in another environment, a failure."""
 from __future__ import annotations
 
 import logging
@@ -9,14 +9,15 @@ import time
 
 from covey.backends.agy import compaction as agy_compaction
 from covey.backends.agy.control import AgyControl, StallWatch, stall_seconds
-from covey.backends.agy.errors import (LONG_RESET, error_words, failed_turn, is_transient_model_map, lost_midway,
-                                       outcome, said_words, stderr_lines)
+from covey.backends.agy.errors import (LONG_RESET, UNSAID, error_id, error_words, failed_turn, is_transient_model_map,
+                                       lost_midway, outcome, said_words, stderr_lines)
 from covey.core.limit_reset import reset_after
 from covey.backends.agy.events import AntigravityEventAdapter, StreamRows
 from covey.backends.agy.input_watch import InputWatch
 from covey.backends.agy.transcript import NoteWatch
-from covey.backends.agy.words import (LOST_NOTE, LOST_RESUMED, MAP_RESUMED, STALL_NOTE, STALL_SAID, STALL_SAID_ONCE,
-                                      SWITCH_NOTE, next_words, quiet_words, resume_argv, stall_words, user_line)
+from covey.backends.agy.words import (LOST_NOTE, LOST_RESUMED, LOST_WHAT, MAP_RESUMED, STALL_NOTE, STALL_SAID,
+                                      STALL_SAID_ONCE, SWITCH_NOTE, next_words, quiet_words, resume_argv, stall_words,
+                                      user_line)
 from covey.core import home as covey_home, turn_outcome
 from covey.core.process import deadline as turn_deadline, device_of, seconds_left, stream_subprocess_lines
 from covey.core.reply_state import ReplyState
@@ -26,10 +27,11 @@ SWITCHED = ("quota_exhausted", "rate_limited", "authentication_error")
 MAX_SWITCHES = 3  # How many times one turn goes on in another environment.
 MAX_STALLS = 2  # Hung requests of one turn that go on in the same conversation; the next one fails it as server_fault.
 MAX_MAP_RETRIES = 1  # Automatic short retry for transient AGY model-mapping lookup misses.
-# Model requests of one turn lost to a NOT_FOUND (errors.py lost_midway) that go on in the same conversation; the next one
-# fails the turn as server_fault, which app/turns/auto_retry.py retries later. agy retries none itself (its AGY_ERROR says
-# retryable false), and a conversation woken again after one went on (2026-12-09: 9 turns failed on it, each run again
-# went through).
+# Model requests of one turn lost to a NOT_FOUND or an INVALID_ARGUMENT with no reason (errors.py lost_midway) that go on
+# in the same conversation; the next one fails the turn: a NOT_FOUND as server_fault, which app/turns/auto_retry.py
+# retries later, a bare 400 as root_failed, never retried (each retry would send the whole context again). agy retries
+# none itself (its AGY_ERROR says retryable false), and a conversation woken again after one went on (2026-12-09: 9
+# turns failed on a NOT_FOUND, each run again went through).
 MAX_LOST = 1
 MAP_RETRY_DELAY = 1.5
 
@@ -132,13 +134,16 @@ def run_stream(request, argv, stdin, env, switch=None):
                 adapter.emit("progress_note", {"id": f"agy-model-map-{map_retries}", "received_at": now,
                                                "text": "Antigravity 偶发丢模型映射，正在自动重试一次"})
                 continue
-            if status == "failed" and code == "server_fault" and lost < MAX_LOST and lost_midway(rows, stderr):
-                lost += 1
-                argv, stdin = next_words(rows, argv, stdin, LOST_RESUMED)
+            what = (lost_midway(rows, stderr) if status == "failed" and (code == "server_fault" or code in UNSAID)
+                    and lost < MAX_LOST and not cancel_event.is_set() and not control.closing else "")
+            if what:
+                lost, said = lost + 1, LOST_WHAT[what]
+                argv, stdin = next_words(rows, argv, stdin, LOST_RESUMED.format(what=said))
                 rows = StreamRows(request, adapter, rows.sid, control, resumed=True)
                 now = time.time()
                 adapter.stopped(now)
-                adapter.emit("progress_note", {"id": f"agy-lost-{lost}", "text": LOST_NOTE, "received_at": now})
+                adapter.emit("progress_note", {"id": f"agy-lost-{lost}", "text": LOST_NOTE.format(what=said),
+                                               "received_at": now})
                 continue
             if switch is None or switches >= MAX_SWITCHES or status != "failed" or code not in SWITCHED:
                 break
@@ -198,4 +203,4 @@ def run_stream(request, argv, stdin, env, switch=None):
     said = ("" if status != "failed" else said_words(rows, stderr, rc) if not (hung and code == "server_fault")
             else STALL_SAID.format(n=stalls + 1, quiet=quiet_words(stall)) if stalls
             else STALL_SAID_ONCE.format(quiet=quiet_words(stall)))
-    return failed_turn(result, ctx, code, words, reset, now, said)
+    return failed_turn(result, ctx, code, words, reset, now, said, error_id(stderr) if status == "failed" else "")

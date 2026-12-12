@@ -142,7 +142,7 @@ export interface ComposerRoute {
  * - 边写边渲染（RichText）：写 Markdown 直接变样子，发出去的仍是 Markdown 文字；「</>」切到源码（纯文字框），选择记在本机。
  * - 随内容长高（上限按对话区算），再高出滚动条；「放大」切成大编辑区，再点或 Esc 收回。
  * - 写的字和附件按对话存（换对话、刷新都在，发出去才清）；附件小卡点开看大图，文件在新标签页打开。
- * - 加号选文件（多选），也能粘贴图片、把文件拖进来；附件全部传完才能发。开新话题和答题时不带附件。
+ * - 加号选文件（多选），也能粘贴图片、把文件拖进来；附件全部传完才能发。
  * 有 value/onValue 时由外面管着写的字（有题在等时问题面板也要读它）。有 onSubmit 时发送交给它（有题在等时就是提交回答）：
  * 它返回 true 才清空输入框；canSubmit 管发送钮能不能点。config 是输入框下沿的配置栏（话题页的换配置），没有就显示 extra。
  */
@@ -376,8 +376,7 @@ export const Composer: React.FC<{
   const fresh: boolean = !!box && (launchOnly || box.mode === 'new');
   const placeholder: string = fresh ? (launchOnly && basePlaceholder ? basePlaceholder : '写下要开的新话题：要做什么') : basePlaceholder;
   const sendLabel: string = fresh ? '开始任务' : baseLabel;
-  // 开新话题、答题时不带附件
-  const noFiles: string = onSubmit ? '答题时不带附件，答完再发' : '';
+  const noFiles = '';
   const { drag, pick, addFiles, onPaste: onFilePaste, dropProps, chips, fileInput } = useComposerFiles({ att, noFiles });
   // 纯文本/手机模式粘贴富链接（text/html <a href>）时自动转成 [文字](链接)，不影响文件粘贴与桌面富文本模式
   const onAreaPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>): void => {

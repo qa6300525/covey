@@ -395,7 +395,7 @@ assert ASK_TIERS in TOPIC_FIRST_RULES and PLAN_TIERS in TOPIC_FIRST_RULES and AS
 # 夜间自动推进 (core/night_auto_advance.py): a topic's turn has it while the owner's 托管模式 is 夜间托管 or 忙碌托管 (app/turns/runs.py
 # checkpoint_rules); only a question marked so may go on by itself, and only a single choice with one 推荐 option outside the five kinds.
 NIGHT_AUTO_RULE = (
-    "- 自动推进（用户在设置里开了夜间托管或忙碌托管）：夜间免打扰时段里或忙碌托管期间发出的问题卡，过了用户设的时间没人回，"
+    "- 自动推进（用户在设置里开了托管）：托管时段里或忙碌托管期间发出的问题卡，过了用户设的时间没人回，"
     "Bridge 会按推荐项替用户选了往下走。"
     '只有选错了也能撤回、按推荐项往下做用户也能接受的单选题，才在那道题上加 "night_auto":true 和 "kind":"other"（两个都要写，'
     '没写 kind 的不会自动推进），这道题还得有唯一一个标“（推荐）”的选项；'
@@ -411,7 +411,7 @@ def checkpoint_rules(*, steps=True, delivery=True, images=True, topic_first=Fals
     """CHECKPOINT_RULES and, as asked, the parts only some turns use (NIGHT_AUTO_RULE, STEPS_RULE, DELIVERY_RULE with
     ACCEPTANCE_RULE, IMAGES_RULE), in that order: the checkpoint contract a turn's rules carry. All of it but NIGHT_AUTO_RULE by
     default, as a topic's turn has it. ``topic_first``: a topic's turn with 话题优先 on (TOPIC_FIRST_RULES in CHECKPOINT_RULES'
-    place); ``night_auto``: the owner's 托管模式 is not 严格手动 (core/night_auto_advance.py ``on``)."""
+    place); ``night_auto``: 托管 has a schedule on or the temporary window open (core/night_auto_advance.py ``on``)."""
     return "\n".join((TOPIC_FIRST_RULES if topic_first else CHECKPOINT_RULES, *((NIGHT_AUTO_RULE,) if night_auto else ()),
                       *((STEPS_RULE,) if steps else ()),
                       *((DELIVERY_PART,) if delivery else ()), *((IMAGES_RULE,) if images else ())))

@@ -150,6 +150,7 @@ class IndexedStorageTest(unittest.TestCase):
             path = Path(root) / 'jobs'
             write_private_text(path / 'a.json', json.dumps({'topic_id': 't'}))
             write_private_text(Path(root) / 'other' / 'x.json', '{}')
+            self.assertTrue(store_module.flush_notes())  # Appended by this process's journal thread.
             self.assertEqual((path / '.journal').read_text(), 'a.json\n')
             self.assertFalse((Path(root) / 'other' / '.journal').exists())  # Only the record directories keep one.
             store, clock, listings = directory_store(path), [100.0], []
@@ -165,6 +166,7 @@ class IndexedStorageTest(unittest.TestCase):
                 temp.replace(path / name)
                 if note:
                     store_module.note_change(path, name)
+                    self.assertTrue(store_module.flush_notes())
             with mock.patch('covey.core.store.time.monotonic', lambda: clock[0]), \
                     mock.patch.object(type(store), '_list', lambda self: listings.append(1) or real_list(self)):
                 self.assertEqual((names(), len(listings)), (['a.json'], 1))
@@ -224,6 +226,7 @@ class IndexedStorageTest(unittest.TestCase):
             with tempfile.TemporaryDirectory() as root, self.subTest(marked=marked):
                 path = Path(root) / 'jobs'
                 write_private_text(path / 'a.json', json.dumps({'topic_id': 't'}))
+                self.assertTrue(store_module.flush_notes())
                 store = store_module.JsonDirectoryStore(path)  # Not directory_store: this process only reads.
                 listings, real_list, clock = [], store_module.JsonDirectoryStore._list, [1000.0]
                 names = lambda: sorted(p.name for p, _ in store.query())
@@ -238,6 +241,7 @@ class IndexedStorageTest(unittest.TestCase):
                         return real_open(file, *args, **kwargs)
                     with mock.patch('covey.core.store.os.open', failing):
                         store_module.note_change(path, name)
+                        self.assertTrue(store_module.flush_notes())  # Appended, or failed, by the journal thread.
                     clock[0] += 2
                 with mock.patch('covey.core.store.time.monotonic', lambda: clock[0]), \
                         mock.patch.object(store_module, 'LIST_SECONDS', 600.0), \
@@ -265,6 +269,7 @@ class IndexedStorageTest(unittest.TestCase):
             path = Path(root) / 'jobs'
             for number in range(1, 21):
                 write_private_text(path / f'{number}.json', json.dumps({'topic_id': f't{number % 4}', 'job_id': number}))
+            self.assertTrue(store_module.flush_notes())  # As another process finds them: in the journal.
             bridge = store_module.JsonDirectoryStore(path)  # Not directory_store: each one is another process.
             self.assertEqual(len(bridge.query()), 20)
             self.assertTrue(bridge.save_index(every=0))
@@ -298,6 +303,66 @@ class IndexedStorageTest(unittest.TestCase):
             self.assertEqual(read, ['2.json'])
             self.assertEqual(later.fields['2.json']['job_id'], 22)
 
+    def test_a_runner_takes_the_bridges_newer_index_instead_of_listing_the_folder(self):
+        # 2026-12-12: a task runner listed jobs/ at its first query LIST_SECONDS after the .index it started from, 7-28 s
+        # for 14,000 records on NFS with the folder's lock held, and a record write behind it waited. The Bridge lists
+        # every LIST_SECONDS and saves .index after: the runner takes that, reading again only what it changed.
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'jobs'
+            for number in range(1, 6):
+                write_private_text(path / f'{number}.json', json.dumps({'topic_id': 't', 'job_id': number}))
+            self.assertTrue(store_module.flush_notes())
+            clock, wall, listings, read = [1000.0], [1_800_000_000.0], [], []
+            real_list, real_read = store_module.JsonDirectoryStore._list, store_module.JsonDirectoryStore._read
+
+            def later():
+                clock[0] += store_module.LIST_SECONDS + 1
+                wall[0] += store_module.LIST_SECONDS + 1
+            with mock.patch('covey.core.store.time.monotonic', lambda: clock[0]), \
+                    mock.patch('covey.core.store.time.time', lambda: wall[0]), \
+                    mock.patch.object(store_module.JsonDirectoryStore, '_list',
+                                      lambda self: listings.append(self) or real_list(self)), \
+                    mock.patch.object(store_module.JsonDirectoryStore, '_read',
+                                      lambda self, file: read.append((self, file.name)) or real_read(self, file)):
+                bridge = store_module.JsonDirectoryStore(path)  # Not directory_store: each one is another process.
+                self.assertEqual(len(bridge.query()), 5)
+                self.assertTrue(bridge.save_index(every=0))
+                runner = store_module.JsonDirectoryStore(path)
+                self.assertEqual(len(runner.query(topic_id='t')), 5)
+                self.assertEqual(listings, [bridge])  # The runner started from .index.
+                # Writes the journal missed (a process killed before its notes): one record made, one gone.
+                (path / '6.json').write_text(json.dumps({'topic_id': 't', 'job_id': 6}))
+                (path / '2.json').unlink()
+                write_private_text(path / '3.json', json.dumps({'topic_id': 't', 'job_id': 33}))  # Noted.
+                self.assertTrue(store_module.flush_notes())
+                later()
+                self.assertEqual(sorted(r['job_id'] for _, r in bridge.query(topic_id='t')), [1, 4, 5, 6, 33])
+                self.assertEqual(listings, [bridge, bridge])  # The Bridge lists, as every LIST_SECONDS.
+                self.assertTrue(bridge.save_index(every=0))
+                read.clear()
+                self.assertEqual(sorted(r['job_id'] for _, r in runner.query(topic_id='t')), [1, 4, 5, 6, 33])
+                self.assertEqual(listings, [bridge, bridge])  # Not the runner: it took the Bridge's newer .index.
+                self.assertEqual(sorted(name for store, name in read if store is runner), ['3.json', '6.json'])
+                # A runner started late in the Bridge's round (an idle Bridge saves .index after each listing alone):
+                # its first query does not list either, nor read .index again while it is the one it read.
+                clock[0] += store_module.LIST_SECONDS + 100
+                wall[0] += store_module.LIST_SECONDS + 100
+                late, real_index = store_module.JsonDirectoryStore(path), store_module.JsonDirectoryStore._index_file
+                indexes = []
+                with mock.patch.object(store_module.JsonDirectoryStore, '_index_file',
+                                       lambda self: indexes.append(self) or real_index(self)):
+                    self.assertEqual(len(late.query(topic_id='t')), 5)
+                    self.assertEqual(len(late.query(topic_id='t')), 5)
+                self.assertEqual((listings, indexes), ([bridge, bridge], [late]))
+                later()  # No newer .index since (no Bridge) for longer than it takes to list and save one: lists.
+                self.assertEqual(len(runner.query(topic_id='t')), 5)
+                self.assertEqual(listings, [bridge, bridge, runner])
+                later()  # The Bridge keeps .index: it lists for itself even with one newer than its own around.
+                (path / store_module.INDEX).write_text((path / store_module.INDEX).read_text().replace(
+                    '"saved_at":', '"saved_at":9', 1))
+                self.assertEqual(len(bridge.query(topic_id='t')), 5)
+                self.assertEqual(listings[-1], bridge)
+
     def test_a_new_process_finds_jobs_by_a_set_of_statuses_and_the_last_job_number_from_the_index(self):
         # Repo review R4: the Bridge's start and a deploy's status read every job record (2.6 s for 1185 on
         # NFS) for the few running ones and the largest job number.
@@ -313,6 +378,7 @@ class IndexedStorageTest(unittest.TestCase):
                     'key': f'k{number}', 'job_id': number, 'status': statuses[number % 7], 'backend': 'codex',
                     'updated_at': f'2026-10-28T10:{number:02}:00'}))
             write_private_text(job_file(state, 'odd'), json.dumps({'key': 'odd', 'job_id': '30', 'status': 7}))
+            self.assertTrue(store_module.flush_notes())  # As another process finds them: in the journal.
             bridge = store_module.JsonDirectoryStore(state / 'jobs')
             self.assertEqual(len(bridge.query()), 22)
             self.assertTrue(bridge.save_index(every=0))
@@ -348,6 +414,7 @@ class IndexedStorageTest(unittest.TestCase):
             for number in range(1, 13):
                 write_private_text(path / f'{number}.json', json.dumps(
                     {'topic_id': 't', 'job_id': number, 'status': 'failed' if number % 3 == 0 else 'done'}))
+            self.assertTrue(store_module.flush_notes())  # As another process finds them: in the journal.
             bridge = store_module.JsonDirectoryStore(path)
             self.assertEqual(len(bridge.query()), 12)
             self.assertTrue(bridge.save_index(every=0))
@@ -396,6 +463,7 @@ class IndexedStorageTest(unittest.TestCase):
                 if key == 'odd-time':
                     record['updated_at'] = 12345  # Not an ISO time: ``fresh`` takes it as now.
                 write_private_text(job_file(state, key), json.dumps(record))
+            self.assertTrue(store_module.flush_notes())  # As another process finds them: in the journal.
             bridge = store_module.JsonDirectoryStore(state / 'jobs')
             self.assertEqual(len(bridge.query()), len(rows))
             self.assertTrue(bridge.save_index(every=0))
@@ -573,8 +641,9 @@ class StuckDiskTest(unittest.TestCase):
             self.addCleanup(patched.stop)
 
     def write(self, name, path=None, **record):
-        """This process's write (write_private_text tells the store, invalidate_directory)."""
+        """This process's write (write_private_text tells the store, invalidate_directory), its note in the journal."""
         write_private_text((path or self.path) / name, json.dumps(record))
+        self.assertTrue(store_module.flush_notes())
 
     def elsewhere(self, name, path=None, **record):
         """Another process's write: noted in the journal of a journaled folder, not told to this process's store."""
@@ -583,6 +652,7 @@ class StuckDiskTest(unittest.TestCase):
         temp.write_text(json.dumps(record))
         temp.replace(folder / name)
         store_module.note_change(folder, name)
+        self.assertTrue(store_module.flush_notes())  # In the journal, as that process's note would be.
 
     def background(self, target, into=None):
         """(thread, its result list): ``target`` running on a thread of its own, put in ``into`` before it starts."""
@@ -700,6 +770,7 @@ class StuckDiskTest(unittest.TestCase):
         store = directory_store(self.path)
         self.assertEqual(statuses(store.query(topic_id='t')), {'a.json': 'queued', 'b.json': 'done'})
         store_module.note_change(self.path, 'b.json')  # The next catch-up opens the journal, and hangs there.
+        self.assertTrue(store_module.flush_notes())
         with self.stuck_journal() as (entered, release):
             leader, _ = self.background(store.query)
             self.assertTrue(entered.wait(5))
@@ -725,6 +796,7 @@ class StuckDiskTest(unittest.TestCase):
         store = directory_store(self.path)
         store.query()
         store_module.note_change(self.path, 'a.json')
+        self.assertTrue(store_module.flush_notes())
         live = []
         held, release, asked, patched = self.held('_read', live, 'a.json')
         real_thread = threading.Thread
@@ -894,6 +966,7 @@ class IndexKeptTest(unittest.TestCase):
 
     def write(self, name, record):
         write_private_text(self.path / name, record if isinstance(record, str) else json.dumps(record))
+        self.assertTrue(store_module.flush_notes())  # In the journal: the stores here stand for other processes too.
 
     def later(self):
         self.clock[0] += 2  # Past FRESH_SECONDS: the next query catches up.
@@ -1226,55 +1299,91 @@ class IndexKeptTest(unittest.TestCase):
         self.assertIs(store.records, before_records)
         self.assertEqual([first['status'], second['status'], third['status']], ['done', 'failed', 'cancelled'])
 
-    def test_journal_batcher_coalesces_concurrent_appends_with_synchronous_durability(self):
-        self.path.mkdir(parents=True, exist_ok=True)
-        real_open = os.open
-        opens = 0
-        first_entered = threading.Event()
-        release_first = threading.Event()
-        seen_on_return = {}
-        errors = []
+    def stuck_append(self):
+        """(entered, release, opens, patch): the first open of a journal blocks until ``release``, as an O_CREAT open
+        did on NFS while another process listed the folder; ``opens`` counts the journal's opens."""
+        entered, release, opens, real_open = threading.Event(), threading.Event(), [], os.open
+        self.addCleanup(release.set)
 
-        def tracked_open(file, *args, **kwargs):
-            nonlocal opens
+        def slow(file, *args, **kwargs):
             if Path(file).name == store_module.JOURNAL:
-                opens += 1
-                if opens == 1:
-                    first_entered.set()
-                    release_first.wait(5)
+                opens.append(1)
+                if len(opens) == 1:
+                    entered.set()
+                    release.wait(10)
             return real_open(file, *args, **kwargs)
+        return entered, release, opens, mock.patch('covey.core.store.os.open', side_effect=slow)
 
-        def worker(idx):
-            try:
-                name = f'job-{idx}.json'
-                store_module.note_change(self.path, name)
-                lines = set((self.path / store_module.JOURNAL).read_text().splitlines())
-                seen_on_return[idx] = name in lines
-            except BaseException as exc:  # noqa: BLE001
-                errors.append(exc)
-
-        with mock.patch('covey.core.store.os.open', side_effect=tracked_open):
-            leader = threading.Thread(target=worker, args=(0,))
-            leader.start()
-            self.assertTrue(first_entered.wait(5))
-            followers = [threading.Thread(target=worker, args=(idx,)) for idx in range(1, 12)]
-            for thread in followers:
+    def test_no_writer_waits_for_a_stuck_journal_append_and_the_notes_go_in_one_append_in_order(self):
+        # 2026-12-12: an answer's follow-up waited 33 s behind the note of the record write before it; 76 s on 12-11.
+        self.path.mkdir(parents=True, exist_ok=True)
+        entered, release, opens, patch = self.stuck_append()
+        returned = []
+        with patch:
+            store_module.note_change(self.path, 'job-0.json')
+            self.assertTrue(entered.wait(5))
+            writers = [threading.Thread(target=lambda idx=idx: returned.append(
+                store_module.note_change(self.path, f'job-{idx}.json') or idx)) for idx in range(1, 12)]
+            for thread in writers:
                 thread.start()
-            batchers = getattr(store_module, '_journal_queues', None)
-            if batchers is not None:
-                deadline = time.monotonic() + 3.0
-                while time.monotonic() < deadline:
-                    batcher = batchers.get(str(self.path))
-                    if batcher is not None and len(batcher.pending) >= 11:
-                        break
-                    time.sleep(0.002)
-            release_first.set()
-            leader.join(5)
-            for thread in followers:
-                thread.join(5)
-        self.assertEqual(errors, [])
-        self.assertEqual(len(seen_on_return), 12)
-        self.assertTrue(all(seen_on_return.values()), seen_on_return)
-        self.assertLessEqual(opens, 3, f'expected coalesced journal opens, got {opens}')
+            for thread in writers:
+                thread.join(2)
+            self.assertEqual(sorted(returned), list(range(1, 12)))  # Each returned with the append still stuck.
+            self.assertFalse(store_module.flush_notes(0.05))
+            release.set()
+            self.assertTrue(store_module.flush_notes())
         lines = (self.path / store_module.JOURNAL).read_text().splitlines()
-        self.assertEqual(set(lines), {f'job-{idx}.json' for idx in range(12)})
+        self.assertEqual(lines[0], 'job-0.json')
+        self.assertEqual(sorted(lines), sorted(f'job-{idx}.json' for idx in range(12)))
+        self.assertLessEqual(len(opens), 3, f'expected the waiting notes in one append, got {len(opens)}')
+
+    def test_a_store_of_this_process_sees_its_notes_the_journal_does_not_have_yet(self):
+        self.write('a.json', {'topic_id': 't', 'job_id': 1})
+        fresh = store_module.JsonDirectoryStore(self.path)  # Another store of this process (core/device_access.py).
+        self.assertEqual([p.name for p, _ in fresh.query(topic_id='t')], ['a.json'])
+        entered, release, _, patch = self.stuck_append()
+        with patch:
+            write_private_text(self.path / 'b.json', json.dumps({'topic_id': 't', 'job_id': 2}))
+            self.assertTrue(entered.wait(5))
+            self.later()
+            self.assertEqual([p.name for p, _ in fresh.query(topic_id='t')], ['a.json', 'b.json'])
+            release.set()
+            self.assertTrue(store_module.flush_notes())
+        self.assertEqual((self.path / store_module.JOURNAL).read_text().splitlines()[-1], 'b.json')
+
+    def test_a_backlog_past_pending_max_and_a_failed_append_put_relist_before_the_next_note(self):
+        self.path.mkdir(parents=True, exist_ok=True)
+        entered, release, _, patch = self.stuck_append()
+        with patch, mock.patch.object(store_module, 'PENDING_MAX', 3):
+            store_module.note_change(self.path, 'a.json')
+            self.assertTrue(entered.wait(5))
+            for name in ('b.json', 'c.json', 'd.json', 'e.json'):  # The fourth one waiting drops the three before it.
+                store_module.note_change(self.path, name)
+            release.set()
+            self.assertTrue(store_module.flush_notes())
+        self.assertEqual((self.path / store_module.JOURNAL).read_text().splitlines(),
+                         ['a.json', store_module.RELIST, 'e.json'])
+        real_open = os.open
+
+        def failing(file, *args, **kwargs):
+            if Path(file).name == store_module.JOURNAL:
+                raise OSError(5, 'Input/output error')
+            return real_open(file, *args, **kwargs)
+        with mock.patch('covey.core.store.os.open', side_effect=failing):
+            store_module.note_change(self.path, 'f.json')
+            self.assertTrue(store_module.flush_notes())
+        self.assertIn(str(self.path.absolute()), store_module._missed)
+        store_module.note_change(self.path, 'g.json')
+        self.assertTrue(store_module.flush_notes())
+        self.assertEqual((self.path / store_module.JOURNAL).read_text().splitlines()[-2:], [store_module.RELIST, 'g.json'])
+        self.assertNotIn(str(self.path.absolute()), store_module._missed)
+
+    def test_a_note_without_a_thread_to_append_it_is_appended_by_its_writer(self):
+        # At interpreter shutdown (an exit handler's record write) no thread can be started: the writer appends, as before.
+        self.path.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(store_module.threading.Thread, 'start', side_effect=RuntimeError("can't create new thread")):
+            store_module.note_change(self.path, 'a.json')
+        self.assertEqual((self.path / store_module.JOURNAL).read_text().splitlines(), ['a.json'])
+        store_module.note_change(self.path, 'b.json')  # A thread again for the next one.
+        self.assertTrue(store_module.flush_notes())
+        self.assertEqual((self.path / store_module.JOURNAL).read_text().splitlines(), ['a.json', 'b.json'])

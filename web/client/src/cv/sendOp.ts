@@ -7,11 +7,13 @@ import { fetchOutboxStatus, postOutbox } from '@client/src/api/workbench';
 import { MEMORY_KEY, QUOTA_KEY, ROOM_KEY, SCHEDULES_KEY, SETTINGS_KEY, SNAPSHOT_KEY, TIDY_KEY, UPGRADE_KEY, projectKey, turnsKey } from '@client/src/hooks/use-workbench';
 import { PLUGINS_INDEX_KEY, pluginDetailKey } from '@client/src/hooks/use-plugins';
 import { BROWSER_KEY } from './browserModel';
+import { localImage } from './localImageCache';
 import {
   buildIntentFromOutbox,
   isAnswerBubbleOp,
   pendingOps,
   toOutboxRequest,
+  type PendingFile,
   type PendingOp,
 } from '@client/src/data/pendingOps';
 import { isVerdictPhase } from '@client/src/data/opCore';
@@ -235,10 +237,27 @@ export function registerPendingOp(
   const baseSeq: number = turns?.turns?.length
     ? turns.turns.reduce((m: number, t) => (t.seq > m ? t.seq : m), 0)
     : 0;
+  const answerFiles: PendingFile[] | undefined = body.kind === 'answer' && Array.isArray(body.payload?.files)
+    ? body.payload.files
+        .filter((f: unknown): f is { id?: string; name: string; mime?: string; size?: number } =>
+          Boolean(f && typeof f === 'object' && typeof (f as { name?: unknown }).name === 'string'))
+        .map((f): PendingFile => {
+          const id: string = typeof f.id === 'string' ? f.id.trim() : '';
+          const mime: string = typeof f.mime === 'string' && f.mime ? f.mime : 'application/octet-stream';
+          const img = id && mime.startsWith('image/') ? localImage(id) ?? {} : {};
+          return {
+            ...(id ? { id } : {}),
+            name: f.name,
+            mime,
+            ...(typeof f.size === 'number' ? { size: f.size } : {}),
+            ...img,
+          };
+        })
+    : undefined;
   const intent = buildIntentFromOutbox(body, {
     topic,
     ...(question ? { question } : {}),
-    ...(body.kind === 'answer' ? { includeAnswerBubble: true, baseSeq } : {}),
+    ...(body.kind === 'answer' ? { includeAnswerBubble: true, baseSeq, ...(answerFiles?.length ? { files: answerFiles } : {}) } : {}),
     nowMs,
   });
   if (intent.type === 'seen' && body.topic_key) {

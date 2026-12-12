@@ -20,7 +20,9 @@ Each Bridge server waits for its tools longer than core/butler_requests.py waits
 and lists the tools a turn works with eagerly (``tools.<name>.eager``): agy gives the model those as tools of their own,
 and names the others in its prompt, in a file the model must read before it calls one, the way Claude Code's tool
 search did, under which a Bridge tool was once called with no arguments. The tools are what the server answers to
-``tools/list`` before the turn (``listed_tools``); when it says nothing in time, they are still there, only not eager.
+``tools/list`` before the turn (``listed_tools``); when it says nothing in time, the ones it listed last with the same
+command and environment are eager (``known_tools``, kept under the state directory), or, none kept, they are still
+there, only not eager.
 
 Not all of them, though: agy fits a turn's skills and MCP tools in one budget and, over it, drops the largest whole,
 from the declarations and from the list in its prompt alike, without a word (1.5.16: 62 skills and the butler's 21
@@ -79,22 +81,31 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 
 from covey.backends.agy import budget_hook, consult_hook  # Standard library only, run as scripts: only their names here.
 from covey.backends.agy.trajectory import check_listed
 from covey.core import agy_tools, device_tools, exec_targets, plugin_inject
+from covey.core import env as cenv
 from covey.core import home as covey_home
 from covey.core.agy_home import ScratchHome
-from covey.core.butler import MCP_SERVER
+from covey.core.butler import JOB_ENV, MCP_SERVER
 from covey.core.butler_tool_specs import HANDING, SECONDARY
 from covey.core.file_lock import open_lock, runtime_path
 from covey.core.harness import EXTERNAL
 from covey.core.tool_limits_map import CONSULT, DEVICE_TOOLS, LEAD, limit as tool_limit, reading
 from covey.core.private_home import TempHome, link_entries, write_private
 from covey.core.process import device_of
+from covey.core.state import atomic_write_bytes
+from covey.core.text import cut
 
 TOOL_SECONDS = 150  # Above core/butler_requests.py's 120 seconds.
 LIST_SECONDS = 10  # How long the server may take to list its tools before the turn.
+# Each server's tools as it last listed them (``known_tools``), one file a server's command and environment, under the
+# state directory; past KEPT_LISTS files the oldest go. A new release is a new command (the release's path), a new list.
+KEPT_DIR, KEPT_LISTS = "agy-tool-lists", 200
+# What differs each turn in a server's environment and not in what it lists: the Bridge's job key.
+TURN_KEYS = frozenset(cenv.spellings(JOB_ENV))
 GEMINI, CONFIG, MCP_FILE, RULES_FILE, HOOKS_FILE, CONFIG_FILE = ".gemini", "config", "mcp_config.json", "GEMINI.md", "hooks.json", "config.json"
 BUDGET_HOOK = Path(__file__).with_name("budget_hook.py")
 BUDGET_STATE, BUDGET_COUNT = budget_hook.STATE_FILE, "covey-tool-budget.count"  # The hook's state; its count.
@@ -128,21 +139,29 @@ SKILLS_SUBDIR = "skills"
 _SKILL_FIELD_RE = re.compile(r"^(name|description|disable-model-invocation)\s*:\s*(.*)$")
 
 
+class Unlisted(Exception):
+    """A server that did not list its tools before the turn; its words say why (how long it took, its exit code and
+    first line of stderr)."""
+
+
 def listed_tools(server, env, timeout=LIST_SECONDS) -> list:
     """The tools ({name, description, inputSchema}) a stdio MCP server ``server`` ({command, args, env}) lists, started
-    with ``env`` and its own env on top; [] when it does not answer in ``timeout`` or not as MCP. Its stdin is closed
-    after the three messages, so it ends."""
+    with ``env`` and its own env on top; Unlisted when it does not answer in ``timeout``, does not start, or ends
+    without answering ``tools/list``. Its stdin is closed after the three messages, so it ends."""
     lines = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
               "params": {"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "covey", "version": "1"}}},
              {"jsonrpc": "2.0", "method": "notifications/initialized"},
              {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}]
+    started = time.monotonic()
     try:
         done = subprocess.run([server["command"], *(server.get("args") or ())],
                               input="".join(json.dumps(line) + "\n" for line in lines),
                               env={**env, **(server.get("env") or {})}, capture_output=True, text=True,
                               timeout=timeout, start_new_session=True, check=False)
-    except (OSError, subprocess.SubprocessError, KeyError, TypeError):
-        return []
+    except subprocess.TimeoutExpired as exc:
+        raise Unlisted(f"no answer in {timeout} s") from exc
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError) as exc:
+        raise Unlisted(f"not started after {time.monotonic() - started:.1f} s: {type(exc).__name__}: {exc}") from exc
     for row in done.stdout.splitlines():
         try:
             answer = json.loads(row)
@@ -151,7 +170,66 @@ def listed_tools(server, env, timeout=LIST_SECONDS) -> list:
         if isinstance(answer, dict) and answer.get("id") == 2:
             tools = (answer.get("result") or {}).get("tools") or []
             return [tool for tool in tools if isinstance(tool, dict) and isinstance(tool.get("name"), str)]
-    return []
+    first = next((line.strip() for line in str(done.stderr or "").splitlines() if line.strip()), "")
+    raise Unlisted(f"ended after {time.monotonic() - started:.1f} s, exit code {done.returncode}, no tools/list answer"
+                   + (f"; stderr: {cut(first, 200)}" if first else ""))
+
+
+def kept_path(cache, name, server) -> Path:
+    """Where ``cache`` keeps the tools ``server`` (named ``name``) listed: one file its name, command, arguments (a
+    release's path among them, so its version) and environment, the job's key left out (TURN_KEYS), hashed."""
+    env = {key: str(value) for key, value in (server.get("env") or {}).items() if key not in TURN_KEYS}
+    words = json.dumps([name, str(server.get("command")), [str(arg) for arg in server.get("args") or ()], env],
+                       sort_keys=True, ensure_ascii=False)
+    return Path(cache) / f"{hashlib.sha256(words.encode()).hexdigest()}.json"
+
+
+def keep_tools(path: Path, name, tools) -> None:
+    """``tools`` as the ones ``name`` listed last, at ``path`` (``kept_path``), written only when they changed; past
+    KEPT_LISTS files the oldest are removed. A cache that cannot be written is said and left as it is."""
+    data = json.dumps({"server": name, "tools": tools}, ensure_ascii=False, sort_keys=True).encode()
+    try:
+        if path.is_file() and path.read_bytes() == data:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic_write_bytes(path, data, notify=False)
+        kept = sorted(path.parent.glob("*.json"), key=lambda found: found.stat().st_mtime)
+        for old in kept[:max(0, len(kept) - KEPT_LISTS)]:
+            old.unlink(missing_ok=True)
+    except OSError as exc:
+        logging.getLogger(__name__).warning("agy MCP server %s: its tool list not kept at %s: %s", name, path, exc)
+
+
+def kept_tools(path: Path, name) -> list | None:
+    """The tools ``name`` listed last as ``keep_tools`` wrote them at ``path``; None when there are none to read."""
+    try:
+        tools = json.loads(path.read_text(encoding="utf-8")).get("tools")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, AttributeError) as exc:
+        logging.getLogger(__name__).warning("agy MCP server %s: its kept tool list at %s unread: %s", name, path, exc)
+        return None
+    if not isinstance(tools, list):
+        return None
+    return [tool for tool in tools if isinstance(tool, dict) and isinstance(tool.get("name"), str)]
+
+
+def known_tools(name, server, env, cache) -> list:
+    """The tools ``server`` lists before the turn (``listed_tools``), kept under ``cache`` (a directory; None keeps
+    none). One that does not list them in time has those it listed last (``kept_path``), and a warning says why and what
+    it has: with none its tools would all be lazy this turn, and a model that calls one by its name gets "unknown tool"
+    (2026-12-12: all 23 of the Bridge's, a lead's turn went round through call_mcp_tool)."""
+    try:
+        tools = listed_tools(server, env)
+    except Unlisted as exc:
+        kept = kept_tools(kept_path(cache, name, server), name) if cache is not None else None
+        logging.getLogger(__name__).warning(
+            "agy MCP server %s listed no tools before the turn (%s); %s", name, exc,
+            f"its {len(kept)} tools as it listed them last" if kept else "none kept: its tools are all lazy this turn")
+        return kept or []
+    if cache is not None:
+        keep_tools(kept_path(cache, name, server), name, tools)
+    return tools
 
 
 def tool_size(tool) -> int:
@@ -267,13 +345,14 @@ def is_coordinator_turn(role_scope: str = "", config: dict | None = None, limit:
 
 
 def agy_servers(config, env=None, plugin_meta=None, role_scope="", *, skill_bytes: int = 0,
-                timeouts: dict[str, int] | None = None) -> tuple[dict, dict]:
+                timeouts: dict[str, int] | None = None, cache: Path | None = None) -> tuple[dict, dict]:
     """``config`` (an --mcp-config: {"mcpServers": {name: {command, args, env}}}) as agy's mcp_config.json entries, and
-    the names of the tools each server listed ({name: [tool]}). Core servers (``bridge``, ``bridge_workspace``) always
-    come first and share the dynamic eager budget (``min(EAGER_BYTES, available_eager_bytes(skill_bytes))``). Plugin
-    MCP servers (those named in ``plugin_meta``) come strictly after core: on butler/lead turns they are forced
-    lazy-only (0 eager bytes); on ordinary topic turns only servers with ``eager_hint == "eager"`` share
-    ``min(PLUGIN_EAGER_BYTES, remaining_room)`` so excess tools demote to lazy instead of triggering agy truncation."""
+    the names of the tools each server listed ({name: [tool]}; ``known_tools``, kept under ``cache``). Core servers
+    (``bridge``, ``bridge_workspace``) always come first and share the dynamic eager budget
+    (``min(EAGER_BYTES, available_eager_bytes(skill_bytes))``). Plugin MCP servers (those named in ``plugin_meta``) come
+    strictly after core: on butler/lead turns they are forced lazy-only (0 eager bytes); on ordinary topic turns only
+    servers with ``eager_hint == "eager"`` share ``min(PLUGIN_EAGER_BYTES, remaining_room)`` so excess tools demote to
+    lazy instead of triggering agy truncation."""
     env = {} if env is None else env
     raw_servers = (config or {}).get("mcpServers") or {}
     meta = plugin_meta if isinstance(plugin_meta, dict) else {}
@@ -286,7 +365,7 @@ def agy_servers(config, env=None, plugin_meta=None, role_scope="", *, skill_byte
     core_room = min(static_core, dynamic_cap)
     plugin_room = min(PLUGIN_EAGER_BYTES, core_room)
     for name, server in ordered.items():
-        tools = listed_tools(server, env)
+        tools = known_tools(name, server, env, cache)
         listed[name] = [tool["name"] for tool in tools]
         is_plugin = name in meta
         if is_plugin:
@@ -535,7 +614,7 @@ class PrivateHome(TempHome):
             own = {} if self.isolated_mcp else self.owner_servers(real / CONFIG / MCP_FILE)
             servers, self.listed = agy_servers(resolved_config, self.env, plugin_meta=self.plugin_meta,
                                                role_scope=self.role_scope, skill_bytes=self.skill_bytes,
-                                               timeouts=self.server_timeouts)
+                                               timeouts=self.server_timeouts, cache=self.state_dir / KEPT_DIR)
             data = {"mcpServers": {**own, **servers}}
             write_private(cfg_dir / MCP_FILE, json.dumps(data, ensure_ascii=False, indent=2))
         if first:

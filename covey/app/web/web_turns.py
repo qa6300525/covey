@@ -46,7 +46,7 @@ from covey.core import criteria, failure
 from covey.core import worker_failover as pool_rules
 from covey.core.butler import BUTLER, BUTLER_OFF, LEAD, LEAD_OFF, traits_of
 from covey.core.checkpoint import artifact_key, checkpoint_delivery, checkpoint_steps, read_checkpoint, shows_change, upload_ledger
-from covey.core import projects, revisits, turn_source
+from covey.core import bg, history_index, projects, revisits, turn_source
 from covey.core.checkpoint import current as current_checkpoint
 from covey.core.look import WAITS
 from covey.core.metrics import run_seconds, timings_of
@@ -54,7 +54,7 @@ from covey.core.state import epoch_seconds
 from covey.core.statuses import NOT_ENDED
 from covey.core.text import COMMAND_TITLES, command_core, command_purpose, no_paths
 from covey.core.trace_store import load_trace
-from covey.core.turn_words import BRIDGE_DEFAULTS, bridge_title
+from covey.core.turn_words import BRIDGE_DEFAULTS, BRIDGE_HEAD, bridge_title
 
 STEPS_KEPT = 80
 PROGRESS_NOTES_KEPT = 40
@@ -75,6 +75,24 @@ SYSTEM_SOURCES = AUTO_SOURCES | {turn_source.HANDOVER}  # Their owner line is th
 # A job written before turn_source, by its message id: the revisit and 长命令 wake-ups, a lead's wake-up.
 LEGACY_SOURCES = ((revisits.PREFIX, turn_source.BRIDGE_WAKE), ("bg-wake-", turn_source.BRIDGE_WAKE),
                   (projects.WAKE_PREFIX, turn_source.WAKE))
+AUTO_WAKE_KINDS = ("bg_exit", "bg_timeout", "revisit_due", "revisit_check", "schedule", "lead_wake")
+WAKE_SUMMARY_CHARS = 120
+WAKE_DETAIL_CHARS = 600
+_SCHEDULE_HEAD = re.compile(r"^(?:\[Bridge 周期任务\]|[⏰⚡]\s*)\s*")
+_BG_MORE_RE = re.compile(r"^还有\s+(\d+)\s+条")
+_WAKE_PROMPT_TAILS = (
+    "先看日志末尾判断结果",
+    "请检查进程状态和日志活跃度",
+    "先看现在的状态",
+    "这是连续自动回看的第 ",
+    "照常回复用户现在的状态",
+    "多半是命令写错了、目录不对或缺权限",
+    "设这个周期任务时指定过交给 ",
+    "交给谁照管家规则自己判断",
+    "回复里用一句话说这次怎么处理的",
+    "如果一切正常无需打扰用户",
+    "不用写 revisit",
+)
 SYSTEM_LINE_CHARS = 80
 LABEL_CHARS = 80
 CHECKPOINT_TITLE = "更新检查点"  # core/trace.py CHECKPOINT_STEP: a command that writes the task's checkpoint.
@@ -748,19 +766,127 @@ def system_words(source, text) -> str:
     return first if len(first) <= SYSTEM_LINE_CHARS else first[:SYSTEM_LINE_CHARS - 1] + "…"
 
 
-def put_source(turn, job, message_id="") -> None:
-    """Write ``source`` and ``auto`` on ``turn`` (an owner line or an answer) from ``job`` (or the line's ``message_id``), or take
-    them off when nothing is known (a cached turn read again); an owner line the Bridge wrote also gets its one-line ``display``."""
+def _clip_wake_text(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit - 1].rstrip() + "…"
+
+
+def _clean_wake_lines(text: str) -> list[str]:
+    """Strip internal Bridge heads and model-only instruction tails from a wake prompt, shortening local paths."""
+    cleaned: list[str] = []
+    for raw in str(text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if any(line.startswith(prefix) for prefix in _WAKE_PROMPT_TAILS):
+            continue
+        if not cleaned:
+            line = BRIDGE_HEAD.sub("", line, count=1).strip()
+            line = _SCHEDULE_HEAD.sub("", line, count=1).strip()
+        line = line.replace("（结束时会再叫醒你）", "（结束后会自动继续）").replace("，提前叫醒你：", "，提前回来看：")
+        line = no_paths(history_index.scrub(line)).strip()
+        if line:
+            cleaned.append(line)
+    return cleaned
+
+
+def auto_wake_of(source: str, message_id: str = "", text: str = "") -> dict | None:
+    """Structured auto-wake metadata ``{kind, summary?, detail?}`` for Bridge-initiated topic turns.
+
+    Classifies deterministic wake types from ``source``, authoritative ``message_id`` prefixes
+    (``bg-wake-`` / ``revisit-``), and canonical Bridge prompt headings, without guessing.
+    Lead wake turns (``turn_source.WAKE``) are omitted so lead pages keep their existing 同步进展 indicator.
+    """
+    if source not in AUTO_SOURCES or source == turn_source.WAKE:
+        return None
+    mid = str(message_id or "")
+    lines = _clean_wake_lines(text)
+    first = lines[0] if lines else ""
+    if source == turn_source.SCHEDULE:
+        kind = "schedule"
+    elif bg.is_bg_wake(mid):
+        kind = "bg_timeout" if "已超时未结束" in first else "bg_exit"
+    elif revisits.is_revisit(mid):
+        kind = "revisit_check" if first.startswith("你约的条件") else "revisit_due"
+    elif first.startswith("这个话题起的长命令已超时未结束"):
+        kind = "bg_timeout"
+    elif first.startswith("这个话题起的长命令有结束的了"):
+        kind = "bg_exit"
+    elif first.startswith("你约的条件"):
+        kind = "revisit_check"
+    else:
+        kind = "revisit_due"
+
+    out: dict = {"kind": kind}
+    if not lines:
+        return out
+
+    summary = ""
+    if kind in ("bg_exit", "bg_timeout"):
+        bullets: list[str] = []
+        extra_count = 0
+        for ln in lines[1:]:
+            if not ln.startswith("- "):
+                break
+            item_text = ln[2:].strip()
+            more_match = _BG_MORE_RE.match(item_text)
+            if more_match:
+                extra_count += int(more_match.group(1))
+            elif item_text:
+                bullets.append(item_text)
+        if bullets:
+            lead_item = bullets[0].split("；", 1)[0].strip()
+            total = len(bullets) + extra_count
+            summary = f"{lead_item} 等 {total} 条" if total > 1 else lead_item
+        else:
+            summary = bridge_title(text) or first
+    elif kind in ("revisit_due", "revisit_check"):
+        for prefix in (
+            "到了上一轮约定的回看时间，要看的是：",
+            "你约的条件满足了，提前回来看：",
+            "你约的条件检查出错，已经停了，提前回来看：",
+            "你约的条件检查出错，已经停了，提前叫醒你：",
+        ):
+            if first.startswith(prefix):
+                summary = first[len(prefix):].strip()
+                break
+        if not summary:
+            summary = bridge_title(text) or first
+    else:
+        summary = bridge_title(text) or first
+
+    if summary:
+        out["summary"] = _clip_wake_text(summary, WAKE_SUMMARY_CHARS)
+    detail = "\n".join(lines)
+    if detail:
+        out["detail"] = _clip_wake_text(detail, WAKE_DETAIL_CHARS)
+    return out
+
+
+def put_source(turn, job, message_id="", trigger_text="") -> None:
+    """Write ``source``, ``auto`` and structured ``auto_wake`` on ``turn`` (an owner line or an answer) from ``job``
+    (or the line's ``message_id``), or take them off when nothing is known (a cached turn read again); an owner line
+    the Bridge wrote also gets its one-line ``display``."""
     source = source_of(job, message_id)
     if not source:
         turn.pop("source", None)
         turn.pop("auto", None)
+        turn.pop("auto_wake", None)
         return
     turn["source"] = source
+    mid = str(message_id) if message_id else (str(job.get("message_id") or "") if isinstance(job, dict) else "")
     if source in AUTO_SOURCES:
         turn["auto"] = True
+        wake_text = trigger_text if trigger_text else (str(turn.get("body") or "") if turn.get("role") == "owner" else "")
+        wake = auto_wake_of(source, mid, wake_text)
+        if wake is not None:
+            turn["auto_wake"] = wake
+        else:
+            turn.pop("auto_wake", None)
     else:
         turn.pop("auto", None)
+        turn.pop("auto_wake", None)
     if turn.get("role") == "owner" and source in SYSTEM_SOURCES:
         turn["display"] = system_words(source, turn["body"])
 

@@ -21,6 +21,7 @@ from covey.cards.question_cards import (DELEGATE, DELEGATE_LABEL, GENERIC_HEADER
                                         SUPPLEMENT, single_choice)
 from covey.cards.review import compact_text
 from covey.core import ask_kinds, look, night_auto_advance
+from covey.core.attachments import attachment_summary, parse_attachment_block
 
 
 class AnswerIncomplete(ValueError):
@@ -149,16 +150,27 @@ def question_feedback_fields(questions, text):
 NOTE_EMPTY = f"补充说明是空的，这次没有提交：先在最下面的“补充说明”里写上你想说的，再点“{SUBMIT_LABEL}”"
 
 
+def attachment_words(attachments) -> str:
+    """"附件：图片 1 张、文件 1 个" for an attachments block (app/web/web_files.py with_files), as the page and the cards show
+    one (app/web/web_images.py scrub): what stands in for the owner's words when files came without any, never a local
+    path; '' when the block lists nothing."""
+    items = parse_attachment_block(str(attachments or ""))
+    images = sum(1 for item in items if item.kind == "image")
+    summary = attachment_summary(images, len(items) - images, 0)
+    return "附件：" + summary if summary else ""
+
+
 def skip_all_fields(questions, fields):
     """Every question 不回答此题, whatever was picked or written, and the 补充说明, which this requires (AnswerIncomplete when
     it is empty): 只发补充说明 and 先问一句 on a card sent before T631, and the web page's ``skip``. The fields a runner of any
-    release reads the same way (forward_answer)."""
-    supplement = str(fields.get(SUPPLEMENT) or "").strip()
+    release reads the same way (forward_answer). Files sent from the page (``fields[ATTACHMENTS]``) without a 补充说明 are
+    one: their ``attachment_words``, so the model reads them as the owner's reply to the questions."""
+    attachments = str(fields.get(ATTACHMENTS) or "").strip()
+    supplement = str(fields.get(SUPPLEMENT) or "").strip() or attachment_words(attachments)
     if not supplement:
         raise AnswerIncomplete(NOTE_EMPTY)
     skipped = {f"skip_{i}": True for i in range(len(questions))}
-    return {**skipped, SUPPLEMENT: supplement,
-            **({ATTACHMENTS: fields[ATTACHMENTS]} if fields.get(ATTACHMENTS) else {})}
+    return {**skipped, SUPPLEMENT: supplement, **({ATTACHMENTS: attachments} if attachments else {})}
 
 
 def delegate_fields(record, fields=None) -> dict:
@@ -520,18 +532,23 @@ def set_aside_message(records, notes=()):
     return SET_ASIDE_START + "\n" + "\n\n".join(parts)
 
 
-def answer_fields(record, answers, note, owner=False):
+def answer_fields(record, answers, note, owner=False, attachments=""):
     """The form fields 提交回答 would send for ``answers`` (question id or text -> option label, or labels for a
     multiple choice), with ``note`` as the 补充说明: ``form_answers`` the other way, for the butler's
     question_answer (app/butler/butler_tools.py, its PROXY_NOTE). ``owner``: the owner's own answer (the web page,
     app/web/web_ops.py): a question without options takes the text given, a text that is no option of its question
     is a written answer, as the card's answer box is (a written answer wins in form_answers), ``{"skip": true}``
     is 不回答此题 (the card's ``skip_i``), and with ``note`` a question left out is 不回答此题, as 提交回答 has it
-    (``with_note``; ``answers`` may then be empty). ValueError says what does not fit."""
+    (``with_note``; ``answers`` may then be empty). ``attachments``: the block of the files the owner sent with it
+    (app/web/web_files.py with_files), kept apart from the words (ATTACHMENTS) so no card or decision records a local
+    path; with them a single question left out and no ``note`` is answered by the files alone, its written answer their
+    ``attachment_words``, as the owner's words with only files answer it (app/web/web_ops.py answer_with_words).
+    ValueError says what does not fit."""
     noted = owner and bool(str(note or "").strip())
-    if answers is None and noted:
+    attached = owner and bool(attachment_words(attachments))
+    if answers is None and (noted or attached):
         answers = {}
-    if not isinstance(answers, dict) or not (answers or noted):
+    if not isinstance(answers, dict) or not (answers or noted or attached):
         raise ValueError("answers 要是“题目 id → 选项原文”的对象" + ("；不答题时写上补充说明" if owner else ""))
     questions = [q for q in record.get("questions") or [] if isinstance(q, dict)]
     free = [str(q.get("question") or "")[:40] for q in questions if not q.get("options")]
@@ -551,12 +568,13 @@ def answer_fields(record, answers, note, owner=False):
             raise ValueError(f"“{str(questions[index].get('question'))[:40]}”答了两次")
         given[index] = value
     missing = [str(q.get("question") or "")[:40] for i, q in enumerate(questions) if i not in given]
-    if missing and not noted:
+    files_answer = attached and not noted and not given and len(questions) == 1
+    if missing and not noted and not files_answer:
         raise ValueError("每题都要答，还差：" + "；".join(missing) + ("（不答的题写上补充说明就算不回答）" if owner else ""))
     fields = {}
     for i, q in enumerate(questions):
-        if i not in given:  # Left out with the owner's 补充说明: 不回答此题.
-            fields[f"skip_{i}"] = True
+        if i not in given:  # Left out: answered by the files alone (``files_answer``), else 不回答此题 with the owner's 补充说明.
+            fields.update({f"answer_{i}": attachment_words(attachments)} if files_answer else {f"skip_{i}": True})
             continue
         value = given[i]
         labels = [str(o.get("label") or "") for o in q.get("options") or [] if isinstance(o, dict)]
@@ -582,4 +600,6 @@ def answer_fields(record, answers, note, owner=False):
                 chosen.append(index)
         fields[f"option_{i}"] = chosen if q.get("multiple") else chosen[0]
     fields[SUPPLEMENT] = note
+    if attached:
+        fields[ATTACHMENTS] = str(attachments).strip()
     return fields

@@ -129,7 +129,7 @@ class AnswerFollowUpTest(AnswerFollowUpFixture, unittest.TestCase):
         try:
             saved = self.record()
             self.assertEqual((saved["status"], saved["answers"]["q"]["answers"]), ("submitting", ["全部"]))
-            self.assertEqual(self.painted, [])  # No synchronous submitting repaint before ack.
+            self.assertNotIn("answered", self.painted)  # Not before its continuation is queued.
             self.click("again")  # Handled while the continuation is still being queued.
             self.wait(lambda: any("正在创建后续任务" in text for text in self.said()))
         finally:
@@ -141,6 +141,26 @@ class AnswerFollowUpTest(AnswerFollowUpFixture, unittest.TestCase):
         self.wait(lambda: not self.lanes.lanes)
         self.assertEqual(self.painted[-1], "answered")
         self.wait(lambda: any(line.startswith("card follow-up kind=bridge_question") for line in self.lane_logs))
+
+    def test_the_card_says_the_answer_is_saved_while_its_continuation_is_still_being_queued(self):
+        """Before the continuation is queued the answered task's record turns continued, a write in the jobs folder that
+        waited 33 s on a busy network disk (2026-12-12), and the card stayed as clicked all that time: it is painted right
+        after the ack now, beside the continuation, and once more when the continuation is queued."""
+        queuing, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def enqueue(*args, **kwargs):
+            queuing.set()
+            release.wait(5)
+            return SimpleNamespace(job_id=93)
+        self.app.questions.enqueue_continuation = mock.Mock(side_effect=enqueue)
+        self.click("first")
+        self.assertTrue(queuing.wait(5))
+        self.wait(lambda: self.painted == ["submitting"])
+        self.assertEqual(self.record()["status"], "submitting")
+        release.set()
+        self.wait(lambda: self.painted == ["submitting", "answered"])
+        self.assertEqual(self.app.questions.enqueue_continuation.call_count, 1)
 
     def test_a_continuation_that_cannot_be_queued_is_unconfirmed_and_told(self):
         self.app.questions.enqueue_continuation = mock.Mock(return_value=None)
@@ -563,9 +583,9 @@ class HeldNoteTest(TopicFixture, unittest.TestCase):
 
 
 class FeishuQuestionDeferredPaintTest(AnswerFollowUpFixture, unittest.TestCase):
-    """Feishu question clicks defer card repaints past ack and collapse submitting -> answered into one paint."""
+    """Feishu question clicks defer card repaints past the ack: the card says saved beside the continuation, then answered."""
 
-    def test_feishu_answer_click_defers_paint_and_merges_submitting_into_single_answered_paint(self):
+    def test_feishu_answer_click_defers_paint_and_ends_answered(self):
         paint_gate = threading.Event()
         self.addCleanup(paint_gate.set)
         painted = []
@@ -590,7 +610,8 @@ class FeishuQuestionDeferredPaintTest(AnswerFollowUpFixture, unittest.TestCase):
         self.assertIn(self.record()["status"], {"submitting", "answered"})
         paint_gate.set()
         wait_for(self, lambda: self.record()["status"] == "answered" and not lanes.lanes)
-        self.assertEqual(painted, ["answered"])
+        # The paint beside the continuation reads the record when it gets the card's lock: still submitting, or answered.
+        self.assertEqual((len(painted), painted[-1]), (2, "answered"))
         self.assertEqual(self.app.questions.enqueue_continuation.call_count, 1)
 
     def test_feishu_live_answer_click_defers_paint_and_paints_once_answered(self):
@@ -666,16 +687,17 @@ class FeishuQuestionDeferredPaintTest(AnswerFollowUpFixture, unittest.TestCase):
         paint_gate.set()
         wait_for(self, lambda: self.record()["status"] == "answered" and not lanes.lanes)
         self.assertEqual(self.app.questions.enqueue_continuation.call_count, 1)
-        self.assertEqual(painted, ["answered"])
+        # One paint beside the continuation (saved, or answered when it got the card's lock last), one once it is queued.
+        self.assertEqual((len(painted), painted[-1]), (2, "answered"))
 
         # After settling, consecutive repeat clicks must also ack without waiting on an in-flight repaint lock.
         paint_gate.clear()
         press("ev-after-1")
         press("ev-after-2")
         wait_for(self, lambda: {"ev-after-1", "ev-after-2"}.issubset(set(acknowledged)))
-        self.assertEqual(painted, ["answered"])
+        self.assertEqual(len(painted), 2)
         paint_gate.set()
-        wait_for(self, lambda: len(painted) == 3 and not lanes.lanes)
+        wait_for(self, lambda: len(painted) == 4 and not lanes.lanes)
         self.assertEqual(self.app.questions.enqueue_continuation.call_count, 1)
 
     def test_set_aside_restore_and_turn_page_defer_paint_after_ack(self):

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ChevronDown, ChevronRight, CornerUpLeft, RotateCcw } from 'lucide-react';
+import { ChevronDown, ChevronRight, CornerUpLeft, Paperclip, RotateCcw } from 'lucide-react';
 import { AUTO_FOLD_MS, prefersReducedMotion } from '@/components/ui/logic';
 import { Fold } from '@/components/ui/motion';
 import type { OutboxView, SnapshotTopic, StepView, TurnAnswer, TurnImage, TurnView } from '@shared/api.interface';
@@ -11,6 +11,8 @@ import { useFold } from './foldMemory';
 import { aboutChars, answerBrief, routeBreaks } from './answerBrief';
 import type { ReplyRef } from './replyRef';
 import { Md } from './Md';
+import { ReplyVariantBar, useReplyVariant } from './ReplyVariant.tsx';
+import { stripLegacyGreyNote } from './replyVariant';
 import { TurnCanvasCtx } from './canvasCtx';
 import { ProcessStream } from './Waterfall';
 import { liveStepHeadline } from './processStream';
@@ -25,6 +27,8 @@ import { isFailedTurn, isOutboxFailed } from './topicSelectors';
 import { SentImages, ShownImages, withoutImageLine, type DrawnImage } from './TurnImages';
 import { isStoppedTemplateTurn } from './recallState';
 import { useLocalImages, type LocalImage } from '@client/src/lib/conv-store';
+import { TurnAutoWakeRow } from './TopicAutoWakeBar';
+import { resolveTurnAutoWake } from './autoWake';
 import './autonomy.css';
 
 /* 回答四块在话题页、管家页、专项负责人页完全一致：
@@ -107,6 +111,15 @@ export const OwnerBubble = React.memo(function OwnerBubble({ o, answers, hl, rou
         ) : (
           <Md body={withoutImageLine(shownText(o), imgs)} said />
         )}
+        {!raw && o.attachments?.length ? (
+          <div className="um-files" data-testid="owner-attachments">
+            {o.attachments.map((att: string, i: number) => (
+              <span className="um-file" key={`${i}-${att}`}>
+                <Paperclip aria-hidden="true" /> {att}
+              </span>
+            ))}
+          </div>
+        ) : null}
         {!raw && o.quote?.text && quote ? (
           <div className="um-quote" data-testid="owner-quote">
             <div className="um-quote-head">{o.quote.label || '引用内容'}</div>
@@ -176,7 +189,7 @@ const Figures: React.FC<{ turn: TurnView }> = ({ turn }) => {
 };
 
 /** 回答的那一轮：统一四块（头行 + 正文/运行中过程卡 + 附带条 + 尾行与展开态过程流） */
-export const AgentTurn = React.memo(function AgentTurn({ turn, hl, who, avatar, fail, hideBody, onQuote, onEditResend, roomKey, topicKey, brief, autoReport, liveTopic, replyRef, homeRead = false, replyAction, handoverCard, readOnly, topicHref, topicLinkLabel, questionContextAttr }: {
+export const AgentTurn = React.memo(function AgentTurn({ turn, hl, who, avatar, fail, hideBody, onQuote, onEditResend, roomKey, topicKey, brief, autoReport, wakeTrigger, liveTopic, replyRef, homeRead = false, replyAction, handoverCard, readOnly, topicHref, topicLinkLabel, questionContextAttr }: {
   turn: TurnView;
   hl: boolean;
   who: string;
@@ -197,6 +210,8 @@ export const AgentTurn = React.memo(function AgentTurn({ turn, hl, who, avatar, 
   brief?: boolean;
   /** 主角自己醒来主动汇报（无紧邻用户原话）：在承接行标明“自己醒来”，与正常回答统一 1200 字以内全量直接展示 */
   autoReport?: boolean;
+  /** 话题页并入回答头的前置系统自动拉起触发行（供展开查看原触发详情） */
+  wakeTrigger?: TurnView | null;
   /** 运行中所属话题快照：把底部等待提示收进同一张轻量过程卡里 */
   liveTopic?: SnapshotTopic;
   /** 回答上方的承接锚点：回你哪句或同步进展 */
@@ -223,6 +238,12 @@ export const AgentTurn = React.memo(function AgentTurn({ turn, hl, who, avatar, 
   // 执行过程、长回答全文开没开记在本页（cv/foldMemory.ts）：这一轮重挂、进二级页再回来都照旧
   const [open, setOpen] = useFold(`proc|${turn.key}`, false);
   const [whole, setWhole] = useFold(`whole|${turn.key}`, false);
+  const variant = useReplyVariant(turn, desktop);
+  const { setShowPlain } = variant;
+  const handleVariantSwitch = useCallback((nextPlain: boolean): void => {
+    setShowPlain(nextPlain);
+    if (!nextPlain && brief) setWhole(true);
+  }, [setShowPlain, brief, setWhole]);
   // 只有运行中本身已展开的过程卡，跑完约 2.6 秒才平滑收成一行；原本收着的不在完成时打开，手机与减弱动效直接落收起态。
   // live 变 false 的当帧同步派生 autoFoldOpen，避免完成首帧先以 0fr 贴底、下一帧再撑开导致「回到最新」闪现。
   const [prevLive, setPrevLive] = useState<boolean>(live);
@@ -274,8 +295,8 @@ export const AgentTurn = React.memo(function AgentTurn({ turn, hl, who, avatar, 
   }, []);
   const activeFold = useMemo(() => {
     if (!brief) return null;
-    return answerBrief(turn.body);
-  }, [brief, turn.body]);
+    return answerBrief(variant.activeBody);
+  }, [brief, variant.activeBody]);
   const st = turnStats(turn);
   const elapsed: number | null = live && turn.started_at ? now - turn.started_at : (st?.seconds ?? turn.seconds ?? null);
   const chipElapsed: number | null = elapsed ?? (loadedMeta && loadedMeta.toolSec > 0 ? loadedMeta.toolSec : null);
@@ -354,16 +375,16 @@ export const AgentTurn = React.memo(function AgentTurn({ turn, hl, who, avatar, 
   );
   const failedCopy = useMemo(
     () => ({
-      text: [turn.failure?.title ?? '', turn.failure?.detail ?? turn.body].filter(Boolean).join('\n'),
+      text: [turn.failure?.title ?? '', turn.failure?.detail ?? stripLegacyGreyNote(turn.body)].filter(Boolean).join('\n'),
       label: '复制停住的原因',
     }),
     [turn.failure?.title, turn.failure?.detail, turn.body],
   );
 
-  const showNormalFoot: boolean = !live && ((Boolean(turn.body) && !hideBody) || Boolean(processEntry));
+  const showNormalFoot: boolean = !live && ((Boolean(variant.activeBody) && !hideBody) || Boolean(processEntry));
   const showFailedFoot: boolean = !live && Boolean(hideBody) && isFailedTurn(turn.status);
   const isFolded: boolean = Boolean(activeFold && !whole && !live && !hideBody);
-  const bodySource: string = isFolded && activeFold ? activeFold.head : turn.body;
+  const bodySource: string = isFolded && activeFold ? activeFold.head : variant.activeBody;
   const headTime: string = shortWhen(turn.ended_at || turn.started_at);
   const syncRefTime: string = replyRef?.kind === 'sync' && replyRef.at ? shortWhen(replyRef.at) : '';
   const slimStopped: boolean = !live && isStoppedTemplateTurn(turn);
@@ -461,13 +482,19 @@ export const AgentTurn = React.memo(function AgentTurn({ turn, hl, who, avatar, 
           </button>
         ) : null}
       </div>
-      {replyRef ? (
-        <div className={`msg-ref${replyRef.kind === 'sync' ? ' msg-ref-sync' : ''}`} data-testid="reply-ref">
-          {replyRef.kind === 'reply' ? <CornerUpLeft aria-hidden="true" /> : null}
+      {replyRef?.kind === 'reply' ? (
+        <div className="msg-ref" data-testid="reply-ref">
+          <CornerUpLeft aria-hidden="true" />
           <span>
-            {replyRef.kind === 'reply'
-              ? `回你${replyRef.at ? ` ${shortWhen(replyRef.at)}` : ''}${replyRef.text ? `「${replyRef.text}」` : ''}`
-              : `${autoReport ? '自己醒来 · 同步进展' : '同步进展'}${syncRefTime && syncRefTime !== headTime ? ` · ${syncRefTime}` : ''}`}
+            {`回你${replyRef.at ? ` ${shortWhen(replyRef.at)}` : ''}${replyRef.text ? `「${replyRef.text}」` : ''}`}
+          </span>
+        </div>
+      ) : resolveTurnAutoWake(turn, wakeTrigger) ? (
+        <TurnAutoWakeRow turn={turn} trigger={wakeTrigger} />
+      ) : replyRef ? (
+        <div className="msg-ref msg-ref-sync" data-testid="reply-ref">
+          <span>
+            {`${autoReport ? '自己醒来 · 同步进展' : '同步进展'}${syncRefTime && syncRefTime !== headTime ? ` · ${syncRefTime}` : ''}`}
           </span>
         </div>
       ) : autoReport ? (
@@ -499,17 +526,27 @@ export const AgentTurn = React.memo(function AgentTurn({ turn, hl, who, avatar, 
           onCardToggle={handleLiveCardToggle}
         />
       ) : null}
-      {turn.body && !live && !hideBody ? (
-        <TurnCanvasCtx.Provider value={canvasCtxVal}>
-          {isFolded ? (
-            <div className="brief-clip" data-testid="brief-clip">
+      {variant.activeBody && !live && !hideBody ? (
+        <>
+          {variant.hasDual ? (
+            <ReplyVariantBar
+              mode={variant.mode}
+              modeLabel={variant.modeLabel}
+              switchLabel={variant.switchLabel}
+              onSwitch={handleVariantSwitch}
+            />
+          ) : null}
+          <TurnCanvasCtx.Provider value={canvasCtxVal}>
+            {isFolded ? (
+              <div className="brief-clip" data-testid="brief-clip">
+                <Md body={brief ? routeBreaks(bodySource) : bodySource} dim={false} />
+                <div className="brief-fade" aria-hidden="true" />
+              </div>
+            ) : (
               <Md body={brief ? routeBreaks(bodySource) : bodySource} dim={false} />
-              <div className="brief-fade" aria-hidden="true" />
-            </div>
-          ) : (
-            <Md body={brief ? routeBreaks(bodySource) : bodySource} dim={false} />
-          )}
-        </TurnCanvasCtx.Provider>
+            )}
+          </TurnCanvasCtx.Provider>
+        </>
       ) : null}
       {isFolded && activeFold ? (
         <button type="button" className="brief-more" onClick={() => setWhole(true)} aria-expanded={false} data-testid="brief-more">
@@ -539,7 +576,7 @@ export const AgentTurn = React.memo(function AgentTurn({ turn, hl, who, avatar, 
           copy={failedCopy}
         />
       ) : showNormalFoot ? (
-        <AnswerFoot turn={turn} process={processEntry} onQuote={onQuote} />
+        <AnswerFoot turn={turn} process={processEntry} onQuote={onQuote} copy={variant.copySpec} />
       ) : null}
       {!live && hasProcessContent && (showProcess || everShownProc) ? (
         <Fold open={showProcess} rail className="ps-done-fold">
@@ -578,7 +615,7 @@ export const AgentTurn = React.memo(function AgentTurn({ turn, hl, who, avatar, 
 });
 
 /** 一轮：你说的几句（气泡）和回答 */
-export const ChatRound = React.memo(function ChatRound({ owner, agent, hl, who, avatar, fail, hideBody, onEditResend, topicKey, liveTopic, replyRef, autoReport, opNotes, lastOwnerKey, ownerFails, readOnly }: {
+export const ChatRound = React.memo(function ChatRound({ owner, agent, hl, who, avatar, fail, hideBody, onEditResend, topicKey, liveTopic, replyRef, autoReport, wakeTrigger, opNotes, lastOwnerKey, ownerFails, readOnly }: {
   owner: TurnView[];
   agent: TurnView | null;
   hl: number | null;
@@ -591,6 +628,7 @@ export const ChatRound = React.memo(function ChatRound({ owner, agent, hl, who, 
   liveTopic?: SnapshotTopic;
   replyRef?: ReplyRef;
   autoReport?: boolean;
+  wakeTrigger?: TurnView | null;
   opNotes?: OutboxView[];
   lastOwnerKey?: string | null;
   /** 其实没发出去的那几行（轮次 key → 底下那块未发送） */
@@ -609,7 +647,7 @@ export const ChatRound = React.memo(function ChatRound({ owner, agent, hl, who, 
           fail={ownerFails?.get(o.key)}
         />
       ))}
-      {agent ? <AgentTurn turn={agent} hl={hl === agent.seq} who={who} avatar={avatar} fail={fail} hideBody={hideBody} onEditResend={onEditResend} topicKey={topicKey} liveTopic={liveTopic} replyRef={replyRef} autoReport={autoReport} readOnly={readOnly} /> : null}
+      {agent ? <AgentTurn turn={agent} hl={hl === agent.seq} who={who} avatar={avatar} fail={fail} hideBody={hideBody} onEditResend={onEditResend} topicKey={topicKey} liveTopic={liveTopic} replyRef={replyRef} autoReport={autoReport} wakeTrigger={wakeTrigger} readOnly={readOnly} /> : null}
     </>
   );
 });

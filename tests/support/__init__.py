@@ -76,6 +76,21 @@ from covey.feishu import avatars as _avatars  # noqa: E402
 
 AVATAR_IMAGE_KEY = _avatars.image_key
 _avatars.image_key = lambda *a, **k: ""
+# A record's journal note is appended on a thread of its own (covey/core/store.py note_change): a test's temporary directory
+# removed meanwhile got its journal made again and would not go (Directory not empty). A removal waits for the notes first.
+import shutil as _shutil  # noqa: E402
+from covey.core import store as _store  # noqa: E402
+
+_RMTREE, _FLUSH_NOTES = _shutil.rmtree, getattr(_store, "flush_notes", None)  # None: a release before it (prove --base).
+
+
+def _rmtree_after_the_notes(*args, **kwargs):
+    if _FLUSH_NOTES is not None:
+        _FLUSH_NOTES()
+    return _RMTREE(*args, **kwargs)
+
+
+_shutil.rmtree = _rmtree_after_the_notes
 # The switches on unset (core/switches.py DEFAULTS, T813) are off here, as they were unset before: a test of a feature
 # switches it on itself, and tests/test_switches.py checks what each holds unset in an environment without them. A test
 # that clears the COVEY_ names puts these back (``UNSET_OFF``). The butler (COVEY_BUTLER, on unless 0) too: the tests were

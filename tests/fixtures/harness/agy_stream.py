@@ -38,7 +38,7 @@ if scenario == "model-gone":
           'model "gemini-4-neon" PRIVATE_DETAIL', file=sys.stderr); sys.exit(1)
 if scenario == "crash":
     print("panic: runtime error: index out of range [3] with length 3", file=sys.stderr); sys.exit(2)
-if scenario in ("steer", "steer-between", "steer-early", "hang", "lost") and "--conversation" in args:
+if scenario in ("steer", "steer-between", "steer-early", "hang", "lost", "bare-400") and "--conversation" in args:
     scenario = "ok"  # The process after the supplement (or after the hung or lost request): the turn goes on and ends.
 if scenario in ("steer", "steer-between", "steer-early", "hang", "hang-always"):
     import signal
@@ -218,6 +218,15 @@ if scenario in ("lost", "lost-always"):
           '"error_code":404,"code_kind":"http","retryable":false,"error_id":"5b2fbc50-0000-4000-8000-000000000000-401"}',
           file=sys.stderr)
     result("ERROR", error=""); sys.exit(3)
+if scenario in ("bare-400", "bare-400-always"):
+    # agy 1.5.30 (2026-12-12): the fifth model request of a turn, its answer streaming, ended INVALID_ARGUMENT with no
+    # reason; agy exited 0 with an ERROR result.
+    print("error: INVALID_ARGUMENT (code 400): Request contains an invalid argument. (response may be truncated)",
+          file=sys.stderr)
+    print('AGY_ERROR: {"short_error":"INVALID_ARGUMENT (code 400): Request contains an invalid argument.",'
+          '"status":"INVALID_ARGUMENT","error_code":400,"code_kind":"http","retryable":false,'
+          '"error_id":"6105fd4f-0000-4000-8000-000000000000-3017"}', file=sys.stderr)
+    result("ERROR", error="INVALID_ARGUMENT (code 400): Request contains an invalid argument."); sys.exit(0)
 if spent == "after-steps":
     result("ERROR", error="You have exhausted your quota on this model. PRIVATE_DETAIL"); sys.exit(1)
 if scenario == "busy":

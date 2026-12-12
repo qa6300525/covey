@@ -12,10 +12,12 @@ from unittest import mock
 from support.cards import text_of, walk_dicts
 from support.world import TopicFixture
 
-from covey.app.answers import NOTE_EMPTY, SKIPPED, UNANSWERED_NOTE, given, with_note
+from covey.app.answers import (ATTACHMENTS, NOTE_EMPTY, SKIPPED, UNANSWERED_NOTE, AnswerIncomplete, answer_fields,
+                               answer_message, given, skip_all_fields, submitted_answer, with_note)
 from covey.app.card_actions import ACTIONS, moved_card_text
 from covey.cards.question_cards import (ASK_KIND, DRAFT, SET_ASIDE_KIND, SET_ASIDE_LABEL, SKIP_ALL_KIND, SUBMIT_LABEL, how_to_answer,
                                         question_card, question_element)
+from covey.core.attachments import ATTACHMENTS_HEADER, ATTACHMENTS_HINT, attachment_line
 from covey.core.jobs import find_job_record, upsert_job_record
 
 WORDS = "B 是什么意思？会动线上吗"
@@ -29,6 +31,20 @@ def checkpoint_question(**fields):
             "questions": [{"id": "fmt", "header": "格式", "question": "用哪种格式输出？",
                            "options": [{"label": "表格"}, {"label": "列表"}]},
                           {"id": "note", "header": "补充", "question": "还有别的要求吗？"}], **fields}
+
+
+def files_block(*items):
+    """The attachments block the web page's files become (app/web/web_files.py with_files): (kind, path, name) each."""
+    counts = {"image": 0, "file": 0}
+    lines = [ATTACHMENTS_HEADER]
+    for kind, path, name in items:
+        counts[kind] += 1
+        lines.append(attachment_line(kind, counts[kind], path, name))
+    return "\n".join([*lines, ATTACHMENTS_HINT])
+
+
+SHOT = "/absolute/state/topics/t1/incoming_media/web-aaaaaaaaaaaaaaaa-shot.png"
+NOTES = "/absolute/state/topics/t1/incoming_media/web-bbbbbbbbbbbbbbbb-notes.md"
 
 
 def send_row(form):
@@ -113,6 +129,66 @@ class WithNoteTest(unittest.TestCase):
                 self.assertFalse(given(fields, 0))
 
 
+class AttachmentFieldsTest(unittest.TestCase):
+    """Files sent with an answer on the web page (data contract v100): kept apart from the words (ATTACHMENTS) so no card or
+    decision records a local path, and enough on their own to answer one question or to be the 补充说明 of a skip."""
+
+    FREE = {"questions": [{"id": "q1", "question": "哪里不对？"}]}
+    PICK = {"questions": [{"id": "q1", "question": "用哪种排版？", "options": [{"label": "表格"}, {"label": "列表"}]}]}
+    TWO = {"questions": checkpoint_question()["questions"]}
+
+    def test_files_alone_answer_a_single_question_with_their_line_never_a_path(self):
+        image = files_block(("image", SHOT, ""))
+        for record in (self.FREE, self.PICK):  # A written answer, or 都不合适，自己写 left empty on a question with options.
+            for answers in (None, {}):
+                with self.subTest(record=record["questions"][0]["question"], answers=answers):
+                    fields = answer_fields(record, answers, "", owner=True, attachments=image)
+                    self.assertEqual(fields, {"answer_0": "附件：图片 1 张", "supplement": "", ATTACHMENTS: image})
+        both = files_block(("image", SHOT, ""), ("file", NOTES, "notes.md"))
+        fields = answer_fields(self.FREE, {}, "", owner=True, attachments=both)
+        self.assertEqual(fields["answer_0"], "附件：图片 1 张、文件 1 个")
+        answers, response = submitted_answer(self.FREE, fields)
+        self.assertEqual(answers, {"q1": {"answers": ["附件：图片 1 张、文件 1 个"]}})
+        self.assertEqual(response, {"attachments": both})
+        shown, text, _ = answer_message({**self.FREE, **response}, answers, "", [])
+        self.assertNotIn("incoming_media", shown)  # What cards show: the line.
+        self.assertIn(f"`{SHOT}`", text)  # What the model reads: the paths too.
+        self.assertIn(f"`{NOTES}`", text)
+
+    def test_files_ride_with_what_was_written_or_picked(self):
+        both = files_block(("image", SHOT, ""), ("file", NOTES, "notes.md"))
+        self.assertEqual(answer_fields(self.FREE, {"q1": "标题错位了"}, "", owner=True, attachments=both),
+                         {"answer_0": "标题错位了", "supplement": "", ATTACHMENTS: both})
+        self.assertEqual(answer_fields(self.TWO, {"fmt": "表格", "note": "加一列"}, "", owner=True, attachments=both),
+                         {"option_0": "0", "answer_1": "加一列", "supplement": "", ATTACHMENTS: both})
+        self.assertEqual(answer_fields(self.TWO, {}, "看图", owner=True, attachments=both),
+                         {"skip_0": True, "skip_1": True, "supplement": "看图", ATTACHMENTS: both})
+
+    def test_several_questions_still_want_each_answered_or_a_note(self):
+        image = files_block(("image", SHOT, ""))
+        for answers in (None, {}, {"fmt": "表格"}):
+            with self.subTest(answers=answers), self.assertRaises(ValueError) as caught:
+                answer_fields(self.TWO, answers, "", owner=True, attachments=image)
+            self.assertIn("每题都要答", str(caught.exception))
+
+    def test_without_files_nothing_changes(self):
+        for attachments in ("", "  ", "只是一句话，不是附件块"):
+            with self.subTest(attachments=attachments), self.assertRaises(ValueError):
+                answer_fields(self.FREE, {}, "", owner=True, attachments=attachments)
+        self.assertEqual(answer_fields(self.FREE, {"q1": "好"}, "", owner=True, attachments=""), {"answer_0": "好", "supplement": ""})
+        with self.assertRaises(ValueError):  # The butler's proxy answer never takes files: as before.
+            answer_fields(self.FREE, {"q1": "好"}, "")
+
+    def test_skip_with_files_alone_makes_their_line_the_note(self):
+        image = files_block(("image", SHOT, ""))
+        fields = skip_all_fields(self.TWO["questions"], {"supplement": "", ATTACHMENTS: image})
+        self.assertEqual(fields, {"skip_0": True, "skip_1": True, "supplement": "附件：图片 1 张", ATTACHMENTS: image})
+        self.assertEqual(skip_all_fields(self.TWO["questions"], {"supplement": "看图", ATTACHMENTS: image})["supplement"], "看图")
+        for empty in ({"supplement": ""}, {"supplement": " ", ATTACHMENTS: ""}, {ATTACHMENTS: "不是附件块"}):
+            with self.subTest(empty), self.assertRaises(AnswerIncomplete):
+                skip_all_fields(self.TWO["questions"], empty)
+
+
 class SubmitTest(TopicFixture, unittest.TestCase):
     """A checkpoint's question whose turn ended (task #N waiting_user), answered from its card."""
 
@@ -178,6 +254,29 @@ class SubmitTest(TopicFixture, unittest.TestCase):
                 self.assertIn("<font color='red'>●</font> 回答还没提交：" + words, text_of(card))
                 self.assertEqual((self.saved()["status"], self.follow_up()), ("pending", []))
         self.app.questions.show_answer_notice.assert_not_called()
+
+    def test_files_sent_with_the_answer_reach_the_model_by_path_and_the_record_by_their_line(self):
+        shot = self.ctx_topic.history_path.parent / "incoming_media" / "web-aaaaaaaaaaaaaaaa-shot.png"
+        block = files_block(("image", str(shot), ""), ("file", str(shot.with_name("web-b-notes.md")), "notes.md"))
+        fields = answer_fields(self.record, {"fmt": "表格", "note": "加一列"}, "", owner=True, attachments=block)
+        self.app.questions.submit_answer(self.ctx_topic, "oc_chat", self.record["token"], fields, "web-op-1")
+        [job] = self.follow_up()
+        saved = self.saved()
+        self.assertEqual(saved["answers"], {"fmt": {"answers": ["表格"]}, "note": {"answers": ["加一列"]}})
+        self.assertEqual(saved["attachments"], block)
+        self.assertIn(block, job.prompt_text)  # The model reads the files where they were saved.
+        self.assertNotIn("incoming_media", json.dumps(saved["answers"], ensure_ascii=False))
+
+    def test_files_alone_answer_with_their_line_and_skip_the_questions_they_cannot_answer(self):
+        shot = self.ctx_topic.history_path.parent / "incoming_media" / "web-aaaaaaaaaaaaaaaa-shot.png"
+        block = files_block(("image", str(shot), ""))
+        fields = skip_all_fields(self.record["questions"], {"supplement": "", ATTACHMENTS: block})
+        self.app.questions.submit_answer(self.ctx_topic, "oc_chat", self.record["token"], fields, "web-op-2")
+        [job] = self.follow_up()
+        saved = self.saved()
+        self.assertEqual((saved["status"], saved["supplement"], saved["attachments"]), ("answered", "附件：图片 1 张", block))
+        self.assertIn("用户" + UNANSWERED_NOTE + "\n附件：图片 1 张", job.prompt_text)
+        self.assertIn(f"`{shot}`", job.prompt_text)
 
     def test_a_refusal_is_on_the_card_clicked_with_what_was_typed(self):
         """2026-11-22: a refusal went to a small card in the topic's thread, which the owner answering the copy at the top

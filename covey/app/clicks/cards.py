@@ -44,7 +44,7 @@ from covey.cards.streaming import (ACTION_ROW_ELEMENT_ID, SIDE_CHAT_ELEMENT_ID, 
 from covey.cards.card_cost import exceeds_stream_card_limit
 from covey.cards.trace_view import TraceView, clock
 from covey.cards.trace_updates import incremental_actions, panel_json
-from covey.core import gates
+from covey.core import gates, timing
 from covey.core.harness import BridgeContext, backend_capabilities
 from covey.core.jobs import BridgeReplyJob as ReplyJob
 from covey.core.jobs import MEMBER, RUN_STAGES, find_job_record, job_key, quick_held, upsert_job_record
@@ -209,11 +209,14 @@ class Cards:
         """What a task card is drawn with besides the job's own fields (app/clicks/task_card.py CARD_FACTS); registers
         the job. No request: also set on a butler turn whose card is held back (app/submission.py), so its
         answer card's 输入 (app/turns/answer_cards.py inputs) says what a sent card's would; its task runner reads them
-        from the handoff's extras and sets them again when it sends the card (``reveal``)."""
+        from the handoff's extras and sets them again when it sends the card (``reveal``). The timing line of the message or
+        click that creates the card has its phases ``model_label`` (the model menu, the slow part of it) and ``facts``, as a
+        held card's line has ``facts`` (app/submission.py)."""
         if hasattr(self.harness.backend, "capabilities"):
             job.harness_capabilities = self.harness.backend.capabilities(ctx)
         job.topic_label = topic_label(ctx.state_dir, job.topic_id)
         job.model_label = self.model_label(ctx, job.model)
+        timing.mark("model_label")
         # The 输入/输出 box's 输入 (cards/task_figures.py job_inputs): where the turn runs (``place_label``).
         job.workspace_label = place_label(ctx.state_dir, job.topic_id, ctx.workspace_name)
         try:
@@ -222,6 +225,7 @@ class Cards:
         except Exception as exc:  # noqa: BLE001 - the box from the job's own fields (task_figures.job_inputs)
             self.runtime.log(f"task card 输入 unavailable: {type(exc).__name__}")
         self.runtime.jobs.register(job)
+        timing.mark("facts")
 
     def speaker_facts(self, ctx: BridgeContext, job: ReplyJob) -> None:
         """Who speaks on a task card of the slim look (core/butler.py Traits.slim_card: the butler's), its first row

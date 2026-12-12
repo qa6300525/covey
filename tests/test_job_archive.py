@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import json
 import time
+from itertools import islice
 import unittest
 from datetime import datetime, timezone
 from unittest import mock
 
 from support.records import state_dir
 
+from covey.app.harnesses import chat_records, earlier_chat_records
+from covey.app.memory import knowledge_turn
+from covey.app.turns.runs import Runs
 from covey.core import job_archive
-from covey.core.jobs import (find_job_record, job_file, max_job_id, read_job_record, slim_finished_job_record,
-                             update_job_record_if, upsert_job_record)
+from covey.core.board_read import previous_start
+from covey.core.jobs import (find_job_record, job_file, max_job_id, read_job_record, slim_finished_job_record, topic_turns,
+                             topic_window, update_job_record_if, upsert_job_record)
 from covey.core.maintenance import dry_run_report, maintain
 from covey.core.state import write_private_text
 from covey.core.store import JsonDirectoryStore, directory_store
@@ -159,72 +164,98 @@ class MoveTest(ArchiveCase):
         self.assertTrue(trace_path(self.state, "b").is_file())  # Back with its record, not a new file beside it.
         self.assertTrue(job_file(self.state, "b").is_file())
 
-    def test_a_new_job_of_a_topic_brings_back_its_newest_turns(self):
-        """The new job counts among the topic's newest TURNS_KEPT: the archive gives what jobs/ lacks of them."""
+    def test_a_new_job_of_a_topic_quiet_a_month_moves_nothing_back_and_its_earlier_turns_are_read_where_they_are(self):
+        """Its newest turns came back for each new job: the job waited behind the move (13 s typical, up to 54 s) and the next
+        daily maintenance moved them out again (2,999 such moves in ten days). Read where they are, nothing moves."""
         for number in range(1, 4):
             self.job(f"k{number}", number, topic="came-back")
             self.archive(f"k{number}")
-        self.job("other", 9, topic="elsewhere")
-        self.archive("other")
-        with mock.patch.object(job_archive, "TURNS_KEPT", 3):
-            upsert_job_record(self.state, "new", topic_id="came-back", job_id=10, status="queued")
-        back = sorted(p.name for p in (self.state / "jobs").glob("*.json"))
-        self.assertEqual(back, ["k2.json", "k3.json", "new.json"])
-        self.assertEqual(job_archive.archived_count(self.state), 2)  # k1 and the other topic's.
-
-    def test_the_manifests_are_read_once_for_all_that_come_back(self):
-        """They were read again for each record brought back: 10–54 s for a hundred on the network disk."""
-        for number in range(1, 6):
-            self.job(f"k{number}", number, topic="quiet")
-            self.archive(f"k{number}")
-        with mock.patch.object(job_archive, "_index", wraps=job_archive._index) as index:
-            self.assertEqual(job_archive.revive_topic(self.state, "quiet"), 5)
-        self.assertEqual(index.call_count, 1)
-        self.assertEqual(job_archive.archived_count(self.state), 0)
-
-    def test_a_busy_topic_brings_back_none_and_jobs_holds_its_newest_turns_and_no_more(self):
-        """A topic with TURNS_KEPT records in jobs/ reads no manifest: what it has archived is older, and brought back it went
-        out again at the next daily maintenance while the new turn waited (2,999 such moves in ten days)."""
-        for number in range(1, 6):
-            self.job(f"old{number}", number, topic="busy")
-            self.archive(f"old{number}")
-        for number in range(6, 8):
-            self.job(f"hot{number}", number, topic="busy", age=1)
-        with mock.patch.object(job_archive, "TURNS_KEPT", 4):
-            self.assertEqual(job_archive.revive_topic(self.state, "busy"), 2)  # 6 and 7 in jobs/: 5 and 4 complete four.
-            self.assertEqual(sorted(p.name for p in (self.state / "jobs").glob("*.json")),
-                             ["hot6.json", "hot7.json", "old4.json", "old5.json"])
-            due = job_archive.select([read_job_record(path) for path in (self.state / "jobs").glob("*.json")], set(), NOW, 30, [])
-            self.assertEqual(due, [], "what came back stays: the next maintenance has nothing of it to move out again")
-            upsert_job_record(self.state, "hot8", topic_id="busy", job_id=8, status="queued")
-            with mock.patch.object(job_archive, "_index", wraps=job_archive._index) as index:
-                self.assertEqual(job_archive.revive_topic(self.state, "busy"), 0)
-            self.assertEqual(index.call_count, 0)
+        upsert_job_record(self.state, "new", topic_id="came-back", chat_id="chat", job_id=10, status="queued")
+        self.assertEqual(sorted(p.name for p in (self.state / "jobs").glob("*.json")), ["new.json"])
         self.assertEqual(job_archive.archived_count(self.state), 3)
+        self.assertEqual([record["job_id"] for record in topic_turns(self.state, "came-back")], [10, 3, 2, 1])
+        with mock.patch.object(job_archive, "TURNS_KEPT", 3):
+            self.assertEqual([record["job_id"] for record in topic_window(self.state, "came-back")], [2, 3, 10])
+        self.assertEqual(job_archive.select([read_job_record(job_file(self.state, "new"))], set(), NOW, 30, []), [])
 
-    def test_a_proxy_topic_and_the_butlers_own_bring_back_none(self):
-        from covey.core.butler import butler_topic_id
-        from support.records import write_topic
-        butler = butler_topic_id("chat")
-        write_topic(self.state, topic_id="t-proxy", chat_id="oc_proxy", proxy={"name": "张三"})
-        write_topic(self.state, topic_id=butler, chat_id="chat", main_thread=True)
-        for topic in ("t-proxy", butler):
-            self.job(f"{topic[:8]}-1", 1, topic=topic)
-            self.archive(f"{topic[:8]}-1")
-            upsert_job_record(self.state, f"{topic[:8]}-2", topic_id=topic, chat_id="chat", job_id=2, status="queued")
-            self.assertEqual(job_archive.revive_topic(self.state, topic), 0)
+    def test_a_topics_turns_are_read_from_jobs_and_the_archive_together_and_nothing_moves(self):
+        for number in range(1, 5):
+            self.job(f"k{number}", number, topic="quiet", final_text=f"第 {number} 轮", status="failed" if number == 2 else "done")
+            self.archive(f"k{number}")
+        self.job("k5", 5, topic="quiet", age=1)
+        self.job("other", 6, topic="elsewhere")
+        numbers = lambda records: [record["job_id"] for record in records]
+        self.assertEqual(numbers(topic_turns(self.state, "quiet")), [5, 4, 3, 2, 1])
+        self.assertEqual(numbers(topic_turns(self.state, "quiet", oldest_first=True)), [1, 2, 3, 4, 5])
+        self.assertEqual(next(topic_turns(self.state, "quiet", oldest_first=True))["final_text"], "第 1 轮")
+        with mock.patch.object(job_archive, "read_entry", wraps=job_archive.read_entry) as read:
+            self.assertEqual(numbers(islice(topic_turns(self.state, "quiet"), 2)), [5, 4])
+        self.assertEqual(read.call_count, 1, "an archived record is read only when the iteration gets to it")
+        self.assertEqual(numbers(topic_turns(self.state, "quiet", status="failed")), [2])
+        self.assertEqual(numbers(topic_turns(self.state, "quiet", status=frozenset({"failed", "done"}), chat_id="chat")),
+                         [5, 4, 3, 2, 1])
+        self.assertEqual((numbers(topic_turns(self.state, "nowhere")), numbers(topic_turns(self.state, ""))), ([], []))
+        self.assertEqual(job_archive.archived_count(self.state), 4, "nothing moved for a read")
+
+    def test_the_turns_before_a_new_one_come_from_jobs_first_and_then_from_the_archive(self):
+        for key, number, fields in (("k1", 1, {}), ("k2", 2, {"kind": "steer"}), ("k3", 3, {}), ("k4", 4, {"chat_id": "else"})):
+            self.job(key, number, topic="quiet", **fields)
+            self.archive(key)
+        self.job("k5", 5, topic="quiet", age=1)
+        numbers = lambda records: [record["job_id"] for record in records]
+        self.assertEqual(numbers(earlier_chat_records(self.state, "quiet", "chat")), [5, 3, 1])
+        self.assertEqual(numbers(earlier_chat_records(self.state, "quiet", "chat", status="failed")), [])
+        with mock.patch.object(job_archive, "_index", wraps=job_archive._index) as index:
+            self.assertEqual(next(earlier_chat_records(self.state, "quiet", "chat"))["job_id"], 5)
+        self.assertEqual(index.call_count, 0, "the archive is not looked at while jobs/ has what is wanted")
+
+    def test_whether_a_resumed_session_saw_the_topic_root_reads_the_archive_only_when_jobs_has_none_of_its_turns(self):
+        # runs.py _session_saw_topic_root, before each resumed turn of a thread. s-old began with the topic's first message
+        # and went to the archive with it; s-new, in jobs/, only quoted it: jobs/ answers for s-new, the archive unread.
+        quoted = "回复上下文：\n- root_id: `om_root`"
+        self.job("k1", 1, topic="quiet", session_id="s-older")
+        self.job("k2", 2, topic="quiet", session_id="s-old", message_id="om_root")
+        self.job("k3", 3, topic="quiet", session_id="s-old", prompt_text=quoted)
+        for key in ("k1", "k2", "k3"):
+            self.archive(key)
+        self.job("k4", 4, topic="quiet", age=1, session_id="s-new", prompt_text=quoted)
+        runs = mock.Mock(harness=mock.Mock(topic_records=lambda ctx, chat_id: chat_records(self.state, "quiet", chat_id),
+                                           earlier_turns=lambda ctx, chat_id: earlier_chat_records(self.state, "quiet", chat_id)))
+        job = mock.Mock(chat_id="chat", job_id=5)
+        with mock.patch.object(job_archive, "_index", wraps=job_archive._index) as index:
+            self.assertFalse(Runs._session_saw_topic_root(runs, None, job, "s-new", "om_root"))
+        self.assertEqual(index.call_count, 0, "jobs/ has a turn of the session: the archive is not read")
+        with mock.patch.object(job_archive, "read_entry", wraps=job_archive.read_entry) as read:
+            self.assertTrue(Runs._session_saw_topic_root(runs, None, job, "s-old", "om_root"), "its first turn, archived")
+        self.assertEqual([call.args[1] for call in read.call_args_list], ["k3.json", "k2.json"], "read until one answers")
+        self.assertTrue(Runs._session_saw_topic_root(runs, None, job, "s-none", "om_root"))
+
+    def test_a_resumed_turn_of_a_topic_quiet_a_month_knows_when_its_last_turn_began_and_ended(self):
+        # What changed since the last turn (memory, knowledge entries) is told from its times: they are in the archive now.
+        for key, number in (("k1", 1), ("k2", 2)):
+            self.job(key, number, topic="quiet", timings={"backend_started": 1000.0 + number, "execution_finished": 2000.0 + number})
+            self.archive(key)
+        self.assertEqual(previous_start(self.state, "quiet", 3), 1002.0)
+        self.assertEqual(knowledge_turn.previous_turn(self.state, "quiet", 3), (2002.0, {"k2"}))
+        self.assertEqual((previous_start(self.state, "quiet", 1), knowledge_turn.previous_turn(self.state, "quiet", 1)),
+                         (None, (None, set())))
+        self.job("k3", 3, topic="quiet", age=1, timings={"backend_started": 3000.0, "execution_finished": 3500.0})
+        self.assertEqual((previous_start(self.state, "quiet", 4), knowledge_turn.previous_turn(self.state, "quiet", 4)),
+                         (3000.0, (3500.0, {"k3"})))
         self.assertEqual(job_archive.archived_count(self.state), 2)
 
-    def test_a_reader_reads_a_topics_archived_records_where_they_are(self):
-        for number in range(1, 5):
-            self.job(f"k{number}", number, topic="quiet", final_text=f"第 {number} 轮")
-            self.archive(f"k{number}")
-        with mock.patch.object(job_archive, "TURNS_KEPT", 3):
-            found = job_archive.topic_records(self.state, "quiet")
-        self.assertEqual([record["job_id"] for record in found], [4, 3, 2])
-        self.assertEqual(found[0]["final_text"], "第 4 轮")
-        self.assertEqual((job_archive.topic_records(self.state, "elsewhere"), job_archive.topic_records(self.state, "")), ([], []))
-        self.assertEqual(job_archive.archived_count(self.state), 4, "nothing moved for a read")
+    def test_a_record_moved_since_the_manifests_were_read_is_read_where_it_is_now(self):
+        self.job("back", 1, topic="quiet", final_text="回来了")
+        self.job("gone", 2, topic="quiet")
+        for key in ("back", "gone"):
+            self.archive(key)
+        entries = {name: month for _, name, month in job_archive.topic_entries(self.state, "quiet")}
+        self.assertTrue(job_archive.restore(self.state, "back.json"))
+        (job_archive.folder(self.state) / entries["gone.json"] / "gone.json").unlink()
+        self.assertEqual(job_archive.read_entry(self.state, "back.json", entries["back.json"])["final_text"], "回来了")
+        with self.assertLogs(job_archive.LOG, "WARNING") as logged:
+            self.assertIsNone(job_archive.read_entry(self.state, "gone.json", entries["gone.json"]))
+        self.assertIn("gone.json", logged.output[0])
 
     def test_archived_topic_ids_are_the_topics_with_a_record_still_archived(self):
         self.job("a1", 1, topic="t-a", age=50)

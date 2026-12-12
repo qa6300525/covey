@@ -185,39 +185,46 @@ theorem order_free (p : Phase) (es : List Event) (w : Phase) (hp : verdict p = f
 
 /-! ## Reconciling against fresh data -/
 
-/-- `PENDING_OP_TTL_MS` and `DONE_HOLD_MS`. -/
+/-- `PENDING_OP_TTL_MS`, `DONE_HOLD_MS`, and `ANSWER_RUNNING_HOLD_MS`. -/
 def ttl : Nat := 86400000
 def hold : Nat := 60000
+def longHold : Nat := 600000
+
+/-- Done retention limit: 1 minute normally, or 10 minutes for a confirmed answer bubble while its topic keeps running. -/
+def doneHold (extended : Bool) : Nat :=
+  if extended then longHold else hold
 
 /-- `retainOp`, with the times as ages: `age` since the operation was made, `doneAge` since Covey said done. -/
-def retain (p : Phase) (age doneAge : Nat) (converged : Bool) : Bool :=
+def retain (p : Phase) (age doneAge : Nat) (converged : Bool) (extended : Bool := false) : Bool :=
   if p == .failed || p == .unsent then true
   else if age ≥ ttl then false
-  else if p == .done && doneAge ≥ hold then false
+  else if p == .done && doneAge ≥ doneHold extended then false
   else !converged
 
 /-- `overlayFresh`. -/
-def fresh (p : Phase) (age doneAge : Nat) : Bool :=
-  overlay p && (if p == .done then decide (doneAge < hold) else decide (age < ttl))
+def fresh (p : Phase) (age doneAge : Nat) (extended : Bool := false) : Bool :=
+  overlay p && (if p == .done then decide (doneAge < doneHold extended) else decide (age < ttl))
 
 /-- Not confirmed yet, younger than a day, and the data does not show it yet: kept, so the page does not flick back. -/
-theorem keeps_unconfirmed (p : Phase) (age doneAge : Nat) (hp : unconfirmed p = true) (ha : age < ttl) :
-    retain p age doneAge false = true := by
+theorem keeps_unconfirmed (p : Phase) (age doneAge : Nat) (extended : Bool) (hp : unconfirmed p = true) (ha : age < ttl) :
+    retain p age doneAge false extended = true := by
   cases p <;> simp_all [unconfirmed, retain] <;> omega
 
-/-- A done operation is kept at most `hold` after Covey said so. -/
-theorem done_held_briefly (age doneAge : Nat) (c : Bool) (h : retain .done age doneAge c = true) : doneAge < hold := by
+/-- A done operation is kept at most `doneHold extended` after Covey said so (1 minute normally, 10 minutes for a running answer bubble). -/
+theorem done_held_briefly (age doneAge : Nat) (c extended : Bool) (h : retain .done age doneAge c extended = true) :
+    doneAge < doneHold extended := by
   revert h
-  simp only [retain, ttl, hold]
-  by_cases ha : age ≥ 86400000 <;> by_cases hd : doneAge ≥ 60000 <;> simp [ha, hd] <;> omega
+  simp only [retain]
+  by_cases ha : age ≥ ttl <;> by_cases hd : doneAge ≥ doneHold extended <;> simp [ha, hd] <;> omega
 
 /-- A failed bubble waits for the owner: reconciling never drops it. -/
-theorem failed_kept (age doneAge : Nat) (c : Bool) : retain .failed age doneAge c = true ∧ retain .unsent age doneAge c = true := by
+theorem failed_kept (age doneAge : Nat) (c extended : Bool) :
+    retain .failed age doneAge c extended = true ∧ retain .unsent age doneAge c extended = true := by
   simp [retain]
 
 /-- What reconciling keeps of what is drawn, is still drawn. -/
-theorem kept_is_drawn (p : Phase) (age doneAge : Nat) (c : Bool) (ho : overlay p = true)
-    (h : retain p age doneAge c = true) : fresh p age doneAge = true := by
+theorem kept_is_drawn (p : Phase) (age doneAge : Nat) (c extended : Bool) (ho : overlay p = true)
+    (h : retain p age doneAge c extended = true) : fresh p age doneAge extended = true := by
   cases p <;> simp_all [overlay, retain, fresh] <;> omega
 
 /-! ## Mark as seen (topicSeen.ts) -/

@@ -3,7 +3,7 @@ import { Paperclip } from 'lucide-react';
 import type { OutboxView, QueuedJobView, SnapshotTopic, TurnAnswer, TurnView } from '@shared/api.interface';
 import { useSnapshotLive } from '@client/src/hooks/use-workbench';
 import { useTrackedOp } from './sendOp';
-import { bindLocalImagesToTurn, keepLocalImages, localImagesOf, removePending, useDraft, usePending, type LocalImage, type Pending, type PendingFile } from '@client/src/lib/conv-store';
+import { bindLocalImagesToTurn, keepLocalImages, localImagesOf, removePending, usePending, type LocalImage, type Pending, type PendingFile } from '@client/src/lib/conv-store';
 import { fmtWindow, shortWhen } from './format';
 import { shouldDropPendingBubble } from '@client/src/data/pendingOps';
 import { Md } from './Md';
@@ -162,6 +162,8 @@ export const PendingList: React.FC<{
   hasCustomEmpty?: boolean;
   queueBubbleOn?: boolean;
   queuedJobs?: readonly QueuedJobView[];
+  topicRunning?: boolean;
+  openQuestionToken?: string;
   onResend?: (p: Pending) => void;
   canResendFor?: (p: Pending) => boolean;
   resendLabelFor?: (p: Pending) => string;
@@ -172,7 +174,7 @@ export const PendingList: React.FC<{
   onFix?: (fix: FailFix) => void;
   /** 删掉失败气泡；不给时照旧从本页收掉 */
   onDelete?: (p: Pending) => void;
-}> = React.memo(function PendingList({ topicKey, turns, outbox, loaded, room, hasCustomEmpty = false, queueBubbleOn = false, queuedJobs, onResend, canResendFor, resendLabelFor, onRestore, canRestoreFor, fixFor, onFix, onDelete }) {
+}> = React.memo(function PendingList({ topicKey, turns, outbox, loaded, room, hasCustomEmpty = false, queueBubbleOn = false, queuedJobs, topicRunning = false, openQuestionToken = '', onResend, canResendFor, resendLabelFor, onRestore, canRestoreFor, fixFor, onFix, onDelete }) {
   const pending: Pending[] = usePending(topicKey);
   useEffect(() => {
     if (!pending.length || !loaded) return;
@@ -188,10 +190,15 @@ export const PendingList: React.FC<{
       if (back) keepLocalImages(back.key, bindLocalImagesToTurn(localImagesOf(p.files), back.images));
       const inQueue: boolean = !!queuedJobs?.some((j: QueuedJobView) => j.message_id === pendingMessageId(p.id));
       const row: OutboxView | undefined = outbox.find((o: OutboxView) => o.op_id === p.id);
-      if (echoed || inQueue || shouldDropPendingBubble(p, row?.state)) gone.push(p.id);
+      const keepWhileRunning: boolean = Boolean(
+        topicRunning
+        && p.kind === 'answer'
+        && (!openQuestionToken || openQuestionToken !== p.answerToken),
+      );
+      if (echoed || inQueue || shouldDropPendingBubble(p, row?.state, Date.now(), { keepWhileRunning })) gone.push(p.id);
     }
     if (gone.length) removePending(topicKey, gone);
-  }, [pending, turns, outbox, loaded, topicKey, room, queuedJobs]);
+  }, [pending, turns, outbox, loaded, topicKey, room, queuedJobs, topicRunning, openQuestionToken]);
   const visiblePending: Pending[] = visiblePendingItems(pending, { turns, queuedJobs, queueBubbleOn, room });
   return (
     <>
@@ -213,34 +220,33 @@ export const PendingList: React.FC<{
   );
 });
 
-/** 问题面板：读底部输入框的字（有题在等时它就是回答），单独订阅草稿，打字时只有它和输入框跟着变 */
+/** 问题面板容器：透传卡内输入、统一附件槽与折展回调 */
 export const QuestionSlot: React.FC<{
   topicKey: string;
   form: QuestionForm;
-  onWrite: () => void;
+  canAttach?: boolean;
   onSubmitted?: () => void;
+  onFoldChange?: (folded: boolean) => void;
   readonly?: boolean;
   sourceTopic?: QuestionSourceTopic | null;
   onJumpToSource?: (() => void) | null;
   expandSignal?: number;
   onExpanded?: () => void;
-}> = ({ topicKey, form, onWrite, onSubmitted, readonly = false, sourceTopic = null, onJumpToSource = null, expandSignal = 0, onExpanded }) => {
-  const text: string = useDraft(topicKey);
-  return (
-    <QuestionPanel
-      key={form.question?.token ?? ''}
-      form={form}
-      text={text}
-      onWrite={onWrite}
-      onSubmitted={onSubmitted}
-      readonly={readonly}
-      sourceTopic={sourceTopic}
-      onJumpToSource={onJumpToSource}
-      expandSignal={expandSignal}
-      onExpanded={onExpanded}
-    />
-  );
-};
+}> = ({ topicKey, form, canAttach = false, onSubmitted, onFoldChange, readonly = false, sourceTopic = null, onJumpToSource = null, expandSignal = 0, onExpanded }) => (
+  <QuestionPanel
+    key={form.question?.token ?? ''}
+    topicKey={topicKey}
+    form={form}
+    canAttach={canAttach}
+    onSubmitted={onSubmitted}
+    onFoldChange={onFoldChange}
+    readonly={readonly}
+    sourceTopic={sourceTopic}
+    onJumpToSource={onJumpToSource}
+    expandSignal={expandSignal}
+    onExpanded={onExpanded}
+  />
+);
 
 /** 聊天样式（管家、负责人）的刻度：你说的每一句；卡片正文是紧跟着的那条回答 */
 export function chatMarks(groups: Group[]): Mark[] {
@@ -253,7 +259,7 @@ export function chatMarks(groups: Group[]): Mark[] {
       out.push({
         seq: o.seq,
         topicKey: o.topic_key,
-        title: said || (o.images?.length ? '（图片）' : '（空）'),
+        title: said || (o.images?.length ? '（图片）' : o.attachments?.length ? '（附件）' : '（空）'),
         body: reply,
         meta: `${by ? `${saidLabel(o, !!o.answers?.length)} · ` : ''}${shortWhen(o.started_at)}`,
         quiet: by,

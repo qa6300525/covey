@@ -22,7 +22,7 @@ import re
 import time
 from pathlib import Path
 
-from covey.core import ask_kinds, channel_ids, projects, turn_source
+from covey.core import ask_kinds, channel_ids, lead_only, projects, turn_source
 from covey.core.state import read_object
 from covey.core.text import cut, stamp
 from covey.core.topics import topic_file
@@ -470,18 +470,12 @@ def answer_line(state_dir, question) -> str:
     for row in made:
         kind = str(row.get("kind") or DEPLOY)
         if kind == DEPLOY:
-            lines.append(
-                f"[Bridge] 用户在问题卡上同意部署（凭证 {row['id']}，{TTL // 3600} 小时内有效、只能用一次）：派部署时 "
-                f"project_topic_send 或 project_topic_start 带 approval=\"{row['id']}\"，任务说明只写这一批的提交"
-                f"（{'、'.join(_strings(row.get('commits'))) or '问题卡上没列提交'}）。"
-            )
+            lines.append(lead_only.DEPLOY_APPROVAL.format(
+                id=row["id"], hours=TTL // 3600, commits="、".join(_strings(row.get("commits"))) or "问题卡上没列提交"))
         else:
-            label = KIND_LABELS.get(kind, "高风险操作")
-            lines.append(
-                f"[Bridge] 用户在问题卡上同意{label}（凭证 {row['id']}，{ACTION_TTL // 3600} 小时内有效、只能用一次）："
-                f"派活时 project_topic_send 或 project_topic_start 带 approval=\"{row['id']}\""
-                f"（目标：{row.get('target') or '问题卡上写明的对象'}）。"
-            )
+            lines.append(lead_only.ACTION_APPROVAL.format(
+                label=KIND_LABELS.get(kind, "高风险操作"), id=row["id"], hours=ACTION_TTL // 3600,
+                target=row.get("target") or "问题卡上写明的对象"))
     return "\n".join(lines)
 
 

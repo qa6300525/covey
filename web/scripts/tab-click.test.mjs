@@ -105,11 +105,12 @@ test('拖拽代码不再自己在 window 上等 pointerup：标签换位、跨�
     assert.match(src, /followPointer\(e\.nativeEvent/u, `${name} 的拖拽要从 followPointer 开始`);
   }
   const bar = readCv('PaneTabBar.tsx');
-  // 手抖过 6px 不算拖拽：只在真进入插入位或拖出标签栏进分屏时才拦松手后的 click
-  const threshold = bar.match(/if \(Math\.hypot\(ev\.clientX - startX, ev\.clientY - startY\) < DRAG_THRESHOLD\) return;([\s\S]*?)if \(!outsideBar && !probe\.tabInsert\) return;/u);
-  assert.ok(threshold, '应保留 6px 起拖阈值且未出栏未命中插入位时不启动拖拽');
+  // 手抖过 6px 不算吞点击：仅在同栏拖拽真换了位或拖出标签栏进入分屏停靠时才拦松手后的 click
+  const threshold = bar.match(/if \(Math\.hypot\(ev\.clientX - startX, ev\.clientY - startY\) < DRAG_THRESHOLD\) return;([\s\S]*?)if \(outsideBar && !dockSession\)/u);
+  assert.ok(threshold, '应保留 6px 起拖阈值且过阈值后先判是否拖出栏或进入同栏重排');
   assert.doesNotMatch(threshold[1], /suppressClickRef\.current = true/u, '过阈值不能直接吞点击');
-  assert.match(bar, /suppressClickRef\.current = true;[\s\S]{0,200}session\?\.capture\(barRef\.current\);[\s\S]{0,40}dockSession = startSplitPointerDrag/u, '进入拖拽时拦点击并把指针抓在标签栏上');
+  assert.match(bar, /if \(plan\.targetIdx !== active\.fromIdx\) suppressClickRef\.current = true;/u, '同栏重排仅在真换槽位时拦点击');
+  assert.match(bar, /suppressClickRef\.current = true;[\s\S]{0,200}session\?\.capture\(barRef\.current\);[\s\S]{0,40}dockSession = startSplitPointerDrag/u, '进入分屏拖拽时拦点击并把指针抓在标签栏上');
   assert.match(bar, /dockSession\.finish\(reason !== 'up'\)/u, '取消收尾不提交停靠');
 });
 

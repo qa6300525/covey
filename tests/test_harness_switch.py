@@ -23,6 +23,7 @@ from support.records import write_job, write_topic
 from support.sessions import write_session_id
 from support.world import UnifiedCase
 
+from covey.core import job_archive
 from covey.core.jobs import context_for_job
 from covey.core.harness import backend_capabilities
 from covey.backends.codex.bridge import CodexBackend
@@ -44,7 +45,8 @@ from covey.core.menu_choice import effort_options
 from covey.cards.question_cards import question_card, question_element
 from covey.app.clicks.task_card import card_look
 from covey.cards.streaming import build_stop_action_row
-from covey.core.jobs import BridgeReplyJob, find_job_record, job_path, list_job_records, upsert_job_record
+from covey.core.jobs import (BridgeReplyJob, find_job_record, job_file, job_path, list_job_records, read_job_record,
+                             upsert_job_record)
 from covey.core.roster import NAMES
 from covey.core.state import write_private_text
 from covey.core.history_storage import append_history
@@ -1577,6 +1579,22 @@ class HarnessSwitchTests(UnifiedCase):
         upsert_job_record(self.ctx.state_dir, 'job-n', topic_id=self.source.topic_id, chat_id='chat', job_id=8,
                           status='done', session_id=old)
         self.assertEqual(self.refused_summary([])[0], [old])
+
+    def test_a_session_a_safety_refusal_stopped_is_not_forked_once_its_records_went_to_the_archive(self):
+        """A topic quiet a month has every job record in jobs/archive/ (core/job_archive.py): the refusal is found there, and
+        nothing is moved back to find it."""
+        old = self.leave_claude()
+        state = self.ctx.state_dir
+        for key, number, fields in (('job-s', 6, {'status': 'cancelled', 'policy_stop': {'kind': 'refusal', 'category': 'cyber'}}),
+                                    ('job-1', 1, {})):
+            upsert_job_record(state, key, topic_id=self.source.topic_id, chat_id='chat', job_id=number, session_id=old, **fields)
+            record = read_job_record(job_file(state, key))
+            self.assertTrue(job_archive.archive_one(state, job_file(state, key).name, job_archive.month_of(record),
+                                                    lambda current: True))
+        notes = []
+        self.assertEqual(self.refused_summary(notes)[0], [])
+        self.assertEqual(notes, [switch_handoff.REFUSED['policy refusal']])
+        self.assertEqual(job_archive.archived_count(state), 2)
 
     def test_no_summary_when_the_old_sessions_last_turn_failed_on_its_login_quota_model_or_connection(self):
         """T884 A12 ①: the job records say why the old model very likely cannot answer now (this runs in the task runner,

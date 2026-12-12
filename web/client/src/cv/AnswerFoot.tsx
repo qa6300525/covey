@@ -36,6 +36,7 @@ import { harnessName, isRunning, isWaiting, turnStats } from './lib';
 import { useFold } from './foldMemory';
 import { fmtDur, fmtTok } from './format';
 import { criteriaSummary, deliveryBits } from './deliveryWords';
+import { stripLegacyGreyNote } from './replyVariant';
 import './webops.css';
 import './launch.css';
 import './act.css';
@@ -452,7 +453,7 @@ export const AnswerFoot: React.FC<{
     </>
   ) : null;
 
-  const copyPayload: string = what?.text ?? turn.body ?? '';
+  const copyPayload: string = what?.text ?? stripLegacyGreyNote(turn.body ?? '');
   const canCopy: boolean = Boolean(copyPayload.trim());
   const copy = (): void => {
     void copyText(copyPayload, { readonly: true }).then((ok: boolean) => {

@@ -475,16 +475,13 @@ class SharedCardTest(unittest.TestCase):
         self.assertEqual(rich_body.figure_buttons(out.answer)[1]["behaviors"][0]["value"]["key"], "img_b")
         self.assertEqual(out.digest, saved_send.digest_of(out, text))  # Signed with the reply as authorized.
 
-    def test_a_document_or_a_file_says_a_figure_s_caption(self):
+    def test_a_file_s_card_says_a_figure_s_caption(self):
         text = figure_text("1 | /local/a.png", "2 | img_b")
         self.assertEqual(rich_md.figure_captions(text), "讲一句。\n\nbatch size 和算术强度\n\n后面一句。")
         from covey.app.turns import reply_docs
 
-        with mock.patch.object(reply_docs, "threshold", return_value=10), mock.patch.object(reply_docs, "long", return_value=True), \
-                mock.patch.object(reply_docs, "document", return_value=("https://doc", "")) as made, \
-                mock.patch.object(reply_docs, "_owner", return_value=""):
-            reply_docs.shown("/nowhere", "p", text)
-        self.assertNotIn("figure", made.call_args.args[2])
+        self.assertNotIn("figure", reply_docs.brief(text))  # The card of a reply past its pages (artifacts.over_page_fallback).
+        self.assertIn("batch size 和算术强度", reply_docs.brief(text))
 
 
 class WebTest(unittest.TestCase):

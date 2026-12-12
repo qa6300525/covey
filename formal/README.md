@@ -7,7 +7,7 @@
 | `CoveyFormal/Inbound.lean` | `covey/core/inbound_ledger.py` 的 `classify`、`committed_by_record`、`release_if_uncommitted`，以及 `covey/app/butler/butler.py` 的 `supplement` 里“先在标记写明话题、再送补充、送完马上记去向”的顺序 | 有提交记录（任务记录，或标记写明的那个话题下这条补充的送达记录）、有去向或已处理完的消息不会再被路由；只有没提交过、也没有活着的进程拿着时才接管标记；有提交记录的标记不会被 `release_if_uncommitted` 删掉 | 决策表逐格对拍；hypothesis 让两个进程按任意顺序投递、路由（每次路由可以走不同的路：补充或新一轮）、抛错、死掉、同 pid 重启，检查同一时刻最多一个在路由、副作用只做一次 |
 | `CoveyFormal/Scheduler.lean` | `covey/core/scheduler.py` 的 `memory_eligible`、`dispatch_pass` | 一次派发不会让同一话题跑两个任务、不超过槽位、普通话题不占保留给管家和负责人的槽位；普通任务只在同话题没有更早的任务、没有排着的回答时开跑 | 2808 种排队情形逐个对拍；hypothesis 跑更长的队列检查同样几条规则 |
 | `CoveyFormal/JobStatus.lean` | `covey/core/statuses.py` 的 `JOB_TRANSITIONS`、`merge_job_record` | 已结束的任务只会因安全守卫、投递失败后续接、投递修复改状态，且不会回到排队或运行中 | 转换表对拍；把五万多种晚到的写入逐个合并进各种任务记录，检查同样两条 |
-| `CoveyFormal/WebOps.lean` | 网页 `web/client/src/data/opCore.ts` 的 `nextPhase`、`retainOp`、`overlayFresh`，和 `topicSeen.ts` 的 `seenCovers` | 网页发出的操作，Covey 给了结论（办好、拒收）以后，晚到、重复、乱序的回执都不再改它：拒收的不会再画上去，办好的不会画成“没发出去”；服务端只给一个结论时，不管消息怎么先后、来几遍，页面都停在它上面；对账时还没确认的操作 24 小时内、服务端没对上之前一直留着，办好的最多再留一分钟，留着的都还画着；已读意图盖不住新一轮、另一个任务的结果 | 转移表、最多三条消息的每种先后、两个时限前后一毫秒的去留、已读覆盖逐条对拍（`formal-web-ops.test.mjs`，只读这两个文件、不装 npm 包）；`op-core.test.mjs` 拿同一张表当参照，用 fast-check 随机排回执、发件箱那一行、新旧快照和时间，驱动真的 `pendingOps` 薄仓核对 |
+| `CoveyFormal/WebOps.lean` | 网页 `web/client/src/data/opCore.ts` 的 `nextPhase`、`retainOp`、`overlayFresh`，和 `topicSeen.ts` 的 `seenCovers` | 网页发出的操作，Covey 给了结论（办好、拒收）以后，晚到、重复、乱序的回执都不再改它：拒收的不会再画上去，办好的不会画成“没发出去”；服务端只给一个结论时，不管消息怎么先后、来几遍，页面都停在它上面；对账时还没确认的操作 24 小时内、服务端没对上之前一直留着，办好的默认最多再留一分钟（题已关且话题仍在跑、等待回答轮次推回的答题气泡放宽到 10 分钟，同样受有界上限约束），留着的都还画着；已读意图盖不住新一轮、另一个任务的结果 | 转移表、最多三条消息的每种先后、三档时限前后一毫秒的去留、已读覆盖逐条对拍（`formal-web-ops.test.mjs`，只读这两个文件、不装 npm 包）；`op-core.test.mjs` 拿同一张表当参照，用 fast-check 随机排回执、发件箱那一行、新旧快照和时间，驱动真的 `pendingOps` 薄仓核对 |
 
 另外两个文件：
 
@@ -53,7 +53,7 @@ python3 -B scripts/formal_check.py --write   # 改了模型之后：把导出的
 | `app/butler/butler.py` 的 `supplement`：在标记写明 `supplement_topic`、送补充、记去向这三步的先后 | `Inbound.lean` 的 `Config.named` 和 `Effect.keyed` |
 | `core/scheduler.py`：`memory_eligible`、`dispatch_pass`、`room_for`、`topic_limit` | `Scheduler.lean` 的 `memoryEligible`、`room`、`topicLimit`、`dispatchLoop` |
 | `core/statuses.py`：`JOB_TRANSITIONS`、`merge_job_record` | `JobStatus.lean` 的 `next`、`mergeStatus` |
-| 网页 `data/opCore.ts`：`nextPhase`、`retainOp`、`overlayFresh`、`PENDING_OP_TTL_MS`、`DONE_HOLD_MS`；`data/topicSeen.ts` 的 `seenCovers` | `WebOps.lean` 的 `step`、`retain`、`fresh`、`ttl`、`hold`、`covers` |
+| 网页 `data/opCore.ts`：`nextPhase`、`retainOp`、`overlayFresh`、`PENDING_OP_TTL_MS`、`DONE_HOLD_MS`、`ANSWER_RUNNING_HOLD_MS`；`data/topicSeen.ts` 的 `seenCovers` | `WebOps.lean` 的 `step`、`retain`、`fresh`、`ttl`、`hold`、`longHold`、`doneHold`、`covers` |
 
 1. **先分清是不是改规则**：重构、改名、加日志、换实现但结果不变，不用动模型；跑 `tests/test_formal_*.py`（几秒）过了就行。
 2. **有意改规则**：先改模型、`python3 -B scripts/formal_check.py` 过证明和穷举，再 `--write` 重导用例，最后改代码到 `tests/test_formal_*.py` 通过；模型、用例、代码放在同一个提交里。改动让某个已知反例消失了（比如修好了它），把 `Check.lean` 里对应那行的预期改成 `none`，并在下面“模型找到的、写进测试的结论”里写一句。

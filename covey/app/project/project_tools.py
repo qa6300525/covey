@@ -394,6 +394,18 @@ def used_note(record, row) -> str:
     return f" 已带上{label}授权（凭证 {row['id']}，Bridge 写在交接说明开头）。" + spoke_note(record, row)
 
 
+def reworked(env, pid, record, request, topic, reuse, item) -> None:
+    """Note in the project's rework log (core/project_checklist.py note_rework) that the lead's send to ``topic`` was the
+    same work again (``reuse``), for ``item`` when the call named one, else for the items the topic is on. The send went
+    out already: a log that cannot be written costs a log line, not the call."""
+    items = (item,) if item else tuple(entry["id"] for entry in checklist.items(record) if topic in checklist.topics_of(entry))
+    try:
+        checklist.note_rework(env.state_dir, pid, checklist.Rework(at=time.time(), topic=topic, items=items, reuse=reuse,
+                                                                   job=str(request.job_key or "")))
+    except OSError as exc:
+        env.runtime.log(f"rework log not written project={pid[:8]} topic={topic[:8]}: {type(exc).__name__}")
+
+
 def _reuse_guard(env, app, ctx, chat, topic, delivery, reuse) -> str:
     """Refusal text when ``project_topic_send`` tries to steer without fix, interrupt auto-retry, or pile onto a heavy topic."""
     state = Path(env.state_dir)
@@ -490,6 +502,8 @@ def project_topic_send(env, request):
                   + used_note(record, row)
                   + (OWNER_LET_GO if stopped is not None else "")}
         acted(env, pid, request, "send", reuse=reuse)
+        if reuse:
+            reworked(env, pid, record, request, topic, reuse, place[1])
         what = "queue" if answer.get("data", {}).get("queued") else "send"
         lead_thread.handed(env, pid, request, topic, what)
     elif row is not None:

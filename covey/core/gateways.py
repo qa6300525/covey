@@ -495,12 +495,14 @@ def for_harness(harness) -> tuple:
     return tuple(g for g in all_gateways() if harness in g.harnesses)
 
 
-def for_model(harness, model):
+def for_model(harness, model, among=None):
     """The gateway ``model`` of ``harness`` belongs to by its prefix (codex/claude/agy), else None. dsh's ids carry no
-    prefix: ``for_harness("dsh")`` is its gateway list."""
+    prefix: ``for_harness("dsh")`` is its gateway list. ``among``: ``for_harness(harness)`` as a caller asking for a whole
+    catalog looked it up once (each lookup asks the plugin cache, core/plugin_gateways.py)."""
     if harness == "dsh":
         return None
-    return next((g for g in for_harness(harness) if g.prefix and str(model or "").startswith(g.prefix)), None)
+    return next((g for g in (for_harness(harness) if among is None else among)
+                 if g.prefix and str(model or "").startswith(g.prefix)), None)
 
 
 def dsh_gateway():

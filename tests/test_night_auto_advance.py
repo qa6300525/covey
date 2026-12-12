@@ -3,10 +3,12 @@ a card whose every question the asking turn marked ``night_auto`` and that is sa
 its recommended options, as the Bridge's answer (never the owner's word, decision or approval)."""
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +18,7 @@ from covey.app import answers
 from covey.app.answers import AUTO, AnswerBy, answer_message, continuation_source, submitted_answer
 from covey.app.panels import digest as digest_panel
 from covey.app.panels.night_auto_advance import NightAutoAdvance
-from covey.app.web import web_pairing, web_rules, web_said
+from covey.app.web import web_autonomy, web_ops, web_pairing, web_rules, web_said
 from covey.cards import digest as digest_cards, settings_rows
 from covey.cards.question_cards import (HOLD_AUTO_KIND, OVERRIDE_AUTO_KIND, STOP_AUTO_KIND, question_card,
                                         question_element, settled_buttons, settled_line, settled_summary, settled_title)
@@ -36,6 +38,19 @@ def allowed(**extra):
     """One question the asking turn allowed to go on, its first option marked 推荐."""
     return {"id": "fmt", "header": "格式", "question": "导出用哪种格式？", "night_auto": True, "kind": "other",
             "options": [{"label": "CSV（推荐）", "description": "表格软件直接打开"}, {"label": "JSON"}], **extra}
+
+
+def went_on(count, at, topic="t" * 16):
+    """``count`` cards of ``topic`` that went on by themselves at ``at``: its answered cards as the cap counts them."""
+    when = datetime.datetime.fromtimestamp(at, ZONE).isoformat()
+    return [{"topic_id": topic, "status": "answered", "response_kind": night.KIND, "answered_at": when,
+             "answer_by": {"party": "bridge", "channel": "auto"}} for _ in range(count)]
+
+
+def planned(at, wait, until, mode="night", label="夜间", level="standard"):
+    """A stamp as ``stamp`` writes it (an older file's 夜间托管 is the schedule 夜间, its 忙碌托管 the temporary window)."""
+    return {"at": at, "wait": wait, "until": until, "mode": mode, "level": level, "label": label, "multi": False,
+            "blocked": False}
 
 
 def record(*questions, **extra):
@@ -92,7 +107,7 @@ class RulesTest(unittest.TestCase):
 
     def test_a_card_is_stamped_only_in_the_quiet_hours_with_the_setting_on_and_time_left(self):
         stamped = night.stamp(record(), ON, NIGHT)
-        self.assertEqual(stamped, {"auto_advance": {"at": NIGHT + 600, "wait": 600, "until": END, "mode": "night"}})
+        self.assertEqual(stamped, {"auto_advance": planned(NIGHT + 600, 600, END)})
         self.assertEqual(night.stamp(record(), butler_settings.Settings(quiet_hours="22:00-09:00"), NIGHT), {})  # Never set.
         self.assertEqual(night.stamp(record(), butler_settings.Settings(quiet_hours="22:00-09:00", night_auto_advance=0), NIGHT), {})
         self.assertEqual(night.stamp(record(), ON, DAY), {})
@@ -356,9 +371,10 @@ class GuardrailsAndControlsTest(QuestionFixture, unittest.TestCase):
         )
         self.assertIsNotNone(day_win)
         self.assertEqual(day_win[1] - day_win[0], 5 * 3600)
-        self.assertTrue(night.stamp(record(), ON, NIGHT, window_count=1))  # Two a night by default.
-        self.assertEqual(night.stamp(record(), ON, NIGHT, window_count=2), {})
-        self.assertEqual(night.stamp(record(), dataclasses.replace(ON, max_per_topic=1), NIGHT, window_count=1), {})
+        self.assertTrue(night.stamp(record(), ON, NIGHT, went_on(1, NIGHT - 60)))  # Two a night by default.
+        self.assertEqual(night.stamp(record(), ON, NIGHT, went_on(2, NIGHT - 60)), {})
+        self.assertEqual(night.stamp(record(), dataclasses.replace(ON, max_per_topic=1), NIGHT, went_on(1, NIGHT - 60)), {})
+        self.assertTrue(night.stamp(record(), ON, NIGHT, went_on(2, NIGHT - 86400)))  # The night before is another window.
 
     def test_watcher_enforces_the_owners_cap_of_one_per_topic_per_night(self):
         p1, _ = self.save("a" * 16)
@@ -524,14 +540,14 @@ class AutonomyModeTest(unittest.TestCase):
 
     def test_busy_stamps_by_day_with_its_own_wait_and_end(self):
         stamped = night.stamp(record(created_at=DAY), BUSY, DAY)
-        self.assertEqual(stamped, {"auto_advance": {"at": DAY + 300, "wait": 300, "until": BUSY_UNTIL, "mode": "busy"}})
+        self.assertEqual(stamped, {"auto_advance": planned(DAY + 300, 300, BUSY_UNTIL, "busy", "忙碌托管")})
         self.assertEqual(night.stamp(record(), BUSY, BUSY_UNTIL - 200), {})  # Its wait would run past 忙碌托管's end.
         self.assertEqual(night.stamp(record(), ON, DAY), {})  # 夜间托管 by day: none.
         self.assertEqual(night.stamp(record(), dataclasses.replace(BUSY, autonomy_mode="manual"), DAY), {})
         found = night.window(BUSY, DAY)
         self.assertEqual((found.mode, found.start, found.end, found.wait), ("busy", DAY - 600, BUSY_UNTIL, 300))
-        self.assertTrue(night.stamp(record(), BUSY, DAY, window_count=1))
-        self.assertEqual(night.stamp(record(), BUSY, DAY, window_count=2), {})
+        self.assertTrue(night.stamp(record(), BUSY, DAY, went_on(1, DAY - 60)))
+        self.assertEqual(night.stamp(record(), BUSY, DAY, went_on(2, DAY - 60)), {})
 
     def test_a_busy_card_goes_on_only_while_busy_and_a_night_card_only_while_the_night_part_is_on(self):
         busy_card = {**record(question_message_id="om_q"), **night.stamp(record(), BUSY, DAY)}
@@ -580,9 +596,10 @@ class BusyGuardrailsTest(unittest.TestCase):
         for question in ("要不要把推荐项改成 JSON？", "main 函数里先打印日志吗？", "按主题分组还是按时间？"):
             with self.subTest(question):
                 self.assertTrue(night.stamp(record(allowed(question=question)), BUSY, DAY))
-        # A card stamped before the modes (no ``mode``: a night card) never goes on by day under 忙碌托管.
+        # A card stamped before the modes (no ``mode``: a night card) never goes on by day under 忙碌托管 as it was stamped: its
+        # window goes on otherwise (MOVED), and the watcher stamps it again with 忙碌托管's whole wait from then.
         old = {**record(question_message_id="om_q"), "auto_advance": {"at": DAY + 60, "wait": 600, "until": BUSY_UNTIL}}
-        self.assertEqual(night.verdict(old, BUSY, DAY + 120), "夜间免打扰时段已过")
+        self.assertEqual(night.verdict(old, BUSY, DAY + 120), night.MOVED)
         # A stamped card whose question changed to one of them is dropped, not answered.
         stamped = {**record(question_message_id="om_q"), **night.stamp(record(), BUSY, DAY)}
         self.assertNotIn(night.verdict({**stamped, "questions": [allowed(kind="owner_asked")]}, BUSY, DAY + 300),
@@ -613,7 +630,7 @@ class BusyBridgeTest(QuestionFixture, unittest.TestCase):
             _, saved, _, _ = self.app.questions.native.register(
                 self.ctx_topic, self.job, {"request_id": "checkpoint-b", "isBlocking": True, "questions": [allowed()]},
                 None, defer_question=True)
-        self.assertEqual(saved["auto_advance"], {"at": DAY + 300, "wait": 300, "until": BUSY_UNTIL, "mode": "busy"})
+        self.assertEqual(saved["auto_advance"], planned(DAY + 300, 300, BUSY_UNTIL, "busy", "忙碌托管"))
 
     def test_the_bridge_answers_a_busy_card_as_itself_never_as_the_owners_decision(self):
         self.settings()
@@ -748,9 +765,134 @@ class BusyCardTest(unittest.TestCase):
         self.assertEqual((open_item["auto_advance_mode"], open_item["auto_advance_at"]), ("busy", DAY + 300))
         self.assertTrue(open_item["auto_advance_hint"].startswith("忙碌托管中"))
         item = web_pairing.question(done, "t" * 16, 1)
-        self.assertEqual(item["closed_by"], "night_auto")
+        self.assertEqual((item["closed_by"], item["auto_advance_mode"]), ("night_auto", "busy"))
+        # One stamped at night, and one from before the modes (its stamp has no mode), are night's; the owner's own has none.
+        at_night = {**done, night.RECORD: {**done[night.RECORD], "mode": night.NIGHT}}
+        before_modes = {**done, night.RECORD: {k: v for k, v in done[night.RECORD].items() if k != "mode"}}
+        for row in (at_night, before_modes):
+            self.assertEqual(web_pairing.question(row, "t" * 16, 1)["auto_advance_mode"], "night")
+        self.assertNotIn("auto_advance_mode", web_pairing.question({**done, "response_kind": ""}, "t" * 16, 1))
         self.assertIn("忙碌托管期间没人回", web_pairing.settled_words(done))
         self.assertEqual(digest_cards.auto_pick({"pick": "CSV", "mode": "busy"}), "忙碌托管时按推荐选了「CSV」")
+
+
+class ExtendAndControlsTest(unittest.TestCase):
+    def test_plus_one_hour_moves_busys_end_never_past_twelve_hours_and_not_once_it_is_over(self):
+        self.assertEqual(night.switch(BUSY, night.BUSY_EXTEND, DAY), {"busy_until": BUSY_UNTIL + 3600})
+        far = dataclasses.replace(BUSY, busy_until=DAY + 11.5 * 3600)
+        self.assertEqual(night.switch(far, night.BUSY_EXTEND, DAY), {"busy_until": DAY + 12 * 3600})
+        self.assertEqual(night.switch(dataclasses.replace(BUSY, busy_until=DAY + 12 * 3600), night.BUSY_EXTEND, DAY), {})
+        late = dataclasses.replace(BUSY, busy_until=datetime.datetime(2026, 12, 11, 23, 59, tzinfo=ZONE).timestamp())
+        self.assertEqual(night.clock(night.switch(late, night.BUSY_EXTEND, DAY)["busy_until"]), "00:59")  # Past midnight.
+        self.assertIsNone(night.switch(BUSY, night.BUSY_EXTEND, BUSY_UNTIL + 1))  # Over: not turned on again by it.
+        self.assertIsNone(night.switch(ON, night.BUSY_EXTEND, DAY))
+
+    def test_where_a_card_that_went_on_stands_and_what_can_still_be_done(self):
+        done = {**record(), "status": "answered", "response_kind": night.KIND, "continuation_job_id": 8,
+                "delivery_state": "running"}
+        stopped = {**done, night.CONTROL: {"stopped_at": DAY}}
+        chosen = {**done, night.CONTROL: {"stopped_at": DAY, "overridden_at": DAY + 60, "override_token": "c" * 16}}
+        for card, status, state, can_stop, can_override in (
+                (done, "", "running", True, True), (done, "queued", "running", True, True),
+                (done, "done", "done", False, True), (done, "interrupted", "failed", False, True),
+                ({**done, "delivery_state": ""}, "", "advanced", True, True),
+                (stopped, "running", "stopped", False, True), (chosen, "cancelled", "overridden", False, False)):
+            with self.subTest(state=state, status=status):
+                found = night.controls(card, status)
+                self.assertEqual((found["state"], found["can_stop"], found["can_override"]), (state, can_stop, can_override))
+                self.assertEqual(found["state_label"], night.STATE_WORDS[state])
+        found = night.controls(chosen, "")
+        self.assertEqual((found["stopped_at"], found["overridden_at"], found["override_token"]), (DAY, DAY + 60, "c" * 16))
+        self.assertNotIn("override_token", night.controls(done, ""))
+
+
+class WebControlsTest(QuestionFixture, unittest.TestCase):
+    """The page's 停下来 and 改选 of a card that went on by itself (app/web/web_ops.py ``auto_control``), as its card's buttons."""
+
+    def setUp(self):
+        super().setUp()
+        self.state = self.ctx_topic.state_dir
+        topics = SimpleNamespace(target=lambda _state, _key, _chat: (self.app, self.ctx_topic, None))
+        self.ops = web_ops.Ops(SimpleNamespace(runtime=self.app.runtime, topics=topics, state_dir=self.state))
+        self.done = "d" * 16
+        saved = {**self.record, "token": self.done, "questions": [allowed()], "created_at": NIGHT,
+                 **night.stamp(record(), ON, NIGHT), "question_message_id": "om_q", "status": "answered",
+                 "response_kind": night.KIND, "answers": {"fmt": {"answers": ["CSV（推荐）"]}},
+                 "answer_by": {"party": "bridge", "channel": "auto"}, "answered_at": NIGHT + 600,
+                 "continuation_job_id": 8, "delivery_state": "running"}
+        write_json(self.state / "questions" / f"{self.done}.json", saved)
+
+    def answer(self, op, token=None, **payload):
+        return self.ops.answer(Path(self.state), "oc_chat", {"op_id": op, "topic_key": self.ctx_topic.topic_id},
+                               {"token": token or self.done, **payload})
+
+    def saved(self, token=None):
+        return json.loads((self.state / "questions" / f"{token or self.done}.json").read_text(encoding="utf-8"))
+
+    @contextlib.contextmanager
+    def stopping(self):
+        """No task runner has the turn: it is stopped here (TaskControls.cancel_reply_job_from_card, its call kept)."""
+        with mock.patch("covey.app.runner_ipc.runner_for", return_value=None), \
+                mock.patch.object(self.app.controls, "cancel_reply_job_from_card", return_value=True) as cancel:
+            yield cancel
+
+    def test_the_pages_stop_marks_the_card_and_stops_the_turn_it_started(self):
+        listed = web_autonomy.recent(self.state, "oc_chat", NIGHT + 3600)["recent"]
+        self.assertEqual([(each["token"], each["state"], each["can_stop"]) for each in listed], [(self.done, "running", True)])
+        before = web_autonomy.stamp(self.state)
+        with self.stopping() as cancel:
+            said = self.answer("op-stop-1", stop_auto=True)
+        self.assertTrue(said.startswith("已停下来"), said)
+        value = cancel.call_args.args[1]
+        self.assertEqual((value["job_id"], value["by"]), ("8", "web"))
+        self.assertTrue(self.saved()[night.CONTROL]["stopped_at"])
+        found = web_pairing.question(self.saved(), self.ctx_topic.topic_id, 1)["auto_control"]
+        self.assertEqual((found["state"], found["can_stop"], found["can_override"]), ("stopped", False, True))
+        # 设置's list is read again: the index moved.
+        self.assertNotEqual(web_autonomy.stamp(self.state), before)
+        self.assertEqual(web_autonomy.recent(self.state, "oc_chat", NIGHT + 3600)["recent"][0]["state"], "stopped")
+        with self.stopping() as cancel:
+            self.assertEqual(self.answer("op-stop-2", stop_auto=True), "这次自动推进之前已经停下来了")
+        cancel.assert_not_called()
+
+    def test_the_pages_override_takes_the_pick_back_with_a_new_card_and_stops_the_turn(self):
+        with self.stopping() as cancel:
+            said = self.answer("op-ov-1", override_auto=True)
+        self.assertTrue(said.startswith("已撤回自动选的推荐项"), said)
+        self.assertEqual(cancel.call_args.args[1]["by"], "web")
+        control = self.saved()[night.CONTROL]
+        fresh = self.saved(control["override_token"])
+        self.assertEqual((fresh["status"], fresh[night.HELD], fresh[night.OVERRIDE_OF]), ("pending", True, self.done))
+        found = web_pairing.question(self.saved(), self.ctx_topic.topic_id, 1)["auto_control"]
+        self.assertEqual((found["state"], found["can_stop"], found["can_override"], found["override_token"]),
+                         ("overridden", False, False, control["override_token"]))
+        with self.stopping() as cancel:
+            self.assertEqual(self.answer("op-ov-2", override_auto=True), "之前已经改选过了，新问题卡在等你重选")
+            self.assertEqual(self.answer("op-stop-3", stop_auto=True), "这次自动推进之前已经停下来了")
+        cancel.assert_not_called()
+
+    def test_the_cards_own_stop_stops_the_turn_too(self):
+        # The card's 停下来 and the page's go one way (TaskControls.stop_auto): the card's names who clicked, not "web".
+        event = {"chat_id": "oc_chat", "event_id": "ev-stop", "operator_id": "ou_user",
+                 "action_value": {"kind": STOP_AUTO_KIND, "topic_id": self.ctx_topic.topic_id, "token": self.done}}
+        with self.stopping() as cancel:
+            self.assertTrue(self.app.controls.auto_advance_action(self.ctx_topic, event))
+        value = cancel.call_args.args[1]
+        self.assertEqual((value["job_id"], "by" in value, cancel.call_args.kwargs["operator"]), ("8", False, "ou_user"))
+        self.assertTrue(self.saved()[night.CONTROL]["stopped_at"])
+
+    def test_a_card_that_did_not_go_on_by_itself_has_nothing_to_stop(self):
+        for flag in ("stop_auto", "override_auto"):
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                self.answer("op-x", token=self.token, **{flag: True})
+        self.assertEqual(self.saved(self.token)["status"], "pending")
+        self.assertNotIn("auto_control", web_pairing.question({**self.saved(self.token), "question_message_id": "om_q"},
+                                                             self.ctx_topic.topic_id, 1))
+
+    def test_the_turn_it_started_says_where_the_card_stands(self):
+        job = {"job_id": 8, "status": "done"}
+        found = web_pairing.question(self.saved(), self.ctx_topic.topic_id, 1, records=[job])["auto_control"]
+        self.assertEqual((found["state"], found["state_label"], found["can_stop"]), ("done", "已做完", False))
 
 
 class AutonomySettingsTest(SettingsCase):
@@ -811,6 +953,68 @@ class AutonomySettingsTest(SettingsCase):
             self.assertEqual(self.op(what="row", kind=settings_rows.NIGHT_AUTO_ADVANCE, option="off")[0], "done")
         written = json.loads((self.ctx.state_dir / butler_settings.FILE).read_text())
         self.assertEqual((written["autonomy_mode"], written["night_auto_advance"]), ("manual", 0))
+
+    def test_plus_one_hour_extends_busy_and_says_why_not_once_it_is_over_or_at_its_cap(self):
+        extend = dict(what="row", kind=settings_rows.AUTONOMY_MODE, option=night.BUSY_EXTEND)
+        self.assertEqual(self.op(**extend), ("failed", night.EXTEND_OVER))  # 严格手动: nothing to extend.
+        self.assertEqual(self.op(what="row", kind=settings_rows.AUTONOMY_MODE, option="busy_2h")[0], "done")
+        until = butler_settings.load(self.ctx.state_dir).busy_until
+        status, said = self.op(**extend)
+        saved = butler_settings.load(self.ctx.state_dir)
+        self.assertEqual((status, saved.busy_until, saved.autonomy_mode), ("done", until + 3600, "busy"))
+        self.assertEqual(said, f"已延长 1 小时：忙碌托管到 {night.clock(saved.busy_until)}，到点回到严格手动。")
+        butler_settings.update(self.ctx.state_dir, busy_until=time.time() + 13 * 3600)
+        self.assertEqual(self.op(**extend), ("failed", night.EXTEND_CAPPED))
+
+    def test_plus_one_hour_near_its_cap_says_how_far_it_really_went(self):
+        extend = dict(what="row", kind=settings_rows.AUTONOMY_MODE, option=night.BUSY_EXTEND)
+        self.assertEqual(self.op(what="row", kind=settings_rows.AUTONOMY_MODE, option="busy_2h")[0], "done")
+        for short, gained in ((150, "2 分钟"), (20, "不到 1 分钟")):
+            with self.subTest(short=short):
+                butler_settings.update(self.ctx.state_dir, busy_until=time.time() + 12 * 3600 - short)
+                status, said = self.op(**extend)
+                saved = butler_settings.load(self.ctx.state_dir)
+                self.assertEqual(status, "done")
+                self.assertEqual(said, f"只延长了 {gained}：忙碌托管最多开到现在起 12 小时，"
+                                       f"已延到上限 {night.clock(saved.busy_until)}，到点回到严格手动。")
+
+    def test_plus_one_hour_racing_busys_end_extends_nothing(self):
+        # The watcher already wrote 忙碌托管 back to 夜间托管; the page's click read the settings just before that.
+        write_json(self.ctx.state_dir / butler_settings.FILE, {"quiet_hours": "22:00-09:00", "autonomy_mode": "night",
+                                                               "night_auto_advance": 10})
+        stale = dataclasses.replace(BUSY, busy_since=time.time() - 600, busy_until=time.time() + 600)
+        with mock.patch("covey.core.butler_settings.load", return_value=stale):
+            self.assertEqual(self.op(what="row", kind=settings_rows.AUTONOMY_MODE, option=night.BUSY_EXTEND),
+                             ("failed", night.EXTEND_OVER))
+        written = json.loads((self.ctx.state_dir / butler_settings.FILE).read_text())
+        self.assertEqual(written["autonomy_mode"], "night")
+        self.assertNotIn("busy_until", written)
+
+    def test_the_config_lists_the_cards_that_went_on_lately_newest_first(self):
+        questions, now, topic = self.ctx.state_dir / "questions", time.time(), "ab" * 16
+        stamp = {"at": now - 86400, "wait": 600, "until": now, "mode": "busy"}
+
+        def went_on(n, at, **extra):
+            write_json(questions / f"{n:016x}.json", {
+                "token": f"{n:016x}", "topic_id": topic, "chat_id": "dm", "status": "answered", "response_kind": night.KIND,
+                "questions": [allowed()], "answers": {"fmt": {"answers": ["CSV（推荐）"]}}, "answered_at": at,
+                night.RECORD: stamp, "continuation_job_id": 100 + n, "delivery_state": "running", **extra})
+        for n in range(web_autonomy.RECENT_MOST + 2):
+            went_on(n, now - 3600 - n * 60)
+        went_on(99, now - 8 * 86400)  # Older than a week.
+        went_on(98, now - 60, response_kind="answer")  # The owner's own answer.
+        found = self.autonomy()
+        self.assertEqual((found["recent_total"], len(found["recent"])), (web_autonomy.RECENT_MOST + 2, web_autonomy.RECENT_MOST))
+        first = found["recent"][0]
+        self.assertEqual((first["token"], first["topic_key"], first["pick"], first["mode"], first["state"], first["can_stop"]),
+                         (f"{0:016x}", topic, "CSV（推荐）", "busy", "running", True))
+        self.assertEqual(first["at"], now - 3600)
+        self.assertEqual([each["at"] for each in found["recent"]], sorted((each["at"] for each in found["recent"]), reverse=True))
+        # Stopped from its card: 设置 is pushed again, and lists it stopped.
+        stamps = self.web.stamps()
+        went_on(0, now - 3600, **{night.CONTROL: {"stopped_at": now}})
+        self.assertNotEqual(self.web.stamps(), stamps)
+        self.assertEqual(self.autonomy()["recent"][0]["state"], "stopped")
 
     def test_the_night_row_says_what_goes_on_and_under_busy_what_it_changes(self):
         # A hand edit that disagrees: the row says what the mode does (off), not the number alone.

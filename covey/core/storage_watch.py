@@ -3,8 +3,9 @@
 
 - ``note_failure``: a write refused for want of space (``full``: EDQUOT "Disk quota exceeded", ENOSPC "No space left on
   device"). Once the state directory's disk is full every record write fails, and the log said only "OSError" (T784);
-- ``watched``: a lock waited for or held, a record read, a stat, listing or read of a file on the state directory's disk
-  (``"<op> <file>"``: 等锁, 持锁, 查目录, 列目录, 查文件, 读文件, 读记录), that has not ended SLOW_SECONDS after it began.
+- ``watched``: a lock waited for or held, a record read, a stat, listing or read of a file, a folder made private, a
+  journal append or another thread's wait for it, on the state directory's disk (``"<op> <file>"``: 等锁, 持锁, 查目录,
+  列目录, 查文件, 读文件, 读记录, 建目录, 写文件, 等写完), that has not ended SLOW_SECONDS after it began.
   A watcher thread (``start``: Bridge, runner) looks every LOOK_EVERY seconds at what is in flight; one past SLOW_SECONDS
   has its thread's stack logged once ("slow <what>: … s so far, at …") and kept, the newest KEPT, with how long it took
   in the end, which the watcher logs at its next look ("slow <what> ended after … s": the first line says only "2.x s so

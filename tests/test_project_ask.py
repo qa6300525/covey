@@ -19,7 +19,7 @@ from covey.app.butler import butler_handoff, butler_tools
 from covey.app.project import project_approvals, project_tools
 from covey.app.answers import AnswerBy
 from covey.app.turns.runs import LEAD_RULE, Runs
-from covey.core import checkpoint, projects
+from covey.core import checkpoint, lead_only, project_checklist, projects
 from covey.core.harness import LEAD as HELD, TOOL_LIMIT
 from covey.core.jobs import checkpoint_file, upsert_job_record
 from test_project_lead import CHAT, LEAD, PID, ToolsCase
@@ -146,6 +146,30 @@ class ApprovalTest(unittest.TestCase):
         self.assertAlmostEqual(row["expires_at"] - row["approved_at"], 72 * 3600)
         self.assertEqual(project_approvals.state_of(row), "active")
 
+    def test_the_lines_after_his_answer_are_the_leads_alone(self):
+        """What the Bridge adds after his answer for the lead (the approval's id, the checklist ref) is what a hand-on to a
+        topic leaves out of his words (core/lead_only.py)."""
+        question = question_record("tok1", status="submitting", answers={"dep": {"answers": ["部署"]}})
+        project_approvals.note(self.state, question, AnswerBy("owner", "card", open_id="ou_owner"))
+        deploy = project_approvals.answer_line(self.state, question)
+        drop = project_checklist.ask_line({**question, "origin": "project_ask", "answer_by": {"party": "owner"}})
+        self.assertIn('approval="A1"', deploy)
+        self.assertIn("evidence 写 ask:tok1", drop)
+        self.assertTrue(lead_only.is_lead_only(deploy) and lead_only.is_lead_only(drop))
+
+    def test_the_lines_for_the_lead_are_matched_by_their_whole_fixed_text(self):
+        deploy = lead_only.DEPLOY_APPROVAL.format(id="A2", hours=72, commits="3e4c7d5f、9e694bf")
+        action = lead_only.ACTION_APPROVAL.format(label="删除", id="A39", hours=24, target="清理（旧）网关变更文件")
+        drop = lead_only.CHECKLIST_DROP.format(token="36bbfd454ac9ebaa")
+        for line in (deploy, action, drop, "  " + drop + " "):
+            self.assertTrue(lead_only.is_lead_only(line), line)
+        for line in ("派部署时带 approval=\"A2\" 就行", "[Bridge] 这道题是用户本人答的", deploy.removesuffix("。"),
+                     "我转一下：" + drop, "> " + deploy):
+            self.assertFalse(lead_only.is_lead_only(line), line)
+        mine = "先别部署\n\n\n[Bridge] 我手打的一行"
+        self.assertIs(lead_only.without(mine), mine)
+        self.assertEqual(lead_only.without(f"先别部署\n\n{deploy}\n{drop}\n\n再看一眼"), "先别部署\n\n再看一眼")
+
     def test_without_grants_approval_the_labels_polarity_decides(self):
         plain = [{**deploy_question(), "options": [{"label": "同意部署"}, {"label": "先不部署"}]}]
         self.assertEqual(self.answered(["同意部署"], questions=plain)["granted"], ["A1"])
@@ -228,6 +252,7 @@ class ApprovalTest(unittest.TestCase):
                       project_approvals.line(row))
         self.assertIn("占机器授权 A1", "\n".join(project_approvals.active_lines(self.record())))
         self.assertIn("同意占机器（凭证 A1，24 小时内有效", project_approvals.answer_line(self.state, q_rec))
+        self.assertTrue(lead_only.is_lead_only(project_approvals.answer_line(self.state, q_rec)))
         rev = project_approvals.note(self.state, question_record("tok_occ2", questions=[occupy_q], status="submitting",
                                                                  answers={"occ": {"answers": ["先不占"]}}),
                                      AnswerBy("owner", "card", open_id="ou_owner"))

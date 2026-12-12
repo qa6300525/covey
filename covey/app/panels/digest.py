@@ -82,7 +82,7 @@ from covey.cards.board import KINDS as BOARD_KINDS, OPEN_KIND, RETIRED_KINDS, bo
 from covey.cards.digest import MEMORY_KIND, ORIGIN, WORKTREE_KIND, digest_card, digest_text, folded_board
 from covey.core import (bg, board_read, knowledge, look, memory, night_auto_advance, projects, quiet_hours, topic_first,
                         turn_words, web_sync)
-from covey.core import project_proposals
+from covey.core import project_checklist, project_proposals
 from covey.core import progress as turn_progress
 from covey.core.board_read import ended_at, order, started_at, unrun
 from covey.core.failure import LABELS as FAILURE_LABELS, failure_view
@@ -421,22 +421,32 @@ def collect(state, chat, slot, since, now, *, board=False, asked=False):
     return {**view, **({"knowledge": new} if new else {})}
 
 
-def _auto_pick_summary(record) -> str:
-    """Short summary of options chosen by night auto-advance on ``record``."""
-    answers = record.get("answers") if isinstance(record.get("answers"), dict) else {}
-    picks = []
-    for q in record.get("questions") or ():
-        qid = q.get("id") if isinstance(q, dict) else ""
-        entry = answers.get(qid) if qid else None
-        vals = entry.get("answers") if isinstance(entry, dict) else entry
-        if isinstance(vals, list):
-            picks.extend(str(v).strip() for v in vals if str(v).strip())
-    if not picks:
-        for entry in answers.values():
-            vals = entry.get("answers") if isinstance(entry, dict) else entry
-            if isinstance(vals, list):
-                picks.extend(str(v).strip() for v in vals if str(v).strip())
-    return " / ".join(picks)
+# The 早晚汇总's tone of each state of a card that went on by itself (core/night_auto_advance.py ``settled_state``).
+AUTO_TONES = {night_auto_advance.OVERRIDDEN_STATE: "result", night_auto_advance.STOPPED_STATE: "cancelled",
+              night_auto_advance.DONE_STATE: "result", night_auto_advance.FAILED_STATE: "stopped",
+              night_auto_advance.RUNNING_STATE: "running", night_auto_advance.ADVANCED: "result"}
+
+
+def auto_answered_in(state, chat, since, until, *, off=frozenset()) -> list:
+    """(when, record) of each card of ``chat``'s topics on the board (not ``off``) that went on by itself (夜间托管 or 忙碌托管) in
+    (since, until], newest first: when it was answered, or its stamp's time for a record from before ``answered_at``. Read from
+    the questions' index in memory (core/store.py): the 早晚汇总 (``auto_advanced_view``) and the page's 设置
+    (app/web/web_autonomy.py) list the same cards."""
+    found = []
+    for _, record in directory_store(state / "questions").query(chat_id=chat, status="answered", readonly=True):
+        if not night_auto_advance.auto_answered(record):
+            continue
+        topic = str(record.get("topic_id") or "")
+        if not topic or topic in off or not board_read.listed(topic, chat):
+            continue
+        raw = record.get("answered_at")  # Epoch seconds (core/store.py SETTLED_STAMPS); an ISO time in an older record.
+        at = float(raw) if type(raw) in (int, float) else epoch_seconds(raw) or 0.0
+        planned = night_auto_advance.plan(record) if not at else None
+        at = float(planned["at"]) if planned is not None else at
+        if since < at <= until:
+            found.append((at, record))
+    found.sort(key=lambda pair: pair[0], reverse=True)
+    return found
 
 
 def auto_advanced_view(state, chat, since, slot, read_jobs, *, off=frozenset()) -> list:
@@ -444,48 +454,20 @@ def auto_advanced_view(state, chat, since, slot, read_jobs, *, off=frozenset()) 
     by_id = {str(job.get("job_id")): job for job in read_jobs if job.get("job_id") is not None}
     by_msg = {str(job.get("message_id")): job for job in read_jobs if job.get("message_id")}
     rows = []
-    for _, record in directory_store(state / "questions").query(chat_id=chat, status="answered", readonly=True):
-        if not night_auto_advance.auto_answered(record):
-            continue
-        topic = str(record.get("topic_id") or "")
-        if not topic or topic in off or not board_read.listed(topic, chat):
-            continue
-        at = epoch_seconds(record.get("answered_at")) or 0.0
-        if not at:
-            found = night_auto_advance.plan(record)
-            if found is not None:
-                at = float(found["at"])
-        if not (since < at <= slot):
-            continue
-        pick = _auto_pick_summary(record)
-        token = str(record.get("token") or "")
+    for _, record in auto_answered_in(state, chat, since, slot, off=off):
+        topic, token = str(record.get("topic_id") or ""), str(record.get("token") or "")
         cont = by_id.get(str(record.get("continuation_job_id") or ""))
         if cont is None:
             cont = by_msg.get("answer-" + token)
-        job_status = str(cont["status"]) if isinstance(cont, dict) and cont.get("status") else str(record.get("delivery_state") or "")
-        ctrl = night_auto_advance.control(record)
-        if ctrl.get("overridden_at"):
-            state_words, tone = "已改选", "result"
-        elif ctrl.get("stopped_at"):
-            state_words, tone = "已停下来", "cancelled"
-        elif job_status == "done":
-            state_words, tone = "已做完", "result"
-        elif job_status in ("failed", "cancelled", "interrupted"):
-            state_words, tone = "已停住", "stopped"
-        elif job_status in RUNNING:
-            state_words, tone = "在做", "running"
-        else:
-            state_words, tone = "已自动推进", "result"
+        settled = night_auto_advance.settled_state(record, str(cont.get("status") or "") if isinstance(cont, dict) else "")
         label, title = topic_label(state, topic)
         card = str(record.get("mirror_message_id") or "")
         if not card:
             card = str(record.get("question_message_id") or "")
-        rows.append({"topic": topic, "label": label, "title": title, "pick": pick,
-                     "state": state_words, "tone": tone, "card": card, "_at": at,
-                     "mode": night_auto_advance.stamped_mode(night_auto_advance.plan(record))})
-    rows.sort(key=lambda item: item["_at"], reverse=True)
-    for item in rows:
-        item.pop("_at", None)
+        rows.append({"topic": topic, "label": label, "title": title, "pick": night_auto_advance.pick_summary(record),
+                     "state": night_auto_advance.STATE_WORDS[settled], "tone": AUTO_TONES[settled], "card": card,
+                     "mode": night_auto_advance.stamped_mode(night_auto_advance.plan(record)),
+                     "when": night_auto_advance.when_words(night_auto_advance.plan(record))})
     return rows
 
 
@@ -766,11 +748,18 @@ class Digest:
         看板's 专项 part has it), 等你 → 停住了 → 可能卡住 → 在做 (project_facts.PROGRESS_RANK), each the most recently changed first.
         A project paused (a guard's pause is a row of 停住了 already, ``asks_view``; the owner's stop, folded away) or done is not
         in it, nor one whose records cannot be read (a log line). {} with the switch off, with 专项 off or none at
-        work: the view is then as before. It never makes a card be sent."""
+        work: the view is then as before. It never makes a card be sent. ``progress_rework``, with any: how often this week
+        (本周, as 本周找你 counts it) a lead of ``chat``'s projects, at work or not, handed a topic the same work again (core/
+        project_checklist.py reworks), for the part's line under its rows."""
         if not projects.enabled() or not topic_first.enabled():
             return {}
-        found = []
+        found, reworked = [], 0
         for record in projects.records(ctx.state_dir, chat):
+            try:
+                reworked += len(project_checklist.reworks(ctx.state_dir, str(record.get("id") or ""),
+                                                          since=now - weekly_usage.WINDOW_DAYS * 86400))
+            except (OSError, ValueError) as exc:  # The digest goes out without that project's reworks.
+                self.runtime.log(f"digest rework log unreadable project={str(record.get('id') or '')[-6:]}: {type(exc).__name__}")
             if projects.state_of(record) != projects.ACTIVE:
                 continue
             try:
@@ -788,7 +777,9 @@ class Digest:
         for entry in found:
             entry.pop("_at")
             entry["url"] = urls.get((entry.pop("_lead"), entry.pop("_card")), "")
-        return {"progress": found} if found else {}
+        if not found:
+            return {}
+        return {"progress": found, **({"progress_rework": reworked} if reworked else {})}
 
     def tidy(self, ctx, chat):
         """The 专项 part (cards/project_proposal.py board_rows): with 整理专项 on, in the owner's private chat (a group's

@@ -1,6 +1,6 @@
 """辅助模型 (assist, docs/configuration.md 辅助模型): the one way the Bridge's background model calls go out. 分流 (the track
 judge), 整理专项 (its judge and, inside a run, the 话题要点 backfill), 记忆自己长 and the web chat area's summary and reply draft
-(app/web/web_im_assist.py) all ask here (FEATURES); none of them
+(app/web/web_im_assist.py) and the 用量战报's short line (app/panels/report_view.py) all ask here (FEATURES); none of them
 picks a Harness or calls app/butler/track_judge.py's ``tools``, ``ask`` or ``judge`` or a backend's ``ask_once`` itself
 (tests/test_structure.py AssistExitTest). 看看, the evening candidates and 整理记忆 work by their rules alone, the
 real-time merge and the patrol were taken out (T898).
@@ -66,8 +66,8 @@ class Feature:
     max_effort: str = ""  # Optional upper bound on reasoning effort for latency-sensitive editing ('' keeps the setting's).
 
 
-TRACK, TIDY, BACKFILL, LEARN, IMPORT, REPLY_POLISH, IM_ASSIST = (
-    "track", "tidy", "backfill", "learn", "import", "reply_polish", "im_assist")
+TRACK, TIDY, BACKFILL, LEARN, IMPORT, REPLY_POLISH, IM_ASSIST, REPORT_QUIP = (
+    "track", "tidy", "backfill", "learn", "import", "reply_polish", "im_assist", "report_quip")
 FEATURES = {
     TRACK: Feature("分流"),
     TIDY: Feature("整理专项", batch=True),
@@ -80,6 +80,9 @@ FEATURES = {
     # The chat area's summary and reply draft (app/web/web_im_assist.py): the owner waits on the page for a short answer, so
     # heavy budgets are capped to low as for REPLY_POLISH.
     IM_ASSIST: Feature("聊天摘要与拟回复", max_effort="low"),
+    # 用量战报的一句短评 (app/panels/report_view.py): one short line from a few redacted numbers, warmed once a day in the
+    # background or asked for on the page; heavy budgets add nothing to it, so capped to low as above.
+    REPORT_QUIP: Feature("战报短评", max_effort="low"),
 }
 _HEAVY_EFFORTS = frozenset({"medium", "high", "xhigh", "max", "ultra"})
 # The web page's 后台活最近一次 lists these, in this order.

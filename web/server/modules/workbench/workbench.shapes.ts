@@ -7,6 +7,7 @@ import {
   ARTIFACT_FALLBACK_REASONS,
   ARTIFACT_KEY_RE,
   ARTIFACT_TEXT_MAX_BYTES,
+  AUTO_WAKE_KINDS,
   CHECKLIST_STATES,
   FAILURE_ACTIONS,
   FAILURE_HOWS,
@@ -18,7 +19,10 @@ import {
   OWNER_SEND_TEXT_MAX,
   type ActionStoredState,
   type ArtifactFallbackReason,
+  type AutoControl,
+  type AutoControlState,
   type ArtifactFetchResult,
+  type AutoWakeKind,
   type BgCommandKind,
   type BgCommandState,
   type BgLogActivity,
@@ -48,7 +52,11 @@ import {
   type StepsFetchResult,
   type ShareDocResult,
   type TopicBgCommand,
+  type TopicBoundSchedule,
   type TopicRevisit,
+  type TopicRevisitCheck,
+  type TopicRevisitHit,
+  type TurnAutoWake,
   type TurnCriterion,
   type TurnDelivery,
   type FailureButton,
@@ -517,6 +525,13 @@ export function answersOf(v: unknown): TurnAnswer[] | undefined {
   return out.length ? out.slice(0, 40) : undefined;
 }
 
+/** v100：回答这一轮随回答带的附件摘要行（“附件：图片 1 张、文件 1 个”），一回答一行，留几行防坏数据；不是字符串数组或全空就没有 */
+export function turnAttachmentsOf(v: unknown): string[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: string[] = v.map((a: unknown) => str(a).trim().slice(0, 200)).filter(Boolean).slice(0, 4);
+  return out.length ? out : undefined;
+}
+
 /** 按钮的 key：没成功的一轮能做的，加上排着自动重试时的“停止自动重试” */
 const BUTTONS: readonly FailureButton[] = [...FAILURE_ACTIONS, 'stop_auto_retry'];
 
@@ -681,18 +696,73 @@ export function reposOf(v: unknown): TopicRepo[] | undefined {
   return out.length ? out : undefined;
 }
 
-/** 话题的定时回看 {at, what, set_at?, running?}：at 是正数秒；set_at 是正数秒（v35，取消时核对）；running 只认 true（Covey 正在回看） */
+/** 话题的定时回看 {at, what, set_at?, running?, look?, round?, check?, hit?, note?}：at 是正数秒；set_at 是正数秒（v35，取消时核对）；running 只认 true（Covey 正在回看） */
 export function revisitOf(v: unknown): TopicRevisit | undefined {
   if (!isObj(v)) return undefined;
   const d: Record<string, unknown> = obj(v);
   const at: number | undefined = finite(d.at);
   if (at === undefined || at <= 0) return undefined;
   const setAt: number | undefined = finite(d.set_at);
-  return { at, what: clip(d.what, 200), ...(setAt !== undefined && setAt > 0 ? { set_at: setAt } : {}), ...(d.running === true ? { running: true } : {}) };
+  const what: string = clip(d.what, 200);
+  const look: string = clip(d.look, 200);
+  const roundRaw: number | undefined = finite(d.round);
+  const note: string = clip(d.note, 120);
+  let check: TopicRevisitCheck | undefined;
+  if (isObj(d.check)) {
+    const c: Record<string, unknown> = obj(d.check);
+    const runText: string = clip(c.run_text, 160);
+    const everyRaw: number | undefined = finite(c.every);
+    if (runText && everyRaw !== undefined && everyRaw >= 1) {
+      const nextAt: number | undefined = finite(c.next_at);
+      const runsRaw: number | undefined = finite(c.runs);
+      const errRaw: number | undefined = finite(c.errors);
+      let last: TopicRevisitCheck['last'];
+      if (isObj(c.last)) {
+        const l: Record<string, unknown> = obj(c.last);
+        const lat: number | undefined = finite(l.at);
+        if (lat !== undefined && lat > 0) {
+          last = { at: lat, found: clip(l.found, 20), said: clip(l.said, 120) };
+        }
+      }
+      check = {
+        every: Math.floor(everyRaw),
+        when: c.when === 'changed' ? 'changed' : 'ok',
+        run_text: runText,
+        ...(nextAt !== undefined && nextAt > 0 ? { next_at: nextAt } : {}),
+        runs: runsRaw !== undefined && runsRaw >= 0 ? Math.floor(runsRaw) : 0,
+        errors: errRaw !== undefined && errRaw >= 0 ? Math.floor(errRaw) : 0,
+        ...(last ? { last } : {}),
+      };
+    }
+  }
+  let hit: TopicRevisitHit | undefined;
+  if (isObj(d.hit)) {
+    const h: Record<string, unknown> = obj(d.hit);
+    const why: string = clip(h.why, 24);
+    if (why) {
+      const hat: number | undefined = finite(h.at);
+      hit = {
+        ...(hat !== undefined && hat > 0 ? { at: hat } : {}),
+        why,
+        said: clip(h.said, 120),
+      };
+    }
+  }
+  return {
+    at,
+    what,
+    ...(look && look !== what ? { look } : {}),
+    ...(roundRaw !== undefined && Number.isInteger(roundRaw) && roundRaw >= 1 ? { round: roundRaw } : {}),
+    ...(check ? { check } : {}),
+    ...(hit ? { hit } : {}),
+    ...(note ? { note } : {}),
+    ...(setAt !== undefined && setAt > 0 ? { set_at: setAt } : {}),
+    ...(d.running === true ? { running: true } : {}),
+  };
 }
 
 const BG_ID_RE = /^bg-[0-9a-f]{6,16}$/u;
-const BG_STATES: readonly BgCommandState[] = ['running', 'exited', 'abnormal'];
+const BG_STATES: readonly BgCommandState[] = ['running', 'exited', 'abnormal', 'stopped'];
 const BG_MAX = 20;
 
 /** v77：话题活跃长命令列表；只留认得的字段，外部 watch 与已结束条目强制 can_stop=false */
@@ -724,6 +794,10 @@ export function bgCommandsOf(v: unknown): TopicBgCommand[] | undefined {
     const endedAt: number | undefined = finite(d.ended_at);
     const rc: number | undefined = finite(d.rc);
     const endReason: string = clip(d.end_reason, 40);
+    const hookSecs: number | undefined = finite(d.timeout_hook_seconds);
+    const hookCnt: number | undefined = finite(d.hook_count);
+    const lastHook: number | undefined = finite(d.last_hook_at);
+    const dueHook: number | undefined = finite(d.hook_due_at);
     out.push({
       id,
       kind,
@@ -736,11 +810,62 @@ export function bgCommandsOf(v: unknown): TopicBgCommand[] | undefined {
       state,
       ...(rc !== undefined && Number.isInteger(rc) ? { rc } : {}),
       ...(endReason ? { end_reason: endReason } : {}),
+      ...(hookSecs !== undefined && hookSecs > 0 ? { timeout_hook_seconds: Math.floor(hookSecs) } : {}),
+      ...(hookCnt !== undefined && hookCnt > 0 ? { hook_count: Math.floor(hookCnt) } : {}),
+      ...(lastHook !== undefined && lastHook > 0 ? { last_hook_at: lastHook } : {}),
+      ...(dueHook !== undefined && dueHook > 0 ? { hook_due_at: dueHook } : {}),
       can_stop: d.can_stop === true && kind === 'managed' && state === 'running',
     });
     if (out.length >= BG_MAX) break;
   }
   return out.length ? out : undefined;
+}
+
+const SCHED_ID_RE = /^[0-9a-f]{8}$/u;
+const BOUND_SCHEDULES_MAX = 8;
+
+/** 绑定到本话题或近期驱动过本话题的周期任务轻量列表 */
+export function boundSchedulesOf(v: unknown): TopicBoundSchedule[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: TopicBoundSchedule[] = [];
+  for (const raw of v) {
+    if (!isObj(raw)) continue;
+    const d: Record<string, unknown> = obj(raw);
+    const id: string = clip(d.id, 16);
+    if (!SCHED_ID_RE.test(id)) continue;
+    const title: string = clip(d.title, 60);
+    if (!title) continue;
+    const enabled: boolean = d.enabled === true;
+    const nextRaw: number | undefined = finite(d.next_at);
+    const nextAt: number | null = enabled && nextRaw !== undefined && nextRaw > 0 ? nextRaw : null;
+    const pausedWhy: string = clip(d.paused_why, 120);
+    out.push({
+      id,
+      title,
+      rule_text: clip(d.rule_text, 80),
+      enabled,
+      next_at: nextAt,
+      ...(d.running === true ? { running: true } : {}),
+      ...(pausedWhy ? { paused_why: pausedWhy } : {}),
+    });
+    if (out.length >= BOUND_SCHEDULES_MAX) break;
+  }
+  return out.length ? out : undefined;
+}
+
+/** 一轮的结构化自动拉起元数据 {kind, summary?, detail?} */
+export function autoWakeOf(v: unknown): TurnAutoWake | undefined {
+  if (!isObj(v)) return undefined;
+  const d: Record<string, unknown> = obj(v);
+  const kind: string = str(d.kind);
+  if (!(AUTO_WAKE_KINDS as readonly string[]).includes(kind)) return undefined;
+  const summary: string = clip(d.summary, 120);
+  const detail: string = clip(d.detail, 600);
+  return {
+    kind: kind as AutoWakeKind,
+    ...(summary ? { summary } : {}),
+    ...(detail ? { detail } : {}),
+  };
 }
 
 const SESSION_MODES: readonly string[] = ['compact', 'rebuild', 'window'];
@@ -1102,4 +1227,22 @@ export function projectNotesOf(v: unknown): ProjectNote[] | undefined {
     out.push({ id: clip(d.id, 32), at: finite(d.at) ?? 0, kind: clip(d.kind, 20) || 'note', text });
   }
   return out.length ? out.slice(-10) : undefined;
+}
+
+const AUTO_CONTROL_STATES: readonly AutoControlState[] = ['running', 'done', 'stopped', 'overridden', 'failed', 'advanced'];
+
+/** 自动推进了的问题卡现在走到哪和能不能「停下来」「改选」（Covey core/night_auto_advance.py 的 controls，设置页近期自动推进同一份）；
+ *  state 认不得就没有，按钮只认 true，时刻只认有限数，新卡 token 只认十六进制 */
+export function autoControlOf(v: unknown): AutoControl | undefined {
+  if (!isObj(v)) return undefined;
+  const d: Record<string, unknown> = obj(v);
+  const state: AutoControlState | undefined = AUTO_CONTROL_STATES.find((one: AutoControlState) => one === d.state);
+  if (!state) return undefined;
+  const out: AutoControl = { state, state_label: clip(d.state_label, 20), can_stop: d.can_stop === true, can_override: d.can_override === true };
+  const stopped: number | undefined = finite(d.stopped_at);
+  const overridden: number | undefined = finite(d.overridden_at);
+  if (stopped !== undefined) out.stopped_at = stopped;
+  if (overridden !== undefined) out.overridden_at = overridden;
+  if (typeof d.override_token === 'string' && /^[0-9a-f]{8,64}$/u.test(d.override_token)) out.override_token = d.override_token;
+  return out;
 }

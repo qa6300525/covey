@@ -36,7 +36,11 @@ from covey.core import env as cenv, file_cache
 from covey.core.locks import resource_lock
 from covey.core.state import read_for_write, read_object, write_json
 
-# The data contract this Covey speaks (docs/web.md 数据约定 v99: ``settings`` 新增 ``usage_report`` 条目（用量战报六期的脱敏快照、
+# The data contract this Covey speaks (docs/web.md 数据约定 v101: 设置条目 ``config`` 多 ``autonomy_v2``（托管的周期时段、临时窗、
+# 全部暂停、三档程度和范围，此刻生效 ``now``），发件 ``settings`` 多 ``{what: "autonomy", op}``，问题条目和托管账本多 ``auto_advance_level``、
+# ``auto_advance_label``（账本是 ``level``、``label``），``config.autonomy`` 过渡期照旧；v100: 问题卡的回答 ``answer`` 可带 ``files`` / ``reuse_images``，同 ``say`` 的，
+# 存进话题的 incoming_media 交给模型，只传附件不写字时单题以附件摘要作答；回答那一轮多可选 ``attachments``（附件摘要行），答题表外单独画；
+# v99: ``settings`` 新增 ``usage_report`` 条目（用量战报六期的脱敏快照、
 # 挑中的配色文案和成稿，app/panels/usage_report.py，``REPORT_FROM``），网页 ``GET /api/usage/report`` 读它；
 # v98: 编号总账，settings 条目 ``topic_ledger`` 只带各行的个数，
 # 网页用 ``GET /api/ledger`` 读，看板把话题数和最新 T 号对上；
@@ -101,7 +105,7 @@ from covey.core.state import read_for_write, read_object, write_json
 # pushed as ``contract`` in the ``settings`` item (app/web/web_settings.py);
 # a page's /sync answer may carry its own (``contract_of``), which app/web/web_sync.py logs when first heard and when it moves. The old
 # contracts' branches (``retire when`` in app/web_*.py and here) go once the pages in use say a new enough one (docs/compat.md 弃用预告).
-CONTRACT_VERSION = 99
+CONTRACT_VERSION = 101
 # 群里的话题 (docs/web.md 数据约定 v61): the topics of the groups the Bridge serves go to a page that says this contract or a
 # newer one (``contract_of``), never to an older page (it would list them as the private chat's and every operation on them would
 # fail), and only while the config does not say ``"groups": false``. The page does on such a topic all it does on one of the chat's

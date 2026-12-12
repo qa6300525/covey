@@ -275,6 +275,7 @@ class WatchedReadsTests(unittest.TestCase):
         temp.write_text(json.dumps(record))
         temp.replace(folder / name)
         store_module.note_change(folder, name)
+        self.assertTrue(store_module.flush_notes())  # In the journal, as that process's note would be.
 
     def test_the_catch_up_watches_each_read_of_the_disk(self):
         jobs = self.root / "jobs"
@@ -292,6 +293,41 @@ class WatchedReadsTests(unittest.TestCase):
         for what in ("查文件 jobs/.journal", "读文件 jobs/.journal", "查文件 jobs/b.json", "读记录 jobs/b.json"):
             self.assertIn(what, Recorder.seen)
         self.assertNotIn("列目录 jobs", Recorder.seen)
+
+    def test_a_record_writes_folder_and_journal_append_are_watched_and_no_writer_waits_for_the_append(self):
+        """A click hung 33 s on 2026-12-12 between its record lock and its new turn, in the making of jobs/ (a chmod) or the
+        journal append after the write (a stuck loop's stack showed a writer waiting for it, 76 s, on 2026-12-11): the
+        append is the journal thread's now, and no writer waits for it; the append is watched, and so is a handoff's wait
+        for it (flush_notes)."""
+        jobs = self.root / "jobs"
+        state.ensure_private_dir(jobs)
+        self.assertIn("建目录 " + storage_watch.named(jobs), Recorder.seen)
+        opening, release, real_open = threading.Event(), threading.Event(), os.open
+        self.addCleanup(release.set)
+
+        def slow_open(path, *args, **kwargs):
+            if Path(path).name == store_module.JOURNAL and not opening.is_set():
+                opening.set()
+                release.wait(5)
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch.object(store_module.os, "open", side_effect=slow_open):
+            began = time.monotonic()
+            store_module.note_change(jobs, "a.json")
+            self.assertTrue(opening.wait(5))  # The journal thread is in the append, stuck.
+            store_module.note_change(jobs, "b.json")
+            self.assertLess(time.monotonic() - began, 1)  # Neither writer waited for it.
+            flushing = threading.Thread(target=store_module.flush_notes)
+            flushing.start()
+            end = time.monotonic() + 5
+            while time.monotonic() < end and "等写完 .journal" not in Recorder.seen:
+                time.sleep(0.01)
+            release.set()
+            flushing.join(5)
+            self.assertTrue(store_module.flush_notes())
+        self.assertIn("写文件 jobs/.journal", Recorder.seen)
+        self.assertIn("等写完 .journal", Recorder.seen)
+        self.assertEqual((jobs / store_module.JOURNAL).read_text().split(), ["a.json", "b.json"])
 
     def test_topic_json_traces_and_the_web_pages_stat_are_watched(self):
         topic = "0" * 64

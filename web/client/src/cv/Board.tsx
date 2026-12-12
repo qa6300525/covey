@@ -1,4 +1,4 @@
-import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { usePaneNavigate } from './PaneContext';
 import { useQueryClient } from '@tanstack/react-query';
@@ -7,7 +7,7 @@ import { StatusBadge, type Status } from '@/components/ui/badge';
 import { Fold } from '@/components/ui/motion';
 import type { QuestionView, SnapshotProject, SnapshotResponse, SnapshotTopic, StatsResponse } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { hoverPrefetch, newOpId, useSettings, useSnapshot, useSnapshotLive, useStats, useTidy, useTurns } from '@client/src/hooks/use-workbench';
+import { hoverPrefetch, newOpId, useLedger, useSettings, useSnapshot, useSnapshotLive, useStats, useTidy, useTurns } from '@client/src/hooks/use-workbench';
 import { usePaneActive } from '@client/src/lib/keepAlive';
 import { useSyncedAt } from '@client/src/lib/syncMeta';
 import { intentButton } from '@client/src/lib/navIntent';
@@ -42,7 +42,9 @@ import { questionAutoAdvance } from './autonomy';
 import { TidyPanel } from './Tidy';
 import { ProjectOps, reopenProject } from './ProjectOps';
 import { BoardRail } from './BoardRail';
-import { useFlip } from './flip';
+import { BoardLedgerDrawer, BoardLedgerMobileBlock, BoardLedgerTrigger } from './BoardLedger.tsx';
+import { deriveBoardLedgerView } from './boardLedger';
+import { holdStill, useFlip } from './flip';
 import { computeMobileBoardCounts } from './mobileLobby';
 import { pendingWords, usePending, useUpgradeMark } from './shellNav';
 import { topicPath } from './topicsList';
@@ -170,6 +172,7 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
   const quickLocked: boolean = quickOp.busy || quickOp.phase === 'done' || quickOp.phase === 'timeout';
   const answer = (label: string): void => {
     if (!q || !item) return;
+    holdStill(450);
     void quickOp.run({ op_id: newOpId(), kind: 'answer', topic_key: t.key, payload: { token: q.token, answers: { [item.id]: label }, note: '' } });
   };
   const said: React.ReactNode = quickOp.line ? <span className={`rc-said${quickOp.phase === 'failed' || quickOp.phase === 'unsent' ? ' bad' : ''}`} role={quickOp.phase === 'failed' || quickOp.phase === 'unsent' ? 'alert' : 'status'} title={quickOp.title || undefined}>{quickOp.line}</span> : null;
@@ -607,7 +610,7 @@ const ResultRow: React.FC<{ t: SnapshotTopic; snap: SnapshotResponse; delivery: 
               type="button"
               className="btn sm nb-right nb-mseen-btn"
               data-testid="board-mark-seen"
-              onClick={(e: React.MouseEvent) => { e.stopPropagation(); setSeen(true); sendQuiet(qc, { op_id: newOpId(), kind: 'seen', topic_key: t.key, payload: {} }); }}
+              onClick={(e: React.MouseEvent) => { e.stopPropagation(); holdStill(450); setSeen(true); sendQuiet(qc, { op_id: newOpId(), kind: 'seen', topic_key: t.key, payload: {} }); }}
             >
               记为看过
             </button>
@@ -644,7 +647,7 @@ const ResultRow: React.FC<{ t: SnapshotTopic; snap: SnapshotResponse; delivery: 
             type="button"
             className="btn sm nb-right"
             data-testid="board-mark-seen"
-            onClick={(e: React.MouseEvent) => { e.stopPropagation(); setSeen(true); sendQuiet(qc, { op_id: newOpId(), kind: 'seen', topic_key: t.key, payload: {} }); }}
+            onClick={(e: React.MouseEvent) => { e.stopPropagation(); holdStill(450); setSeen(true); sendQuiet(qc, { op_id: newOpId(), kind: 'seen', topic_key: t.key, payload: {} }); }}
           >
             记为看过
           </button>
@@ -709,6 +712,8 @@ const BoardMobileSync: React.FC<{ live: boolean }> = ({ live }) => {
 interface BoardConclusionProps {
   live: boolean;
   desktop: boolean;
+  labelRight?: React.ReactNode;
+  ledgerDrawer?: React.ReactNode;
   n: number | null;
   baseWords: string;
   wordsNode: React.ReactNode;
@@ -723,6 +728,8 @@ interface BoardConclusionProps {
 const BoardConclusionRender: React.FC<BoardConclusionProps & { syncedAtIso: string | null; now: number }> = ({
   live,
   desktop,
+  labelRight,
+  ledgerDrawer,
   n,
   baseWords,
   wordsNode,
@@ -749,12 +756,14 @@ const BoardConclusionRender: React.FC<BoardConclusionProps & { syncedAtIso: stri
   return (
     <ConclusionBand
       label={<span className="nb-l1t">{stale && syncedAt ? `${shortWhen(syncedAt)} 时` : '现在'}</span>}
+      labelRight={labelRight}
       n={n}
       words={wordsNode ?? words}
       breathe={breathe}
       sub={staleLine ? <><span className="nb-stale">{staleLine}</span>{sub.length ? <><br />{sub.join('，')}</> : null}</> : sub.join('，')}
       counts={counts}
     >
+      {ledgerDrawer}
       {/* 只有 1 件时下面的卡就是它，结论带不再重复 */}
       {act > 1 && firstLine ? <TodoBar>{oneLineText(firstLine, 60)}</TodoBar> : null}
       <StateBar legend={false} parts={stateParts} />
@@ -795,12 +804,17 @@ const Board: React.FC = () => {
   const live: boolean = useSnapshotLive();
   const { data: st } = useStats();
   const { data: tidy } = useTidy();
+  // 首屏快照就绪后再按需拉取编号总账，不抢占首屏快照渲染
+  const ledgerQuery = useLedger(Boolean(snap));
+  const [ledgerOpen, setLedgerOpen] = useState<boolean>(false);
+  const ledgerDrawerId: string = useId();
   const pend = usePending();
   const upMark: string = useUpgradeMark();
   const now: number = useTick(30000);
   // 新来一件事、一个话题做完时，卡和行滑到新位置，不是一下跳过去（flip.ts）
-  // 手机与保活隐藏态不做 FLIP，避免后台切走后仍全量测量布局
-  const flipMain = useFlip<HTMLDivElement>('.nb-act, .nb-rows > *, .nb-sh, .br-card, .br-drow', desktop && paneActive);
+  // 手机与保活隐藏态不做 FLIP，避免后台切走后仍全量测量布局；
+  // 右栏（.nb-col-side）桌面端是 position: sticky，由 flipRail 单独管，不能塞进滚动容器 flipMain，否则滚下后点击会按 scrollTop 误算位移把右栏甩飞
+  const flipMain = useFlip<HTMLDivElement>('.nb-act, .nb-rows > *, .nb-sh', desktop && paneActive);
   const flipRail = useFlip<HTMLElement>('.br-card, .br-drow', desktop && paneActive);
   const computed = useMemo(() => {
     if (!snap) return null;
@@ -869,10 +883,45 @@ const Board: React.FC = () => {
   if (!act && n) sub.unshift('暂无待处理');
   const firstLine: string = firstAsk(a, qBy, viewSnap);
   const runningOnlyCount: number = Math.max(0, running.length - queuedCount);
+  const ledgerView = deriveBoardLedgerView({
+    ledger: ledgerQuery.data,
+    loading: ledgerQuery.isLoading,
+    error: ledgerQuery.isError,
+    snapshotBoardTotal: topics.length,
+  });
+  const toggleLedger = (): void => {
+    holdStill(400);
+    setLedgerOpen((was: boolean) => !was);
+  };
+  const closeLedger = (): void => {
+    holdStill(400);
+    setLedgerOpen(false);
+  };
+  const retryLedger = (): void => {
+    void ledgerQuery.refetch();
+  };
   const band = (
     <BoardConclusionBand
       live={live}
       desktop={desktop}
+      labelRight={(
+        <BoardLedgerTrigger
+          view={ledgerView}
+          open={ledgerOpen}
+          controlsId={ledgerDrawerId}
+          onToggle={toggleLedger}
+        />
+      )}
+      ledgerDrawer={(
+        <BoardLedgerDrawer
+          view={ledgerView}
+          open={ledgerOpen}
+          drawerId={ledgerDrawerId}
+          retrying={ledgerQuery.isFetching}
+          onClose={closeLedger}
+          onRetry={retryLedger}
+        />
+      )}
       n={n}
       baseWords={words}
       wordsNode={wordsNode}
@@ -1002,6 +1051,14 @@ const Board: React.FC = () => {
           <span className="m-kpi-lbl">在做</span>
         </div>
       </div>
+      <BoardLedgerMobileBlock
+        view={ledgerView}
+        open={ledgerOpen}
+        retrying={ledgerQuery.isFetching}
+        onToggle={toggleLedger}
+        onClose={closeLedger}
+        onRetry={retryLedger}
+      />
       {waiting.length > 0 ? (
         <section className="m-bsec nb-sec nb-sec-decide" aria-label="待拍板" data-testid="board-decide-section">
           <h2 className="nb-sh nb-sh-layer tone-decide">

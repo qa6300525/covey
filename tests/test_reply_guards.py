@@ -91,7 +91,7 @@ class NextTurnTest(UnifiedCase):
         job = make_job(job_id=2, chat_id="oc_1", message_id="om_next", topic_id=self.ctx.topic_id,
                        checkpoint_path=str(self.ctx.state_dir / "cp-next.json"))
         records = [find_job_record(self.ctx.state_dir, "om_prev")]
-        with mock.patch.object(runs.harness, "topic_records", return_value=records):
+        with mock.patch.object(runs.harness, "earlier_turns", return_value=iter(records)):
             return runs._context_note(self.ctx, job, "sid-1")
 
     def test_the_turn_after_a_long_reply_is_told_and_after_a_short_or_a_failed_one_it_is_not(self):

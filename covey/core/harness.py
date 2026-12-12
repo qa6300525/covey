@@ -397,6 +397,9 @@ class RunResult:
     # The Harness's own words for the failure, as it said them (core/failure.py said_of: secrets, keys, paths, addresses
     # hidden, one line, bounded): the failure card's 技术详情 shows them whatever the error (T872), "" for none.
     backend_said: str = ""
+    # The Harness's own id of the request that failed (Antigravity's AGY_ERROR error_id), the failure card's 报错号: what
+    # the model service's side would look it up by; "" for none.
+    backend_error_id: str = ""
     # What a limit or a passing server fault said of itself ({reset_at: epoch seconds, evidence: [rows]}), for the
     # automatic retry (app/turns/auto_retry.py); None for a turn that ended otherwise.
     limit: dict | None = None

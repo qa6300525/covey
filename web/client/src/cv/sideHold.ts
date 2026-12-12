@@ -12,10 +12,13 @@ const pointing = (e: { pointerType?: string }): boolean => e.pointerType === und
 interface Held<T> {
   /** 该画的那份：拿着时是鼠标进来那刻的，否则是最新的 */
   view: T;
+  /** 当前指针是否正停在侧栏冻结窗口内（供侧栏暂留刚离开的静默话题，与快照冻结遵守同一原则） */
+  isHolding: () => boolean;
   /** 挂在侧栏最外层 */
   bind: {
     onPointerEnter: (e: React.PointerEvent) => void;
     onPointerMove: (e: React.PointerEvent) => void;
+    onPointerDown: (e: React.PointerEvent) => void;
     onPointerLeave: (e: React.PointerEvent) => void;
     onWheel: () => void;
     onDragOver: () => void;
@@ -25,14 +28,16 @@ interface Held<T> {
 export interface HoldController<T> {
   /** 返回本次渲染应展示的快照，并同步记录最新 live 引用 */
   read: (live: T) => T;
-  /** 指针悬停/移动/滚轮/拖过：进入或保持冻结态，不触发 setState */
+  /** 指针悬停/移动/按下/滚轮/拖过：进入或保持冻结态，不触发 setState */
   touch: () => void;
-  /** 指针移出或静止超时：解除冻结；仅在冻结期间快照真变化时回调 onFlush */
+  /** 指针移出或静止超时：解除冻结；快照真变化时回调 onFlush，离开冻结态时回调 onRelease */
   release: () => void;
+  /** 当前是否处于悬停冻结态 */
+  isHolding: () => boolean;
 }
 
 /** 侧栏悬停冻结状态机：将冻结态留在 ref 中，仅当冻结期间快照确实变化并在释放时才触发一次重渲染 */
-export function createHoldController<T>(onFlush: () => void): HoldController<T> {
+export function createHoldController<T>(onFlush: () => void, onRelease?: () => void): HoldController<T> {
   let holding = false;
   let frozen: { v: T } | null = null;
   let latest: T | undefined;
@@ -60,15 +65,24 @@ export function createHoldController<T>(onFlush: () => void): HoldController<T> 
       if (prev !== null && hasLatest && !Object.is(prev.v, latest)) {
         onFlush();
       }
+      onRelease?.();
+    },
+    isHolding(): boolean {
+      return holding;
     },
   };
 }
 
-export function useHeld<T>(live: T): Held<T> {
+export function useHeld<T>(live: T, onRelease?: () => void): Held<T> {
   const [, setRev] = useState<number>(0);
+  const onReleaseRef = useRef<(() => void) | undefined>(onRelease);
+  onReleaseRef.current = onRelease;
   const ctrlRef = useRef<HoldController<T> | null>(null);
   if (!ctrlRef.current) {
-    ctrlRef.current = createHoldController<T>(() => setRev((n: number) => n + 1));
+    ctrlRef.current = createHoldController<T>(
+      () => setRev((n: number) => n + 1),
+      () => onReleaseRef.current?.(),
+    );
   }
   const view: T = ctrlRef.current.read(live);
   const timer = useRef<number>(0);
@@ -88,6 +102,18 @@ export function useHeld<T>(live: T): Held<T> {
   const onLeave = useCallback((e: React.PointerEvent): void => {
     if (pointing(e)) release();
   }, [release]);
+  const isHolding = useCallback((): boolean => ctrlRef.current?.isHolding() ?? false, []);
   useEffect(() => () => window.clearTimeout(timer.current), []);
-  return { view, bind: { onPointerEnter: onPointer, onPointerMove: onPointer, onPointerLeave: onLeave, onWheel: touch, onDragOver: touch } };
+  return {
+    view,
+    isHolding,
+    bind: {
+      onPointerEnter: onPointer,
+      onPointerMove: onPointer,
+      onPointerDown: onPointer,
+      onPointerLeave: onLeave,
+      onWheel: touch,
+      onDragOver: touch,
+    },
+  };
 }

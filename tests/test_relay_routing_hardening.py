@@ -2,6 +2,7 @@
 woken-turn stall surfacing, external-topic watch wake-ups, and open-checklist stall guards."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import time
@@ -785,6 +786,31 @@ class HandoffFidelityTest(ToolsCase):
         heard = butler_topics.lead_heard(self.state, ans_key)
         self.assertEqual([w for w, _ in heard.said], ["必须保留全部旧接口兼容性", "采用方案 B"])
         self.assertNotIn("[Bridge]", heard.model_words)
+
+    def test_a_later_hand_on_quotes_his_answer_without_the_lines_for_the_lead_alone(self):
+        """A wake-up's hand-on reads the owner's last answer from its continuation: his words and what he quoted stay, the
+        approval and checklist lines the Bridge wrote after it for the lead (core/lead_only.py) do not reach the topic."""
+        answer = "用户补充回答：\n归档重构第一期现在合入吗？\n现在合入上线（推荐）"
+        for_lead = ("[Bridge] 用户在问题卡上同意部署（凭证 A8，72 小时内有效、只能用一次）：派部署时 project_topic_send 或 "
+                    "project_topic_start 带 approval=\"A8\"，任务说明只写这一批的提交（8d13d50a）。\n"
+                    "[Bridge] 这道题是用户本人答的：要据此把目标检查表的条目标 dropped，evidence 写 ask:8abc888542170b72。")
+        ans_key = job_key("answer-8abc888542170b72", 31)
+        write_job(self.state, ans_key, message_id="answer-8abc888542170b72", topic_id=LEAD, chat_id=CHAT, job_id=31,
+                  user_text=answer, prompt_text=answer + "\n\n" + for_lead, created_at=self.at - 30,
+                  turn_source=turn_source.stamp(turn_source.ANSWER, asserted_by=turn_source.PARTY_OWNER,
+                                                origin={"question": "8abc888542170b72"}, via="card"))
+        write_job(self.state, "lead-job", message_id=f"lead-{PID}-2", topic_id=LEAD, chat_id=CHAT, job_id=40,
+                  user_text="[Bridge 唤醒]", prompt_text="[Bridge 唤醒] 收件箱有新回执", created_at=self.at,
+                  turn_source=turn_source.stamp(turn_source.WAKE))
+        heard = butler_topics.lead_heard(self.state, "lead-job")
+        self.assertEqual(heard.words, answer)
+        self.assertEqual(heard.model_words, answer)
+        prompt = butler_handoff.handoff_prompt(butler_handoff.START, label="T9", title="归档重构", task="合入归档重构第一期",
+                                               owner=dataclasses.replace(heard, lead="归档"))
+        self.assertIn("> 现在合入上线（推荐）", prompt)
+        self.assertNotIn(butler_handoff.MATERIAL_HEAD, prompt)
+        for gone in ('approval="A8"', "evidence 写 ask:", "同意部署（凭证"):
+            self.assertNotIn(gone, prompt)
 
     def test_cross_turn_attachments_do_not_merge_when_turn_has_own_attachments(self):
         media = self.state / "topics" / LEAD / "incoming_media"

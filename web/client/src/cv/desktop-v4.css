@@ -973,6 +973,7 @@
     pointer-events: none;
     opacity: 0;
     z-index: 2;
+    transition: opacity var(--ui-dur-color) var(--ui-ease);
   }
 
   .cv:not(.m) .wt-strip-wrap::before {
@@ -1009,7 +1010,7 @@
     position: relative;
     height: 28px;
     max-width: 210px;
-    min-width: 76px;
+    min-width: 108px;
     padding: 0 6px 0 8px;
     border: 0;
     border-radius: var(--ui-r-ctl);
@@ -1021,9 +1022,44 @@
     align-items: center;
     gap: 4px;
     flex: 0 1 auto;
+    transition: background-color var(--ui-dur-color) var(--ui-ease), color var(--ui-dur-color) var(--ui-ease), opacity var(--ui-dur-color) var(--ui-ease);
   }
 
-  .cv:not(.m) .wt-tab:not(.on):not(:hover) + .wt-tab:not(.on):not(:hover):not(.drop-before):not(.drop-after)::before {
+  /* 短固定页（看板、管家、全部动态）不参与挤压截断，始终完整展示中文标题 */
+  .cv:not(.m) .wt-tab.wt-tab-fixed {
+    flex: 0 0 auto;
+    min-width: auto;
+    max-width: none;
+  }
+
+  .cv:not(.m) .wt-tab.is-pinned {
+    max-width: 184px;
+  }
+
+  .cv:not(.m) .wt-tab.wt-tab-fixed.is-pinned {
+    max-width: none;
+  }
+
+  /* 锁定区与未锁定区之间用 2px 清晰分隔线分界 */
+  .cv:not(.m) .wt-tab.pin-boundary {
+    margin-right: 8px;
+  }
+
+  .cv:not(.m) .wt-tab.pin-boundary::after {
+    content: "";
+    position: absolute;
+    right: -5px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 2px;
+    height: 16px;
+    border-radius: 1px;
+    background: var(--ui-ink-3);
+    opacity: 0.78;
+    pointer-events: none;
+  }
+
+  .cv:not(.m) .wt-tab:not(.on):not(:hover):not(.pin-boundary) + .wt-tab:not(.on):not(:hover):not(.drop-before):not(.drop-after)::before {
     content: "";
     display: block;
     position: absolute;
@@ -1057,6 +1093,26 @@
     color: var(--ui-ink);
     box-shadow: var(--ui-shadow-overlay);
     opacity: 0.72;
+  }
+
+  .cv:not(.m) .ptb.is-inline-dragging,
+  .cv:not(.m) .ptb.is-inline-dragging .wt-link {
+    cursor: grabbing;
+  }
+
+  .cv:not(.m) .ptb.is-inline-dragging .wt-tab:not(.dragging) {
+    transition: transform var(--ui-dur-glide) var(--ui-ease-slide), background-color var(--ui-dur-color) var(--ui-ease), color var(--ui-dur-color) var(--ui-ease);
+  }
+
+  .cv:not(.m) .ptb.is-inline-dragging .wt-tab.dragging {
+    z-index: 4;
+    opacity: 1;
+    transition: none;
+    will-change: transform;
+  }
+
+  .cv:not(.m) .ptb.is-inline-dragging .wt-tab.dragging.pin-boundary::after {
+    opacity: 0;
   }
 
   .cv:not(.m) .wt-tab.is-preview .wt-lbl {
@@ -1102,6 +1158,7 @@
     height: 14px;
     color: var(--ui-ink-3);
     flex: none;
+    transition: color var(--ui-dur-color) var(--ui-ease);
   }
 
   /* 工作标签栏话题 T 号复用 badge.css 的降饱和轻彩底字令牌，仅收敛为 18px 紧凑胶囊尺寸以免撑宽标签 */
@@ -1178,7 +1235,8 @@
     color: var(--ui-ink-3);
   }
 
-  .cv:not(.m) .wt-x {
+  .cv:not(.m) .wt-x,
+  .cv:not(.m) .wt-lock {
     width: 20px;
     height: 20px;
     padding: 0;
@@ -1189,18 +1247,51 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    cursor: pointer;
     flex: none;
+    transition: background-color var(--ui-dur-color) var(--ui-ease), color var(--ui-dur-color) var(--ui-ease);
   }
 
-  .cv:not(.m) .wt-x svg {
+  .cv:not(.m) .wt-x {
+    cursor: pointer;
+  }
+
+  .cv:not(.m) .wt-lock {
+    cursor: inherit;
+  }
+
+  .cv:not(.m) .wt-x svg,
+  .cv:not(.m) .wt-lock svg {
     width: 12px;
     height: 12px;
+  }
+
+  .cv:not(.m) .wt-tab.on .wt-lock {
+    color: var(--ui-brand-ink);
   }
 
   .cv:not(.m) .wt-x:hover {
     background: var(--ui-hover-2);
     color: var(--ui-ink);
+  }
+
+  /* 桌面细指针下收紧关闭钮伪元素热区，避免 24px 透明扩区盖到紧邻的标签文字导致点标题误关签 */
+  @media (pointer: fine) {
+    .cv:not(.m) .wt-x::after {
+      width: 100%;
+      height: 100%;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .cv:not(.m) .wt-strip-wrap::before,
+    .cv:not(.m) .wt-strip-wrap::after,
+    .cv:not(.m) .wt-tab,
+    .cv:not(.m) .ptb.is-inline-dragging .wt-tab:not(.dragging),
+    .cv:not(.m) .wt-ic,
+    .cv:not(.m) .wt-x,
+    .cv:not(.m) .wt-lock {
+      transition: none;
+    }
   }
 
   .cv:not(.m) .wt-sync {
@@ -2567,8 +2658,55 @@
     display: flex;
     align-items: center;
     gap: 4px;
+    min-width: 0;
     font-size: 12px;
     color: var(--ui-ink-3);
+  }
+
+  .cv:not(.m) .a-side .a-gfoot-calm {
+    justify-content: space-between;
+    min-height: 28px;
+    padding: 0 2px 0 8px;
+    font-size: 11px;
+  }
+
+  .cv:not(.m) .a-side .a-gfoot-calm .a-gfoot-btn {
+    color: var(--ui-brand-ink);
+    font-weight: 500;
+  }
+
+  .cv:not(.m) .a-side .a-gfoot-note {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: 1;
+    min-width: 0;
+    color: var(--ui-ink-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .cv:not(.m) .a-side .a-gfoot-note > span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .cv:not(.m) .a-side .a-gfoot-note svg {
+    width: 12px;
+    height: 12px;
+    flex: none;
+  }
+
+  .cv:not(.m) .a-side .a-gfoot-done {
+    min-width: 0;
+    font-size: 11px;
+    color: var(--ui-ink-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .cv:not(.m) .a-side .a-gmore,
@@ -2587,6 +2725,9 @@
     color: var(--ui-ink-3);
     font-size: 12px;
     text-align: left;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     cursor: pointer;
   }
 
@@ -2619,7 +2760,16 @@
     background: transparent;
     color: var(--ui-ink-3);
     font-size: 11px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     cursor: pointer;
+    flex: none;
+  }
+
+  .cv:not(.m) .a-side .a-gmore-search svg {
+    width: 12px;
+    height: 12px;
     flex: none;
   }
 

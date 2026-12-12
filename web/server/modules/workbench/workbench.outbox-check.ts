@@ -18,6 +18,7 @@ import {
   PROJECT_AVATARS,
   PROJECT_TITLE_MAX,
   PROXY_OPS,
+  AUTONOMY_OPS,
   RECOVER_ACTIONS,
   SETTINGS_WHATS,
   TOPIC_TITLE_MAX,
@@ -409,6 +410,23 @@ export function ownerSendActShape(
   return { draft_id: draftId, action: 'send', digest };
 }
 
+const AUTONOMY_PAYLOAD_MAX = 2000; // 一次托管改动最多一条时段，JSON 远小于这个
+
+/** settings 的 what=autonomy（v101）形状不对时的原因，对了是 null：op 认得、整体不超长、要对象的是对象、开关是布尔 */
+export function autonomySettingsError(payload: Record<string, unknown>): string | null {
+  const op: string = str(payload.op);
+  if (!(AUTONOMY_OPS as readonly string[]).includes(op)) return 'autonomy 的 op 不合法';
+  if (JSON.stringify(payload).length > AUTONOMY_PAYLOAD_MAX) return 'autonomy 的内容太长';
+  if (op === 'schedule_save' && (typeof payload.schedule !== 'object' || payload.schedule === null || Array.isArray(payload.schedule))) {
+    return 'schedule_save 要 schedule';
+  }
+  if (op === 'schedule_remove' && !str(payload.id)) return 'schedule_remove 要 id';
+  for (const key of ['confirm', 'allow_multi_q', 'allow_blocked', 'retroactive_stamp']) {
+    if (payload[key] !== undefined && typeof payload[key] !== 'boolean') return `autonomy 的 ${key} 要是布尔`;
+  }
+  return null;
+}
+
 /** settings 发件的 what 和各自的字段；针对单个话题的设置操作（如切回原模型）允许附带 topic_key 以触发后端即时重推 */
 export function checkSettings(payload: Record<string, unknown>, topicKey = ''): void {
   const what: string = str(payload.what);
@@ -490,6 +508,10 @@ export function checkSettings(payload: Record<string, unknown>, topicKey = ''): 
         throw new BadRequestException('proxy add 要 query 或 email');
       }
     }
+  } else if (what === 'autonomy') {
+    // v101：托管的 op；字段的取值范围由 Covey 校验（core/night_auto_advance.py edit），这里只核形状和大小
+    const err: string | null = autonomySettingsError(payload);
+    if (err) throw new BadRequestException(err);
   } else if (what === 'extension') {
     const section: string = str(payload.section).trim();
     const row: string = str(payload.row).trim();
@@ -909,21 +931,30 @@ export function checkOutbox(kind: string, payload: Record<string, unknown>, req:
     return;
   }
   if (kind !== 'answer') return;
+  // 自动推进了的问题卡上的「停下来」「改选」：只看 token，能不能停、改由 Covey 定
+  if ((payload.stop_auto === true || payload.override_auto === true) && str(payload.token)) return;
   if (!str(payload.token)) throw new BadRequestException('answer 要 token');
-  // 不处理、撤销不处理、一键「交给你定」和「先等我」暂停夜间自动推进不要求先选答案或写补充说明
-  if (payload.aside === true || payload.restore === true || payload.delegate === true || payload.hold_auto === true) return;
+  // 不处理、撤销不处理和「先等我」暂停夜间自动推进只看 token，不带附件
+  if (payload.aside === true || payload.restore === true || payload.hold_auto === true) return;
+  // v100：回答可带附件，形状和上限同 say 的；附件存不存在、传没传完由 workbench.outbox.ts 落库前查
+  const files: SayFile[] = sayFiles(payload.files);
+  const reuse: string[] = sayReuseImages(payload.reuse_images);
+  if (reuse.length) payload.reuse_images = reuse;
+  const attached: boolean = files.length > 0 || reuse.length > 0;
+  // 一键「交给你定」不要求先选答案或写补充说明
+  if (payload.delegate === true) return;
   const note: string = str(payload.note).trim();
-  // skip：只交补充说明；ask 是 v29 前的网页发的“先问一句”，Covey 按 skip 处理
+  // skip：只交补充说明（或只交附件）；ask 是 v29 前的网页发的“先问一句”，Covey 按 skip 处理
   if (payload.skip === true || payload.ask === true) {
-    if (!note) throw new BadRequestException('补充说明是空的：写上你想说的再提交');
+    if (!note && !attached) throw new BadRequestException('补充说明是空的：写上你想说的再提交');
     return;
   }
   const answers: unknown = payload.answers;
   if (answers !== undefined && (answers === null || typeof answers !== 'object' || Array.isArray(answers))) {
     throw new BadRequestException('answers 要是“题目 id → 回答”的对象');
   }
-  // 提交回答：带了补充说明时没答的题算不回答，answers 可以为空（Covey v29）
-  if (!note && (!answers || !Object.keys(answers as Record<string, unknown>).length)) {
+  // 提交回答：带了补充说明时没答的题算不回答，answers 可以为空（Covey v29）；只带附件时单题以附件作答（Covey v100，几道题的由 Covey 拒）
+  if (!note && !attached && (!answers || !Object.keys(answers as Record<string, unknown>).length)) {
     throw new BadRequestException('先答题，或写上补充说明再提交');
   }
 }
