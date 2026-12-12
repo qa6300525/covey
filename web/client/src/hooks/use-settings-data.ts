@@ -10,9 +10,7 @@ import type {
   MemoryKeyResponse,
   SchedulesResponse,
 } from '@shared/api.interface';
-import { fetchAllPeerSettings, fetchSettings, fetchTidy, fetchLedger, fetchMemory, fetchMemoryKey, fetchUpgrade, fetchQuota, fetchSchedules } from '@client/src/api/workbench';
-import { peersOfMe, type PeerInfo } from '@client/src/api/peer';
-import { useMe } from './use-snapshot';
+import { fetchSettings, fetchTidy, fetchLedger, fetchMemory, fetchMemoryKey, fetchUpgrade, fetchQuota, fetchSchedules } from '@client/src/api/workbench';
 import { usePaneActive } from '@client/src/lib/keepAlive';
 import { pipelineNeedsFastPoll } from '@client/src/cv/deliveryPipeline';
 import { KEEP_MS, quietWhenHidden } from './query-shared';
@@ -34,25 +32,6 @@ const routeMatches = (pred: (pathname: string) => boolean): boolean =>
   typeof window !== 'undefined' && pred(window.location.pathname);
 
 export const SETTINGS_KEY = ['settings'] as const;
-export const PEER_SETTINGS_KEY = ['peer-settings'] as const;
-
-export const usePeers = (): PeerInfo[] => {
-  const { data: me } = useMe();
-  return peersOfMe(me);
-};
-
-export const usePeerSettings = () => {
-  const peers = usePeers();
-  const peerKey = peers.map((p) => p.url).join(',');
-  return useQuery<Record<string, SettingsResponse | null>>({
-    queryKey: [...PEER_SETTINGS_KEY, peerKey],
-    queryFn: fetchAllPeerSettings,
-    enabled: peers.length > 0,
-    refetchInterval: 60000,
-    gcTime: KEEP_MS,
-    ...useAux(),
-  });
-};
 
 /** v7 设置页：在设置页时每 10 秒拉一次，留在会话/看板等非设置页降频至每分钟（写操作由 opTrack 主动重取） */
 export const useSettings = () =>

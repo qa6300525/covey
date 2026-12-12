@@ -105,6 +105,20 @@ class CodexBackend(BackendRuntime):
             return ("workdir_missing", reason, 0.0)
         return None
 
+    _BASE_CAPABILITIES = HarnessCapabilities(
+        question_mode=gates.PAUSED, question_tool=QUESTION_TOOL, steer=gates.LIVE,
+        steer_reads=True, native_fork=True, bridge_tools=True, read_only=True,
+        consult=True, retry=frozenset({gates.RATE_LIMITED, gates.SERVER_FAULT}),
+        ask_once=True,
+        # The bridge rules in a new thread's developerInstructions, kept from its
+        # start through compactions (codex-cli 0.172.0, app/memory/rules_sent.py).
+        system_rules=gates.START,
+        # Its turn's localImage items (backends/codex/appserver.py), no limit known.
+        images=(0, 0),
+        # backends/codex/handoff.py; quota_source: backends/codex/quota.py
+        provides=frozenset({gates.HANDOFF_SUMMARY, gates.QUOTA_SOURCE}),
+    )
+
     def capabilities(self, ctx):
         # consult: a 协作 ask held to CONSULT in a private CODEX_HOME (backends/codex/consult.py; C8 on the installed CLI:
         # tests/test_collab_c8.py, the exec-policy, apps, network and memory checks). retry: what
@@ -114,17 +128,8 @@ class CodexBackend(BackendRuntime):
         # Remote-execution turns disable consult (no fallback to host ConsultHome) and inline turn context (system_rules="").
         target, config_error = remote_exec.remote_resolution(ctx)
         is_remote = target is not None or bool(config_error)
-        base = HarnessCapabilities(question_mode=gates.PAUSED, question_tool=QUESTION_TOOL, steer=gates.LIVE,
-                                   steer_reads=True, native_fork=True, bridge_tools=True, read_only=True,
-                                   consult=not is_remote, retry=frozenset({gates.RATE_LIMITED, gates.SERVER_FAULT}),
-                                   ask_once=True,
-                                   # The bridge rules in a new thread's developerInstructions, kept from its
-                                   # start through compactions (codex-cli 0.172.0, app/memory/rules_sent.py).
-                                   system_rules="" if is_remote else gates.START,
-                                   # Its turn's localImage items (backends/codex/appserver.py), no limit known.
-                                   images=(0, 0),
-                                   # backends/codex/handoff.py; quota_source: backends/codex/quota.py
-                                   provides=frozenset({gates.HANDOFF_SUMMARY, gates.QUOTA_SOURCE}))
+        base = (dataclasses.replace(self._BASE_CAPABILITIES, consult=False, system_rules="")
+                if is_remote else self._BASE_CAPABILITIES)
         return for_device(base, ctx)
 
     @staticmethod
@@ -356,8 +361,13 @@ class CodexBackend(BackendRuntime):
             # Lives exactly as long as this turn; its waits show on the card like Codex's own retries.
             with gateway_relay(request, gateway, ctx.state_dir, "codex", model=bare, effort=ctx.effort, env=env) as (relay, _specs):
                 ctx, env = gateway_models.bind(ctx, gateway, env, relay.base_url)
-                return run_appserver(dataclasses.replace(request, context=ctx), env, remote_files=remote_files)
-        return run_appserver(request, env, remote_files=remote_files)
+                next_req = dataclasses.replace(request, context=ctx)
+                if remote_files is not None:
+                    return run_appserver(next_req, env, remote_files=remote_files)
+                return run_appserver(next_req, env)
+        if remote_files is not None:
+            return run_appserver(request, env, remote_files=remote_files)
+        return run_appserver(request, env)
 
     def handoff_summary(self, ctx, session_id, prompt, *, cancel=None, run_id=""):
         """(text, outcome) of a handoff summary on an ephemeral fork of ``session_id`` (backends/codex/handoff.py), for

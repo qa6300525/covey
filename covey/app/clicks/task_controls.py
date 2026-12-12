@@ -11,7 +11,7 @@ import time
 from types import SimpleNamespace
 from pathlib import Path
 
-from covey.core import by_line, placement, recovery, timing, topic_repos, turn_source, waiting
+from covey.core import by_line, lanes, placement, recovery, timing, topic_repos, turn_source, waiting
 from covey.core.butler import traits, worded
 from covey.core.checkpoint import read_checkpoint
 from covey.core.harness import BridgeContext
@@ -428,7 +428,8 @@ class TaskControls(Redelivery):
         chat_id = topic_chat if (topic_chat and topic_chat != event_chat and is_external_channel({"chat_id": topic_chat}, ctx)) else event_chat
         event_id = str(event.get("event_id") or event.get("message_id") or "")
         retry_mid = (f"feishu-recover-{event_id}"
-                     if event_id and not event_id.startswith(("feishu-recover-", "om_")) else event_id)
+                     if lanes.enabled() and event_id and not event_id.startswith(("feishu-recover-", "om_"))
+                     else event_id)
         operator_id = str(event.get("operator_id") or "")
         try:
             job_id = int(raw.get("job_id") or 0)

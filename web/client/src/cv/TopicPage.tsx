@@ -177,7 +177,7 @@ const TopicHead: React.FC<{
   const nodeTag: string = nodeInfo.isPeer ? `节点 ${nodeInfo.label}` : remoteWs?.exec_node ? `远端执行 ${remoteWs.exec_node}` : '';
   const started: string = t.started_at ? `${shortTime(t.started_at).split(' ')[0]} 起` : '';
   const place: string = repoLabel(t.repos) || (launch && !isRepoMode(launch) ? workspace : '');
-  const meta: string = [groupLine(t), nodeTag, engineText(t), place, started].filter(Boolean).join(' · ');
+  const meta: string = [groupLine(t), engineText(t), nodeTag, place, started].filter(Boolean).join(' · ');
   const act: HeadAction | null = headAction(tn);
   const shown: HeadAction | null = act && topicAllows(t, act.target === 'question' ? 'answer' : 'recover') ? act : null;
   const go = (): void => {

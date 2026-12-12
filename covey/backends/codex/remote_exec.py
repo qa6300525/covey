@@ -21,6 +21,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 
 from covey.backends.codex import consult
 from covey.core import exec_targets
+from covey.core.file_lock import file_lock
 from covey.core.harness import LEAD, PROXY, READ, TOOL_LIMIT
 from covey.core.process import device_of
 from covey.core.state import ensure_private_dir
@@ -425,15 +426,8 @@ def _home_prepare_lock(home: Path):
         if fcntl is None:
             yield
             return
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+        with file_lock(lock_path):
+            yield
 
 
 def _atomic_symlink_replace(src: Path, dst: Path) -> None:

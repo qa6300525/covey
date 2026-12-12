@@ -27,7 +27,8 @@ def _stop_tree_posix(expected, *, timeout=8, before_kill=None):
         if parent is not None and (row is None or row.ppid != parent):
             return
         os.kill(pid, signal.SIGSTOP)
-        if process_identity(pid) != before:
+        after = process_identity(pid)
+        if after is not None and after != before:
             try:
                 os.kill(pid, signal.SIGCONT)
             except OSError:
@@ -64,7 +65,8 @@ def _stop_tree_posix(expected, *, timeout=8, before_kill=None):
             before_kill(frozen)
         for row in reversed(frozen):
             rpid = row['pid']
-            if process_identity(rpid) == row:
+            after = process_identity(rpid)
+            if after == row or after is None:
                 try:
                     if os.getpgid(rpid) == rpid:
                         os.killpg(rpid, signal.SIGKILL)
@@ -79,7 +81,8 @@ def _stop_tree_posix(expected, *, timeout=8, before_kill=None):
         return {'confirmed': False, 'reason': 'cleanup_unconfirmed', 'processes': frozen}
     except (OSError, RuntimeError) as exc:
         for row in reversed(frozen):
-            if process_identity(row['pid']) == row:
+            after = process_identity(row['pid'])
+            if after == row or after is None:
                 try:
                     os.kill(row['pid'], signal.SIGKILL)
                 except OSError:

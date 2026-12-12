@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import queue
 import select
 import signal
 import socket
@@ -226,24 +227,22 @@ def open_paths_under(root: Path) -> set[Path] | None:
         paths = (os.fsdecode(field[1:]) for field in result.stdout.split(b'\0') if field.startswith(b'n/'))
         return {Path(name) for name in paths if name == str(root) or name.startswith(prefix)}
     used = set()
-    try:
-        for proc in Path('/proc').iterdir():
-            if not proc.name.isdigit():
+    for proc in Path('/proc').iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            if proc.stat().st_uid != os.getuid():
                 continue
+            links = [proc / 'cwd', *(proc / 'fd').iterdir()]
+        except OSError:
+            continue  # Exited, or not ours to read.
+        for link in links:
             try:
-                if proc.stat().st_uid != os.getuid():
-                    continue
-                for link in [proc / 'cwd', *(proc / 'fd').iterdir()]:
-                    try:
-                        name = os.readlink(link)
-                    except (FileNotFoundError, ProcessLookupError):
-                        continue
-                    if name == str(root) or name.startswith(prefix):
-                        used.add(Path(name))
-            except (FileNotFoundError, ProcessLookupError):
-                continue  # A process or descriptor can exit during the scan.
-    except OSError:
-        return None
+                name = os.readlink(link)
+            except OSError:
+                continue
+            if name == str(root) or name.startswith(prefix):
+                used.add(Path(name))
     return used
 
 
@@ -251,9 +250,12 @@ def paths_in_use(root: Path) -> set[Path]:
     """Direct entries used under root. An uninspectable tree counts as occupied."""
     root = Path(root).resolve()
     paths = open_paths_under(root)
-    if paths is None or root in paths:
+    if paths is None:
         return {root}
-    return {root / p.relative_to(root).parts[0] for p in paths}
+    used = {root / p.relative_to(root).parts[0] for p in paths if p != root}
+    if root in paths and not used:
+        return {root}
+    return used
 
 
 def paths_in_commands(candidates) -> set[Path]:
@@ -640,6 +642,10 @@ def stream_subprocess_lines(
             cwd=cwd,
             start_new_session=True,
         )
+    lines_q: queue.Queue[object] = queue.Queue()
+    eof_sentinel = object()
+    error_sentinel = object()
+    stdout_thread: threading.Thread | None = None
     stderr_thread, timer, cancel_thread = _watch_process(proc, stderr_parts, timeout, timed_out, cancel_event,
                                                          cancelled, finished, drained)
     try:
@@ -652,11 +658,64 @@ def stream_subprocess_lines(
         elif proc.stdin is not None:
             proc.stdin.close()  # A device's process: no input, said at once.
         assert proc.stdout is not None
-        for line in proc.stdout:
-            line = line.strip()
+
+        def read_stdout() -> None:
+            assert proc.stdout is not None
+            try:
+                for raw in proc.stdout:
+                    lines_q.put(raw)
+            except BaseException as exc:
+                if not (finished.is_set() or timed_out.is_set() or cancelled.is_set()):
+                    lines_q.put((error_sentinel, exc))
+            finally:
+                lines_q.put(eof_sentinel)
+                if finished.is_set():
+                    with contextlib.suppress(OSError):
+                        proc.stdout.close()
+
+        stdout_thread = threading.Thread(target=read_stdout, daemon=True)
+        stdout_thread.start()
+        limit = (time.monotonic() + timeout) if timeout > 0 else None
+        while True:
+            if cancelled.is_set():
+                stop_group(proc)
+                kill_leftovers(proc)
+                break
+            if timed_out.is_set():
+                signal_group(proc, signal.SIGKILL)
+                kill_leftovers(proc)
+                break
+            wait_s = 0.2
+            if limit is not None:
+                remaining = limit - time.monotonic()
+                if remaining <= 0:
+                    timed_out.set()
+                    signal_group(proc, signal.SIGKILL)
+                    kill_leftovers(proc)
+                    break
+                wait_s = min(wait_s, remaining)
+            try:
+                item = lines_q.get(timeout=wait_s)
+            except queue.Empty:
+                continue
+            if item is eof_sentinel:
+                drained.set()
+                break
+            if isinstance(item, tuple) and len(item) == 2 and item[0] is error_sentinel:
+                if cancelled.is_set():
+                    raise JobCancelled("任务已手动停止")
+                if timed_out.is_set():
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                raise item[1]
+            if cancelled.is_set() or timed_out.is_set():
+                break
+            line = str(item).strip()
             if line:
                 on_line(line)
-        drained.set()
+        if cancelled.is_set():
+            raise JobCancelled("任务已手动停止")
+        if timed_out.is_set():
+            raise subprocess.TimeoutExpired(argv, timeout)
         rc = proc.wait()
         stderr_thread.join(timeout=1)
         if cancelled.is_set():
@@ -665,7 +724,15 @@ def stream_subprocess_lines(
             raise subprocess.TimeoutExpired(argv, timeout)
         return rc, "".join(stderr_parts)
     finally:
-        _reap_process(proc, finished, timer, cancel_thread, stderr_thread)
+        _reap_process(
+            proc,
+            finished,
+            timer,
+            cancel_thread,
+            stderr_thread,
+            stdout_thread,
+            fast_exit=timed_out.is_set() or cancelled.is_set(),
+        )
 
 
 def _watch_process(proc, stderr_parts, timeout, timed_out, cancel_event, cancelled, finished, drained):
@@ -708,20 +775,28 @@ def _watch_process(proc, stderr_parts, timeout, timed_out, cancel_event, cancell
     return stderr_thread, timer, cancel_thread
 
 
-def _reap_process(proc, finished, timer, cancel_thread, stderr_thread):
+def _reap_process(proc, finished, timer, cancel_thread, stderr_thread, stdout_thread=None, *, fast_exit=False):
     """Stop the watchers, kill and reap the command group, and close our pipe ends."""
     finished.set()
     if timer is not None:
         timer.cancel()
     # A raising handler or observer must not leave the command group running.
     signal_group(proc, signal.SIGKILL)
+    kill_leftovers(proc)
     with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=3)
+        proc.wait(timeout=0.5 if fast_exit else 3)
     if cancel_thread is not None:
-        cancel_thread.join(timeout=1)
-    # Close our pipe ends; stderr only once its reader is done, never under it.
-    stderr_thread.join(timeout=1)
-    for stream in (proc.stdin, proc.stdout, None if stderr_thread.is_alive() else proc.stderr):
+        cancel_thread.join(timeout=0.2 if fast_exit else 1)
+    # Close our pipe ends; only close stdout/stderr once their reader threads are done, never under them.
+    join_wait = 0.05 if fast_exit else 1
+    if stdout_thread is not None:
+        stdout_thread.join(timeout=join_wait)
+    stderr_thread.join(timeout=join_wait)
+    for stream in (
+        proc.stdin,
+        None if (stdout_thread is not None and stdout_thread.is_alive()) else proc.stdout,
+        None if stderr_thread.is_alive() else proc.stderr,
+    ):
         if stream is not None:
             with contextlib.suppress(OSError):
                 stream.close()
