@@ -86,6 +86,7 @@ STATUS_MESSAGES = {
     "server_fault": "模型服务临时故障，本轮没有产出回复",
     "quota_exhausted": "模型服务额度已用完，本轮没有产出回复",
     "model_blocked": "模型服务因安全拒绝拦截了当前账号，本轮没有产出回复",
+    "authentication_error": "模型服务登录已失效或未授权，本轮没有产出回复",
     "region_blocked": "当前网络出口地区不被该模型服务支持，本轮没有产出回复",
     "background_timeout": "已到任务的时间上限，后台任务已停止，发出最后一条完整回复",
     "cancelled": "任务已停止，发出停止前最后一条完整回复",

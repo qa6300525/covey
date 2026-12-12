@@ -820,7 +820,7 @@ class Runs:
             can_failover = (
                 result.is_error
                 and fail_code in model_health.FAILOVER_CODES
-                and fail_code != "region_blocked"
+                and fail_code not in model_health.BACKEND_WIDE_ERRORS
                 and zero_progress
                 and failovers < MAX_IN_TURN_FAILOVERS
                 and not job.cancel_event.is_set()

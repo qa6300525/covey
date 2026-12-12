@@ -926,6 +926,28 @@ class AgyCacheAndSummaryTests(unittest.TestCase):
         }}, 8.0)
         self.assertEqual(adapter.context_extra.get("context_tokens"), 43_466)
 
+    def test_authentication_error_recognized_with_or_without_sid_and_gives_relogin_words(self):
+        from types import SimpleNamespace
+        from covey.backends.agy import bridge as agy_bridge
+
+        stderr = "Error: authentication required. Run 'agy' to log in, then retry.\n"
+        stopped = threading.Event()
+        for sid, result in (
+            (None, None),
+            ("055a398f-db14-4c5f-abbb-1bf03f8120a7", None),
+            ("055a398f-db14-4c5f-abbb-1bf03f8120a7", {"status": "ERROR", "error": ""}),
+            ("055a398f-db14-4c5f-abbb-1bf03f8120a7", {"status": "ERROR", "error": "authentication failed or timed out"}),
+        ):
+            with self.subTest(sid=sid, result=result):
+                rows = SimpleNamespace(sid=sid, result=result, invalid=False, kinds={})
+                self.assertEqual(agy_bridge.outcome(rows, 1, stderr, stopped), ("failed", "authentication_error"))
+                adapter = SimpleNamespace(steps=SimpleNamespace(steps={}))
+                self.assertFalse(agy_bridge._can_startup_retry(rows, adapter, "failed", "authentication_error", stderr))
+        ctx = SimpleNamespace(model="gemini-4-neon")
+        words = agy_bridge.failure_words(ctx, "authentication_error", stderr, None, 0.0)
+        self.assertEqual(words, agy_bridge.NOT_LOGGED_IN)
+        self.assertIn("agy", words)
+
 
 if __name__ == "__main__":
     unittest.main()

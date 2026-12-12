@@ -118,6 +118,37 @@ class ViewTest(unittest.TestCase):
         self.assertEqual(failure.label(failed(failure_code="timeout"), failure.CONTINUE), "检查并继续")
         undelivered = failed(execution_status="done", delivery_ok=False, final_text="回答")
         self.assertEqual(failure.label(undelivered, failure.CONTINUE), "重新投递结果")
+
+    def test_agy_authentication_error_gives_clear_web_relogin_guidance_without_incomplete_status(self):
+        from covey.app import web_turns
+        from covey.core.result import INCOMPLETE_STATUS, STATUS_MESSAGES
+
+        self.assertIn("authentication_error", STATUS_MESSAGES)
+        self.assertNotIn("原生会话不可续接", STATUS_MESSAGES["authentication_error"])
+        self.assertNotEqual(STATUS_MESSAGES["authentication_error"], INCOMPLETE_STATUS)
+
+        record = failed(
+            backend="agy",
+            harness_id="agy",
+            failure_code="authentication_error",
+            status_message=STATUS_MESSAGES["authentication_error"],
+            failure_detail="Antigravity 还没有登录：在运行机器人的账号下执行一次 agy，选 Google OAuth 登录，再重试本轮。",
+            failure_said="authentication failed or timed out",
+        )
+        view = failure.failure_view(record)
+        head, rest = failure.split_title(view["title"])
+        self.assertIn("Antigravity 登录已失效", head)
+        self.assertIn("agy", rest)
+        self.assertIn("重新登录", rest)
+        self.assertIn("Google OAuth", view["detail"])
+        self.assertIn("authentication failed or timed out", view["detail"])
+        self.assertNotIn("原生会话不可续接", view["title"])
+        self.assertNotIn("原生会话不可续接", view["detail"])
+
+        web_fail = web_turns.failure_of(record)
+        self.assertIsNotNone(web_fail)
+        self.assertEqual(web_fail["title"], view["title"])
+        self.assertIn("Google OAuth", web_fail["detail"])
         self.assertEqual([failure.label(failed(), name) for name in (failure.RETRY, failure.DIAGNOSE, failure.SPLIT,
                                                                      failure.SWITCH_MODEL)],
                          ["现在重试", "看原因", "拆小再试", "换个模型"])

@@ -1481,7 +1481,10 @@ def stream_outcome(rows, rc, cancel_event, stderr=""):
     if rows.invalid:
         return "failed", "protocol_error"
     if status == "ERROR" or (rows.result is None and type(rc) is int and rc != 0):
-        code = error_code(error) or (error_code(str(stderr or "")) if rows.sid is None else "")
+        code = error_code(error) or (
+            error_code(str(stderr or "")) if rows.sid is None
+            else ("authentication_error" if auth_failure(stderr) else "")
+        )
         if code in RETRIED and cancel_event is not None and cancel_event.is_set():
             return "cancelled", "cancelled"  # The stop's own end (a cut stream, a closed connection): no fault.
         if code:
@@ -1865,11 +1868,11 @@ def outcome(rows, rc, stderr, cancel_event, listed_model=""):
     """``stream_outcome``, with a process that ended before its conversation for want of a login said as one, and one
     that said nothing of its own whose stderr names a safety block or a model the account cannot use said as that."""
     status, code = stream_outcome(rows, rc, cancel_event, stderr=stderr)
-    if code in ("process_exit", "root_incomplete") and rows.sid is None and auth_failure(stderr):
+    if code in ("process_exit", "root_incomplete", "root_failed") and auth_failure(stderr):
         code = "authentication_error"
     elif status == "failed" and code in UNSAID:
         said = error_code(error_words(rows, stderr))
-        code = said if said in ("policy_refusal", "model_unavailable", "region_blocked") else code
+        code = said if said in ("policy_refusal", "model_unavailable", "region_blocked", "authentication_error") else code
     if code == "model_unavailable" and rows.sid is None and listed_model:
         # agy's startup selector can temporarily omit a slug that its own 'models' command supplied.
         miss = f"model {listed_model} is not recognized as a known model or custom model in settings"
@@ -1892,6 +1895,8 @@ def failure_words(ctx, code, words, reset, now) -> str:
     """What the failure card's title says of a failed turn in agy's terms (RunResult.failure_detail): the model it could
     not use, or a spent quota with when it is back; "" otherwise (agy's own words are in 技术详情, ``said_words``)."""
     model = ctx.model or "所选模型"
+    if code == "authentication_error":
+        return NOT_LOGGED_IN
     if code == "model_unavailable":
         return f"Antigravity 不认 {model}（账号没有它的权限、它已下线，或不支持所选档位）"
     if code == "quota_exhausted" and reset:

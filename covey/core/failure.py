@@ -115,7 +115,7 @@ def said_of(text) -> str:
 
 # Where the backend's own words (the record's failure_detail: its kind of error, what it said in its words of record)
 # go in the detail too: a failure whose title says no more than that the turn did not finish, or one of the two above.
-SAID_TOO = frozenset({"failed", "incomplete", "policy_refusal", "model_unavailable"})
+SAID_TOO = frozenset({"failed", "incomplete", "policy_refusal", "model_unavailable", "authentication_error"})
 
 
 def clock(at):
@@ -231,6 +231,8 @@ def failure_view(record, now=None):
         title, actions = "这一轮被打断了；可以接着做，或先看原因", (CONTINUE, DIAGNOSE)
     elif code in OWN:
         title, actions = OWN[code]
+        if code == "authentication_error" and (record.get("backend") == "agy" or record.get("harness_id") == "agy"):
+            title = "Antigravity 登录已失效，本轮无法执行；请在本机终端运行 agy 重新登录，再重试或先换个模型接着做"
         if code in ("rate_limited", "quota_exhausted", "model_unavailable"):
             if record.get("auto_fallback"):
                 title = f"备用模型同样资源不可用（{title.split('；', 1)[0]}），已停止自动重试与切换；可以稍后重试或手动换个模型"

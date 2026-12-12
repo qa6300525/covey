@@ -457,6 +457,68 @@ class PreDispatchAndInTurnFailoverTest(UnifiedCase):
         self.assertEqual(res.outcome.error_code, "region_blocked")
         self.assertEqual(calls, ["gemini-4-neon"])
 
+    def test_authentication_error_cools_entire_agy_backend_and_skips_in_turn_retry(self):
+        import dataclasses
+        from covey.app.runs import Runs
+
+        state = self.ctx.state_dir
+        now = 1_800_000_000.0
+        model_health.observe(state, "agy", "gemini-4-neon", status="failed", error="authentication_error", now=now)
+        # Another agy model inherits the 1800s backend-wide authentication_error cooldown.
+        cooling, info = model_health.is_cooling_down(state, "agy", "gemini-4-carbon", now=now + 30)
+        self.assertTrue(cooling)
+        self.assertEqual(info["error"], "authentication_error")
+        self.assertGreater(info["cooldown_remaining"], 1700)
+        choices = {
+            "agy:gemini-4-neon": {"harness": "agy", "model": "gemini-4-neon"},
+            "agy:gemini-4-carbon": {"harness": "agy", "model": "gemini-4-carbon"},
+            "codex:gpt-6.3-astra": {"harness": "codex", "model": "gpt-6.3-astra"},
+            "claude:auto/claude-opus-5-5": {"harness": "claude", "model": "auto/claude-opus-5-5"},
+        }
+        ordered = model_health.ordered_fallbacks(
+            state, "agy", "gemini-4-neon", choices,
+            fallback_list=("codex:gpt-6.3-astra", "claude:auto/claude-opus-5-5"),
+            now=now + 30,
+        )
+        self.assertEqual([(h, m) for h, m, _, _ in ordered],
+                         [("codex", "gpt-6.3-astra"), ("claude", "auto/claude-opus-5-5")])
+
+        # After re-login succeeds on any agy model, backend-wide cooldown clears immediately.
+        model_health.observe(state, "agy", "gemini-4-neon", status="responded", now=now + 60)
+        self.assertFalse(model_health.is_cooling_down(state, "agy", "gemini-4-carbon", now=now + 65)[0])
+
+        # In-turn failover does not waste another call on a sibling agy model after authentication_error.
+        calls = []
+
+        class FakeAuthFailBackend:
+            def run(self, request):
+                calls.append(request.context.model)
+                out = ExecutionOutcome("failed", "authentication_error", cleanup_confirmed=True,
+                                       protection_confirmed=True, session_untouched=True)
+                return RunResult(out.summary(), None, True, None, out)
+
+        harness = SimpleNamespace(spec=SimpleNamespace(name="agy", title="Antigravity"), backend=FakeAuthFailBackend())
+        runtime = SimpleNamespace(log=lambda *a, **k: None)
+        runs = Runs(harness, runtime=runtime, interaction=None, forks=None, switch=None,
+                    cards=None, questions=None, compaction=None, rewinds=None, record_job_state=None)
+        runs._backend_refusal = lambda ctx: None
+        runs._same_harness_fallbacks = lambda ctx, tried: [("gemini-4-carbon", {"levels": []})]
+        runs._leave_checkpoint_question = lambda ctx, job, result: None
+        ctx = dataclasses.replace(self.ctx, model="gemini-4-neon")
+        job = SimpleNamespace(
+            job_id=100, chat_id="oc_1", topic_id="t_1", message_id="m_1", user_text="hi",
+            prompt_text="hi", recovery_context={}, cancel_event=threading.Event(),
+            interrupted=False, checkpoint_path=self.ctx.state_dir / "cp.json",
+            bridge_run_id="run-100", tool_trace=SimpleNamespace(total=0),
+            verified_result_key="", session_touched=False,
+        )
+        callbacks = SimpleNamespace(session=lambda sid: None, process=lambda p: None, control=lambda c: None, event=lambda *a: None)
+        with mock.patch("covey.app.runs.stop_task_leftovers"):
+            res = runs._run(ctx, job, None, lambda *a: None, callbacks, "hi", "", ())
+        self.assertTrue(res.is_error)
+        self.assertEqual(res.outcome.error_code, "authentication_error")
+        self.assertEqual(calls, ["gemini-4-neon"])
+
 
 if __name__ == "__main__":
     unittest.main()

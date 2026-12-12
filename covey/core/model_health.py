@@ -192,8 +192,11 @@ def evaluate(row: dict, now: float | None = None) -> dict:
     }
 
 
-def _backend_region_cooldown(state_dir, backend: str, now: float) -> dict | None:
-    """Latest active ``region_blocked`` cooldown for ``backend`` when no newer healthy observation supersedes it."""
+BACKEND_WIDE_ERRORS = frozenset({"region_blocked", "authentication_error"})
+
+
+def _backend_wide_cooldown(state_dir, backend: str, now: float) -> dict | None:
+    """Latest active backend-wide cooldown (``region_blocked`` / ``authentication_error``) when no newer healthy observation supersedes it."""
     rows = [r for r in snapshot(state_dir, now=now) if r.get("backend") == backend]
     if not rows:
         return None
@@ -201,12 +204,15 @@ def _backend_region_cooldown(state_dir, backend: str, now: float) -> dict | None
     blocked = [
         r for r in rows
         if r.get("health_state") == "cooldown"
-        and r.get("error") == "region_blocked"
+        and r.get("error") in BACKEND_WIDE_ERRORS
         and float(r.get("checked_at") or 0) > latest_ok
     ]
     if not blocked:
         return None
     return max(blocked, key=lambda r: float(r.get("cooldown_until") or 0))
+
+
+_backend_region_cooldown = _backend_wide_cooldown
 
 
 def model_state(state_dir, backend: str, model: str, now: float | None = None) -> dict:
@@ -217,19 +223,19 @@ def model_state(state_dir, backend: str, model: str, now: float | None = None) -
         info = evaluate(row, now=now)
         if info.get("health_state") == "cooldown":
             return info
-        # A newer healthy observation on this model itself supersedes an older backend-wide region block.
+        # A newer healthy observation on this model itself supersedes an older backend-wide cooldown.
         if info.get("status") == "responded":
-            region = _backend_region_cooldown(state_dir, backend, now)
-            if region and float(region.get("checked_at") or 0) > float(info.get("checked_at") or 0):
-                return {**region, "model": str(model or "")}
+            wide = _backend_wide_cooldown(state_dir, backend, now)
+            if wide and float(wide.get("checked_at") or 0) > float(info.get("checked_at") or 0):
+                return {**wide, "model": str(model or "")}
             return info
-        region = _backend_region_cooldown(state_dir, backend, now)
-        if region is not None:
-            return {**region, "model": str(model or "")}
+        wide = _backend_wide_cooldown(state_dir, backend, now)
+        if wide is not None:
+            return {**wide, "model": str(model or "")}
         return info
-    region = _backend_region_cooldown(state_dir, backend, now)
-    if region is not None:
-        return {**region, "model": str(model or "")}
+    wide = _backend_wide_cooldown(state_dir, backend, now)
+    if wide is not None:
+        return {**wide, "model": str(model or "")}
     return {"backend": backend, "model": str(model or ""), "health_state": "unknown", "cooldown_remaining": 0, "error": ""}
 
 
