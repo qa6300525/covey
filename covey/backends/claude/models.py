@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
-import os
+import logging
 import re
 import subprocess
 import threading
@@ -16,6 +16,7 @@ from covey.backends.claude.sessions import claude_projects_root
 from covey.core.defaults import ULTRACODE, ULTRACODE_RUNS_AS
 from covey.core.state import read_json, write_json
 
+LOG = logging.getLogger(__name__)
 _LOCK = threading.RLock()
 _CACHE = {}
 EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", ULTRACODE})
@@ -161,6 +162,25 @@ def normalize_catalog(info):
     return catalog
 
 
+def saved_native_models(ctx):
+    """Claude Code's own native models (its tier aliases without '/' or '-', complementary to ``keep_gateway_models``)
+    from the launch list last written (``launch-models/claude.json``), as catalog rows; {} when unavailable."""
+    state_dir = getattr(ctx, "state_dir", None)
+    if not state_dir:
+        return {}
+    try:
+        saved = read_json(Path(state_dir) / "launch-models" / "claude.json")["models"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    if not isinstance(saved, dict):
+        return {}
+    return {
+        slug: catalog_row(slug, row.get("display_name") or slug, "", row.get("levels") or (), row.get("default") or "")
+        for slug, row in saved.items()
+        if isinstance(row, dict) and "/" not in slug and "-" not in slug
+    }
+
+
 def model_catalog(backend, ctx, env, *, refresh=False):
     key = (str(ctx.state_dir), str(ctx.workdir), tuple(ctx.backend_cmd))
     with _LOCK:
@@ -182,7 +202,11 @@ def model_catalog(backend, ctx, env, *, refresh=False):
         try:
             catalog = keep_gateway_models(probe, merge_picker_settings(normalize_catalog(process.initialize()), env))
         except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("Claude 模型目录查询超时，请稍后刷新") from exc
+            saved_native = saved_native_models(probe)
+            if not saved_native:
+                raise RuntimeError("Claude 模型目录查询超时，请稍后刷新") from exc
+            LOG.warning("Claude model catalog probe timed out; keeping %d saved native model(s)", len(saved_native))
+            catalog = keep_gateway_models(probe, merge_picker_settings(saved_native, env))
         finally:
             if not process.close():
                 raise RuntimeError("Claude 模型目录进程清理未确认")

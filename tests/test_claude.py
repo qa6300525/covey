@@ -241,6 +241,49 @@ class ClaudeAlignmentTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "超时"):
                 model_catalog(self.backend, self.ctx, {}, refresh=True)
 
+    def test_catalog_probe_timeout_keeps_saved_native_models_and_gateways(self):
+        from covey.backends.claude import models as claude_models
+
+        folder = self.ctx.state_dir / "launch-models"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "claude.json").write_text(json.dumps({
+            "updated_at": time.time(),
+            "models": {
+                "default": {"display_name": "Default", "levels": ["low", "high", "xhigh"], "default": "high"},
+                "opus": {"display_name": "Opus 5.5", "levels": ["high", "xhigh", "ultracode"], "default": "high"},
+                "acme/old": {"display_name": "Old Gateway", "levels": [], "default": ""},
+            },
+        }), encoding="utf-8")
+        gw_folder = self.ctx.state_dir / "native-models"
+        gw_folder.mkdir(parents=True, exist_ok=True)
+        (gw_folder / "claude-gateway.json").write_text(json.dumps({
+            "at": time.time(),
+            "models": {
+                "auto/claude-opus-5-5": claude_models.catalog_row("auto/claude-opus-5-5", "Opus 5.5 · auto", "", ["high"], ""),
+            },
+        }), encoding="utf-8")
+
+        process = mock.Mock()
+        process.close.return_value = True
+        process.initialize.side_effect = subprocess.TimeoutExpired("claude", 60)
+        with mock.patch("covey.backends.claude.models.ClaudeProcess", return_value=process), \
+                mock.patch("covey.backends.claude.models.merge_picker_settings", side_effect=lambda cat, _env=None: cat), \
+                self.assertLogs(claude_models.LOG, "WARNING"):
+            found = claude_models.model_catalog(self.backend, self.ctx, {}, refresh=True)
+
+        self.assertEqual(sorted(found), ["auto/claude-opus-5-5", "default", "opus"])
+        self.assertEqual(found["default"]["default_reasoning_level"], "high")
+        self.assertEqual([r["effort"] for r in found["default"]["supported_reasoning_levels"]],
+                         ["low", "high", "xhigh", "ultracode"])
+        self.assertEqual([r["effort"] for r in found["opus"]["supported_reasoning_levels"]],
+                         ["high", "xhigh", "ultracode"])
+
+        # A definite refusal / empty catalog still raises instead of keeping stale models.
+        process.initialize.side_effect = ValueError("Claude 没有返回可用模型目录")
+        with mock.patch("covey.backends.claude.models.ClaudeProcess", return_value=process):
+            with self.assertRaises(ValueError):
+                claude_models.model_catalog(self.backend, self.ctx, {}, refresh=True)
+
     def test_steer_waits_for_accepted_supplement(self):
         sent = []
 
