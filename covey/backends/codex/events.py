@@ -100,7 +100,7 @@ class CodexEventAdapter:
             name = REMOTE_EXEC_TOOLS.get(tool_name, name)
             args = item.get("arguments")
             if isinstance(args, dict):
-                detail = str(args.get("command") or args.get("path") or args.get("pattern") or detail)[:160]
+                detail = str(args.get("command") or args.get("path") or args.get("query") or detail)[:160]
         if kind == "fileChange":
             detail = ", ".join(str(c.get("path", "")) for c in (item.get("changes") or []))
         if kind == "webSearch":

@@ -9,25 +9,37 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
+
 from covey.backends.codex import consult
 from covey.core import exec_targets
-from covey.core.harness import CONSULT, LEAD, LOOK, PROXY, READ, TOOL_LIMIT
+from covey.core.harness import LEAD, LOOK, PROXY, READ, TOOL_LIMIT
 from covey.core.process import device_of
 from covey.core.state import ensure_private_dir
 
 REMOTE_MCP_BRIDGE = (Path(__file__).resolve().parents[2] / "core" / "remote_mcp_bridge.py").resolve()
 REMOTE_TURN_FILES = (Path(__file__).resolve().parent / "remote_turn_files.py").resolve()
 REMOTE_HOME_DIRNAME = "codex-remote-home"
-REMOTE_READ_ONLY_LIMITS = (READ, LEAD, LOOK, CONSULT)
+REMOTE_READ_ONLY_LIMITS = (READ, LEAD, LOOK)
 
 MIN_CLI_VERSION = (0, 177, 0)
 CLI_GATE_TIMEOUT_SECONDS = 5.0
-_VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+CLI_GATE_CACHE_TTL_SECONDS = 60.0
+_VERSION_RE = re.compile(r"^codex(?:-cli)?\s+v?(\d+)\.(\d+)\.(\d+)(?:[-+.\s]|$)", re.IGNORECASE)
+_FEATURE_ROW_RE = re.compile(
+    r"^([a-zA-Z0-9_.-]+)\s+(?:stable|experimental|under development|deprecated|removed|beta|alpha)\s+(true|false)$"
+)
+_SAFE_TOPIC_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
-# Local tools, execution, browser, hooks, plugins, memories, apps, and automation flags explicitly forced off.
+# Local tools, execution, browser, hooks, plugins, memories, apps, host daemon/update, and automation flags forced off.
 # Note: code_mode_host* is intentionally NOT disabled here because gpt-6-* models run with tool_mode=code_mode_only
 # and invoke MCP tools (win_exec, bridge_turn_files) through Codex's in-process JS orchestration sandbox (which has
 # no local filesystem, network, or shell APIs and can only invoke registered tools under sandbox="read-only").
@@ -38,12 +50,15 @@ DISABLED_FEATURES = (
     "browser_use_external",
     "browser_use_full_cdp_access",
     "computer_use",
+    "daemon_auto_start",
+    "daemon_updates",
     "defer_goal_tools",
     "goals",
     "hooks",
     "image_generation",
     "in_app_browser",
     "in_app_local_automation",
+    "in_app_updates",
     "mcp_connection_sharing",
     "memories",
     "multi_agent",
@@ -83,8 +98,6 @@ KNOWN_ENABLED_FEATURES = frozenset({
     "compaction_image_budget",
     "concurrent_reasoning_summaries",
     "content_item_kinds",
-    "daemon_auto_start",
-    "daemon_updates",
     "defer_async_user_messaging",
     "deferred_tool_world_state",
     "enable_request_compression",
@@ -97,7 +110,6 @@ KNOWN_ENABLED_FEATURES = frozenset({
     "hide_model_catalog_in_context",
     "in_app_chat",
     "in_app_dictation",
-    "in_app_updates",
     "in_app_voice",
     "incremental_tools",
     "incremental_tools_legacy",
@@ -133,18 +145,23 @@ KNOWN_ENABLED_FEATURES = frozenset({
     "write_stdin_approval",
 })
 
-# Only auth & model catalog metadata are symlinked from the owner's CODEX_HOME; everything else is excluded.
-HOME_SYMLINK_ALLOWLIST = (
-    "auth.json",
+# Only auth.json stays linked (atomically via temp symlink + os.replace); non-auth metadata is copied into
+# codex-remote-home (0600 private copies, never symlinked) so remote Codex never writes back to the owner's CODEX_HOME.
+HOME_AUTH_FILE = "auth.json"
+HOME_COPY_FILES = (
     "models_cache.json",
-    "model-catalogs",
     "installation_id",
     "version.json",
+)
+HOME_COPY_DIRS = (
+    "model-catalogs",
 )
 
 # Forbidden host artifacts actively scrubbed if ever found inside codex-remote-home.
 HOME_FORBIDDEN_ENTRIES = (
     "AGENTS.md",
+    "AGENTS.override.md",
+    "history.jsonl",
     "rules",
     "hooks",
     "hooks.json",
@@ -156,7 +173,8 @@ HOME_FORBIDDEN_ENTRIES = (
 )
 
 _GATE_LOCK = threading.Lock()
-_GATE_CACHE: dict[tuple[tuple[str, ...], str, float, int], str] = {}
+_GATE_CACHE: dict[tuple[tuple[str, ...], str, int, int, int, int], float] = {}
+_HOME_LOCK = threading.Lock()
 
 
 class RemoteConfigError(RuntimeError):
@@ -164,11 +182,11 @@ class RemoteConfigError(RuntimeError):
 
 
 def remote_resolution(ctx) -> tuple[exec_targets.ExecTarget | None, str]:
-    """Return ``(target, error)`` for a Codex turn; ``CONSULT``, ``PROXY``, and device turns never mount remote."""
+    """Return ``(target, error)`` for a Codex turn; only ``PROXY`` and device turns are exempt."""
     if device_of(ctx):
         return None, ""
     options = getattr(ctx, "options", None) or {}
-    if options.get(TOOL_LIMIT) in (CONSULT, PROXY):
+    if options.get(TOOL_LIMIT) == PROXY:
         return None, ""
     return exec_targets.resolve(getattr(ctx, "workdir", None))
 
@@ -224,43 +242,70 @@ def _write_atomic_0600(path: Path, text: str) -> None:
 
 
 def parse_cli_version(output: str) -> tuple[int, int, int] | None:
-    match = _VERSION_RE.search(output or "")
-    if not match:
-        return None
-    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
-
-
-def parse_enabled_features(output: str) -> tuple[set[str], int]:
-    """Parse ``codex features list`` output; returns ``(enabled_names, total_parsed_rows)``."""
-    enabled: set[str] = set()
-    parsed = 0
+    """Parse anchored ``codex`` / ``codex-cli`` version from stdout only; conflicting or missing lines return None."""
+    versions: set[tuple[int, int, int]] = set()
     for raw_line in (output or "").splitlines():
         line = raw_line.strip()
         if not line:
             continue
-        parts = line.split()
-        if len(parts) < 3:
+        match = _VERSION_RE.match(line)
+        if match:
+            versions.add((int(match.group(1)), int(match.group(2)), int(match.group(3))))
+    if len(versions) != 1:
+        return None
+    return next(iter(versions))
+
+
+def parse_enabled_features(output: str) -> tuple[set[str], int, list[str]]:
+    """Parse ``codex features list`` output strictly; returns ``(enabled_names, parsed_rows, unparsed_lines)``."""
+    enabled: set[str] = set()
+    parsed = 0
+    unparsed: list[str] = []
+    for raw_line in (output or "").splitlines():
+        line = raw_line.strip()
+        if not line:
             continue
-        flag = parts[-1].lower()
-        if flag not in ("true", "false"):
+        if "\x1b" in raw_line:
+            unparsed.append(line)
             continue
-        name = parts[0]
-        if not re.fullmatch(r"[a-zA-Z0-9_.-]+", name):
+        match = _FEATURE_ROW_RE.match(line)
+        if not match:
+            unparsed.append(line)
             continue
+        name, flag = match.group(1), match.group(2)
         parsed += 1
         if flag == "true":
             enabled.add(name)
-    return enabled, parsed
+    return enabled, parsed, unparsed
 
 
-def _binary_fingerprint(cmd: tuple[str, ...]) -> tuple[str, float, int]:
-    exe = cmd[0] if cmd else "codex"
-    resolved = shutil.which(exe) or exe
+def _is_script_file(path: str) -> bool:
     try:
-        st = os.stat(resolved)
-        return (str(resolved), float(st.st_mtime), int(st.st_size))
+        with open(path, "rb") as handle:
+            return handle.read(2) == b"#!"
     except OSError:
-        return (str(resolved), -1.0, -1)
+        return True
+
+
+def _cache_key_for_cmd(
+    cmd: tuple[str, ...],
+    env: dict[str, str] | None,
+) -> tuple[tuple[str, ...], str, int, int, int, int] | None:
+    """Return a binary fingerprint cache key using ``env['PATH']``, or None for uncacheable wrapper commands."""
+    if len(cmd) != 1 or not cmd[0]:
+        return None
+    search_path = (env if env is not None else os.environ).get("PATH")
+    resolved = shutil.which(cmd[0], path=search_path)
+    if not resolved:
+        return None
+    real = os.path.realpath(resolved)
+    if _is_script_file(real):
+        return None
+    try:
+        st = os.stat(real)
+    except OSError:
+        return None
+    return (cmd, real, int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
 
 
 def clear_cli_gate_cache() -> None:
@@ -272,21 +317,25 @@ def check_cli_gate(backend_cmd: list[str] | tuple[str, ...] | None, *, env: dict
                    use_cache: bool = True) -> str:
     """Fail-closed CLI version and default-feature gate for Codex remote execution.
 
+    Caches only passing checks on single-binary commands with a short TTL; never caches failures, timeouts, or wrappers.
     Returns ``""`` when the installed Codex CLI passes version & known-feature checks, or a Chinese refusal reason.
     """
     cmd = tuple(backend_cmd or ("codex",))
-    fp = _binary_fingerprint(cmd)
-    cache_key = (cmd, *fp)
-    if use_cache and fp[1] >= 0:
+    cache_key = _cache_key_for_cmd(cmd, env) if use_cache else None
+    now = time.monotonic()
+    if cache_key is not None:
         with _GATE_LOCK:
-            cached = _GATE_CACHE.get(cache_key)
-        if cached is not None:
-            return cached
+            expires_at = _GATE_CACHE.get(cache_key)
+        if expires_at is not None and now < expires_at:
+            return ""
 
     reason = _run_cli_gate_checks(cmd, env=env)
-    if use_cache and fp[1] >= 0:
+    if cache_key is not None:
         with _GATE_LOCK:
-            _GATE_CACHE[cache_key] = reason
+            if not reason:
+                _GATE_CACHE[cache_key] = time.monotonic() + CLI_GATE_CACHE_TTL_SECONDS
+            else:
+                _GATE_CACHE.pop(cache_key, None)
     return reason
 
 
@@ -313,11 +362,10 @@ def _run_cli_gate_checks(cmd: tuple[str, ...], *, env: dict[str, str] | None = N
                 f"Codex CLI 版本检查失败（退出码 {ver_proc.returncode}），"
                 "远端执行已拒绝启动，不会回退到本机执行。"
             )
-        ver_text = (ver_proc.stdout or "") + "\n" + (ver_proc.stderr or "")
-        version = parse_cli_version(ver_text)
+        version = parse_cli_version(ver_proc.stdout or "")
         if version is None:
             return (
-                "无法解析 Codex CLI 版本号，为防止绕过远端隔离已拒绝启动；"
+                "无法从 stdout 解析锚定的 Codex CLI 版本号，为防止绕过远端隔离已拒绝启动；"
                 "不会回退到本机执行。"
             )
         if version < MIN_CLI_VERSION:
@@ -347,7 +395,13 @@ def _run_cli_gate_checks(cmd: tuple[str, ...], *, env: dict[str, str] | None = N
                 f"Codex CLI 特性清单检查失败（退出码 {feat_proc.returncode}），"
                 "远端执行已拒绝启动，不会回退到本机执行。"
             )
-        enabled, total = parse_enabled_features(feat_proc.stdout)
+        enabled, total, unparsed = parse_enabled_features(feat_proc.stdout or "")
+        if unparsed:
+            sample = unparsed[0][:80]
+            return (
+                f"Codex CLI 特性清单包含 {len(unparsed)} 行无法识别的格式（如：{sample}），"
+                "为防止绕过远端隔离已拒绝启动；不会回退到本机执行。"
+            )
         if total == 0:
             return (
                 "Codex CLI 特性清单输出为空或格式无法识别，为防止绕过远端隔离已拒绝启动；"
@@ -364,63 +418,180 @@ def _run_cli_gate_checks(cmd: tuple[str, ...], *, env: dict[str, str] | None = N
     return ""
 
 
+@contextmanager
+def _home_prepare_lock(home: Path):
+    lock_path = home / ".prepare.lock"
+    with _HOME_LOCK:
+        if fcntl is None:
+            yield
+            return
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _atomic_symlink_replace(src: Path, dst: Path) -> None:
+    tmp_link = dst.parent / f".link-{dst.name}-{os.getpid()}-{threading.get_ident()}-{time.monotonic_ns()}.tmp"
+    try:
+        os.symlink(src, tmp_link)
+        os.replace(tmp_link, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp_link)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_copy_private_file(src: Path, dst: Path) -> None:
+    data = src.read_bytes()
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".copy-{dst.name}-", suffix=".tmp", dir=str(dst.parent))
+    try:
+        try:
+            handle = os.fdopen(tmp_fd, "wb")
+        except BaseException:
+            os.close(tmp_fd)
+            raise
+        with handle:
+            handle.write(data)
+        os.chmod(tmp_name, 0o600)
+        if dst.is_dir() and not dst.is_symlink():
+            shutil.rmtree(dst, ignore_errors=True)
+        os.replace(tmp_name, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _sync_private_dir_copy(src: Path, dst: Path) -> None:
+    staging = Path(tempfile.mkdtemp(prefix=f".dir-{dst.name}-", dir=str(dst.parent)))
+    os.chmod(staging, 0o700)
+    old_backup: Path | None = None
+    try:
+        for root_str, dirnames, filenames in os.walk(src, followlinks=False):
+            rel_root = Path(root_str).relative_to(src)
+            target_dir = staging / rel_root
+            target_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(target_dir, 0o700)
+            dirnames[:] = [d for d in dirnames if not (Path(root_str) / d).is_symlink()]
+            for fname in filenames:
+                src_file = Path(root_str) / fname
+                if src_file.is_symlink() or not src_file.is_file():
+                    continue
+                dst_file = target_dir / fname
+                dst_file.write_bytes(src_file.read_bytes())
+                os.chmod(dst_file, 0o600)
+        if dst.is_symlink():
+            dst.unlink(missing_ok=True)
+        elif dst.exists():
+            old_backup = dst.parent / f".old-{dst.name}-{os.getpid()}-{time.monotonic_ns()}"
+            os.replace(dst, old_backup)
+        os.replace(staging, dst)
+        staging = None
+    finally:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+        if old_backup is not None:
+            if old_backup.is_dir() and not old_backup.is_symlink():
+                shutil.rmtree(old_backup, ignore_errors=True)
+            else:
+                old_backup.unlink(missing_ok=True)
+
+
 def prepare_remote_home(state_dir: str | Path, env: dict[str, str] | None = None) -> Path:
     """Prepare persistent isolated ``<state>/codex-remote-home`` for multi-turn remote Codex sessions.
 
-    Symlinks only auth/catalog files from the owner's real CODEX_HOME, writes a stripped ``config.toml``
-    via ``consult.minimal_config``, scrubs any forbidden host artifacts, and keeps ``sessions/`` + state DBs
-    persistent inside ``codex-remote-home`` so ``thread/resume`` works across turns.
+    Refuses if real CODEX_HOME equals the isolated home; atomically links only ``auth.json``; copies non-auth
+    metadata into private ``0600`` copies (never symlinks) so remote turns never write back into the owner's
+    CODEX_HOME; writes a stripped ``0600`` ``config.toml`` via ``consult.minimal_config``; scrubs forbidden host
+    artifacts; preserves ``sessions/`` and SQLite state DBs under a process+thread lock.
     """
     home = remote_home_path(state_dir)
-    ensure_private_dir(home)
     real = consult.real_home(env)
+    if real.resolve(strict=False) == home.resolve(strict=False):
+        raise RemoteConfigError("远端隔离 CODEX_HOME 与宿主 CODEX_HOME 重合，拒绝启动以保护宿主配置。")
+    ensure_private_dir(home)
 
-    # Actively scrub any forbidden host artifacts.
-    try:
-        existing = list(os.scandir(home))
-    except OSError:
-        existing = []
-    for entry in existing:
-        if entry.name in HOME_FORBIDDEN_ENTRIES or entry.name.startswith("memories"):
-            entry_path = Path(entry.path)
-            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
-                entry_path.unlink(missing_ok=True)
-            else:
-                shutil.rmtree(entry_path, ignore_errors=True)
+    with _home_prepare_lock(home):
+        if real.resolve(strict=False) == home.resolve(strict=False):
+            raise RemoteConfigError("远端隔离 CODEX_HOME 与宿主 CODEX_HOME 重合，拒绝启动以保护宿主配置。")
 
-    # Symlink only explicit allowlist entries from real CODEX_HOME (never rules/hooks/plugins/skills/memories/AGENTS.md).
-    if real.resolve(strict=False) != home.resolve(strict=False):
-        for name in HOME_SYMLINK_ALLOWLIST:
+        # Actively scrub any forbidden host artifacts.
+        try:
+            existing = list(os.scandir(home))
+        except OSError:
+            existing = []
+        for entry in existing:
+            if entry.name in HOME_FORBIDDEN_ENTRIES or entry.name.startswith("memories"):
+                entry_path = Path(entry.path)
+                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                    entry_path.unlink(missing_ok=True)
+                else:
+                    shutil.rmtree(entry_path, ignore_errors=True)
+
+        # Auth token stays live via atomic temp symlink + os.replace (also recovers if overwritten by a regular file).
+        auth_src = real / HOME_AUTH_FILE
+        auth_dst = home / HOME_AUTH_FILE
+        if auth_src.exists():
+            if not (auth_dst.is_symlink() and os.readlink(auth_dst) == str(auth_src)):
+                _atomic_symlink_replace(auth_src, auth_dst)
+        elif auth_dst.is_symlink() or auth_dst.exists():
+            auth_dst.unlink(missing_ok=True)
+
+        # Non-auth metadata files are copied into private isolated copies (never symlinked back to owner's CODEX_HOME).
+        for name in HOME_COPY_FILES:
             src = real / name
             dst = home / name
-            if src.exists():
-                if dst.is_symlink():
-                    if os.readlink(dst) != str(src):
-                        dst.unlink(missing_ok=True)
-                        os.symlink(src, dst)
-                elif not dst.exists():
-                    os.symlink(src, dst)
+            if src.is_file():
+                _atomic_copy_private_file(src, dst)
+            elif dst.is_symlink() or dst.exists():
+                if dst.is_dir() and not dst.is_symlink():
+                    shutil.rmtree(dst, ignore_errors=True)
+                else:
+                    dst.unlink(missing_ok=True)
+
+        # Non-auth metadata directories are copied into private isolated copies (never symlinked).
+        for name in HOME_COPY_DIRS:
+            src = real / name
+            dst = home / name
+            if src.is_dir():
+                _sync_private_dir_copy(src, dst)
             elif dst.is_symlink():
                 dst.unlink(missing_ok=True)
+            elif dst.exists():
+                shutil.rmtree(dst, ignore_errors=True)
 
-    try:
-        config_text = (real / "config.toml").read_text(encoding="utf-8")
-    except OSError:
-        config_text = ""
-    minimal = consult.minimal_config(config_text)
-    _write_atomic_0600(home / "config.toml", minimal)
+        try:
+            config_text = (real / "config.toml").read_text(encoding="utf-8")
+        except OSError:
+            config_text = ""
+        minimal = consult.minimal_config(config_text)
+        _write_atomic_0600(home / "config.toml", minimal)
     return home
+
+
+def remote_handoff_flags() -> tuple[str, ...]:
+    """Extra ``-c`` feature flags merged into ``handoff.summarize`` for remote-execution Codex threads."""
+    return tuple(f"features.{name}=false" for name in DISABLED_FEATURES)
 
 
 def remote_server_flags(ctx) -> list[str]:
     """The ``-c`` flags for a remote Codex app-server: disable all local tools, browser, hooks, plugins, memories, apps."""
-    allow_questions = "false" if (getattr(ctx, "options", None) or {}).get(TOOL_LIMIT) == CONSULT else "true"
     flags = [f"features.{name}=false" for name in DISABLED_FEATURES]
     flags.extend([
         "memories.generate_memories=false",
         "memories.use_memories=false",
         'web_search="disabled"',
-        f"features.default_mode_request_user_input={allow_questions}",
+        "features.default_mode_request_user_input=true",
     ])
     return [part for flag in flags for part in ("-c", flag)]
 
@@ -469,9 +640,10 @@ class RemoteTurnFiles:
         self.temp_dir = Path(tempfile.mkdtemp(prefix="codex-remote-turn-", dir=str(tmp_parent)))
         os.chmod(self.temp_dir, 0o700)
         try:
-            topic_key = str(getattr(self.ctx, "topic_id", "") or "topic").replace("/", "_")
-            pull_dir = state_dir / "remote-pull" / topic_key
-            pull_dir.mkdir(parents=True, exist_ok=True)
+            raw_topic = str(getattr(self.ctx, "topic_id", "") or "").strip()
+            safe_topic = _SAFE_TOPIC_RE.sub("_", raw_topic).strip("._") or "turn"
+            pull_dir = state_dir / "tmp" / "remote-pull" / safe_topic
+            ensure_private_dir(pull_dir)
             remote_cfg: dict[str, Any] = {
                 "relay_url": self.target.relay_url,
                 "key_file": str(self.target.key_file),

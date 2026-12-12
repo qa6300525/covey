@@ -147,7 +147,7 @@ class CodexRemoteExecTest(unittest.TestCase):
         # Unparseable version -> REFUSE
         with mock.patch("covey.backends.codex.remote_exec.subprocess.run", side_effect=fake_run("codex unknown\n", ok_features)):
             msg = remote_exec.check_cli_gate(["codex"], use_cache=False)
-            self.assertIn("无法解析", msg)
+            self.assertIn("无法从 stdout 解析", msg)
 
         # New unregistered default-enabled feature -> REFUSE and name it
         bad_features = ok_features + "local_host_reader_v2                     stable             true\n"
@@ -208,10 +208,14 @@ class CodexRemoteExecTest(unittest.TestCase):
              mock.patch.object(exec_targets, "probe_online", return_value=(True, "")):
             self.assertIsNone(backend.start_refusal(ctx))
 
-        # 6) CONSULT / PROXY never trigger remote refusal
-        for mode in (CONSULT, PROXY):
-            with mock.patch.dict(os.environ, {"COVEY_EXEC_TARGETS": str(missing)}, clear=False):
-                self.assertIsNone(backend.start_refusal(_make_ctx(self.state_dir, self.workdir, options={TOOL_LIMIT: mode})))
+        # 6) PROXY stays exempt; CONSULT on remote workspace is refused (never falls back to ConsultHome)
+        with mock.patch.dict(os.environ, {"COVEY_EXEC_TARGETS": str(missing)}, clear=False):
+            self.assertIsNone(backend.start_refusal(_make_ctx(self.state_dir, self.workdir, options={TOOL_LIMIT: PROXY})))
+        with mock.patch.dict(os.environ, env_ok, clear=False):
+            ref_consult = backend.start_refusal(_make_ctx(self.state_dir, self.workdir, options={TOOL_LIMIT: CONSULT}))
+            self.assertIsNotNone(ref_consult)
+            self.assertEqual(ref_consult[0], "workdir_missing")
+            self.assertIn("CONSULT", ref_consult[1])
 
     def test_persistent_isolated_codex_home_strips_host_artifacts_and_preserves_sessions(self) -> None:
         real_home = self.root / "real-codex-home"
@@ -245,8 +249,10 @@ class CodexRemoteExecTest(unittest.TestCase):
         home = remote_exec.prepare_remote_home(self.state_dir, {"CODEX_HOME": str(real_home)})
         self.assertEqual(home, self.state_dir / "codex-remote-home")
         self.assertTrue((home / "auth.json").is_symlink())
-        self.assertTrue((home / "models_cache.json").is_symlink())
-        for forbidden in ("AGENTS.md", "rules", "hooks", "hooks.json", "plugins", "skills", "memories", "memories_1.sqlite", "history.jsonl"):
+        self.assertTrue((home / "models_cache.json").is_file())
+        self.assertFalse((home / "models_cache.json").is_symlink())
+        self.assertEqual(stat.S_IMODE((home / "models_cache.json").stat().st_mode), 0o600)
+        for forbidden in ("AGENTS.md", "AGENTS.override.md", "rules", "hooks", "hooks.json", "plugins", "skills", "memories", "memories_1.sqlite", "history.jsonl"):
             self.assertFalse((home / forbidden).exists(), f"{forbidden} must not be linked into remote home")
         cfg_text = (home / "config.toml").read_text(encoding="utf-8")
         self.assertEqual(stat.S_IMODE((home / "config.toml").stat().st_mode), 0o600)
@@ -277,10 +283,11 @@ class CodexRemoteExecTest(unittest.TestCase):
 
         with mock.patch.dict(os.environ, env, clear=False):
             self.assertFalse(backend.capabilities(ctx).system_instructions)
+            self.assertFalse(backend.capabilities(ctx).collab)
             self.assertEqual(codex_appserver.sandbox_mode(ctx), "read-only")
             self.assertIn("远端执行模式", backend.prompt_runtime_note(ctx))
 
-            flags = codex_appserver.server_flags(ctx)
+            flags = codex_appserver.server_flags(ctx, remote=True)
             for feat in remote_exec.DISABLED_FEATURES:
                 self.assertIn(f"features.{feat}=false", flags)
             self.assertIn("features.shell_tool=false", flags)
@@ -303,6 +310,8 @@ class CodexRemoteExecTest(unittest.TestCase):
             target, err = exec_targets.resolve(self.workdir)
             self.assertEqual(err, "")
             with remote_exec.RemoteTurnFiles(ctx, target, checkpoint_path=str(cp_path), read_only=False) as rf:
+                exec_cfg_rw = json.loads(rf.remote_exec_path.read_text(encoding="utf-8"))
+                self.assertEqual(Path(exec_cfg_rw["pull_dir"]), self.state_dir / "tmp" / "remote-pull" / "t-codex-remote")
                 params, _ = codex_appserver.thread_params(ctx, None, remote_files=rf)
                 self.assertEqual(params["sandbox"], "read-only")
                 self.assertEqual(params["approvalPolicy"], "never")
@@ -318,8 +327,8 @@ class CodexRemoteExecTest(unittest.TestCase):
                 self.assertIn("win_exec", params["developerInstructions"])
                 self.assertIn("bridge_turn_files", params["developerInstructions"])
 
-                # Verify READ and CONSULT turns write read_only=True, drop checkpoint_path, and CONSULT disables questions/bridge tools.
-                for ro_limit in (READ, CONSULT):
+                # Verify READ/LEAD/LOOK turns write read_only=True and drop checkpoint_path.
+                for ro_limit in (READ, LEAD, LOOK):
                     ctx_ro = _make_ctx(self.state_dir, self.workdir, options={TOOL_LIMIT: ro_limit})
                     self.assertTrue(remote_exec.remote_read_only(ctx_ro))
                     with remote_exec.RemoteTurnFiles(ctx_ro, target, checkpoint_path=str(cp_path), read_only=True) as rf_ro:
@@ -328,10 +337,6 @@ class CodexRemoteExecTest(unittest.TestCase):
                         self.assertIs(exec_cfg["read_only"], True)
                         self.assertIs(tf_cfg["read_only"], True)
                         self.assertEqual(tf_cfg["checkpoint_path"], "")
-                        ro_params, _ = codex_appserver.thread_params(ctx_ro, None, remote_files=rf_ro)
-                        if ro_limit == CONSULT:
-                            self.assertNotIn("mcp_servers.bridge.enabled", ro_params["config"])
-                            self.assertIn("features.default_mode_request_user_input=false", codex_appserver.server_flags(ctx_ro))
 
         # Verify cleanup order: run_appserver closes AppServer BEFORE RemoteTurnFiles cleans temp dir.
         for raise_in_run in (False, True):
@@ -441,10 +446,287 @@ class CodexRemoteExecTest(unittest.TestCase):
             "arguments": {"content": "{}"},
             "status": "completed",
         })
+        adapter.item("item/started", {
+            "type": "mcpToolCall",
+            "id": "call-3",
+            "server": "win_exec",
+            "tool": "win_grep",
+            "arguments": {"query": "needle_text"},
+        })
         steps = adapter.steps
         self.assertEqual(steps.get("call-1")["name"], "远端执行")
         self.assertEqual(steps.get("call-1")["detail"], "uname -sr")
         self.assertEqual(steps.get("call-2")["name"], "更新检查点")
+        self.assertEqual(steps.get("call-3")["name"], "远端搜索")
+        self.assertEqual(steps.get("call-3")["detail"], "needle_text")
+
+    def test_p1_cli_gate_cache_path_anchored_version_and_strict_features(self) -> None:
+        ok_features = "\n".join(
+            f"{name:<40} stable             true" for name in sorted(remote_exec.KNOWN_ENABLED_FEATURES)
+        ) + "\nexperimental_off_flag                    under development  false\n"
+
+        # Create a real non-script fake binary and a #! script wrapper in two distinct PATH dirs
+        bin_a = self.root / "bin_a"
+        bin_b = self.root / "bin_b"
+        bin_a.mkdir()
+        bin_b.mkdir()
+        fake_bin_a = bin_a / "fake_codex"
+        fake_bin_a.write_bytes(b"\x7fELFfake-binary-a")
+        fake_bin_a.chmod(0o755)
+        fake_bin_b = bin_b / "fake_codex"
+        fake_bin_b.write_bytes(b"\x7fELFfake-binary-b-longer")
+        fake_bin_b.chmod(0o755)
+        wrapper = bin_a / "codex_wrap"
+        wrapper.write_text("#!/bin/sh\nexec fake_codex \"$@\"\n", encoding="utf-8")
+        wrapper.chmod(0o755)
+
+        # 1) Transient TimeoutExpired must NEVER be cached
+        calls = {"n": 0}
+
+        def flaky_runner(argv, **_kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise subprocess.TimeoutExpired(argv, 5.0)
+            if "--version" in argv:
+                return subprocess.CompletedProcess(argv, 0, stdout="codex-cli 0.177.1\n", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout=ok_features, stderr="")
+
+        with mock.patch("covey.backends.codex.remote_exec.subprocess.run", side_effect=flaky_runner):
+            err1 = remote_exec.check_cli_gate(["fake_codex"], env={"PATH": str(bin_a)}, use_cache=True)
+            self.assertIn("TimeoutExpired", err1)
+            err2 = remote_exec.check_cli_gate(["fake_codex"], env={"PATH": str(bin_a)}, use_cache=True)
+            self.assertEqual(err2, "")
+            # Second passing call uses cache (no extra subprocess.run calls)
+            before = calls["n"]
+            self.assertEqual(remote_exec.check_cli_gate(["fake_codex"], env={"PATH": str(bin_a)}, use_cache=True), "")
+            self.assertEqual(calls["n"], before)
+            # Different PATH resolving to a different binary must miss cache and probe again
+            self.assertEqual(remote_exec.check_cli_gate(["fake_codex"], env={"PATH": str(bin_b)}, use_cache=True), "")
+            self.assertGreater(calls["n"], before)
+
+        # 2) Multi-word wrapper command and #! script wrapper must NOT be cached
+        wrap_calls = {"n": 0}
+
+        def ok_runner(argv, **_kw):
+            wrap_calls["n"] += 1
+            if "--version" in argv:
+                return subprocess.CompletedProcess(argv, 0, stdout="codex-cli 0.177.1\n", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout=ok_features, stderr="")
+
+        with mock.patch("covey.backends.codex.remote_exec.subprocess.run", side_effect=ok_runner):
+            self.assertEqual(remote_exec.check_cli_gate(["env", "fake_codex"], env={"PATH": str(bin_a)}, use_cache=True), "")
+            first = wrap_calls["n"]
+            self.assertEqual(remote_exec.check_cli_gate(["env", "fake_codex"], env={"PATH": str(bin_a)}, use_cache=True), "")
+            self.assertGreater(wrap_calls["n"], first)
+            second = wrap_calls["n"]
+            self.assertEqual(remote_exec.check_cli_gate(["codex_wrap"], env={"PATH": str(bin_a)}, use_cache=True), "")
+            third = wrap_calls["n"]
+            self.assertEqual(remote_exec.check_cli_gate(["codex_wrap"], env={"PATH": str(bin_a)}, use_cache=True), "")
+            self.assertGreater(wrap_calls["n"], third)
+            self.assertGreater(third, second)
+
+        # 3) Version parsing must be anchored to codex/codex-cli on stdout only (ignore stderr & unrelated warnings)
+        def ver_runner(stdout: str, stderr: str, feat_stdout: str = ok_features):
+            def _run(argv, **_kw):
+                if "--version" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr=stderr)
+                return subprocess.CompletedProcess(argv, 0, stdout=feat_stdout, stderr="")
+            return _run
+
+        with mock.patch("covey.backends.codex.remote_exec.subprocess.run", side_effect=ver_runner("Node 20.11.0\n", "")):
+            self.assertIn("无法从 stdout 解析", remote_exec.check_cli_gate(["codex"], use_cache=False))
+        with mock.patch("covey.backends.codex.remote_exec.subprocess.run", side_effect=ver_runner("", "codex-cli 0.177.1\n")):
+            self.assertIn("无法从 stdout 解析", remote_exec.check_cli_gate(["codex"], use_cache=False))
+        with mock.patch("covey.backends.codex.remote_exec.subprocess.run", side_effect=ver_runner("Node 20.11.0\ncodex-cli 0.176.9\n", "")):
+            self.assertIn("版本过旧", remote_exec.check_cli_gate(["codex"], use_cache=False))
+
+        # 4) Unparseable feature line or ANSI escape must fail closed instead of silently skipping
+        malformed_features = ok_features + "brand_new_feature   [enabled]\n"
+        with mock.patch("covey.backends.codex.remote_exec.subprocess.run", side_effect=ver_runner("codex-cli 0.177.1\n", "", malformed_features)):
+            msg = remote_exec.check_cli_gate(["codex"], use_cache=False)
+            self.assertIn("无法识别", msg)
+        ansi_features = ok_features + "\x1b[32mhidden_feature\x1b[0m stable true\n"
+        with mock.patch("covey.backends.codex.remote_exec.subprocess.run", side_effect=ver_runner("codex-cli 0.177.1\n", "", ansi_features)):
+            msg = remote_exec.check_cli_gate(["codex"], use_cache=False)
+            self.assertIn("无法识别", msg)
+
+    def test_p1_server_flags_bound_to_remote_no_toctou(self) -> None:
+        env = self._write_cfg()
+        ctx = _make_ctx(self.state_dir, self.workdir)
+        cp_path = self.state_dir / "checkpoints" / "cp.json"
+        captured_argv: list[list[str]] = []
+
+        class StopAfterStart(RuntimeError):
+            pass
+
+        def spy_appserver(argv, cwd, turn_env, **_kw):
+            captured_argv.append(list(argv))
+            raise StopAfterStart("captured")
+
+        with mock.patch.dict(os.environ, env, clear=False):
+            target, err = exec_targets.resolve(self.workdir)
+            self.assertEqual(err, "")
+            with remote_exec.RemoteTurnFiles(ctx, target, checkpoint_path=str(cp_path), read_only=False) as rf:
+                # Simulate TOCTOU: remove exec_targets.json AFTER RemoteTurnFiles is built, BEFORE run_appserver starts!
+                self.cfg_file.unlink()
+                req = RunRequest(ctx, "hello", inputs=RunInputs(threading.Event(), run_id="", checkpoint_path=str(cp_path)))
+                with mock.patch.object(codex_appserver, "AppServer", side_effect=spy_appserver):
+                    codex_appserver.run_appserver(req, {}, remote_files=rf)
+        self.assertEqual(len(captured_argv), 1)
+        argv = captured_argv[0]
+        self.assertIn("features.shell_tool=false", argv)
+        self.assertIn("features.unified_exec=false", argv)
+        self.assertIn('web_search="disabled"', argv)
+        # Explicit remote=False ignores disk config completely
+        self.assertEqual(codex_appserver.server_flags(ctx, remote=False), ["-c", codex_appserver.QUESTION_FLAG])
+
+    def test_p1_remote_home_no_writeback_concurrency_and_real_eq_home(self) -> None:
+        # 1) real == home must fail closed BEFORE scrubbing or overwriting config.toml
+        same_home = self.state_dir / "codex-remote-home"
+        same_home.mkdir(parents=True)
+        (same_home / "AGENTS.md").write_text("owner keep", encoding="utf-8")
+        (same_home / "config.toml").write_text("owner_key = 1\n", encoding="utf-8")
+        with self.assertRaises(remote_exec.RemoteConfigError):
+            remote_exec.prepare_remote_home(self.state_dir, {"CODEX_HOME": str(same_home)})
+        self.assertEqual((same_home / "AGENTS.md").read_text(encoding="utf-8"), "owner keep")
+        self.assertEqual((same_home / "config.toml").read_text(encoding="utf-8"), "owner_key = 1\n")
+
+        # 2) Non-auth metadata copied read-only (no write-back to owner's real home); auth.json recovers if overwritten
+        real_home = self.root / "owner-codex"
+        real_home.mkdir()
+        (real_home / "auth.json").write_text('{"token":"v1"}', encoding="utf-8")
+        (real_home / "models_cache.json").write_text('{"models":["a"]}', encoding="utf-8")
+        (real_home / "version.json").write_text('{"v":"1"}', encoding="utf-8")
+        (real_home / "installation_id").write_text("id-1", encoding="utf-8")
+        (real_home / "model-catalogs").mkdir()
+        (real_home / "model-catalogs" / "cat.json").write_text('{"c":1}', encoding="utf-8")
+        (real_home / "AGENTS.override.md").write_text("override", encoding="utf-8")
+        (real_home / "history.jsonl").write_text("secret prompt\n", encoding="utf-8")
+
+        state2 = self.root / "state2"
+        state2.mkdir()
+        home = remote_exec.prepare_remote_home(state2, {"CODEX_HOME": str(real_home)})
+        self.assertTrue((home / "auth.json").is_symlink())
+        for name in ("models_cache.json", "version.json", "installation_id"):
+            p = home / name
+            self.assertTrue(p.is_file())
+            self.assertFalse(p.is_symlink(), f"{name} must be an isolated copy, not a symlink")
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
+        self.assertTrue((home / "model-catalogs").is_dir())
+        self.assertFalse((home / "model-catalogs").is_symlink())
+        self.assertEqual(stat.S_IMODE((home / "model-catalogs" / "cat.json").stat().st_mode), 0o600)
+        # Writing to isolated copies in remote home must NOT mutate owner's real CODEX_HOME
+        (home / "models_cache.json").write_text('{"models":["mutated"]}', encoding="utf-8")
+        (home / "model-catalogs" / "cat.json").write_text('{"c":999}', encoding="utf-8")
+        self.assertEqual((real_home / "models_cache.json").read_text(encoding="utf-8"), '{"models":["a"]}')
+        self.assertEqual((real_home / "model-catalogs" / "cat.json").read_text(encoding="utf-8"), '{"c":1}')
+
+        # Simulate remote Codex replacing auth.json with a stale regular file and planting AGENTS.override.md/history.jsonl
+        (home / "auth.json").unlink()
+        (home / "auth.json").write_text('{"token":"stale"}', encoding="utf-8")
+        (home / "AGENTS.override.md").write_text("stray", encoding="utf-8")
+        (home / "history.jsonl").write_text("stray\n", encoding="utf-8")
+        (real_home / "auth.json").write_text('{"token":"v2"}', encoding="utf-8")
+
+        remote_exec.prepare_remote_home(state2, {"CODEX_HOME": str(real_home)})
+        self.assertTrue((home / "auth.json").is_symlink())
+        self.assertEqual((home / "auth.json").read_text(encoding="utf-8"), '{"token":"v2"}')
+        self.assertFalse((home / "AGENTS.override.md").exists())
+        self.assertFalse((home / "history.jsonl").exists())
+
+        # 3) Concurrent prepare_remote_home calls succeed without race exceptions
+        errors: list[BaseException] = []
+
+        def worker():
+            try:
+                for _ in range(5):
+                    remote_exec.prepare_remote_home(state2, {"CODEX_HOME": str(real_home)})
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+
+    def test_p1_remote_disables_collab_and_refuses_consult(self) -> None:
+        env = self._write_cfg()
+        backend = codex_bridge.CodexBackend()
+        ctx_remote = _make_ctx(self.state_dir, self.workdir)
+        ctx_local = _make_ctx(self.state_dir, self.local_workdir)
+        ctx_consult = _make_ctx(self.state_dir, self.workdir, options={TOOL_LIMIT: CONSULT})
+
+        with mock.patch.dict(os.environ, env, clear=False):
+            self.assertFalse(backend.capabilities(ctx_remote).collab)
+            self.assertTrue(backend.capabilities(ctx_local).collab)
+            ref = backend.start_refusal(ctx_consult)
+            self.assertIsNotNone(ref)
+            self.assertEqual(ref[0], "workdir_missing")
+            with mock.patch.object(codex_bridge, "ConsultHome", side_effect=AssertionError("must not enter ConsultHome")):
+                with self.assertRaises(remote_exec.RemoteConfigError):
+                    backend.run(RunRequest(ctx_consult, "ask", inputs=RunInputs(threading.Event(), run_id="")))
+
+    def test_p2_handoff_and_export_fail_closed_and_merge_flags(self) -> None:
+        backend = codex_bridge.CodexBackend()
+        ctx = _make_ctx(self.state_dir, self.workdir)
+        sid = "11111111-1111-4111-8111-111111111111"
+
+        # 1) Corrupt/missing exec_targets config -> fail closed, never touch owner's CODEX_HOME
+        missing = self.root / "missing.json"
+        with mock.patch.dict(os.environ, {"COVEY_EXEC_TARGETS": str(missing)}, clear=False), \
+             mock.patch("covey.backends.codex.handoff.summarize", side_effect=AssertionError("must not summarize")):
+            text, outcome = backend.handoff_summary(ctx, sid, "summarize", redact=False)
+            self.assertEqual(text, "")
+            self.assertIn("配置异常", outcome)
+        with mock.patch.dict(os.environ, {"COVEY_EXEC_TARGETS": str(missing)}, clear=False), \
+             mock.patch("covey.backends.codex.export.export_turn", side_effect=AssertionError("must not export")):
+            self.assertIsNone(backend.export_turn(ctx, sid, 0.0, 1.0))
+
+        # 2) Valid remote target: handoff checks CLI gate and merges DISABLED_FEATURES; export never falls back to owner's rollout_dir
+        env = self._write_cfg()
+        with mock.patch.dict(os.environ, env, clear=False), \
+             mock.patch.object(remote_exec, "check_cli_gate", return_value="CLI gate failed"):
+            text, outcome = backend.handoff_summary(ctx, sid, "summarize", redact=False)
+            self.assertEqual(text, "")
+            self.assertIn("门禁", outcome)
+
+        seen_extra: list[tuple[str, ...]] = []
+
+        def fake_summarize(_ctx, _sid, _prompt, _env, *, cancel=None, extra_flags=()):
+            seen_extra.append(tuple(extra_flags))
+            return "summary", "写好了"
+
+        with mock.patch.dict(os.environ, env, clear=False), \
+             mock.patch.object(remote_exec, "check_cli_gate", return_value=""), \
+             mock.patch("covey.backends.codex.handoff.summarize", side_effect=fake_summarize):
+            text, outcome = backend.handoff_summary(ctx, sid, "summarize", redact=False)
+            self.assertEqual((text, outcome), ("summary", "写好了"))
+        self.assertEqual(len(seen_extra), 1)
+        self.assertIn("features.shell_tool=false", seen_extra[0])
+        self.assertIn("features.multi_agent_v2=false", seen_extra[0])
+
+        seen_dirs: list[Path] = []
+
+        def spy_export(_ctx, _sid, _since, _until, root_dir):
+            seen_dirs.append(Path(root_dir))
+            return None
+
+        with mock.patch.dict(os.environ, env, clear=False), \
+             mock.patch("covey.backends.codex.export.export_turn", side_effect=spy_export):
+            self.assertIsNone(backend.export_turn(ctx, sid, 0.0, 1.0))
+        self.assertEqual(seen_dirs, [self.state_dir / "codex-remote-home" / "sessions"])
+
+        # 3) pull_dir sanitizes traversal topic_id into <state>/tmp/remote-pull/<safe>
+        with mock.patch.dict(os.environ, env, clear=False):
+            target, _ = exec_targets.resolve(self.workdir)
+            ctx_bad_id = _make_ctx(self.state_dir, self.workdir, topic_id="../../escape")
+            with remote_exec.RemoteTurnFiles(ctx_bad_id, target, checkpoint_path="", read_only=False) as rf:
+                cfg = json.loads(rf.remote_exec_path.read_text(encoding="utf-8"))
+                pull = Path(cfg["pull_dir"]).resolve(strict=False)
+                base = (self.state_dir / "tmp" / "remote-pull").resolve(strict=False)
+                self.assertEqual(pull.parent, base)
 
 
 class CodexRemoteTurnFilesMcpTest(unittest.TestCase):
@@ -532,6 +814,76 @@ class CodexRemoteTurnFilesMcpTest(unittest.TestCase):
         self.assertEqual(len(replies), 3)
         self.assertEqual([t["name"] for t in replies[1]["result"]["tools"]], ["turn_read_file", "turn_list_dir", "turn_write_checkpoint"])
         self.assertTrue(replies[2]["result"]["isError"])
+
+    def test_p1_symlink_checkpoint_and_in_root_symlink_denied(self) -> None:
+        # 1) Pre-existing symlink at checkpoint_path must be rejected at config load (cannot overwrite victim!)
+        victim = self.root / "victim.txt"
+        victim.write_text("DO_NOT_OVERWRITE", encoding="utf-8")
+        sym_cp = self.root / "checkpoints" / "sym_cp.json"
+        os.symlink(victim, sym_cp)
+        with self.assertRaises(ValueError):
+            remote_turn_files.TurnFilesServer({
+                "read_only": False,
+                "checkpoint_path": str(sym_cp),
+                "allow_read_dirs": [str(self.media)],
+            })
+        self.assertEqual(victim.read_text(encoding="utf-8"), "DO_NOT_OVERWRITE")
+
+        # 2) Symlink planted at checkpoint_path AFTER server init must be rejected on both read & write
+        late_cp = self.root / "checkpoints" / "late_cp.json"
+        srv = remote_turn_files.TurnFilesServer({
+            "read_only": False,
+            "checkpoint_path": str(late_cp),
+            "allow_read_dirs": [str(self.media)],
+        })
+        os.symlink(victim, late_cp)
+        with self.assertRaises((ValueError, OSError)):
+            srv.call("turn_write_checkpoint", {"content": '{"phase":"pwn"}'})
+        with self.assertRaises((ValueError, OSError)):
+            srv.call("turn_read_file", {"path": str(late_cp)})
+        self.assertEqual(victim.read_text(encoding="utf-8"), "DO_NOT_OVERWRITE")
+
+        # 3) Symlink INSIDE allowed dir pointing to another file INSIDE the same allowed dir must NOT be followed
+        in_root_link = self.media / "in_root_link.txt"
+        os.symlink(self.media / "note.txt", in_root_link)
+        with self.assertRaises((ValueError, OSError)):
+            srv.call("turn_read_file", {"path": str(in_root_link)})
+
+    def test_p2_turn_files_bounds_and_invalid_roots(self) -> None:
+        # Reject relative paths and "/" in allow_read_dirs and checkpoint_path
+        for bad in (
+            {"read_only": False, "allow_read_dirs": ["relative/dir"]},
+            {"read_only": False, "allow_read_dirs": ["/"]},
+            {"read_only": False, "allow_read_dirs": [str(self.media)], "checkpoint_path": "relative.json"},
+            {"read_only": False, "allow_read_dirs": [str(self.media)], "checkpoint_path": "/"},
+        ):
+            with self.assertRaises(ValueError):
+                remote_turn_files.validate_config(bad)
+
+        srv = remote_turn_files.TurnFilesServer({
+            "read_only": False,
+            "checkpoint_path": str(self.cp),
+            "allow_read_dirs": [str(self.media)],
+        })
+        # Reject NaN / Infinity (allow_nan=False)
+        with self.assertRaises(ValueError):
+            srv.call("turn_write_checkpoint", {"content": '{"x": NaN}'})
+        # Reject when indent-normalized JSON exceeds MAX_CHECKPOINT_BYTES even if compact input is smaller
+        compact = json.dumps({f"k{i}": i for i in range(30000)}, separators=(",", ":"))
+        self.assertLessEqual(len(compact.encode("utf-8")), remote_turn_files.MAX_CHECKPOINT_BYTES)
+        with self.assertRaises(ValueError):
+            srv.call("turn_write_checkpoint", {"content": compact})
+
+        # _list_dir enforces MAX_OUTPUT_BYTES pagination
+        big_dir = self.media / "many"
+        big_dir.mkdir()
+        for i in range(40):
+            (big_dir / f"entry_{i:02d}_{'x' * 150}.txt").write_text("a", encoding="utf-8")
+        with mock.patch.object(remote_turn_files, "MAX_OUTPUT_BYTES", 1024):
+            listed = srv.call("turn_list_dir", {"path": str(big_dir), "limit": 100})
+            self.assertLess(len(listed["entries"]), 40)
+            self.assertIsNotNone(listed["next_offset"])
+            self.assertFalse(listed["truncated"])
 
 
 if __name__ == "__main__":

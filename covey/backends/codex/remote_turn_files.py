@@ -14,6 +14,7 @@ SERVER_INFO = {"name": "bridge-turn-files", "version": "1.0"}
 MAX_READ_BYTES = 4 * 1024 * 1024
 MAX_OUTPUT_BYTES = 48 * 1024
 MAX_CHECKPOINT_BYTES = 512 * 1024
+MAX_DIR_ENTRIES = 10_000
 
 READ_TOOLS = [
     {
@@ -73,8 +74,22 @@ WRITE_CHECKPOINT_TOOL = {
 }
 
 
+def _validate_abs_nonroot(raw_path: str | Path, label: str) -> Path:
+    text = str(raw_path).strip()
+    if not text:
+        raise ValueError(f"{label} must be a non-empty path")
+    candidate = Path(text)
+    if not candidate.is_absolute():
+        raise ValueError(f"{label} must be an absolute path")
+    if ".." in candidate.parts:
+        raise ValueError(f"{label} must not contain parent traversal")
+    if len(candidate.parts) <= 1 or not candidate.name:
+        raise ValueError(f"{label} must not be the filesystem root")
+    return candidate
+
+
 def validate_config(raw: Any) -> dict[str, Any]:
-    """Validate turn-files config strictly (fail-closed on missing or mistyped fields)."""
+    """Validate turn-files config strictly (fail-closed on missing, relative, root, or symlink paths)."""
     if not isinstance(raw, dict):
         raise ValueError("turn-files config must be a JSON object")
     read_only = raw.get("read_only")
@@ -85,16 +100,43 @@ def validate_config(raw: Any) -> dict[str, Any]:
         isinstance(p, (str, Path)) and str(p).strip() for p in allow_read_dirs
     ):
         raise ValueError("turn-files config requires list[str] allow_read_dirs")
-    checkpoint_path = raw.get("checkpoint_path", "")
-    if checkpoint_path is None:
+    raw_dirs_in = raw.get("allow_read_raw_dirs")
+    raw_dirs: list[Path] = []
+    dirs: list[Path] = []
+    for idx, item in enumerate(allow_read_dirs):
+        raw_dir = _validate_abs_nonroot(
+            raw_dirs_in[idx] if isinstance(raw_dirs_in, list) and idx < len(raw_dirs_in) else item,
+            "allow_read_dirs entry",
+        )
+        if raw_dir.is_symlink():
+            raise ValueError("Refusing symlink directory in allow_read_dirs")
+        resolved = raw_dir.resolve(strict=False)
+        if len(resolved.parts) <= 1:
+            raise ValueError("allow_read_dirs entry must not resolve to filesystem root")
+        raw_dirs.append(raw_dir)
+        dirs.append(resolved)
+
+    checkpoint_in = raw.get("checkpoint_raw") if raw.get("checkpoint_raw") is not None else raw.get("checkpoint_path", "")
+    if checkpoint_in is None or (isinstance(checkpoint_in, str) and not checkpoint_in.strip()):
         checkpoint = None
-    elif isinstance(checkpoint_path, (str, Path)):
-        text = str(checkpoint_path).strip()
-        checkpoint = Path(text).resolve(strict=False) if text else None
+        checkpoint_raw = None
+    elif isinstance(checkpoint_in, (str, Path)):
+        checkpoint_raw = _validate_abs_nonroot(checkpoint_in, "checkpoint_path")
+        if checkpoint_raw.is_symlink():
+            raise ValueError("Refusing symlink checkpoint_path")
+        parent_resolved = checkpoint_raw.parent.resolve(strict=False)
+        checkpoint = parent_resolved / checkpoint_raw.name
+        if checkpoint.is_symlink():
+            raise ValueError("Refusing symlink checkpoint_path")
     else:
         raise ValueError("turn-files config checkpoint_path must be a string")
-    dirs = [Path(p).resolve(strict=False) for p in allow_read_dirs]
-    return {"read_only": read_only, "checkpoint_path": checkpoint, "allow_read_dirs": dirs}
+    return {
+        "read_only": read_only,
+        "checkpoint_path": checkpoint,
+        "checkpoint_raw": checkpoint_raw,
+        "allow_read_dirs": dirs,
+        "allow_read_raw_dirs": raw_dirs,
+    }
 
 
 def load_config(path: str | Path) -> dict[str, Any]:
@@ -109,7 +151,9 @@ class TurnFilesServer:
         self.config = validate_config(config)
         self.read_only: bool = self.config["read_only"]
         self.checkpoint_path: Path | None = self.config["checkpoint_path"]
+        self.checkpoint_raw: Path | None = self.config["checkpoint_raw"]
         self.allow_read_dirs: list[Path] = self.config["allow_read_dirs"]
+        self.allow_read_raw_dirs: list[Path] = self.config["allow_read_raw_dirs"]
 
     def tools(self) -> list[dict[str, Any]]:
         if not self.read_only and self.checkpoint_path is not None:
@@ -139,21 +183,26 @@ class TurnFilesServer:
     def _open_allowed(self, raw_path: Any, *, directory: bool) -> tuple[int, str]:
         if not isinstance(raw_path, str) or not raw_path.strip() or len(raw_path) > 4096:
             raise ValueError("path must be a non-empty string")
-        candidate = Path(raw_path).expanduser()
+        candidate = Path(raw_path)
         if not candidate.is_absolute():
             raise ValueError("path must be an absolute whitelisted path")
         if ".." in candidate.parts:
             raise ValueError("Parent traversal is not allowed")
-        resolved = candidate.resolve(strict=False)
-        if not directory and self.checkpoint_path is not None and resolved == self.checkpoint_path:
-            parent = self.checkpoint_path.parent
-            return self._open_under_root(parent, Path(self.checkpoint_path.name), directory=False)
-        for root in self.allow_read_dirs:
-            try:
-                rel = resolved.relative_to(root)
-            except ValueError:
-                continue
-            return self._open_under_root(root, rel, directory=directory)
+        if not directory and self.checkpoint_path is not None:
+            if candidate == self.checkpoint_path or (self.checkpoint_raw is not None and candidate == self.checkpoint_raw):
+                if (self.checkpoint_raw is not None and self.checkpoint_raw.is_symlink()) or self.checkpoint_path.is_symlink():
+                    raise ValueError("Refusing to read through a symlink checkpoint path")
+                return self._open_under_root(self.checkpoint_path.parent, Path(self.checkpoint_path.name), directory=False)
+        for root_resolved, root_raw in zip(self.allow_read_dirs, self.allow_read_raw_dirs):
+            rel: Path | None = None
+            for base in (root_resolved, root_raw):
+                try:
+                    rel = candidate.relative_to(base)
+                    break
+                except ValueError:
+                    continue
+            if rel is not None:
+                return self._open_under_root(root_resolved, rel, directory=directory)
         raise ValueError("路径不在本轮白名单目录内（仅允许读取 incoming_media、remote-pull、handoff 或当前检查点）")
 
     def _read_file(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -196,15 +245,20 @@ class TurnFilesServer:
     def _list_dir(self, args: dict[str, Any]) -> dict[str, Any]:
         offset = args.get("offset", 0)
         limit = args.get("limit", 100)
-        if type(offset) is not int or not 0 <= offset <= 10000:
+        if type(offset) is not int or not 0 <= offset <= MAX_DIR_ENTRIES:
             raise ValueError("Invalid offset")
         if type(limit) is not int or not 1 <= limit <= 200:
             raise ValueError("Invalid limit")
         fd, shown = self._open_allowed(args.get("path"), directory=True)
+        rows: list[dict[str, str]] = []
+        truncated = False
         try:
             with os.scandir(fd) as entries:
-                rows = [
-                    {
+                for entry in entries:
+                    if len(rows) >= MAX_DIR_ENTRIES:
+                        truncated = True
+                        break
+                    rows.append({
                         "name": entry.name,
                         "type": (
                             "symlink" if entry.is_symlink()
@@ -212,18 +266,26 @@ class TurnFilesServer:
                             else "file" if entry.is_file(follow_symlinks=False)
                             else "special"
                         ),
-                    }
-                    for entry in entries
-                ]
+                    })
         finally:
             os.close(fd)
         rows.sort(key=lambda item: item["name"])
-        page = rows[offset:offset + limit]
+        page: list[dict[str, str]] = []
+        used = 0
+        for row in rows[offset:offset + limit]:
+            size = len(json.dumps(row, ensure_ascii=False).encode("utf-8")) + 2
+            if used + size > MAX_OUTPUT_BYTES:
+                if not page:
+                    raise ValueError("Single directory entry exceeds output limit")
+                break
+            page.append(row)
+            used += size
         end = offset + len(page)
         return {
             "path": shown,
             "entries": page,
             "total": len(rows),
+            "truncated": truncated,
             "next_offset": end if end < len(rows) else None,
         }
 
@@ -236,19 +298,39 @@ class TurnFilesServer:
         encoded = content.encode("utf-8")
         if len(encoded) > MAX_CHECKPOINT_BYTES:
             raise ValueError("Checkpoint exceeds 512 KiB limit")
-        parsed = json.loads(content)
+        try:
+            parsed = json.loads(content)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f"Invalid checkpoint JSON: {type(exc).__name__}") from None
         if not isinstance(parsed, dict):
             raise ValueError("Checkpoint content must be a JSON object")
+        try:
+            normalized = json.dumps(parsed, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f"Invalid checkpoint JSON: {type(exc).__name__}") from None
+        normalized_bytes = normalized.encode("utf-8")
+        if len(normalized_bytes) > MAX_CHECKPOINT_BYTES:
+            raise ValueError("Checkpoint exceeds 512 KiB limit")
         dest = self.checkpoint_path
+        if (self.checkpoint_raw is not None and self.checkpoint_raw.is_symlink()) or dest.is_symlink():
+            raise ValueError("Refusing to write through a symlink checkpoint path")
+        if self.checkpoint_raw is not None and self.checkpoint_raw.parent.resolve(strict=False) != dest.parent:
+            raise ValueError("Checkpoint parent path changed")
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.is_symlink():
             raise ValueError("Refusing to write through a symlink checkpoint path")
-        normalized = json.dumps(parsed, ensure_ascii=False, indent=2) + "\n"
         tmp_fd, tmp_name = tempfile.mkstemp(prefix=".cp-", suffix=".tmp", dir=str(dest.parent))
         try:
-            with os.fdopen(tmp_fd, "w", encoding="utf-8") as handle:
+            try:
+                handle = os.fdopen(tmp_fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(tmp_fd)
+                raise
+            with handle:
                 handle.write(normalized)
             os.chmod(tmp_name, 0o600)
+            if (self.checkpoint_raw is not None and self.checkpoint_raw.is_symlink()) or dest.is_symlink():
+                raise ValueError("Refusing to write through a symlink checkpoint path")
             os.replace(tmp_name, dest)
         except BaseException:
             try:
@@ -256,7 +338,7 @@ class TurnFilesServer:
             except OSError:
                 pass
             raise
-        return {"ok": True, "path": str(dest), "bytes": len(normalized.encode("utf-8"))}
+        return {"ok": True, "path": str(dest), "bytes": len(normalized_bytes)}
 
     def call(self, name: Any, args: Any) -> dict[str, Any]:
         if not isinstance(args, dict):

@@ -65,7 +65,7 @@ def agent_messages(items) -> dict:
             and isinstance(item.get("text"), str)}
 
 
-def summarize(ctx, session_id, prompt, env, *, cancel=None, seconds=SUMMARY_SECONDS):
+def summarize(ctx, session_id, prompt, env, *, cancel=None, seconds=SUMMARY_SECONDS, extra_flags=()):
     """(summary text, outcome words) from an ephemeral fork of ``session_id`` run in ``ctx`` (the old binding's workdir,
     model and budget) with ``env`` (a HandoffHome's)."""
     if not isinstance(session_id, str) or not UUID_RE.fullmatch(session_id):
@@ -79,8 +79,9 @@ def summarize(ctx, session_id, prompt, env, *, cancel=None, seconds=SUMMARY_SECO
             raise subprocess.TimeoutExpired("codex app-server", seconds)
         return remaining
 
+    all_flags = tuple(dict.fromkeys((*FLAGS, *extra_flags))) if extra_flags else FLAGS
     try:
-        rpc = AppServer([*ctx.backend_cmd, "app-server", "--stdio", *[part for flag in FLAGS for part in ("-c", flag)]],
+        rpc = AppServer([*ctx.backend_cmd, "app-server", "--stdio", *[part for flag in all_flags for part in ("-c", flag)]],
                         ctx.workdir, env)
         rpc.request("initialize", {"clientInfo": {"name": "feishu_bridge", "version": "1.0"},
                                    "capabilities": {"experimentalApi": True}}, timeout=left())

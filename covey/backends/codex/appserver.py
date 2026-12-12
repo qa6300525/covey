@@ -190,14 +190,15 @@ QUESTION_FLAG = "features.default_mode_request_user_input=true"
 PROXY_FLAGS = (QUESTION_FLAG, "features.memories=false", "memories.generate_memories=false", "memories.use_memories=false")
 
 
-def server_flags(ctx) -> list:
+def server_flags(ctx, *, remote: bool = False) -> list:
     """The app server's -c switches after its thread limit: the non-blocking question on, as before; a remote-execution
-    turn's (remote_exec.remote_server_flags): all local tools, browser, hooks, plugins, memories and apps off; a CONSULT
-    turn's (backends/codex/consult.py FLAGS) instead: apps, plugins, memories, hooks and the question off; a READ, LOOK
-    or LEAD turn's (READING_FLAGS): apps, plugins, memories and hooks off, the question on; a 代答 turn's or a gateway
-    model's turn's (``PROXY_FLAGS``, ``options["model_provider"]``): the question on and Codex's memories neither read
-    into the turn nor made by this server (T1167)."""
-    if remote_exec.remote_target(ctx) is not None:
+    turn's (``remote=True``, ``remote_exec.remote_server_flags``): all local tools, browser, hooks, plugins, memories
+    and apps off without re-reading disk config; a CONSULT turn's (backends/codex/consult.py FLAGS) instead: apps,
+    plugins, memories, hooks and the question off; a READ, LOOK or LEAD turn's (READING_FLAGS): apps, plugins, memories
+    and hooks off, the question on; a 代答 turn's or a gateway model's turn's (``PROXY_FLAGS``,
+    ``options["model_provider"]``): the question on and Codex's memories neither read into the turn nor made by this
+    server (T1167)."""
+    if remote:
         return remote_exec.remote_server_flags(ctx)
     limit = ctx.options.get(TOOL_LIMIT)
     flags = (consult.FLAGS if limit == CONSULT else consult.READING_FLAGS if limit in (READ, LOOK, LEAD)
@@ -216,7 +217,7 @@ def image_paths(ctx, attachments):
 
 def start_turn(rpc, request, ctx, prompt, session_id, *, remote: bool = False):
     """Start the turn on the thread and check that both identities are the ones asked for."""
-    read_only_policy = remote or ctx.options.get(TOOL_LIMIT) in READ_ONLY or remote_exec.remote_target(ctx) is not None
+    read_only_policy = remote or ctx.options.get(TOOL_LIMIT) in READ_ONLY
     reply = rpc.request(
         "turn/start",
         {
@@ -285,7 +286,14 @@ def run_appserver(request, env, *, remote_files=None):
     try:
         # Bound before anything can fail, so that finally closes the server.
         # Pre-prompt thread initialization is side-effect-free: retry transient cold-start connection hiccups in-turn.
-        argv = [*ctx.backend_cmd, "app-server", "--stdio", "-c", "agents.max_threads=4", *server_flags(ctx)]
+        argv = [
+            *ctx.backend_cmd,
+            "app-server",
+            "--stdio",
+            "-c",
+            "agents.max_threads=4",
+            *server_flags(ctx, remote=remote_files is not None),
+        ]
         open_attempts = 0
         while True:
             rpc = AppServer(argv, ctx.workdir, env, **({"ctx": ctx} if device_of(ctx) else {}))

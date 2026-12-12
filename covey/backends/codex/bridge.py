@@ -86,12 +86,14 @@ class CodexBackend(BackendRuntime):
         return sandbox_mode(ctx)
 
     def start_refusal(self, ctx: BridgeContext):
-        """Refuse start when a remote target's config is invalid, Codex is unsupported, CLI gate fails, or node is offline."""
+        """Refuse start when a remote target's config is invalid, CONSULT is requested, Codex is unsupported, CLI gate fails, or node is offline."""
         target, config_error = remote_exec.remote_resolution(ctx)
         if config_error:
             return ("workdir_missing", config_error, 0.0)
         if target is None:
             return None
+        if (ctx.options or {}).get(TOOL_LIMIT) == CONSULT:
+            return ("workdir_missing", "远端执行话题暂不支持协作咨询（CONSULT），拒绝回退本机执行。", 0.0)
         refused = exec_targets.harness_refusal(target, "codex")
         if refused:
             return ("workdir_missing", refused, 0.0)
@@ -109,13 +111,17 @@ class CodexBackend(BackendRuntime):
         # backends/codex/turn.py codex_failure_code tells apart. ask_once: backends/codex/judge.py.
         # system_instructions: an ordinary topic's rules as the thread's developer instructions, the turn's context in a
         # file of the topic and the owner's words alone as the message (app/runs.py, backends/codex/appserver.py).
-        # Remote-execution turns run under read-only sandbox without local workspace_reader, so turn context is inlined
-        # (system_instructions=False).
+        # Remote-execution turns disable collab (matching device topics, no fallback to host ConsultHome) and inline
+        # turn context (system_instructions=False).
         target, config_error = remote_exec.remote_resolution(ctx)
         is_remote = target is not None or bool(config_error)
-        return for_device(HarnessCapabilities(questions=True, steering=True, native_fork=True, turn_export=True,
-                                              bridge_tools=True, read_only=True, collab=True, rate_limit_retry=True,
-                                              fault_retry=True, ask_once=True, system_instructions=not is_remote), ctx)
+        base = HarnessCapabilities(questions=True, steering=True, native_fork=True, turn_export=True,
+                                   bridge_tools=True, read_only=True, collab=True,
+                                   rate_limit_retry=True, fault_retry=True, ask_once=True,
+                                   system_instructions=True)
+        if is_remote:
+            base = dataclasses.replace(base, collab=False, system_instructions=False)
+        return for_device(base, ctx)
 
     def ask_once(self, ctx, system, data, *, heavy=False, limit, cwd=None):
         """One question to Codex and nothing else (backends/codex/judge.py): the answer's text, or AskFailed."""
@@ -154,6 +160,8 @@ class CodexBackend(BackendRuntime):
         if config_error:
             raise remote_exec.RemoteConfigError(config_error)
         if target is not None:
+            if limit == CONSULT:
+                raise remote_exec.RemoteConfigError("远端执行话题暂不支持协作咨询（CONSULT），拒绝回退本机执行。")
             refused = exec_targets.harness_refusal(target, "codex")
             if refused:
                 raise remote_exec.RemoteConfigError(refused)
@@ -213,15 +221,30 @@ class CodexBackend(BackendRuntime):
         gateway = gateways.for_model("codex", ctx.model)
         try:
             base_env = child_process_env(ctx.workdir)
-            if remote_exec.remote_target(ctx) is not None:
+            target, config_error = remote_exec.remote_resolution(ctx)
+            if config_error:
+                return "", "远端执行配置异常，已拒绝交接摘要"
+            extra_flags: tuple[str, ...] = ()
+            if target is not None:
+                refused = exec_targets.harness_refusal(target, "codex")
+                if refused:
+                    return "", "远端执行不支持 Codex，已拒绝交接摘要"
+                cli_err = remote_exec.check_cli_gate(getattr(ctx, "backend_cmd", None), env=base_env)
+                if cli_err:
+                    return "", "Codex CLI 门禁未通过，已拒绝交接摘要"
                 remote_home = remote_exec.prepare_remote_home(ctx.state_dir, base_env)
                 base_env = {**base_env, "CODEX_HOME": str(remote_home)}
+                extra_flags = remote_exec.remote_handoff_flags()
             with HandoffHome(ctx.state_dir, base_env) as env:
                 if gateway is None:
+                    if extra_flags:
+                        return summarize(ctx, session_id, prompt, env, cancel=cancel, extra_flags=extra_flags)
                     return summarize(ctx, session_id, prompt, env, cancel=cancel)
                 gateway_models.check(ctx, gateway, self.account_models(ctx))
                 with turn_relay(RunRequest(ctx, prompt), gateway, ctx.state_dir) as relay:
                     ctx, env = gateway_models.bind(ctx, gateway, env, relay.base_url)
+                    if extra_flags:
+                        return summarize(ctx, session_id, prompt, env, cancel=cancel, extra_flags=extra_flags)
                     return summarize(ctx, session_id, prompt, env, cancel=cancel)
         except ValueError as exc:  # A gateway model's catalog or budget, in the owner's words: their first sentence.
             return "", "出错（" + str(exc).split("；")[0].split("。")[0][:60] + "）"
@@ -231,11 +254,11 @@ class CodexBackend(BackendRuntime):
     def export_turn(self, ctx, session_id, since, until):
         """The turn's requests and responses from Codex's rollouts (backends/codex/export.py)."""
         from covey.backends.codex.export import export_turn
-        if remote_exec.remote_target(ctx) is not None:
-            remote_sessions = remote_exec.remote_rollout_dir(ctx.state_dir)
-            found = export_turn(ctx, session_id, since, until, remote_sessions)
-            if found is not None:
-                return found
+        target, config_error = remote_exec.remote_resolution(ctx)
+        if config_error:
+            return None
+        if target is not None:
+            return export_turn(ctx, session_id, since, until, remote_exec.remote_rollout_dir(ctx.state_dir))
         return export_turn(ctx, session_id, since, until, self.rollout_dir())
 
     def rollout_dir(self):
