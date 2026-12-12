@@ -1062,28 +1062,35 @@ def plan_start(env, args, settings):
     if isinstance(found, str):
         return found
     base = found["base"]
+    from covey.core import exec_targets
     named = arg_text(args.get("workspace"))
+    raw_ws = ""
+    is_remote_ws = False
     if named:
         config = load_config(Path(env.state_dir), base.default_workdir)
-        refused = device_refusal(named, str(config["workspaces"].get(named, "")))
+        raw_ws = str(config["workspaces"].get(named, ""))
+        refused = device_refusal(named, raw_ws)
         if refused:
             return refused
+        if raw_ws:
+            target, cfg_err = exec_targets.resolve(raw_ws)
+            if cfg_err:
+                return cfg_err
+            is_remote_ws = target is not None
     try:
-        repos = declared_repos(env.state_dir, args.get("repos"), workspace="" if args.get("_scheduled") is True else named)
+        repos = declared_repos(env.state_dir, args.get("repos"), workspace="" if (args.get("_scheduled") is True or is_remote_ws) else named)
     except ValueError as exc:
         return f"没有开话题：{exc}"
     from covey.app.launch.launch_submit import home_binding
     workspace, home = home_binding(base)
     workdir = str(home.workdir)
     home_start = True
-    if args.get("_scheduled") is True and named:
-        config = load_config(Path(env.state_dir), base.default_workdir)
-        raw_ws = config["workspaces"].get(named)
-        if raw_ws and not device_refusal(named, str(raw_ws)):
-            workspace, workdir, home_start = named, str(raw_ws), False
+    if (args.get("_scheduled") is True or is_remote_ws) and named and raw_ws:
+        workspace, workdir, home_start = named, raw_ws, False
     from covey.app.launch.launch import check_execution_target
+    run_mode = (arg_text(args.get("run_mode")) or getattr(defaults, "run_mode", "") or "direct") if is_remote_ws else "direct"
     try:
-        check_execution_target(workdir, found["harness"], "direct")
+        check_execution_target(workdir, found["harness"], run_mode)
     except ValueError as exc:
         return str(exc)
     plan = {"harness": found["harness"], "model": found["model"], "model_key": found["model_key"],

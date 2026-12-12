@@ -385,7 +385,7 @@ export function sendQuiet(qc: QueryClient, body: OutboxRequest): void {
 }
 
 /** 发一条操作并等回执；只读 plugin_op 走 POST /api/outbox?wait=5 一跳直返，旧服务端回 state='new' 自动回落轮询 */
-export async function sendOp(body: OutboxRequest, qc: QueryClient, onSent?: () => void, gone?: () => boolean, ms?: number): Promise<OpResult> {
+export async function sendOp(body: OutboxRequest, qc: QueryClient, onSent?: () => void, gone?: () => boolean, ms?: number, peer?: string): Promise<OpResult> {
   const preCtx = depsFor(qc, body);
   const op: PendingOp | null = registerPendingOp(qc, body, 'sending');
   const waitSec: number = isReadPluginOp(body)
@@ -393,7 +393,7 @@ export async function sendOp(body: OutboxRequest, qc: QueryClient, onSent?: () =
     : 0;
   let posted: OutboxResponse;
   try {
-    posted = await postOutbox(body, waitSec);
+    posted = await postOutbox(body, waitSec, peer);
   } catch (e) {
     const msg: string = errorText(e);
     const status: number | undefined = httpStatusOf(e);

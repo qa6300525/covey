@@ -3,7 +3,8 @@ import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import type { LaunchData, LaunchModel, LaunchPayload, LaunchWorkspace, SayFile, SettingsOption, SnapshotResponse } from '@shared/api.interface';
-import { newOpId, SNAPSHOT_KEY, useSettings } from '@client/src/hooks/use-workbench';
+import { nodeSyncStatus, type PeerInfo } from '@client/src/api/peer';
+import { newOpId, SNAPSHOT_KEY, usePeers, usePeerSettings, useSettings, useSnapshot } from '@client/src/hooks/use-workbench';
 import { pref, setPref } from './lib';
 import { formatModelName, formatModelOptions } from './modelName';
 import { isRepoMode, launchPayload } from './launchRepos';
@@ -64,7 +65,7 @@ export function pickModel(d: LaunchData, sel: Sel, key: string): Sel {
 export function remoteHarnessesOf(ws: LaunchWorkspace | undefined): string[] {
   if (!ws?.exec_node) return [];
   if (Array.isArray(ws.harnesses)) return ws.harnesses;
-  return ['agy', 'claude'];
+  return ['agy', 'claude', 'codex'];
 }
 
 /** 规则 4：换工作区 */
@@ -106,10 +107,11 @@ export function summaryTags(d: LaunchData, sel: Sel): string[] {
 /* ---------- 选择的状态：没动过就跟着快照的 preselect，动过就保留到发出；A、B 两处共用 ---------- */
 interface Store {
   touched: Sel | null;
+  peerUrl: string | null;
   mode: 'butler' | 'new';
   open: boolean;
 }
-let store: Store = { touched: null, mode: pref('launch_mode', 'butler') === 'new' ? 'new' : 'butler', open: false };
+let store: Store = { touched: null, peerUrl: null, mode: pref('launch_mode', 'butler') === 'new' ? 'new' : 'butler', open: false };
 const listeners = new Set<() => void>();
 const put = (p: Partial<Store>): void => {
   store = { ...store, ...p };
@@ -132,6 +134,15 @@ export function openNewTopicMode(): void {
 
 /** late：等满了 Covey 还没回音（不是失败：操作还在发件箱里，Covey 回来会照开；说法同 opWords，P1-C2） */
 type Phase = 'idle' | 'sending' | 'done' | 'failed' | 'late';
+export interface LaunchNodeOption {
+  key: string;
+  peerUrl: string | null;
+  label: string;
+  isPeer: boolean;
+  online: boolean;
+  statusLabel: string;
+  statusDetail: string;
+}
 export interface LaunchBox {
   data: LaunchData;
   sel: Sel;
@@ -142,6 +153,11 @@ export interface LaunchBox {
   edit: (f: (d: LaunchData, s: Sel) => Sel) => void;
   phase: Phase;
   message: string;
+  /** 多节点工作台：当前所选目标机器（null 为主节点）与可选机器清单 */
+  peerUrl?: string | null;
+  nodes?: LaunchNodeOption[];
+  selectedNodeKey?: string;
+  selectNode?: (peerUrl: string | null) => void;
   /** 所选远端执行目标离线或状态未确认时阻止发送的提示 */
   executionBlocked?: string;
   /** 发出；done 时调用 onDone（清输入框）；之后等话题出现在快照里再跳过去 */
@@ -151,6 +167,9 @@ export interface LaunchBox {
 /** 页面用的开新话题：没有 launch 块（旧 Covey）是 null；传 projectKey 时直接归属到该专项 */
 export function useLaunchBox(projectKey?: string | null): LaunchBox | null {
   const { data: settings } = useSettings();
+  const peers: PeerInfo[] = usePeers();
+  const { data: peerSettings } = usePeerSettings();
+  const { data: snap } = useSnapshot();
   const st: Store = useStore();
   const qc = useQueryClient();
   const nav = useNavigate();
@@ -163,18 +182,58 @@ export function useLaunchBox(projectKey?: string | null): LaunchBox | null {
       alive.current = false;
     };
   }, []);
-  const data: LaunchData | undefined = settings?.data?.launch;
-  if (!data) return null;
+  const localData: LaunchData | undefined = settings?.data?.launch;
+  if (!localData) return null;
+  const activePeerUrl: string | null = st.peerUrl && peers.some((p) => p.url === st.peerUrl) ? st.peerUrl : null;
+  const peerLaunch: LaunchData | undefined = activePeerUrl ? peerSettings?.[activePeerUrl]?.data?.launch : undefined;
+  const data: LaunchData = peerLaunch ?? localData;
+  const nodes: LaunchNodeOption[] = peers.length
+    ? [
+        (() => {
+          const stLocal = nodeSyncStatus((snap as (SnapshotResponse & { local_synced_at?: string }) | undefined)?.local_synced_at ?? snap?.synced_at);
+          return {
+            key: 'local',
+            peerUrl: null,
+            label: '主节点（本机）',
+            isPeer: false,
+            online: stLocal.online,
+            statusLabel: stLocal.label,
+            statusDetail: stLocal.detail,
+          };
+        })(),
+        ...peers.map((p) => {
+          const stPeer = nodeSyncStatus(p.last_sync);
+          return {
+            key: p.url,
+            peerUrl: p.url,
+            label: p.label,
+            isPeer: true,
+            online: stPeer.online,
+            statusLabel: stPeer.label,
+            statusDetail: stPeer.detail,
+          };
+        }),
+      ]
+    : [];
+  const selectedNodeKey: string = activePeerUrl ?? 'local';
+  const selectNode = (peerUrl: string | null): void => {
+    put({ peerUrl, touched: null });
+    setMessage('');
+    setPhase('idle');
+  };
   const kept: Sel | null = st.touched && modelOf(data, st.touched.model) ? st.touched : null;
   const rawSel: Sel = kept ?? data.preselect;
   const workspace: LaunchWorkspace | undefined = rawSel.workspace ? workspaceOf(data, rawSel.workspace) : undefined;
-  const execNode: string | undefined = workspace?.exec_node;
-  const executionBlocked: string | undefined = execNode && !workspace?.exec_online
-    ? `远端 · ${execNode} ${workspace?.exec_online === false ? '已离线，请启动执行端' : '状态未确认，请稍后重试'}`
+  const execNode: string | undefined = !activePeerUrl ? workspace?.exec_node : undefined;
+  const peerBlocked: string | undefined = activePeerUrl && !peerLaunch
+    ? `节点「${peers.find((p) => p.url === activePeerUrl)?.label ?? activePeerUrl}」尚未同步配置，请稍后重试`
     : undefined;
+  const executionBlocked: string | undefined = peerBlocked ?? (execNode && !workspace?.exec_online
+    ? `远端 · ${execNode} ${workspace?.exec_online === false ? '已离线，请启动执行端' : '状态未确认，请稍后重试'}`
+    : undefined);
   const sel: Sel = execNode && rawSel.workspace ? pickWorkspace(data, rawSel, rawSel.workspace) : rawSel;
   const edit = (f: (d: LaunchData, s: Sel) => Sel): void => put({ touched: f(data, sel) });
-  const targetProject: string | undefined = projectKey && data.supports_project ? projectKey : undefined;
+  const targetProject: string | undefined = !activePeerUrl && projectKey && data.supports_project ? projectKey : undefined;
   const send = (text: string, onDone: () => void, files: SayFile[] = []): void => {
     const value: string = text.trim();
     if (!value || phase === 'sending' || executionBlocked) return;
@@ -205,7 +264,7 @@ export function useLaunchBox(projectKey?: string | null): LaunchBox | null {
         }
       };
       // 开话题要先取回附件，回执可能比别的操作慢：多等一会（2 分钟），等满了也不算失败
-      const r: OpResult = await sendOp({ op_id: newOpId(), kind: 'launch', payload: { ...payload } }, qc, undefined, () => !alive.current, 120000);
+      const r: OpResult = await sendOp({ op_id: newOpId(), kind: 'launch', payload: { ...payload } }, qc, undefined, () => !alive.current, 120000, activePeerUrl ?? undefined);
       if (r.phase === 'unsent' || r.phase === 'failed') {
         show('failed', opWords(r.phase, r.message));
         return;
@@ -268,6 +327,10 @@ export function useLaunchBox(projectKey?: string | null): LaunchBox | null {
     edit,
     phase,
     message,
+    peerUrl: activePeerUrl,
+    nodes,
+    selectedNodeKey,
+    selectNode,
     executionBlocked,
     send,
   };

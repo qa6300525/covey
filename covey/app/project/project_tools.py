@@ -938,11 +938,57 @@ def project_ask_butler(env, request):
     )
 
 
+def _ts_of(value) -> float:
+    from covey.core.state import epoch_seconds
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return float(epoch_seconds(value) or 0.0)
+
+
+def _goal_change_authorized(env, state: Path, record: dict, request, locked_at: float) -> bool:
+    """Whether updating an already-written ``lead_goal`` in a later turn is backed by a newer owner message or owner answer."""
+    from covey.core import board_read
+    from covey.core.jobs import find_job_record
+    from covey.core.state import read_json
+
+    job = find_job_record(state, str(request.job_key or "")) or {}
+    msg_id = str(job.get("message_id") or "")
+    job_at = _ts_of((job.get("timings") or {}).get("received")) or _ts_of(job.get("created_at")) or float(board_read.ended_at(job) or 0.0)
+    if (project_lead.owner_message(job) or msg_id.startswith("main-")) and (job_at >= locked_at or locked_at <= 0):
+        return True
+    ev_raw = str(request.args.get("evidence") or "").strip()
+    if not ev_raw:
+        return False
+    project_topics = {str(record.get("lead_topic_id") or ""), *(t for t in record.get("threads") or () if isinstance(t, str))}
+    for token in (part.strip() for part in ev_raw.replace("，", ",").replace("；", ",").split(",") if part.strip()):
+        if token.startswith("msg:"):
+            mid = token[4:].strip()
+            found = find_job_record(state, mid) or {}
+            found_at = float(board_read.ended_at(found) or 0.0) or _ts_of(found.get("created_at"))
+            if (found.get("topic_id") in project_topics and project_lead.owner_message(found)
+                    and found_at > locked_at):
+                return True
+        elif token.startswith("ask:"):
+            qtok = token[4:].strip()
+            qpath = state / "questions" / f"{qtok}.json"
+            qrec = read_json(qpath, {}) if qpath.is_file() else {}
+            if not isinstance(qrec, dict):
+                qrec = {}
+            ans_at = _ts_of(qrec.get("answered_at")) or _ts_of(qrec.get("updated_at")) or _ts_of(qrec.get("created_at"))
+            by_party = (qrec.get("answer_by") or {}).get("party") if isinstance(qrec.get("answer_by"), dict) else ""
+            if (qrec.get("topic_id") in project_topics and qrec.get("status") == "answered"
+                    and by_party in ("", "owner") and triage.state(qrec) != triage.ANSWERED and ans_at > locked_at):
+                return True
+    return False
+
+
 def project_goal(env, request):
     """The project's goal as the lead keeps it: the record's ``lead_goal`` {text, at, job}. The record's ``goal`` stays what
-    the project was opened with (the owner's words, or the work it took over), which reads as no goal. With 协作 on also its
-    background, ``lead_background`` {text, at, job} (``background``): one of the two at least."""
-    pid, _ = lead(env, request)
+    the project was opened with (the owner's words, or the work it took over), which reads as no goal. Once written in an
+    earlier turn, changing ``lead_goal`` requires a newer owner turn or explicit ``evidence`` (msg:<id> or ask:<token>).
+    With 协作 on also its background, ``lead_background`` {text, at, job} (``background``): one of the two at least."""
+    pid, record = lead(env, request)
     background = " ".join(str(request.args.get("background") or "").split())[:project_actions.BACKGROUND]
     if background and not turn_source.enabled():
         raise ValueError(BRIEF_OFF)
@@ -952,10 +998,29 @@ def project_goal(env, request):
     tone = reply_check.tone_fix((text, background), check_pressure=False)
     if tone:
         return reply(False, f"没有记下专项目标或背景：{tone}改好再调一次。", refused="tone")
-    stamp = {"at": time.time(), "job": str(request.job_key or "")}
+    state = Path(env.state_dir)
+    job_key = str(request.job_key or "")
+    existing = record.get("lead_goal") if isinstance(record.get("lead_goal"), dict) else None
+    if text and existing and str(existing.get("text") or "").strip():
+        prev_text = str(existing.get("text") or "").strip()
+        if prev_text != text and str(existing.get("job") or "") != job_key:
+            locked_at = float(existing.get("at") or 0.0)
+            if not _goal_change_authorized(env, state, record, request, locked_at):
+                return reply(
+                    False,
+                    "专项的目标已锁定，不能在没有主人新要求的情况下自行修改或扩大范围。"
+                    "若主人已在消息或问题卡中改了要求，请填 evidence（msg:<消息 id> 或 ask:<问题 token>）；"
+                    "若推进中长出了独立的另一件事，请用 project_branch 分出新专项，或先用 project_ask 问主人。",
+                )
+    stamp = {"at": time.time(), "job": job_key}
 
     def change(data):
         if text:
+            prev = data.get("lead_goal")
+            if isinstance(prev, dict) and prev.get("text") and str(prev.get("text") or "").strip() != text:
+                hist = list(data.get("goal_history") or ())
+                hist.append(dict(prev))
+                data["goal_history"] = hist[-20:]
             data["lead_goal"] = {"text": text, **stamp}
         if background:
             data["lead_background"] = {"text": background, **stamp}

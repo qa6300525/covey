@@ -21,11 +21,11 @@ from covey.core.process import device_of
 from covey.core.harness import BackendConfig, BridgeContext, HarnessSpec, RunRequest, RunResult, UUID_RE
 from covey.core.providers import missing_gateway, retired_provider, retired_provider_notice
 from covey.core.state import ensure_private_dir
-from covey.backends.codex import gateway as gateway_models
+from covey.backends.codex import gateway as gateway_models, remote_exec
 from covey.backends.codex.appserver import QUESTION_TOOL, topic_data, run_appserver, sandbox_mode
 from covey.backends.codex.consult import ConsultHome, ReadingHome
 from covey.backends.codex import device_home
-from covey.core import device_access, device_native, devices, topic_repos, topic_wake
+from covey.core import device_access, device_native, devices, exec_targets, topic_repos, topic_wake
 from covey.core.topics import update_repos
 from covey.core.harness import CONSULT, EXTERNAL, LEAD, READ, TOOL_LIMIT
 from covey.backends.gateway.catalog import gateway_relay
@@ -85,23 +85,47 @@ class CodexBackend(BackendRuntime):
     def sandbox(self, ctx: BridgeContext) -> str:
         return sandbox_mode(ctx)
 
+    def start_refusal(self, ctx: BridgeContext):
+        """Refuse start when a remote target's config is invalid, CONSULT is requested, Codex is unsupported, CLI gate fails, or node is offline."""
+        target, config_error = remote_exec.remote_resolution(ctx)
+        if config_error:
+            return ("workdir_missing", config_error, 0.0)
+        if target is None:
+            return None
+        if (getattr(ctx, "options", None) or {}).get(TOOL_LIMIT) == CONSULT:
+            return ("workdir_missing", "远端执行话题暂不支持协作咨询（CONSULT），拒绝回退本机执行。", 0.0)
+        refused = exec_targets.harness_refusal(target, "codex")
+        if refused:
+            return ("workdir_missing", refused, 0.0)
+        cli_err = remote_exec.check_cli_gate(getattr(ctx, "backend_cmd", None))
+        if cli_err:
+            return ("workdir_missing", cli_err, 0.0)
+        ok, reason = exec_targets.probe_online(target)
+        if not ok:
+            return ("workdir_missing", reason, 0.0)
+        return None
+
     def capabilities(self, ctx):
         # consult: a 协作 ask held to CONSULT in a private CODEX_HOME (backends/codex/consult.py; C8 on the installed CLI:
         # tests/test_collab_c8.py, the exec-policy, apps, network and memory checks). retry: what
         # backends/codex/turn.py codex_failure_code tells apart. ask_once: backends/codex/judge.py. question_mode "paused":
         # a request_user_input interrupts the turn, which resumes with the answer. No session_files: nothing here reads a
         # Codex turn's subagents off its rollout (no ``subagent_report``), so no gate needs them (core/gates.py SUBAGENTS).
-        return for_device(HarnessCapabilities(question_mode=gates.PAUSED, question_tool=QUESTION_TOOL, steer=gates.LIVE,
-                                              steer_reads=True, native_fork=True, bridge_tools=True, read_only=True,
-                                              consult=True, retry=frozenset({gates.RATE_LIMITED, gates.SERVER_FAULT}),
-                                              ask_once=True,
-                                              # The bridge rules in a new thread's developerInstructions, kept from its
-                                              # start through compactions (codex-cli 0.172.0, app/memory/rules_sent.py).
-                                              system_rules=gates.START,
-                                              # Its turn's localImage items (backends/codex/appserver.py), no limit known.
-                                              images=(0, 0),
-                                              # backends/codex/handoff.py; quota_source: backends/codex/quota.py
-                                              provides=frozenset({gates.HANDOFF_SUMMARY, gates.QUOTA_SOURCE})), ctx)
+        # Remote-execution turns disable consult (no fallback to host ConsultHome) and inline turn context (system_rules="").
+        target, config_error = remote_exec.remote_resolution(ctx)
+        is_remote = target is not None or bool(config_error)
+        base = HarnessCapabilities(question_mode=gates.PAUSED, question_tool=QUESTION_TOOL, steer=gates.LIVE,
+                                   steer_reads=True, native_fork=True, bridge_tools=True, read_only=True,
+                                   consult=not is_remote, retry=frozenset({gates.RATE_LIMITED, gates.SERVER_FAULT}),
+                                   ask_once=True,
+                                   # The bridge rules in a new thread's developerInstructions, kept from its
+                                   # start through compactions (codex-cli 0.172.0, app/memory/rules_sent.py).
+                                   system_rules="" if is_remote else gates.START,
+                                   # Its turn's localImage items (backends/codex/appserver.py), no limit known.
+                                   images=(0, 0),
+                                   # backends/codex/handoff.py; quota_source: backends/codex/quota.py
+                                   provides=frozenset({gates.HANDOFF_SUMMARY, gates.QUOTA_SOURCE}))
+        return for_device(base, ctx)
 
     @staticmethod
     def quota_source(command):
@@ -232,6 +256,27 @@ class CodexBackend(BackendRuntime):
         if native is not None:  # The topic kept a device (Codex 原生快路): every turn names its environments.
             ctx = dataclasses.replace(ctx, options={**ctx.options, "environments": native["environments"]})
             request = dataclasses.replace(request, context=ctx)
+        target, config_error = remote_exec.remote_resolution(ctx)
+        if config_error:
+            raise remote_exec.RemoteConfigError(config_error)
+        if target is not None:
+            if limit == CONSULT:
+                raise remote_exec.RemoteConfigError("远端执行话题暂不支持协作咨询（CONSULT），拒绝回退本机执行。")
+            refused = exec_targets.harness_refusal(target, "codex")
+            if refused:
+                raise remote_exec.RemoteConfigError(refused)
+            cli_err = remote_exec.check_cli_gate(getattr(ctx, "backend_cmd", None), env=env)
+            if cli_err:
+                raise remote_exec.RemoteConfigError(cli_err)
+            remote_home = remote_exec.prepare_remote_home(ctx.state_dir, env)
+            env = {**env, "CODEX_HOME": str(remote_home)}
+            with remote_exec.RemoteTurnFiles(
+                ctx,
+                target,
+                checkpoint_path=getattr(request.inputs, "checkpoint_path", ""),
+                read_only=remote_exec.remote_read_only(ctx),
+            ) as remote_files:
+                return self._run(request, ctx, env, remote_files=remote_files)
         if limit == CONSULT:
             # A 协作 ask: its app server in a CODEX_HOME of its own (backends/codex/consult.py), for this turn alone.
             with ConsultHome(ctx.state_dir, env) as env:
@@ -299,7 +344,7 @@ class CodexBackend(BackendRuntime):
         except Exception:  # noqa: BLE001 - the topic keeps what it had
             pass
 
-    def _run(self, request, ctx, env):
+    def _run(self, request, ctx, env, *, remote_files=None):
         gateway = gateways.for_model("codex", ctx.model)
         if gateway is None and "/" in str(ctx.model or ""):
             missing = missing_gateway("codex", ctx.model, self.account_models(ctx))
@@ -311,8 +356,8 @@ class CodexBackend(BackendRuntime):
             # Lives exactly as long as this turn; its waits show on the card like Codex's own retries.
             with gateway_relay(request, gateway, ctx.state_dir, "codex", model=bare, effort=ctx.effort, env=env) as (relay, _specs):
                 ctx, env = gateway_models.bind(ctx, gateway, env, relay.base_url)
-                return run_appserver(dataclasses.replace(request, context=ctx), env)
-        return run_appserver(request, env)
+                return run_appserver(dataclasses.replace(request, context=ctx), env, remote_files=remote_files)
+        return run_appserver(request, env, remote_files=remote_files)
 
     def handoff_summary(self, ctx, session_id, prompt, *, cancel=None, run_id=""):
         """(text, outcome) of a handoff summary on an ephemeral fork of ``session_id`` (backends/codex/handoff.py), for
@@ -325,14 +370,33 @@ class CodexBackend(BackendRuntime):
             return "", "原模型的供应商已下线"
         gateway = gateways.for_model("codex", ctx.model)
         try:
-            with HandoffHome(ctx.state_dir, child_process_env(ctx.workdir)) as env:
+            base_env = child_process_env(ctx.workdir)
+            target, config_error = remote_exec.remote_resolution(ctx)
+            if config_error:
+                return "", "远端执行配置异常，已拒绝交接摘要"
+            extra_flags: tuple[str, ...] = ()
+            if target is not None:
+                refused = exec_targets.harness_refusal(target, "codex")
+                if refused:
+                    return "", "远端执行不支持 Codex，已拒绝交接摘要"
+                cli_err = remote_exec.check_cli_gate(getattr(ctx, "backend_cmd", None), env=base_env)
+                if cli_err:
+                    return "", "Codex CLI 门禁未通过，已拒绝交接摘要"
+                remote_home = remote_exec.prepare_remote_home(ctx.state_dir, base_env)
+                base_env = {**base_env, "CODEX_HOME": str(remote_home)}
+                extra_flags = remote_exec.remote_handoff_flags()
+            with HandoffHome(ctx.state_dir, base_env) as env:
                 if gateway is None:
+                    if extra_flags:
+                        return summarize(ctx, session_id, prompt, env, cancel=cancel, extra_flags=extra_flags)
                     return summarize(ctx, session_id, prompt, env, cancel=cancel)
                 gateway_models.check(ctx, gateway, self.account_models(ctx))
                 bare = ctx.model[len(gateway.prefix):]
                 with gateway_relay(RunRequest(ctx, prompt), gateway, ctx.state_dir, "codex",
                                    model=bare, effort=ctx.effort, env=env) as (relay, _specs):
                     ctx, env = gateway_models.bind(ctx, gateway, env, relay.base_url)
+                    if extra_flags:
+                        return summarize(ctx, session_id, prompt, env, cancel=cancel, extra_flags=extra_flags)
                     return summarize(ctx, session_id, prompt, env, cancel=cancel)
         except ValueError as exc:  # A gateway model's catalog or budget, in the owner's words: their first sentence.
             return "", "出错（" + str(exc).split("；")[0].split("。")[0][:60] + "）"
@@ -340,6 +404,14 @@ class CodexBackend(BackendRuntime):
             return "", f"出错（{type(exc).__name__}）"
 
     def prompt_runtime_note(self, ctx: BridgeContext) -> str:
+        target = remote_exec.remote_target(ctx)
+        if target is not None:
+            root = target.remote_root or "远端默认根目录"
+            return (
+                f"远端执行模式（目标机器：{target.node}，远端根目录：{root}）；"
+                "Mac 本机已通过只读沙箱与工具裁剪锁死，所有文件读写与命令执行必须使用 win_exec MCP，"
+                "任务检查点与拉回附件通过 bridge_turn_files MCP 读写。"
+            )
         return f"Codex 沙箱模式：{self.sandbox(ctx)}"
 
     def prompt_notes(self, ctx: BridgeContext) -> tuple[str, ...]:

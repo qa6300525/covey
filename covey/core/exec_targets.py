@@ -21,8 +21,8 @@ SWITCH = "COVEY_EXEC_TARGETS"
 FILE_NAME = "exec_targets.json"
 DEFAULT_TIMEOUT_SECONDS = 660
 PROBE_SECONDS = 3.0
-SUPPORTED_HARNESSES = ("agy", "claude")
-HARNESS_TITLES = {"agy": "Antigravity", "claude": "Claude Code"}
+SUPPORTED_HARNESSES = ("agy", "claude", "codex")
+HARNESS_TITLES = {"agy": "Antigravity", "claude": "Claude Code", "codex": "Codex"}
 _OFF = frozenset({"", "0", "false", "no", "off"})
 _ON = frozenset({"1", "true", "yes", "on"})
 

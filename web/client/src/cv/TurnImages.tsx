@@ -1,6 +1,8 @@
 import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { BookmarkPlus, ChevronLeft, ChevronRight, Download, ExternalLink, ImageOff, RotateCw, X, ZoomIn, ZoomOut } from 'lucide-react';
 import { axiosForBackend } from '@lark-apaas/client-toolkit/utils/getAxiosForBackend';
+import { peerUrlForImage } from '@client/src/api/peer';
+import { peerHeader } from '@client/src/api/workbench';
 import type { TurnImage } from '@shared/api.interface';
 import { Dialog, DialogFullscreenContent } from '@/components/ui/dialog';
 import { RouteCloseGuard } from '@/components/ui/portal';
@@ -27,11 +29,13 @@ const FULL_WAIT_S = 5;
 const FULL_FALLBACK_RETRIES = 2;
 const FULL_FALLBACK_RETRY_MS = 2000;
 
-const fetchImageBlob = (id: string, v: Size): Promise<ImageFetchResult> =>
-  axiosForBackend({
+const fetchImageBlob = (id: string, v: Size): Promise<ImageFetchResult> => {
+  const peerUrl = peerUrlForImage(id);
+  return axiosForBackend({
     url: `/api/images/${encodeURIComponent(id)}`,
     method: 'GET',
     params: v === 'full' ? { v, wait: FULL_WAIT_S } : { v },
+    ...(peerUrl ? { headers: peerHeader(peerUrl) } : {}),
     responseType: 'blob',
   })
     .then((res: { data: unknown; headers?: Record<string, unknown> }): ImageFetchResult => {
@@ -47,6 +51,7 @@ const fetchImageBlob = (id: string, v: Size): Promise<ImageFetchResult> =>
       const wait = status === 429 || status === 503 ? retryAfterMs(err?.response?.headers, 0) : 0;
       return wait > 0 ? { got, retryAfterMs: wait } : { got };
     });
+};
 
 const pool = createImagePool<[string, Size]>({
   limit: KEPT,

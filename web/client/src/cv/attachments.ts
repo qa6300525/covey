@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { UPLOAD_MAX_BYTES, UPLOAD_MAX_FILES, type SayFile } from '@shared/api.interface';
+import { peerUrlForTopic } from '@client/src/api/peer';
 import { uploadDone, uploadPart, uploadStart } from '@client/src/api/workbench';
 import {
   MAX_UPLOAD_CONCURRENCY,
@@ -245,7 +246,8 @@ async function upload(conv: string, key: string, f: File, name: string): Promise
     if (signal.aborted || !blobs.has(key)) return;
     try {
       const mime: string = f.type || 'application/octet-stream';
-      const started = await withRetry(() => uploadStart({ name, mime, size: f.size }, signal), signal);
+      const peerUrl = peerUrlForTopic(conv);
+      const started = await withRetry(() => uploadStart({ name, mime, size: f.size }, signal, peerUrl), signal);
       if (signal.aborted || !blobs.has(key)) return;
       const { id, parts } = started;
       // 每段多大照服务端说的（按请求体上限放大，段数少了请求也少）；旧服务端不说，照 512 KiB
@@ -255,12 +257,12 @@ async function upload(conv: string, key: string, f: File, name: string): Promise
         const [from, to] = partRange(n, each, f.size);
         const data: string = await base64Of(f.slice(from, to));
         if (signal.aborted || !blobs.has(key)) return;
-        await withRetry(() => uploadPart(id, { n, data }, signal), signal);
+        await withRetry(() => uploadPart(id, { n, data }, signal, peerUrl), signal);
         if (signal.aborted || !blobs.has(key)) return;
         patch(conv, key, { progress: (n + 1) / parts });
       }
       if (signal.aborted || !blobs.has(key)) return;
-      const file: SayFile = await withRetry(() => uploadDone(id, signal), signal);
+      const file: SayFile = await withRetry(() => uploadDone(id, signal, peerUrl), signal);
       if (signal.aborted || !blobs.has(key)) return;
       if (mime.startsWith('image/')) sentById.set(file.id, f);
       patch(conv, key, { phase: 'done', progress: 1, file });

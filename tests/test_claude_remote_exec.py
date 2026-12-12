@@ -114,17 +114,17 @@ class ClaudeRemoteExecCoreTest(unittest.TestCase):
         self.assertEqual(claude_argv.REMOTE_MCP_BRIDGE.resolve(), Path(remote_mcp_bridge.__file__).resolve())
 
     def test_supported_harnesses_default_and_per_target_intersection(self) -> None:
-        self.assertEqual(exec_targets.supported_harnesses(), ("agy", "claude"))
+        self.assertEqual(exec_targets.supported_harnesses(), ("agy", "claude", "codex"))
         cfg = self.data_home / "per_target.json"
         cfg.write_text(json.dumps({
-            "both": {"workdir": str(self.workdir), "node": "n1", "relay_config": str(self.web_json)},
+            "all": {"workdir": str(self.workdir), "node": "n1", "relay_config": str(self.web_json)},
             "agy_only": {
                 "workdir": str(self.local_workdir), "node": "n2", "relay_config": str(self.web_json),
-                "harnesses": ["agy", "codex"],
+                "harnesses": ["agy", "pi"],
             },
         }), encoding="utf-8")
         loaded = exec_targets.load({"COVEY_EXEC_TARGETS": str(cfg)})
-        self.assertEqual(exec_targets.supported_harnesses(loaded["both"]), ("agy", "claude"))
+        self.assertEqual(exec_targets.supported_harnesses(loaded["all"]), ("agy", "claude", "codex"))
         self.assertEqual(exec_targets.supported_harnesses(loaded["agy_only"]), ("agy",))
 
     def test_switch_off_regression_leaves_claude_argv_env_and_capabilities_unchanged(self) -> None:
@@ -383,9 +383,10 @@ class ClaudeRemoteExecCoreTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"COVEY_EXEC_TARGETS": str(self.cfg_file)}, clear=False):
             app_launch.check_execution_target(str(self.workdir), "agy", "direct")
             app_launch.check_execution_target(str(self.workdir), "claude", "direct")
-            with self.assertRaises(ValueError) as e_codex:
-                app_launch.check_execution_target(str(self.workdir), "codex", "direct")
-            self.assertIn("Antigravity / Claude Code", str(e_codex.exception))
+            app_launch.check_execution_target(str(self.workdir), "codex", "direct")
+            with self.assertRaises(ValueError) as e_pi:
+                app_launch.check_execution_target(str(self.workdir), "pi", "direct")
+            self.assertIn("Antigravity / Claude Code / Codex", str(e_pi.exception))
             with self.assertRaises(ValueError) as e_wt:
                 app_launch.check_execution_target(str(self.workdir), "claude", "worktree")
             self.assertIn("原目录", str(e_wt.exception))
@@ -449,6 +450,7 @@ class ClaudeRemoteExecCoreTest(unittest.TestCase):
             "agy:g4": {"harness": "agy", "display_name": "G4"},
             "claude:s4": {"harness": "claude", "display_name": "S4"},
             "codex:o5": {"harness": "codex", "display_name": "O5"},
+            "pi:p1": {"harness": "pi", "display_name": "P1"},
         }
         with mock.patch.dict(os.environ, {"COVEY_EXEC_TARGETS": str(self.cfg_file)}, clear=False):
             rec_claude = {"models": models, "selected_model": "claude:s4", "selected_effort": "high"}
@@ -457,7 +459,11 @@ class ClaudeRemoteExecCoreTest(unittest.TestCase):
 
             rec_codex = {"models": models, "selected_model": "codex:o5", "selected_effort": "high"}
             LaunchModelPicker.fit_device(ctx, rec_codex, "build-box")
-            self.assertIn(rec_codex["selected_model"], ("agy:g4", "claude:s4"))
+            self.assertEqual(rec_codex["selected_model"], "codex:o5")
+
+            rec_pi = {"models": models, "selected_model": "pi:p1", "selected_effort": "high"}
+            LaunchModelPicker.fit_device(ctx, rec_pi, "build-box")
+            self.assertIn(rec_pi["selected_model"], ("agy:g4", "claude:s4", "codex:o5"))
 
 
 class ClaudeRemoteGuardHookTest(unittest.TestCase):
@@ -607,7 +613,7 @@ class ReworkRegressionTests(unittest.TestCase):
         return _make_ctx(self.root, self.placeholder)
 
     def test_p1_invalid_or_empty_harnesses_fail_closed(self) -> None:
-        for bad_harnesses in ("agy", [], [123], [""], ["codex"], ["codex", "unknown"]):
+        for bad_harnesses in ("agy", [], [123], [""], ["pi"], ["dsh", "unknown"]):
             env = self._write_cfg({"harnesses": bad_harnesses})
             with mock.patch.dict(os.environ, env, clear=False):
                 loaded = exec_targets.load_result()

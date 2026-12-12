@@ -4,9 +4,10 @@ import { useQueryClient } from '@tanstack/react-query';
 import { BookOpen, ChevronRight, ExternalLink, FolderInput, FolderOutput, Globe, Link2, ListOrdered, MoreHorizontal, NotebookPen, PanelRight, Pencil, Pin, Share2, UserPlus } from 'lucide-react';
 import { toast } from 'sonner';
 import type { BrowserControl, SnapshotProject, SnapshotTopic, TurnView } from '@shared/api.interface';
+import { topicNodeInfo } from '@client/src/api/peer';
 import { useBrowserTopicSession } from '@client/src/hooks/use-browser';
 import { useIsDesktop, useIsWide } from '@client/src/hooks/use-breakpoint';
-import { turnsKey, useSettings, useSnapshot, useSnapshotLive, useTurns, useWebContract, useWebOps } from '@client/src/hooks/use-workbench';
+import { turnsKey, usePeers, useSettings, useSnapshot, useSnapshotLive, useTurns, useWebContract, useWebOps } from '@client/src/hooks/use-workbench';
 import { shortTime } from './format';
 import { Conversation, useReadonlyStop } from './Conversation';
 import { Head } from './Shell';
@@ -169,9 +170,13 @@ const TopicHead: React.FC<{
   // 电脑上“第 N 轮”单独包一层：话题主区窄的时候样式表把它藏掉，只留状态词
   const stateText: React.ReactNode = t.round ? <>{word}<span className="a-hround"> · 第 {t.round} 轮</span></> : word;
   const headEta = liveEtaDisplay(t.progress, { live: snapLive, running: tn === 'running' });
+  const peers = usePeers();
+  const nodeInfo = topicNodeInfo({ key: t.key, node: t.node }, peers);
+  const remoteWs = !nodeInfo.isPeer && workspace ? (launch?.workspaces ?? []).find((w) => w.name === workspace && w.exec_node) : undefined;
+  const nodeTag: string = nodeInfo.isPeer ? `节点 ${nodeInfo.label}` : remoteWs?.exec_node ? `远端执行 ${remoteWs.exec_node}` : '';
   const started: string = t.started_at ? `${shortTime(t.started_at).split(' ')[0]} 起` : '';
   const place: string = repoLabel(t.repos) || (launch && !isRepoMode(launch) ? workspace : '');
-  const meta: string = [groupLine(t), engineText(t), place, started].filter(Boolean).join(' · ');
+  const meta: string = [groupLine(t), nodeTag, engineText(t), place, started].filter(Boolean).join(' · ');
   const act: HeadAction | null = headAction(tn);
   const shown: HeadAction | null = act && topicAllows(t, act.target === 'question' ? 'answer' : 'recover') ? act : null;
   const go = (): void => {

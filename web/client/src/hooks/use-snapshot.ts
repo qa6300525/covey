@@ -1,7 +1,7 @@
 import { keepPreviousData, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
 import type { ReportResponse, SearchResult, StatsResponse, UsageDetailResponse, UsageResponse, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
-import { fetchMe, fetchReport, fetchSearchResult, fetchStats, fetchSnapshot, fetchUsage, fetchUsageDetail, type Intent } from '@client/src/api/workbench';
+import { fetchMe, fetchReport, fetchSearchResult, fetchStats, fetchSnapshot, fetchUsage, fetchUsageDetail, type Intent, type WorkbenchMe } from '@client/src/api/workbench';
 import { isSnapshotUnchanged, type SnapshotReply, type SnapshotWire } from '@shared/api.interface';
 import { bootEntry, loadBootSync, siteOf, SNAP_WHO, storeNow, validBootSync, waitLateBoot, type IdbEntry, type IdbSyncMeta } from '@client/src/data/snapCache';
 import {
@@ -20,7 +20,7 @@ export { FOREGROUND_STAGGER_MS, appRelativePathname, isAppsPathname, planStagger
 
 /** 当前登录的人（头像用）；取不到就是 null，页面画中性图标 */
 export const useMe = () =>
-  useQuery<{ name: string | null; id?: string }>({ queryKey: ['me'], queryFn: fetchMe, staleTime: Infinity, gcTime: Infinity, retry: 1 });
+  useQuery<WorkbenchMe>({ queryKey: ['me'], queryFn: fetchMe, staleTime: Infinity, gcTime: Infinity, retry: 1 });
 
 /** 快照校准的状态（上一次整份的时刻、待校准的理由、切到后台的时刻、失败次数，data/snapshotMerge.ts）和上一份响应的游标、数据版本。
  * 游标、同步时刻不放进缓存的数据里：它们每次都变，放进去的话快照没变也会让所有用它的页面每秒重画一遍

@@ -82,7 +82,7 @@ def first_sign(method, p) -> bool:
 
 
 def summarize(ctx, session_id, prompt, env, *, cancel=None, seconds=SUMMARY_SECONDS, first_seconds=None,
-              handshake_seconds=None):
+              handshake_seconds=None, extra_flags=()):
     """(summary text, outcome words) from an ephemeral fork of ``session_id`` run in ``ctx`` (the old binding's workdir,
     model and budget) with ``env`` (a HandoffHome's). ``first_seconds``, ``handshake_seconds``: FIRST_SECONDS and
     HANDSHAKE_SECONDS unless given."""
@@ -102,8 +102,9 @@ def summarize(ctx, session_id, prompt, env, *, cancel=None, seconds=SUMMARY_SECO
     def short():
         return min(left(), handshake)
 
+    all_flags = tuple(dict.fromkeys((*FLAGS, *extra_flags))) if extra_flags else FLAGS
     try:
-        rpc = AppServer([*ctx.backend_cmd, "app-server", "--stdio", *[part for flag in FLAGS for part in ("-c", flag)]],
+        rpc = AppServer([*ctx.backend_cmd, "app-server", "--stdio", *[part for flag in all_flags for part in ("-c", flag)]],
                         ctx.workdir, env)
         rpc.request("initialize", {"clientInfo": {"name": "feishu_bridge", "version": "1.0"},
                                    "capabilities": {"experimentalApi": True}}, timeout=short())

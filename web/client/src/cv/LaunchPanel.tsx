@@ -14,6 +14,7 @@ import {
   remoteHarnessesOf,
   summaryTags,
   type LaunchBox,
+  type LaunchNodeOption,
 } from './launch';
 import { isRepoMode } from './launchRepos';
 import './settings.css';
@@ -43,7 +44,13 @@ const Pick: React.FC<{
  *  fixedPlace（v36，负责人的换配置）：不画工作区、运行方式两行，选择里照带原值（负责人留在它读的地方）。
  *  T985 起新 Covey 的面板只有 Harness、供应商、模型、思考预算（和工作模式）：不选仓库（话题从主目录开工，用到哪个由 Covey 记下），
  *  也不选执行设备（D2Y4T）；旧 Covey（推了 workspaces）照旧多工作区、运行方式两行 */
-export type PanelBox = Pick<LaunchBox, 'data' | 'sel' | 'edit'> & { fixedPlace?: boolean; executionBlocked?: string };
+export type PanelBox = Pick<LaunchBox, 'data' | 'sel' | 'edit'> & {
+  fixedPlace?: boolean;
+  executionBlocked?: string;
+  nodes?: LaunchNodeOption[];
+  selectedNodeKey?: string;
+  selectNode?: (peerUrl: string | null) => void;
+};
 
 /** 配置面板：飞书启动卡的各行，A 版展开时、B 版一直在；话题页换配置也用它（v20） */
 export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: React.ReactNode }> = ({ box, className, foot }) => {
@@ -57,6 +64,9 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
   const allWorkspaces = data.workspaces ?? [];
   const remoteWorkspaces = allWorkspaces.filter((w) => Boolean(w.exec_node));
   const localWorkspaces = allWorkspaces.filter((w) => !w.exec_node);
+  const nodeChoices: LaunchNodeOption[] = box.nodes ?? [];
+  const hasNodePicker: boolean = !box.fixedPlace && !!box.selectNode && nodeChoices.some((n) => n.isPeer);
+  const selectedNodeKey: string = box.selectedNodeKey ?? 'local';
   const hasRemoteExec: boolean = !box.fixedPlace && remoteWorkspaces.length > 0;
   const curWs = allWorkspaces.find((w) => w.name === (sel.workspace ?? ''));
   const curIsRemote: boolean = Boolean(curWs?.exec_node);
@@ -93,8 +103,29 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
         {row('思考预算', <Pick label="思考预算" options={m?.budgets ?? []} value={sel.effort} onPick={(v: string) => box.edit((_d, s) => ({ ...s, effort: v }))} />)}
         {modes.length ? row('工作模式', <Pick label="工作模式" options={modes} value={sel.work_mode} onPick={(v: string) => box.edit((_d, s) => ({ ...s, work_mode: v }))} />) : null}
       </div>
-      {hasRemoteExec || place ? (
+      {hasNodePicker || hasRemoteExec || place ? (
         <div className="st-gr cfg">
+          {hasNodePicker
+            ? row(
+                '机器节点',
+                <div className="lx-switch" role="radiogroup" aria-label="机器节点" data-testid="launch-node-picker">
+                  {nodeChoices.map((n) => (
+                    <button
+                      key={n.key}
+                      type="button"
+                      role="radio"
+                      aria-checked={n.key === selectedNodeKey}
+                      className={n.key === selectedNodeKey ? 'on' : ''}
+                      title={n.statusDetail}
+                      onClick={() => box.selectNode?.(n.peerUrl)}
+                    >
+                      {n.label}{n.online ? '' : `（${n.statusLabel}）`}
+                    </button>
+                  ))}
+                </div>,
+                box.executionBlocked,
+              )
+            : null}
           {hasRemoteExec
             ? row(
                 '执行位置',

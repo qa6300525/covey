@@ -17,6 +17,17 @@ STEP_NAMES = {"commandExecution": "bash", "fileChange": "edit", "webSearch": "we
 WORKSPACE_TOOLS = {"workspace_read_file": "读取文件", "workspace_list_directory": "浏览目录"}
 # Its device tools (core/device_tools.py), their device and path as the detail.
 DEVICE_TOOLS = {"device_list": "列设备", "device_ls": "浏览设备目录", "device_stat": "查设备文件", "device_get": "读设备文件"}
+TURN_FILE_TOOLS = {"turn_read_file": "读取文件", "turn_list_dir": "浏览目录", "turn_write_checkpoint": "更新检查点"}
+REMOTE_EXEC_TOOLS = {
+    "win_info": "远端环境",
+    "win_list": "远端目录",
+    "win_read": "远端读文件",
+    "win_grep": "远端搜索",
+    "win_write": "远端写文件",
+    "win_edit": "远端改文件",
+    "win_exec": "远端执行",
+    "win_pull_file": "远端拉回文件",
+}
 FAILED = {"failed", "declined", "errored", "interrupted", "cancelled"}
 
 
@@ -84,6 +95,17 @@ class CodexEventAdapter:
             elif item.get("tool") in DEVICE_TOOLS and isinstance(args, dict):
                 where = args.get("path") if isinstance(args.get("path"), str) else " ".join(map(str, args.get("paths") or []))
                 detail = ":".join(filter(None, (str(args.get("device") or ""), where))) or detail
+        elif kind == "mcpToolCall" and item.get("server") == "bridge_turn_files":
+            name = TURN_FILE_TOOLS.get(item.get("tool"), name)
+            args = item.get("arguments")
+            if isinstance(args, dict) and isinstance(args.get("path"), str):
+                detail = args["path"]
+        elif kind == "mcpToolCall" and item.get("server") == "win_exec":
+            tool_name = item.get("tool")
+            name = REMOTE_EXEC_TOOLS.get(tool_name, name)
+            args = item.get("arguments")
+            if isinstance(args, dict):
+                detail = str(args.get("command") or args.get("path") or args.get("query") or detail)[:160]
         if kind == "fileChange":
             detail = ", ".join(str(c.get("path", "")) for c in (item.get("changes") or []))
         if kind == "webSearch":

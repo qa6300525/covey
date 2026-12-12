@@ -3,16 +3,22 @@ import type { CreateShareRequest, CreateShareResponse, ShareMeta } from '@shared
 import { snapshotQuery, type SnapshotAsk } from '@client/src/data/snapshotQuery';
 import { buildHeader, noteServed } from '@client/src/data/webBuild';
 import {
+  fallbackPeerInfo,
   getPeerByUrl,
+  getPeerInfo,
   getPeerInfos,
   mergeSnapshotsMulti,
   mergeStatsMulti,
   peersOfMe,
+  peerUrlForImage,
   peerUrlForOp,
   peerUrlForTopic,
+  peerUrlForUpload,
   registerPeerOp,
   registerPeerSnapshot,
+  registerPeerTopic,
   registerPeerTurns,
+  registerPeerUpload,
   setPeerInfos,
   type PeerInfo,
 } from './peer';
@@ -97,18 +103,72 @@ export interface WorkbenchMe {
   peers?: PeerInfo[];
 }
 
-async function peerJson<T>(peerUrl: string, path: string, init?: RequestInit): Promise<T> {
-  const base = peerUrl.replace(/\/+$/u, '');
-  const res = await fetch(`${base}${path}`, { credentials: 'include', ...init });
-  if (!res.ok) throw new Error(`Peer HTTP ${res.status}`);
-  return (await res.json()) as T;
+let meLoaded = false;
+let latestMe: WorkbenchMe | null = null;
+let meInflight: Promise<WorkbenchMe> | null = null;
+const missingNodeRefreshAt = new Map<string, number>();
+const MISSING_NODE_REFRESH_COOLDOWN_MS = 5000;
+const lastPeerSnaps = new Map<string, SnapshotResponse>();
+
+export function getLatestMe(): WorkbenchMe | null {
+  return latestMe;
+}
+
+/** 别的机器和主节点共用一个后端（docs/web.md 多台机器）：peer 写成 node:<机器名>，读它的数据时带 x-covey-node 请求头 */
+export function peerHeader(peer?: string): Record<string, string> {
+  if (!peer) return {};
+  const m = /^node:([a-z0-9][a-z0-9_-]{0,31})$/u.exec(peer);
+  if (!m) throw new Error('数据机的标识不对，刷新页面再试');
+  return { 'x-covey-node': m[1] };
 }
 
 export async function fetchMe(): Promise<WorkbenchMe> {
-  const res = await axiosForBackend({ url: '/api/me', method: 'GET' });
-  const data = res.data as WorkbenchMe;
-  setPeerInfos(peersOfMe(data));
-  return data;
+  if (meInflight) return meInflight;
+  meInflight = axiosForBackend({ url: '/api/me', method: 'GET' })
+    .then((res) => {
+      const data = res.data as WorkbenchMe;
+      meLoaded = true;
+      latestMe = data;
+      setPeerInfos(peersOfMe(data));
+      return data;
+    })
+    .finally(() => {
+      meInflight = null;
+    });
+  return meInflight;
+}
+
+export async function ensurePeers(): Promise<PeerInfo[]> {
+  if (meLoaded) return getPeerInfos();
+  try {
+    const me = await fetchMe();
+    return peersOfMe(me);
+  } catch {
+    return getPeerInfos();
+  }
+}
+
+export async function ensurePeer(): Promise<PeerInfo | null> {
+  const peers = await ensurePeers();
+  return peers[0] ?? getPeerInfo();
+}
+
+async function resolvePeer(targetUrl: string): Promise<PeerInfo> {
+  const existing = getPeerByUrl(targetUrl);
+  if (existing) return existing;
+  const now = Date.now();
+  const lastTry = missingNodeRefreshAt.get(targetUrl) ?? 0;
+  if (!meLoaded || now - lastTry >= MISSING_NODE_REFRESH_COOLDOWN_MS) {
+    missingNodeRefreshAt.set(targetUrl, now);
+    try {
+      const me = await fetchMe();
+      const found = peersOfMe(me).find((p) => p.url === targetUrl);
+      if (found) return found;
+    } catch {
+      // 刷新失败时保持统一默认名，不中断详情读取
+    }
+  }
+  return getPeerByUrl(targetUrl) ?? fallbackPeerInfo(targetUrl);
 }
 
 /** since：上一份响应的 cursor（v38），只取这之后变过的话题；null 是整份。旧服务端不认 since，回的就是整份。
@@ -119,16 +179,19 @@ export async function fetchSnapshot(since: string | null = null, o: ReqOpts & Sn
   const res = await axiosForBackend({ url: '/api/snapshot', method: 'GET', params: snapshotQuery(since, o), ...ask, headers: { ...(ask.headers ?? {}), ...buildHeader() } });
   noteServed(res.headers);  // 服务端这一版网页的构建时刻：认出这一页是不是没刷新的旧页面（data/webBuild.ts）
   const reply = res.data as SnapshotReply;
-  const peers = getPeerInfos();
+  const peers = await ensurePeers();
   if (!peers.length || ('unchanged' in reply && reply.unchanged) || since) return reply;
   const peerSnaps = await Promise.all(
     peers.map(async (peer) => {
       try {
-        const snap = await peerJson<SnapshotResponse>(peer.url, '/api/snapshot');
+        const pr = await axiosForBackend({ url: '/api/snapshot', method: 'GET', headers: { ...(ask.headers ?? {}), ...peerHeader(peer.url) }, ...(o.signal ? { signal: o.signal } : {}) });
+        const snap = pr.data as SnapshotResponse;
+        if (!Array.isArray(snap?.topics)) throw new Error('invalid peer snapshot');
         registerPeerSnapshot(snap, peer);
+        lastPeerSnaps.set(peer.url, snap);
         return { peer, snap };
       } catch {
-        return { peer, snap: null };
+        return { peer, snap: lastPeerSnaps.get(peer.url) ?? null };
       }
     }),
   );
@@ -151,27 +214,33 @@ export async function fetchTurns(
   if (o.limit) page.limit = o.limit;
   if (o.before !== undefined) page.before = o.before;
   const peerUrl = peerUrlForTopic(key);
+  const ask = extra(o);
+  const params = after === null ? (Object.keys(page).length ? page : undefined) : { after, ...(since ? { since } : {}) };
   if (peerUrl) {
-    const qs = new URLSearchParams();
-    if (after === null) {
-      if (page.limit) qs.set('limit', String(page.limit));
-      if (page.before !== undefined) qs.set('before', String(page.before));
-    } else {
-      qs.set('after', String(after));
-      if (since) qs.set('since', since);
-    }
-    const q = qs.toString();
-    const raw = await peerJson<TurnsWire>(peerUrl, `/api/topics/${encodeURIComponent(key)}/turns${q ? `?${q}` : ''}`);
-    const peer = getPeerByUrl(peerUrl);
-    return peer ? registerPeerTurns(raw, peer) : raw;
+    const [res, peer] = await Promise.all([
+      axiosForBackend({
+        url: `/api/topics/${encodeURIComponent(key)}/turns`,
+        method: 'GET',
+        params,
+        ...ask,
+        headers: { ...(ask.headers ?? {}), ...peerHeader(peerUrl) },
+      }),
+      resolvePeer(peerUrl),
+    ]);
+    return registerPeerTurns(res.data as TurnsWire, peer);
   }
   const res = await axiosForBackend({
     url: `/api/topics/${encodeURIComponent(key)}/turns`,
     method: 'GET',
-    params: after === null ? (Object.keys(page).length ? page : undefined) : { after, ...(since ? { since } : {}) },
-    ...extra(o),
+    params,
+    ...ask,
   });
-  return res.data as TurnsWire;
+  const wire = res.data as TurnsWire;
+  if (wire.topic?.node) {
+    const peer = await resolvePeer(`node:${wire.topic.node}`);
+    return registerPeerTurns(wire, peer);
+  }
+  return wire;
 }
 
 /** 大厅与专项对话首屏和翻页批量（K3）；首屏收紧到 40 轮减少冷启动载荷与渲染，手机端保持轻量 */
@@ -255,9 +324,7 @@ export function flushRoomReadKeepalive(body: RoomReadRequest): void {
 
 /** v68：按会话聚合的搜索（?v=2）。是打字时要的，按交互排（意图 user）；signal 在换了词时取消上一次。
  *  万一碰上还没升级的服务端（回的是旧的平铺数组），照旧拼成一会话一组 */
-export async function fetchSearchResult(q: string, signal?: AbortSignal): Promise<SearchResult> {
-  const res = await axiosForBackend({ url: '/api/search', method: 'GET', params: { q, v: 2 }, ...extra({ intent: 'user', signal }) });
-  const data: unknown = res.data;
+function normalizeSearchResult(data: unknown): SearchResult {
   if (!Array.isArray(data)) return data as SearchResult;
   const groups = new Map<string, SearchGroup>();
   for (const h of data as SearchHit[]) {
@@ -272,6 +339,42 @@ export async function fetchSearchResult(q: string, signal?: AbortSignal): Promis
     groups.set(h.topic_key, g);
   }
   return { terms: [], groups: [...groups.values()], projects: [], archived: [], more: false };
+}
+
+export async function fetchSearchResult(q: string, signal?: AbortSignal): Promise<SearchResult> {
+  const ask = extra({ intent: 'user', signal });
+  const localPromise = axiosForBackend({ url: '/api/search', method: 'GET', params: { q, v: 2 }, ...ask }).then((r) => normalizeSearchResult(r.data));
+  const peers = await ensurePeers();
+  if (!peers.length) return localPromise;
+  const [local, peerResults] = await Promise.all([
+    localPromise,
+    Promise.all(
+      peers.map(async (peer) => {
+        try {
+          const pr = await axiosForBackend({ url: '/api/search', method: 'GET', params: { q, v: 2 }, ...ask, headers: { ...(ask.headers ?? {}), ...peerHeader(peer.url) } });
+          const parsed = normalizeSearchResult(pr.data);
+          for (const g of parsed.groups) {
+            if (g.kind === 'topic') registerPeerTopic(g.topic_key, peer.url);
+          }
+          return parsed;
+        } catch {
+          return null;
+        }
+      }),
+    ),
+  ]);
+  const seen = new Set<string>(local.groups.map((g) => g.topic_key));
+  const merged = [...local.groups];
+  for (const pr of peerResults) {
+    if (!pr) continue;
+    for (const g of pr.groups) {
+      if (g.kind !== 'topic' || seen.has(g.topic_key)) continue;
+      seen.add(g.topic_key);
+      merged.push(g);
+    }
+  }
+  merged.sort((a, b) => b.at - a.at);
+  return { ...local, groups: merged };
 }
 
 export async function fetchProject(key: string, o: ReqOpts = {}): Promise<ProjectDetailResponse> {
@@ -289,19 +392,18 @@ function throwIfHttpError(res: { status?: number; data?: unknown }): void {
   }
 }
 
-export async function postOutbox(body: OutboxRequest, wait = 0): Promise<OutboxResponse> {
-  const peerUrl = body.topic_key ? peerUrlForTopic(body.topic_key) : undefined;
-  if (peerUrl) {
-    registerPeerOp(body.op_id, peerUrl);
-    return await peerJson<OutboxResponse>(peerUrl, `/api/outbox${wait > 0 ? `?wait=${wait}` : ''}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-covey-csrf': '1', ...buildHeader() },
-      body: JSON.stringify(body),
-    });
-  }
+export async function postOutbox(body: OutboxRequest, wait = 0, peer?: string): Promise<OutboxResponse> {
+  const peerUrl = peer ?? (body.topic_key ? peerUrlForTopic(body.topic_key) : undefined);
+  if (peerUrl) registerPeerOp(body.op_id, peerUrl);
   // 带上这一页的构建时刻：没刷新的旧页面发的话服务端拦下（data/webBuild.ts）；只读 plugin_op 可带 wait 一跳直返
-  const res = await axiosForBackend({ url: '/api/outbox', method: 'POST', data: body, params: wait > 0 ? { wait } : undefined, headers: { [INTENT_HEADER]: 'user', ...buildHeader() } });
-  noteServed(res.headers);
+  const res = await axiosForBackend({
+    url: '/api/outbox',
+    method: 'POST',
+    data: body,
+    params: wait > 0 ? { wait } : undefined,
+    headers: { [INTENT_HEADER]: 'user', ...peerHeader(peerUrl), ...buildHeader() },
+  });
+  if (!peerUrl) noteServed(res.headers);
   noteDegraded(res.headers);
   throwIfHttpError(res);
   return res.data as OutboxResponse;
@@ -310,9 +412,15 @@ export async function postOutbox(body: OutboxRequest, wait = 0): Promise<OutboxR
 export async function fetchStats(): Promise<StatsResponse> {
   const res = await axiosForBackend({ url: '/api/stats', method: 'GET', headers: { [INTENT_HEADER]: 'prefetch' } });
   const local = res.data as StatsResponse;
-  const peers = getPeerInfos();
+  const peers = await ensurePeers();
   if (!peers.length) return local;
-  const peerStats = await Promise.all(peers.map((p) => peerJson<StatsResponse>(p.url, '/api/stats').catch(() => null)));
+  const peerStats = await Promise.all(
+    peers.map((p) =>
+      axiosForBackend({ url: '/api/stats', method: 'GET', headers: { [INTENT_HEADER]: 'prefetch', ...peerHeader(p.url) } })
+        .then((r) => r.data as StatsResponse)
+        .catch(() => null),
+    ),
+  );
   return mergeStatsMulti(local, peerStats);
 }
 /** v26：用量页的按天用量；Covey 还没推按天的是 null */
@@ -344,22 +452,43 @@ export async function fetchLocate(q: { message_id?: string; question?: string })
 }
 
 /** wait（秒，v38）：新服务端还没回执就挂着等，旧服务端不认、马上回 */
-export async function fetchOutboxStatus(opId: string, wait = 0): Promise<OutboxStatusWire> {
-  const peerUrl = peerUrlForOp(opId);
-  if (peerUrl) {
-    return await peerJson<OutboxStatusWire>(peerUrl, `/api/outbox/${encodeURIComponent(opId)}${wait > 0 ? `?wait=${wait}` : ''}`);
-  }
-  const res = await axiosForBackend({ url: `/api/outbox/${encodeURIComponent(opId)}`, method: 'GET', params: wait > 0 ? { wait } : undefined, headers: { [INTENT_HEADER]: 'user' } });
+export async function fetchOutboxStatus(opId: string, wait = 0, peer?: string): Promise<OutboxStatusWire> {
+  const peerUrl = peer ?? peerUrlForOp(opId);
+  const res = await axiosForBackend({
+    url: `/api/outbox/${encodeURIComponent(opId)}`,
+    method: 'GET',
+    params: wait > 0 ? { wait } : undefined,
+    headers: { [INTENT_HEADER]: 'user', ...peerHeader(peerUrl) },
+  });
   noteDegraded(res.headers);
   throwIfHttpError(res);
   return res.data as OutboxStatusWire;
 }
 
 /** v7：设置快照；Covey 还没推过时服务端返回 null（空响应体），这里统一成 null */
-export async function fetchSettings(): Promise<SettingsResponse | null> {
-  const res = await axiosForBackend({ url: '/api/settings', method: 'GET' });
+export async function readSettings(peer?: string): Promise<SettingsResponse | null> {
+  const res = await axiosForBackend({ url: '/api/settings', method: 'GET', ...(peer ? { headers: peerHeader(peer) } : {}) });
   const d = res.data as SettingsResponse | '' | null;
   return d && typeof d === 'object' && d.data ? d : null;
+}
+
+export async function fetchSettings(): Promise<SettingsResponse | null> {
+  return readSettings();
+}
+
+export async function fetchAllPeerSettings(): Promise<Record<string, SettingsResponse | null>> {
+  const peers = await ensurePeers();
+  if (!peers.length) return {};
+  const entries = await Promise.all(
+    peers.map(async (peer): Promise<[string, SettingsResponse | null]> => {
+      try {
+        return [peer.url, await readSettings(peer.url)];
+      } catch {
+        return [peer.url, null];
+      }
+    }),
+  );
+  return Object.fromEntries(entries);
 }
 
 /** v37：主记忆；Covey 还没推过时是 null（空响应体） */
@@ -470,20 +599,59 @@ export async function fetchTidy(): Promise<TidyResponse> {
   return d && typeof d === 'object' && Array.isArray(d.proposals) ? d : null;
 }
 
-/* v20：输入框附件，分段传（支持取消信号，删卡时立即中断在途上传） */
-export async function uploadStart(body: UploadStartRequest, signal?: AbortSignal): Promise<UploadStartResponse> {
-  const res = await axiosForBackend({ url: '/api/uploads', method: 'POST', data: body, ...(signal ? { signal } : {}) });
-  return res.data as UploadStartResponse;
+/* v20：输入框附件，分段传（支持取消信号与多节点 peer 路由，删卡时立即中断在途上传） */
+export async function uploadStart(body: UploadStartRequest, signal?: AbortSignal, peer?: string): Promise<UploadStartResponse> {
+  const res = await axiosForBackend({
+    url: '/api/uploads',
+    method: 'POST',
+    data: body,
+    ...(peer ? { headers: peerHeader(peer) } : {}),
+    ...(signal ? { signal } : {}),
+  });
+  const data = res.data as UploadStartResponse;
+  if (peer && data?.id) registerPeerUpload(data.id, peer);
+  return data;
 }
-export async function uploadPart(id: string, body: UploadPartRequest, signal?: AbortSignal): Promise<void> {
-  await axiosForBackend({ url: `/api/uploads/${encodeURIComponent(id)}/parts`, method: 'POST', data: body, ...(signal ? { signal } : {}) });
+export async function uploadPart(id: string, body: UploadPartRequest, signal?: AbortSignal, peer?: string): Promise<void> {
+  const target = peer ?? peerUrlForUpload(id);
+  await axiosForBackend({
+    url: `/api/uploads/${encodeURIComponent(id)}/parts`,
+    method: 'POST',
+    data: body,
+    ...(target ? { headers: peerHeader(target) } : {}),
+    ...(signal ? { signal } : {}),
+  });
 }
-export async function uploadDone(id: string, signal?: AbortSignal): Promise<UploadDoneResponse> {
-  const res = await axiosForBackend({ url: `/api/uploads/${encodeURIComponent(id)}/done`, method: 'POST', ...(signal ? { signal } : {}) });
+export async function uploadDone(id: string, signal?: AbortSignal, peer?: string): Promise<UploadDoneResponse> {
+  const target = peer ?? peerUrlForUpload(id);
+  const res = await axiosForBackend({
+    url: `/api/uploads/${encodeURIComponent(id)}/done`,
+    method: 'POST',
+    ...(target ? { headers: peerHeader(target) } : {}),
+    ...(signal ? { signal } : {}),
+  });
   return res.data as UploadDoneResponse;
 }
 export async function downloadUploadFile(id: string): Promise<Blob> {
-  const res = await axiosForBackend({ url: `/api/uploads/${encodeURIComponent(id)}/download`, method: 'GET', responseType: 'blob' });
+  const target = peerUrlForUpload(id);
+  const res = await axiosForBackend({
+    url: `/api/uploads/${encodeURIComponent(id)}/download`,
+    method: 'GET',
+    responseType: 'blob',
+    ...(target ? { headers: peerHeader(target) } : {}),
+  });
+  return res.data as Blob;
+}
+export async function fetchImageThumb(id: string, signal?: AbortSignal): Promise<Blob> {
+  const target = peerUrlForImage(id);
+  const res = await axiosForBackend({
+    url: `/api/images/${encodeURIComponent(id)}`,
+    method: 'GET',
+    params: { v: 'thumb' },
+    responseType: 'blob',
+    ...(target ? { headers: peerHeader(target) } : {}),
+    ...(signal ? { signal } : {}),
+  });
   return res.data as Blob;
 }
 

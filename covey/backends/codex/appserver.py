@@ -20,7 +20,7 @@ from covey.backends.codex.events import CodexEventAdapter
 from covey.backends.codex.rpc import AppServer, RpcError, failed
 from covey.backends.codex.turn import close_turn, logged_words, paused_question_end, read_turn, said_words
 from covey.backends.codex.usage import CodexTurnUsage
-from covey.backends.codex import consult
+from covey.backends.codex import consult, remote_exec
 from covey.core import device_tools, home, plugin_inject, repomap, topic_repos, turn_outcome
 from covey.core.attachments import referenced_files
 from covey.core.butler_tool_specs import LEAD_ASK_TOOL
@@ -116,7 +116,7 @@ NO_QUESTION_FLAG = "features.default_mode_request_user_input=false"
 PROXY_TURN_FLAGS = (NO_QUESTION_FLAG, *(flag for flag in PROXY_FLAGS if flag != QUESTION_FLAG))
 
 
-def bridge_servers(ctx):
+def bridge_servers(ctx, *, force_approve: bool = False):
     """The thread config entries of ``options["mcp_config"]`` (core Bridge tools plus allowed plugin stdio MCPs):
     each server as a stdio MCP server of this thread, beside the workspace reader. Empty for every other turn, and
     for a CONSULT one whatever its options say; plugin MCPs are stripped on CONSULT/PROXY/READ and ordered after core."""
@@ -127,7 +127,7 @@ def bridge_servers(ctx):
         return {}
     meta = ctx.options.get(plugin_inject.MCP_META_OPTION)
     plugin_meta = meta if isinstance(meta, dict) else {}
-    approve = reading(ctx)
+    approve = force_approve or reading(ctx)
     config = {}
     for name, server in (effective.get("mcpServers") or {}).items():
         prefix = f"mcp_servers.{name}."
@@ -149,10 +149,10 @@ def device_args(ctx) -> tuple[list, dict]:
 
 
 def sandbox_mode(ctx) -> str:
-    """The turn's sandbox: read-only for a turn held to READ, CONSULT or LEAD (core/harness.py TOOL_LIMIT), else the
-    Harness's --sandbox (danger-full-access unless it says otherwise). A 代答 turn keeps it: in a sandbox lark-cli could
-    not read the chats (no network, its login not refreshed)."""
-    if reading(ctx):
+    """The turn's sandbox: read-only for a turn held to READ, CONSULT or LEAD (core/harness.py TOOL_LIMIT) or a
+    remote-execution turn, else the Harness's --sandbox (danger-full-access unless it says otherwise). A 代答 turn
+    keeps it: in a sandbox lark-cli could not read the chats (no network, its login not refreshed)."""
+    if reading(ctx) or remote_exec.remote_target(ctx) is not None:
         return "read-only"
     return str(ctx.options.get("sandbox") or "danger-full-access")
 
@@ -234,12 +234,48 @@ def received_roots(ctx, prompt) -> list:
     return [str(folder) for folder in dict.fromkeys(path.parent for path, _ in found) if folder != own]
 
 
-def thread_params(ctx, session_id, instructions="", process=None, prompt=""):
+def thread_params(ctx, session_id, instructions="", process=None, prompt="", remote_files=None):
     """The thread/start, thread/resume or thread/fork parameters of this turn, and the session it
     forks (None unless a new topic forks one). Codex keeps the developer instructions a thread
     started with; they are sent on every turn all the same. On a device (``ctx.device``) the paths are the
     device's: its working directory, its task directory as the writable root and its copy of the workspace
-    reader (``process``, the app server's ``DeviceProcess``, pushes and names it)."""
+    reader (``process``, the app server's ``DeviceProcess``, pushes and names it). On a remote-execution target
+    (``remote_files``) the thread runs in ``read-only`` sandbox without ``bridge_workspace``, mounting only
+    ``win_exec`` and ``bridge_turn_files`` (plus optional Bridge tools)."""
+    if remote_files is not None:
+        dev_instructions = "\n\n".join(filter(None, (
+            instructions,
+            thread_instructions(ctx),
+            remote_exec.remote_developer_instructions(
+                remote_files.target,
+                read_only=remote_files.read_only,
+                checkpoint_path=remote_files.checkpoint_path,
+            ),
+        )))
+        params = {
+            **({"model": ctx.model} if ctx.model else {}),
+            "cwd": str(ctx.workdir),
+            "approvalPolicy": "never",
+            "sandbox": "read-only",
+            "config": {
+                **ctx.options.get("thread_config", {}),
+                **({"model_reasoning_effort": ctx.effort} if ctx.effort else {}),
+                **remote_files.mcp_config_entries(),
+                **bridge_servers(ctx, force_approve=True),
+            },
+            "developerInstructions": dev_instructions,
+        }
+        if ctx.options.get("model_provider"):
+            params["modelProvider"] = ctx.options["model_provider"]
+        fork = None if session_id else ctx.options.get("fork_session")
+        if session_id or fork:
+            params["threadId"] = session_id or fork
+        return params, fork
+    target, config_error = remote_exec.remote_resolution(ctx)
+    if config_error:
+        raise remote_exec.RemoteConfigError(config_error)
+    if target is not None:
+        raise remote_exec.RemoteConfigError("远端执行配置未注入，拒绝以本机模式构造 Codex 会话参数。")
     devices, device_env = [], {}
     if device_of(ctx):
         cwd = ctx.remote_workdir
@@ -328,18 +364,16 @@ NO_PROJECT_DOC = "project_doc_max_bytes=0"  # No AGENTS.md of the working direct
 LOCAL_SHELL_FLAGS = ("allow_login_shell=false", "features.shell_snapshot=false")
 
 
-def server_flags(ctx) -> list:
-    """The app server's -c switches after its thread limit: request_user_input on, as before; a CONSULT turn's
-    (backends/codex/consult.py FLAGS) instead: apps, plugins, memories, hooks and the question off; a READ or LEAD
-    turn's (READING_FLAGS): apps, plugins, memories and hooks off, the question on; a 代答 turn's (``PROXY_TURN_FLAGS``): the
-    question off and Codex's memories neither read into the turn nor made by this server; a gateway model's turn
-    (``options["model_provider"]``, backends/codex/gateway.py) the same as to memories: a server that makes them goes, as it
-    starts, through the other threads of its CODEX_HOME, the official account's too, and sends them to its own provider,
-    the gateway (codex-cli 0.172.0, measured against a local fake gateway, T1167), and those it read would go there in the
-    turn's own requests. A turn of a topic that keeps off
-    this machine's files (``options[EXTERNAL]``) reads no project doc (``NO_PROJECT_DOC``): not the home's AGENTS.md, nor
-    one above it; the user's own in CODEX_HOME is still read. Every local turn (not on a remote device) also adds
-    ``LOCAL_SHELL_FLAGS`` so Codex runs commands in a non-login shell and keeps Bridge's inherited ``PATH``."""
+def server_flags(ctx, *, remote: bool = False) -> list:
+    """The app server's -c switches after its thread limit: request_user_input on, as before; a remote-execution
+    turn's (``remote=True``, ``remote_exec.remote_server_flags``): all local tools, browser, hooks, plugins, memories
+    and apps off without re-reading disk config; a CONSULT turn's (backends/codex/consult.py FLAGS) instead: apps,
+    plugins, memories, hooks and the question off; a READ or LEAD turn's (READING_FLAGS): apps, plugins, memories and
+    hooks off, the question on; a 代答 turn's (``PROXY_TURN_FLAGS``): the question off and Codex's memories neither
+    read into the turn nor made by this server; a gateway model's turn (``options["model_provider"]``,
+    backends/codex/gateway.py) the same as to memories."""
+    if remote:
+        return remote_exec.remote_server_flags(ctx)
     flags = by_limit(ctx, {CONSULT: consult.FLAGS, READ: consult.READING_FLAGS, LEAD: consult.READING_FLAGS,
                            PROXY: PROXY_TURN_FLAGS},
                      PROXY_FLAGS if ctx.options.get("model_provider") else (QUESTION_FLAG,))
@@ -372,8 +406,9 @@ def image_paths(ctx, attachments):
     return [item["path"] for item in attachments]
 
 
-def start_turn(rpc, request, ctx, prompt, session_id):
+def start_turn(rpc, request, ctx, prompt, session_id, *, remote: bool = False):
     """Start the turn on the thread and check that both identities are the ones asked for."""
+    read_only_policy = remote or reading(ctx)
     reply = rpc.request(
         "turn/start",
         {
@@ -383,9 +418,8 @@ def start_turn(rpc, request, ctx, prompt, session_id):
                      + [{"type": "localImage", "path": path} for path in image_paths(ctx, request.inputs.attachments)],
             **({"model": ctx.model} if ctx.model else {}),
             **({"effort": ctx.effort} if ctx.effort else {}),
-            # A read-only turn says so for the turn too, whatever the thread resumed with; any other turn sends nothing
-            # here, as before (its thread/resume's sandbox holds).
-            **({"sandboxPolicy": {"type": "readOnly"}} if reading(ctx) else {}),
+            # A read-only or remote-execution turn locks sandboxPolicy=readOnly on every turn, whatever the thread resumed with.
+            **({"sandboxPolicy": {"type": "readOnly"}} if read_only_policy else {}),
             **({"environments": environments(ctx)} if environments(ctx) is not None else {}),
         },
         timeout=60,
@@ -396,7 +430,7 @@ def start_turn(rpc, request, ctx, prompt, session_id):
         raise failed("identity_mismatch")
 
 
-def open_thread(rpc, request, state, observe):
+def open_thread(rpc, request, state, observe, remote_files=None):
     """Initialize the app server and start, resume or fork the thread; check its identity."""
     ctx, session_id = request.context, request.session_id
     rpc.reply_state = state
@@ -408,7 +442,8 @@ def open_thread(rpc, request, state, observe):
     rpc.request("initialize", {"clientInfo": {"name": "feishu_bridge", "version": "1.0"},
                 "capabilities": {"experimentalApi": True}})
     rpc.send({"method": "initialized"})
-    params, fork = thread_params(ctx, session_id, request.instructions, rpc.process, getattr(request, "prompt", ""))
+    params, fork = thread_params(ctx, session_id, request.instructions, rpc.process, getattr(request, "prompt", ""),
+                                 remote_files=remote_files)
     reply = rpc.request("thread/resume" if session_id else "thread/fork" if fork else "thread/start", params, timeout=60)
     rpc.thread_id = reply["thread"]["id"]
     if (not is_identifier(rpc.thread_id) or (session_id is not None and rpc.thread_id != session_id)
@@ -419,8 +454,14 @@ def open_thread(rpc, request, state, observe):
     keep_out_of_memories(rpc, ctx)
 
 
-def run_appserver(request, env):
+def run_appserver(request, env, *, remote_files=None):
     ctx, prompt, session_id = request.context, request.prompt, request.session_id
+    if remote_files is None:
+        target, config_error = remote_exec.remote_resolution(ctx)
+        if config_error:
+            raise remote_exec.RemoteConfigError(config_error)
+        if target is not None:
+            raise remote_exec.RemoteConfigError("远端执行配置未注入，拒绝以本机模式启动 Codex。")
     state = CodexReplyState(ctx.options, request.inputs.run_id, request.publish)
     rpc = None
     observe, control, callback = request.observers.process, request.observers.control, request.observers.event
@@ -437,15 +478,18 @@ def run_appserver(request, env):
     legacy_exception = None
     try:
         # Bound before anything can fail, so that finally closes the server.
-        rpc = AppServer([*ctx.backend_cmd, "app-server", "--stdio", "-c", "agents.max_threads=4", *server_flags(ctx)],
-                        ctx.workdir, env, **({"ctx": ctx} if device_of(ctx) else {}))
+        rpc = AppServer(
+            [*ctx.backend_cmd, "app-server", "--stdio", "-c", "agents.max_threads=4",
+             *server_flags(ctx, remote=remote_files is not None)],
+            ctx.workdir, env, **({"ctx": ctx} if device_of(ctx) else {}),
+        )
         rpc.no_questions = limit(ctx) == CONSULT  # A 协作 ask asks nobody (backends/codex/turn.py).
-        open_thread(rpc, request, state, observe)
+        open_thread(rpc, request, state, observe, remote_files=remote_files)
         # Its own thread is never one of its subtasks (CodexEventAdapter.agents).
         adapter = CodexEventAdapter(lambda kind, data: event(kind, data, rpc), rpc.thread_id)
         generation_clock = ActiveGenerationClock()
         first_token_start = generation_clock.last
-        start_turn(rpc, request, ctx, prompt, session_id)
+        start_turn(rpc, request, ctx, prompt, session_id, remote=remote_files is not None)
         identity = True
         control(rpc)
         status, code, text, native_question, paused_turn_id, finished = read_turn(

@@ -493,7 +493,7 @@ covey device job stop gpu1 job-0123456789                      # 停整个进程
 | `COVEY_PROXY_GROUP_NAME` | `app/proxy/proxy.py` | `代答`：第一次开启代答时新建的群名 | 否 |
 | `COVEY_LOCK_ROOT` | `core/file_lock.py`、`core/live_channel.py`（配了锁根即自动启用本机实时通道）、`core/lock_root.py`、`core/sqlite_cache.py`、`service/install.py`、`service/manager.py`、`service/doctor.py`、`backends/codex/appserver.py` | 不设：不用本机运行锁（见[本机运行锁](runtime-locks.md)）；设了后同机服务共用锁目录并自动启用本机实时通道 | 否 |
 | `COVEY_ARTIFACT_UPLOAD` | `core/app_manifest.py`、`core/switches.py` | 0/空：关闭；设为 1 时开启大产物自动上传 | 否 |
-| `COVEY_EXEC_TARGETS` | `core/exec_targets.py`、`core/switches.py`（`backends/agy/bridge.py`、`backends/claude/argv.py`） | 空：不启远端执行节点；填 `1` 或 JSON 配置路径后允许把工作区定向到远端节点执行（Antigravity、Claude Code 注入隔离 `win_exec` MCP 与 `PreToolUse` 守卫，Claude Code 远端禁用回退一步） | 否 |
+| `COVEY_EXEC_TARGETS` | `core/exec_targets.py`、`core/switches.py`（`backends/agy/bridge.py`、`backends/claude/argv.py`、`backends/codex/remote_exec.py`） | 空：不启远端执行节点；填 `1` 或 JSON 配置路径后允许把工作区定向到远端节点执行（Antigravity、Claude Code、Codex 注入隔离 `win_exec` MCP 与本机守卫，Claude Code 远端禁用回退一步） | 否 |
 | `COVEY_FEISHU_QUIET` | `core/placement.py`、`core/switches.py` | 0/空：正常推送飞书；设为 1 时仅在需要主人回应时推送飞书，其余留存在网页工作台 | 否 |
 | `COVEY_SCHEDULED_TOPICS` | `core/scheduled_topics.py`、`core/switches.py` | 0/空：关闭定时话题；设为 1 时启用定时话题调度 | 否 |
 | `COVEY_SIDE_QUIET` | `core/butler.py`、`core/lanes.py`、`core/switches.py` | 0/空：关闭主副线静默；设为 1 时副线专项在静默时段内不打扰飞书私聊顶层 | 否 |
