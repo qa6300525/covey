@@ -59,7 +59,7 @@ from covey.backends.agy import accounts
 from covey.backends.agy import compaction as agy_compaction
 from covey.backends.agy import trajectory
 from covey.backends.agy.control import AgyControl, StallWatch, stall_seconds
-from covey.backends.agy.errors import AUTH_RE, error_code, failure_words, stderr_lines, stream_outcome
+from covey.backends.agy.errors import AUTH_RE, NOT_LOGGED_IN, error_code, failure_words, stderr_lines, stream_outcome
 from covey.backends.agy.events import AntigravityEventAdapter, StreamRows, ended, tool_inputs
 from covey.backends.agy.home import (COUNCIL_READ_ONLY_SETTINGS, OUTSIDE, READ_ONLY_SETTINGS, REMOTE_EXEC_SETTINGS,
                                       REMOTE_GUARD_HOOK, REMOTE_MCP_BRIDGE, Homes, consulting, council_guest,
@@ -122,8 +122,6 @@ FILE_LINKS = ("回复里提到文件照 Covey 的约定写短文件名或仓库�
               "这条优先于 Antigravity 自带的文件链接要求。")
 SUBAGENT_LOST = ("子代理因 NOT_FOUND（code 404）中止，是服务端偶发丢了一次请求：把同一个任务原样重新派一次；"
                  "再失败就自己接着做，并在结论里说明少了哪部分结果。")
-NOT_LOGGED_IN = ("Antigravity 还没有登录：在运行机器人的账号下执行一次 agy，选 Google OAuth 登录"
-                 "（远程机器上打开它给的链接、把授权码贴回终端），再重试本轮。")
 
 AGY_SPEC = HarnessSpec(
     name="agy", title="Antigravity", prompt_agent_name="Antigravity", idempotency_prefix="agy-lark",

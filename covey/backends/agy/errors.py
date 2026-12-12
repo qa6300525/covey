@@ -19,9 +19,24 @@ from covey.core.result import MAX_REPLY_BYTES
 from covey.core.text import cut_middle, redact
 
 STDERR_LINES = 40
+NOT_LOGGED_IN = ("Antigravity 还没有登录：在运行机器人的账号下执行一次 agy，选 Google OAuth 登录"
+                 "（远程机器上打开它给的链接、把授权码贴回终端），再重试本轮。")
 # What agy's error says when the turn failed for the account, not the task (its own words, matched loosely; "sign in"
 # and "log in" as words of their own: "assigning tool ids" or "catalog index" is no login).
 AUTH_RE = re.compile(r"authenticat|\bsign(ed)? ?in|\blog(ged)? ?in|unauthori[sz]ed|\b401\b|credential", re.I)
+# agy's own login-expired / unauthenticated error markers, safe to classify even after a conversation has a ``sid``
+# without misclassifying a child tool's stderr (e.g. "error: git credential helper failed: authentication required").
+AGY_AUTH_CODES = re.compile(r"\bUNAUTHENTICATED\b|\(code 401\)")
+AGY_AUTH_RE = re.compile(
+    r"\brun\s+['\"]?agy(?:\s+login)?['\"]?\s+to\s+(?:log|sign)\s*in\b|"
+    r"\bnot\s+(?:logged|signed)\s+in(?:to)?\s+antigravity\b|"
+    r"\bantigravity\b[^\n]{0,80}(?:not\s+(?:logged|signed)\s+in|unauthenticated|"
+    r"authentication\s+(?:required|failed|expired)|(?:token|session|login)\s+expired)|"
+    r"\bauthentication\s+failed\s+or\s+timed\s+out\b|"
+    r"\binvalid_grant\b|"
+    r"\boauth2?\b[^\n]{0,80}\b(?:expired|invalid|revoked)\b",
+    re.I,
+)
 LIMIT_RE = re.compile(
     r"\b429\b|rate.?limit|resource.?exhausted|too many requests|(?:model[_ ])?capacity[_ ]exhausted|no capacity available",
     re.I,
@@ -164,6 +179,18 @@ def auth_failure(stderr):
     return bool(AUTH_RE.search(cleaned) or accounts.ELIGIBILITY_WORDS.search(cleaned))
 
 
+def own_auth_failure(stderr) -> bool:
+    """Whether ``stderr`` names agy's own login or account-eligibility refusal (safe even when a conversation
+    already has a ``sid``: does not trip on a child tool's stderr such as ``git credential helper failed``)."""
+    cleaned = ERROR_ID_RE.sub("", str(stderr or ""))
+    if accounts.ELIGIBILITY_WORDS.search(cleaned) or AGY_AUTH_CODES.search(cleaned) or AGY_AUTH_RE.search(cleaned):
+        return True
+    for line in cleaned.splitlines():
+        if re.match(r"\s*AGY_ERROR\b", line, re.I) and AUTH_RE.search(line):
+            return True
+    return False
+
+
 def error_words(rows, stderr) -> str:
     """What agy said of a failure: its result's ``error`` and the error lines of its stderr (``AGY_ERROR``, ``error:``),
     an AGY_ERROR's ``error_id`` left out (ERROR_ID_RE)."""
@@ -201,20 +228,24 @@ def error_id(stderr) -> str:
 
 
 def outcome(rows, rc, stderr, cancel_event):
-    """``stream_outcome``, with a process that ended before its conversation for want of a login or eligibility said
-    as ``authentication_error``, and one that said nothing of its own whose stderr names a classified error
-    (auth/policy/model/quota/limit/fault) promoted to it, or, its conversation under way, a NOT_FOUND of Google's
-    (LOST_MIDWAY_RE) as a passing server fault. A bare INVALID_ARGUMENT stays as it was said (``lost_midway``)."""
+    """``stream_outcome``, with a process that ended for want of a login or eligibility said as
+    ``authentication_error`` (with or without a ``sid``: before a conversation starts any ``auth_failure`` counts;
+    once a conversation has a ``sid``, only agy's own login/eligibility refusal ``own_auth_failure`` counts so a
+    child tool's stderr is not misclassified), and one that said nothing of its own whose stderr names a classified
+    error (auth/policy/model/quota/limit/fault) promoted to it, or, its conversation under way, a NOT_FOUND of
+    Google's (LOST_MIDWAY_RE) as a passing server fault. A bare INVALID_ARGUMENT stays as it was said (``lost_midway``)."""
     status, code = stream_outcome(rows, rc, cancel_event)
     cancelled = cancel_event is not None and cancel_event.is_set()
-    if code in ("process_exit", "root_incomplete") and rows.sid is None and auth_failure(stderr):
+    if code in ("process_exit", "root_incomplete", "root_failed") and (
+        auth_failure(stderr) if rows.sid is None else own_auth_failure(stderr)
+    ):
         code = "authentication_error"
     elif status == "failed" and code in UNSAID:
         words = error_words(rows, stderr)
         said = error_code(words)
         # A login word in a line of a conversation under way may be a tool's ("git credential helper failed"): only agy
         # refusing the account itself holds it out from there.
-        if said == "authentication_error" and rows.sid is not None and not accounts.ELIGIBILITY_WORDS.search(words):
+        if said == "authentication_error" and rows.sid is not None and not own_auth_failure(words):
             said = ""
         if said in ("authentication_error", "policy_refusal", "model_unavailable", "quota_exhausted"):
             code = said
@@ -227,11 +258,13 @@ def outcome(rows, rc, stderr, cancel_event):
 
 def failure_words(ctx, code, words, reset, now) -> str:
     """What the failure card's title says of a failed turn in agy's terms (RunResult.failure_detail): account
-    eligibility, the model it could not use, or a spent quota with when it is back; "" otherwise (agy's own words are
-    in 技术详情, ``said_words``)."""
+    eligibility, login required, the model it could not use, or a spent quota with when it is back; "" otherwise
+    (agy's own words are in 技术详情, ``said_words``)."""
     model = ctx.model or "所选模型"
-    if code == "authentication_error" and accounts.ELIGIBILITY_WORDS.search(str(words or "")):
-        return "当前 Antigravity 账号在该地区或当前资格不可用，请检查账号地区、出口网络或切换其他可用账号"
+    if code == "authentication_error":
+        if accounts.ELIGIBILITY_WORDS.search(str(words or "")):
+            return "当前 Antigravity 账号在该地区或当前资格不可用，请检查账号地区、出口网络或切换其他可用账号"
+        return NOT_LOGGED_IN
     if code == "model_unavailable":
         return f"Antigravity 不认 {model}（账号没有它的权限、它已下线，或不支持所选档位）"
     if code == "quota_exhausted" and reset:

@@ -109,6 +109,47 @@ class ModelHealthCoreTest(unittest.TestCase):
             self.assertEqual(bad_res["error"], "rate_limited")
             self.assertEqual(seen, [(19999, "good", 12), (19999, "limited", 12)])
 
+    def test_authentication_error_cools_entire_agy_backend_and_clears_on_sibling_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            t0 = 1_800_000_000.0
+            model_health.observe(state, "agy", "gemini-4-neon", status="failed", error="authentication_error", now=t0)
+
+            # Another agy model inherits the 1800s backend-wide authentication_error cooldown.
+            cooling, info = model_health.is_cooling_down(state, "agy", "gemini-4-carbon", now=t0 + 30)
+            self.assertTrue(cooling)
+            self.assertEqual(info["error"], "authentication_error")
+            self.assertGreater(info["cooldown_remaining"], 1700)
+            self.assertEqual(model_health.badge(state, "agy", "gemini-4-carbon", now=t0 + 30)["label"], "登录失效")
+
+            choices = {
+                "agy:gemini-4-neon": {"harness": "agy", "model": "gemini-4-neon"},
+                "agy:gemini-4-carbon": {"harness": "agy", "model": "gemini-4-carbon"},
+                "codex:gpt-6.3-astra": {"harness": "codex", "model": "gpt-6.3-astra"},
+                "claude:auto/claude-opus-5-5": {"harness": "claude", "model": "auto/claude-opus-5-5"},
+            }
+            ordered = model_health.ordered_fallbacks(
+                state, "agy", "gemini-4-neon", choices,
+                fallback_list=("codex:gpt-6.3-astra", "claude:auto/claude-opus-5-5"),
+                now=t0 + 30,
+            )
+            self.assertEqual([(h, m) for h, m, _, _ in ordered],
+                             [("codex", "gpt-6.3-astra"), ("claude", "auto/claude-opus-5-5")])
+
+            # Once any sibling agy model succeeds after re-login, the entire backend (including the
+            # originally failing model) exits cooldown immediately.
+            model_health.observe(state, "agy", "gemini-4-carbon", status="responded", now=t0 + 60)
+            self.assertFalse(model_health.is_cooling_down(state, "agy", "gemini-4-carbon", now=t0 + 65)[0])
+            self.assertFalse(model_health.is_cooling_down(state, "agy", "gemini-4-pro", now=t0 + 65)[0])
+            neon_cooling, neon_info = model_health.is_cooling_down(state, "agy", "gemini-4-neon", now=t0 + 65)
+            self.assertFalse(neon_cooling)
+            self.assertEqual(neon_info["health_state"], "half_open")
+
+            # Non-backend-wide errors (e.g. quota_exhausted) remain cooled even when a sibling responds.
+            model_health.observe(state, "agy", "gemini-4-neon", status="failed", error="quota_exhausted", now=t0 + 100)
+            model_health.observe(state, "agy", "gemini-4-carbon", status="responded", now=t0 + 110)
+            self.assertTrue(model_health.is_cooling_down(state, "agy", "gemini-4-neon", now=t0 + 120)[0])
+
 
 if __name__ == "__main__":
     unittest.main()

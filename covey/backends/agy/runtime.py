@@ -191,6 +191,8 @@ def run_stream(request, argv, stdin, env, switch=None):
     cleanup = turn_outcome.cleaned_up(process, rc, forced_cleanup)
     now = time.time()
     words = error_words(rows, stderr) if status == "failed" else ""
+    if status == "failed" and code == "authentication_error" and not words:
+        words = "\n".join(stderr_lines(stderr))
     reset = reset_after(words, now) if code in ("rate_limited", "quota_exhausted") else None
     if reset is not None and reset - now > LONG_RESET:
         # "Individual quota reached … Resets in 157h33m41s" (T872): back in days, not minutes; retried every few minutes

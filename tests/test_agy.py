@@ -575,6 +575,46 @@ class AntigravityTests(unittest.TestCase):
         self.assertEqual(outcome(rows_no_result, 1, "error: UNAVAILABLE (code 503): overloaded", cancelled),
                          ("failed", "process_exit"))
 
+    def test_authentication_error_recognized_with_or_without_sid_and_gives_relogin_words(self):
+        from types import SimpleNamespace
+        from covey.backends.agy.errors import failure_words, outcome
+
+        stderr = "Error: authentication required. Run 'agy' to log in, then retry.\n"
+        stopped = threading.Event()
+        for sid, result in (
+            (None, None),
+            (None, {"status": "ERROR", "error": ""}),
+            (SID, None),
+            (SID, {"status": "ERROR", "error": ""}),
+            (SID, {"status": "ERROR", "error": "authentication failed or timed out"}),
+        ):
+            with self.subTest(sid=sid, result=result):
+                rows = SimpleNamespace(sid=sid, result=result, invalid=False)
+                self.assertEqual(outcome(rows, 1, stderr, stopped), ("failed", "authentication_error"))
+
+        # Structured AGY_ERROR auth frames with a sid also classify as authentication_error,
+        # while step-401 error_id in NOT_FOUND and child tool stderr still do not trip false positives.
+        rows_sid = SimpleNamespace(sid=SID, result=None, invalid=False)
+        agy_401 = 'AGY_ERROR: {"error_id":"traj-1","short_error":"UNAUTHENTICATED (code 401): token expired"}\n'
+        self.assertEqual(outcome(rows_sid, 1, agy_401, stopped), ("failed", "authentication_error"))
+        not_found_401 = 'AGY_ERROR: {"error_id":"traj-401","short_error":"NOT_FOUND (code 404): entity not found"}\n'
+        self.assertEqual(outcome(rows_sid, 1, not_found_401, stopped), ("failed", "server_fault"))
+        tool_err = "error: git credential helper failed: authentication required\n"
+        self.assertNotEqual(outcome(rows_sid, 1, tool_err, stopped)[1], "authentication_error")
+
+        # failure_words returns Chinese relogin guidance for ordinary login expiry while keeping region wording.
+        words = failure_words(self.ctx, "authentication_error", stderr, None, 0.0)
+        self.assertEqual(words, NOT_LOGGED_IN)
+        self.assertIn("agy", words)
+        self.assertIn("Google OAuth", words)
+        elig = "This account is not eligible for Antigravity."
+        self.assertIn("地区或当前资格不可用", failure_words(self.ctx, "authentication_error", elig, None, 0.0))
+
+        # End-to-end logged-out run populates failure_detail for web/card relogin guidance.
+        result, _events, _replies, _sessions, _record = self.run_agy("logged-out")
+        self.assertEqual(result.outcome.error_code, "authentication_error")
+        self.assertEqual(result.failure_detail, NOT_LOGGED_IN)
+
     def test_a_failure_says_what_it_was_and_agys_own_words_go_to_the_card(self):
         """T872: a failure agy named is said as what it was (a model the account lost: the title's failure_detail), and
         whatever the error, agy's own words go to the card's 技术详情 (backend_said) and the run's log."""
