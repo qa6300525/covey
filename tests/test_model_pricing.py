@@ -224,6 +224,114 @@ class ModelPricingUnitTests(unittest.TestCase):
             self.assertEqual(last_detail["by_provider_model"]["maso-cowork"]["gemini-4-carbon"]["tokens"], 1_050_000)
             self.assertEqual({item["key"] for item in found["pricing_catalog"]}, {"gemini-4-carbon", "es1-grape-g61s"})
 
+    def test_gpt_6_3_astra_identity_builtin_rate_and_usage_rollup(self):
+        expected_ident = {"key": "gpt-6.3-astra", "title": "GPT-6.3 Astra", "vendor": "openai"}
+        for harness, raw_model in (
+            ("codex", "gpt-6.3-astra"),
+            ("claude", "auto/gpt-6.3-astra"),
+            ("claude", "codex/gpt-6.3-astra"),
+            ("codex", "openai/gpt-6.3-astra"),
+            ("codex", "gpt-6.3-astra-reasoning-max"),
+            ("codex", "gpt-6.3-astra[1m]"),
+            ("codex", "gpt-6.3-astra-2026-12-10"),
+            ("codex", "gpt63-astra"),
+            ("codex", "gpt-6-3-astra"),
+            ("codex", "gpt_6_3_astra"),
+        ):
+            self.assertEqual(model_pricing.model_identity(harness, raw_model), expected_ident, raw_model)
+
+        self.assertEqual(
+            model_pricing.builtin_rate("gpt-6.3-astra"),
+            {"input": 8.0, "output": 40.0, "cache_read": 0.4, "cache_write": 8.0},
+        )
+        # Other Astra models keep their existing builtin reference rate unchanged.
+        self.assertEqual(
+            model_pricing.builtin_rate("gpt-6.2-astra"),
+            {"input": 2.5, "output": 10.0, "cache_read": 0.25, "cache_write": 2.5},
+        )
+        self.assertEqual(
+            model_pricing.builtin_rate("gpt-6-astra"),
+            {"input": 2.5, "output": 10.0, "cache_read": 0.25, "cache_write": 2.5},
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            noon = NOW + 12 * 3600
+            write_job(
+                state,
+                "j-astra63",
+                job_id=11,
+                harness_id="codex",
+                model="gpt-6.3-astra",
+                topic_id="t-astra63",
+                status="done",
+                created_at=iso(noon - 120),
+                updated_at=iso(noon - 60),
+                input_tokens=1_000_000,
+                cache_read_tokens=800_000,
+                cache_write_tokens=0,
+                output_tokens=50_000,
+                timings={"backend_requested": noon - 120},
+            )
+            write_job(
+                state,
+                "j-astra62",
+                job_id=12,
+                harness_id="codex",
+                model="gpt-6.2-astra",
+                topic_id="t-astra62",
+                status="done",
+                created_at=iso(noon - 90),
+                updated_at=iso(noon - 30),
+                input_tokens=1_000_000,
+                cache_read_tokens=800_000,
+                cache_write_tokens=0,
+                output_tokens=50_000,
+                timings={"backend_requested": noon - 90},
+            )
+            # GPT-6.3 Astra: 0.2M*8 + 0.8M*0.4 + 0.05M*40 = 1.6 + 0.32 + 2.0 = $3.92
+            # GPT-6.2 Astra: 0.2M*2.5 + 0.8M*0.25 + 0.05M*10 = 0.5 + 0.2 + 0.5 = $1.20
+            # Total: $5.12, tokens: 2,100,000
+            found = weekly_usage.history(state, noon, TITLES)
+            today_span = found["today"]
+            self.assertEqual(today_span["tokens"], 2_100_000)
+            self.assertAlmostEqual(today_span["cost_usd"], 5.12, places=4)
+            by_key = {m["key"]: m for m in today_span["models"]}
+            self.assertAlmostEqual(by_key["gpt-6.3-astra"]["cost_usd"], 3.92, places=4)
+            self.assertAlmostEqual(by_key["gpt-6.2-astra"]["cost_usd"], 1.20, places=4)
+            self.assertEqual(by_key["gpt-6.3-astra"]["price_source"], "builtin")
+            self.assertEqual(by_key["gpt-6.3-astra"]["rate"]["input"], 8.0)
+
+            cat_entry = next(x for x in found["pricing_catalog"] if x["key"] == "gpt-6.3-astra")
+            self.assertEqual(cat_entry["source"], "builtin")
+            self.assertEqual(cat_entry["builtin_rate"], {"input": 8.0, "output": 40.0, "cache_read": 0.4, "cache_write": 8.0})
+
+            # Weekly summary card & text also reflect the updated GPT-6.3 Astra pricing.
+            records = [
+                json.loads((state / "jobs" / "j-astra63.json").read_text(encoding="utf-8")),
+                json.loads((state / "jobs" / "j-astra62.json").read_text(encoding="utf-8")),
+            ]
+            summary = weekly_usage.summarize(records, noon, TITLES, state_dir=state)
+            self.assertAlmostEqual(summary["cost_usd"], 5.12, places=4)
+            self.assertIn("GPT-6.3 Astra", usage_text(summary))
+            self.assertIn("≈$5.12", usage_text(summary))
+
+            # Custom override and reset via model_pricing work for gpt-6.3-astra.
+            model_pricing.update_custom_rate(
+                state,
+                "gpt-6.3-astra",
+                {"input": 10.0, "output": 50.0, "cache_read": 0.5, "cache_write": 10.0},
+            )
+            overridden = weekly_usage.history(state, noon, TITLES)
+            o_entry = next(x for x in overridden["pricing_catalog"] if x["key"] == "gpt-6.3-astra")
+            self.assertEqual(o_entry["source"], "custom")
+            self.assertAlmostEqual(o_entry["cost_usd"], 4.90, places=4)
+            model_pricing.update_custom_rate(state, "gpt-6.3-astra", None)
+            restored = weekly_usage.history(state, noon, TITLES)
+            r_entry = next(x for x in restored["pricing_catalog"] if x["key"] == "gpt-6.3-astra")
+            self.assertEqual(r_entry["source"], "builtin")
+            self.assertAlmostEqual(r_entry["cost_usd"], 3.92, places=4)
+
 
 class WebPricingSettingsTests(UnifiedCase):
     def test_saving_model_pricing_via_web_settings_triggers_immediate_usage_push(self):

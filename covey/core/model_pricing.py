@@ -73,6 +73,8 @@ def _clean_bare_model(raw: str) -> str:
             norm.extend(["gpt", ver.group(1) + ("." + ver.group(2) if ver.group(2) else "")])
         else:
             norm.append(word)
+    if len(norm) >= 3 and norm[0] == "gpt" and re.fullmatch(r"\d+", norm[1]) and re.fullmatch(r"\d", norm[2]):
+        norm[1:3] = [norm[1] + "." + norm[2]]
     while len(norm) > 2 and re.fullmatch(r"\d", norm[-1]) and re.fullmatch(r"\d+", norm[-2]):
         norm[-2:] = [norm[-2] + "." + norm[-1]]
     return "-".join(norm)
@@ -193,6 +195,10 @@ def builtin_rate(model_key: str) -> dict | None:
             return _rate(0.10, 0.40, 0.01, 0.10)
         if "mini" in key:
             return _rate(0.40, 1.60, 0.04, 0.40)
+        # OpenAI GPT-6.3 Astra standard API pricing (<=272k context):
+        # input $8.00 / cached input $0.40 / output $40.00 per 1M tokens.
+        if "gpt-6.3-astra" in key:
+            return _rate(8.0, 40.0, 0.40, 8.0)
         if "gpt-4.1" in key:
             return _rate(2.0, 8.0, 0.50, 2.0)
         if "gpt-4o" in key:
