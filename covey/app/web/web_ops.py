@@ -105,7 +105,7 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
-from covey.app.turns import auto_retry, detached, live, policy_retry, reply_docs, worker_failover
+from covey.app.turns import auto_retry, detached, live, policy_retry, reply_docs, stuck_check, worker_failover
 from covey.app.project import project_clicks, project_context, project_lead, project_loop, project_members, project_tools
 from covey.app.memory import memory_collect, memory_proof
 from covey.app.answers import (ATTACHMENTS, WEB, AnswerBy, AnswerIncomplete, answer_fields, delegate_fields, skip_all_fields,
@@ -129,7 +129,7 @@ from covey.core.jobs import JOB_STOP_ACTION_KIND, find_job_record, topic_job_rec
 from covey.core.locks import resource_lock
 from covey.core.scheduler import is_answer_continuation
 from covey.core.state import read_for_write, read_object, write_json
-from covey.core.statuses import NOT_ENDED
+from covey.core.statuses import NOT_ENDED, RUNNING
 from covey.core.steer import SteerRefused, SteerUncertain
 from covey.core.topics import TITLE_CHARS, remember_topic_message, set_topic_title, topic_file, topic_title
 from covey.core.trace_store import load_trace, trace_path
@@ -410,7 +410,7 @@ class Ops:
                        "queue_edit": self.queue_edit, "owner_send_act": self.owner_send_act,
                        "plugin_op": self.plugin_op, "note_op": self.note_op,
                        "artifact_fetch": self.artifact_fetch, "im_assist": self.im_assist,
-                       "browser_op": self.browser_op,
+                       "browser_op": self.browser_op, "stuck_look": self.stuck_look,
                        "council": self.council, "council_say": self.council_say,
                        "council_decide": self.council_decide, "council_stop": self.council_stop}.get(kind)
             if handler is None:
@@ -1207,6 +1207,56 @@ class Ops:
         if result["complete"]:
             return f"已加载全部 {result['total_steps']} 步"
         return str(result.get("notice") or f"已加载最近 {len(result['steps'])} 步（共 {result['total_steps']} 步）")
+
+    # -- stuck_look --------------------------------------------------------------------------------------------------------
+
+    def stuck_look(self, state, chat, row, payload) -> str:
+        """Read-only diagnostic look for web UI (B1/B7): inspects one running topic's processes, log and progress via
+        app/turns/stuck_check.py when ``topic_key`` is given, or returns the running/maybe_stuck overview when omitted.
+        Never stops, kills or mutates any task."""
+        if self.runtime.access.is_owner(self.runtime.access.owner_id()) is not True:
+            raise ValueError("只有机器人的使用者能查看运行诊断")
+        op_id = str(row.get("op_id") or "")
+        topic = str(row.get("topic_key") or "").strip()
+        if not topic:
+            data = stuck_check.running_diagnostics(state, chat_id=chat)
+            self._set_op_data(op_id, data)
+            return (f"当前运行中 {data['running_count']} 个，疑似卡住 {data['maybe_stuck_count']} 个，"
+                    f"超 24 小时 {data['over_24h_count']} 个")
+        if payload.get("job_id") is not None and str(payload.get("job_id")).strip():
+            record = self.turn_record(state, chat, row, payload)
+        else:
+            if not TOPIC_ID.fullmatch(topic):
+                raise ValueError("没有话题编号")
+            if not is_butler_root(topic, chat):
+                is_lead = (bool(projects.lead_record(state, topic, chat))
+                           or any(str(rec.get("lead_topic_id") or "") == topic for rec in projects.records(state, chat)))
+                if not is_lead:
+                    data = read_object(topic_file(state, topic))
+                    if not data or data.get("chat_id") != chat:
+                        raise ValueError("这个话题不认识，或不在你的私聊里")
+                    if data.get("proxy"):
+                        raise ValueError("代答的话题不在网页上")
+            records = topic_job_records(state, topic, chat_id=chat)
+            record = next((each for each in reversed(records) if each.get("status") in RUNNING), None)
+        if record is None:
+            raise ValueError("当前话题没有正在运行的任务")
+        if record.get("status") not in RUNNING:
+            ended = {
+                "mode": "topic",
+                "job_id": record.get("job_id"),
+                "status": str(record.get("status") or ""),
+                "ended": True,
+                "verdict": f"任务 #{record.get('job_id')} 已经结束了，不用再看。",
+                "lines": [],
+                "checked_at": int(time.time()),
+            }
+            self._set_op_data(op_id, ended)
+            return ended["verdict"]
+        found = stuck_check.facts(state, record)
+        view = stuck_check.diagnostic_view(found, job_id=record.get("job_id"), status=record.get("status"))
+        self._set_op_data(op_id, view)
+        return view["verdict"]
 
     # -- im_assist (data contract v93) -------------------------------------------------------------------------------------
 

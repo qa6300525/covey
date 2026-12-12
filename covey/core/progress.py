@@ -29,10 +29,13 @@ slow_step, maybe_stuck, command}:
   steps, from 1), since (epoch seconds: when the step before it ended), seconds (it has taken so far), usual (the
   average step)}, seconds to the minute; else None. The readers say it instead of an estimate (``slow_words``);
 - ``maybe_stuck``: a turn running (not queued, stopping or waiting for an answer) whose last activity is known and
-  ``stuck_seconds`` ago or more (COVEY_PROGRESS_STUCK_MINUTES, 30 by default), unless it waits for a command;
+  ``stuck_seconds`` ago or more (COVEY_PROGRESS_STUCK_MINUTES, 30 by default). A running command does not exempt the
+  turn indefinitely: while it produces new output or activity within ``stuck_seconds`` it stays not stuck, and once
+  silent for ``stuck_seconds`` or more it is marked ``maybe_stuck`` (never auto-killed);
 - ``command``: {since, seconds (to the minute), long (it has run ``stuck_seconds`` or more)} while the newest step is a
   command still running (``running_command``; from the trace, else from the record's ``command_since`` that the task
-  monitor keeps): that turn is never ``maybe_stuck``, the readers say it waits for the command (``command_words``). Not held
+  monitor keeps): kept alongside ``maybe_stuck`` so readers say it waits for the command (``command_words``) and auto-unstick
+  never kills a running command. Not held
   once the Bridge knows the backend process has exited (the record's ``process_alive`` False: a command whose end was never
   recorded would else hold the turn for ever), nor when the record's last health check is older than COMMAND_FRESH (the task
   runner is gone), nor for a turn waiting for an answer or not running; the key is left out otherwise (a result without it is as before: the web page's progress).
@@ -349,8 +352,11 @@ def progress(record, *, checkpoint=None, trace=None, history=(), now=None, stuck
     status = str(record.get("status") or "")
     stuck_after = stuck_seconds() if stuck_after is None else stuck_after
     command = _command(record, trace, now, stuck_after) if status in RUNNING_STATUSES and not waiting else None
-    # Only from a known last activity: a record the task monitor never wrote says nothing of it. Never while a command runs.
-    stuck = bool(status in RUNNING_STATUSES and not waiting and command is None and at is not None
+    # Only from a known last activity: a record the task monitor never wrote says nothing of it.
+    # A running command no longer holds a permanent exemption: with recent output/activity (now - at < stuck_after)
+    # it stays not stuck; once silent for stuck_after or more, maybe_stuck turns True (command stays set so auto-unstick
+    # never kills a running command).
+    stuck = bool(status in RUNNING_STATUSES and not waiting and at is not None
                  and now - at >= stuck_after)
     eta, slow = (estimate(elapsed, steps, record.get("step_times"), now, history) if status in RUNNING_STATUSES
                  else (None, None))

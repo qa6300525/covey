@@ -449,17 +449,18 @@ class SubtaskProgressTest(unittest.TestCase):
         monitor, updates = self.monitor(trace, wall, records)
         monitor.tick()
         # The model's purpose without the command (2026-11-02 review); the kind still comes from the command.
-        # The command still runs: the turn waits for it, however long (blue 在做, no 可能卡住, no 看看).
+        # Silent > 30m without new output: shows command wait AND maybe_stuck (no permanent exemption).
         self.assertIn("现在：执行命令 · 运行全量测试 · 在等一条命令跑完 · 已 1 小时 1 分钟", updates[-1])
-        self.assertNotIn("可能卡住", updates[-1])
+        self.assertIn("可能卡住", updates[-1])
         self.assertNotIn("进程仍在运行", updates[-1])
         self.assertEqual(records[-1]["command_since"], int(self.T0))
         self.assertEqual(records[-1]["last_activity"], "在跑测试")
         self.assertEqual(records[-1]["last_activity_at"], int(self.T0))
         self.assertEqual(records[-1]["last_progress_age_seconds"], 3700)
-        monitor.output()  # Streamed answer text is progress too.
+        monitor.output()  # Streamed answer text is progress too, clearing maybe_stuck.
         monitor.last_ui = float("-inf")
         monitor.tick()
+        self.assertNotIn("可能卡住", updates[-1])
         self.assertNotIn("最近进展", updates[-1])  # Under 10 s.
         self.assertNotIn("进程仍在运行", updates[-1])
         exited, exited_updates = self.monitor(trace, wall, alive=False)  # An exited process is not "alive".

@@ -95,7 +95,8 @@ def _close_waiting_user(gateway, ctx, key):
     # Housekeeping, no move of the job (core/jobs.py housekeep_job_record): its updated_at stays, so a week-old topic is not
     # put at the top of the web page by the daily close; ``stale_closed_at`` says when.
     updated = housekeep_job_record(ctx.state_dir, key, when=lambda current: current.get("status") == "waiting_user",
-                                   status="cancelled", status_message=STALE_NOTE, stale_closed_at=utc_now_iso())
+                                   status="cancelled", status_message=STALE_NOTE, stale_closed_at=utc_now_iso(),
+                                   process_alive=False, command_since=None)
     if updated is None:
         return []
     noted = directory_store(ctx.state_dir / "questions").query(

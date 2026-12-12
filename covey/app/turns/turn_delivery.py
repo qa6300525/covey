@@ -245,21 +245,34 @@ class TurnDelivery(AnswerParts, QuietDelivery):
                 self.retry = None  # An undelivered failure is redelivered, not retried.
         elif self.retry is not None:
             turn.status_message = auto_retry.status_line(*self.retry)
+        # JOB_TRANSITIONS['cancel_requested'] allows done/failed/cancelled/interrupted, never waiting_user:
+        # if the owner already asked to stop while the turn was finishing with a question, settle legally to done
+        # instead of triggering a rejected cancel_requested->waiting_user transition that strands the job in RUNNING.
+        if delivered and execution_status == "waiting_user" and job.cancel_requested_at and job.cancel_event.is_set():
+            execution_status = "done"
+            turn.status = "done"
+            turn.status_message = "本轮已完成并送达（任务在收尾前收到停止请求）"
+            mark(job, 'delivered')
         awaiting_form = delivered and execution_status == "waiting_user" and job.checkpoint_question_deferred
+        settled_runtime = {} if awaiting_form else {"process_alive": False, "command_since": None}
         record_job_state(ctx, job, "running" if awaiting_form else turn.status,
                              "正文已送达，正在发送问题卡" if awaiting_form else turn.status_message,
                              final_text=turn.final_text, execution_status=execution_status, delivery_ok=bool(delivered),
                              delivery_error=delivery_failure.category if delivery_failure and not delivered else '',
                              delivery_retry_after=delivery_failure.retry_after if delivery_failure and not delivered else 0,
+                             **settled_runtime,
                              **({"answer_message_id": self.answer_message} if self.answer_message else {}),
                              **({"shown_shape": reply_check.shape_record(self.shown_text)} if delivered else {}),
                              **({"policy_retry_card": final_card} if self.retry_promised and updated else {}),
                              **auto_retry.schedule_fields(self.retry), **auto_retry.capped_fields(self.capped))
         if not self.deferred_plain_delivery:
-            if standalone_verified and (execution_status != 'waiting_user' or not delivered):
-                record_attempt(ctx.state_dir, job_key(job.message_id, job.job_id), delivery_failure, delivered=bool(delivered))
-            elif standalone_question and not delivered:
-                record_attempt(ctx.state_dir, job_key(job.message_id, job.job_id), delivery_failure)
+            try:
+                if standalone_verified and (execution_status != 'waiting_user' or not delivered):
+                    record_attempt(ctx.state_dir, job_key(job.message_id, job.job_id), delivery_failure, delivered=bool(delivered))
+                elif standalone_question and not delivered:
+                    record_attempt(ctx.state_dir, job_key(job.message_id, job.job_id), delivery_failure)
+            except Exception as exc:  # noqa: BLE001 - never abort before deliver_questions settles awaiting_form out of running
+                runtime.log(f"delivery attempt record failed job=#{job.job_id}: {type(exc).__name__}")
         delivered = self.deliver_questions(delivered, updated, execution_status, final_card, delivery_text,
                                       question_omitted, standalone_verified, standalone_question)
         self.finish_card(delivered, execution_status, final_card, standalone_verified, standalone_question)
@@ -547,47 +560,67 @@ class TurnDelivery(AnswerParts, QuietDelivery):
         job, ctx, turn, prefix, cards = self.job, self.ctx, self.turn, self.prefix, self.cards
         runtime, artifacts, questions, record_job_state, send_text = self.runtime, self.artifacts, self.questions, self.record_job_state, self.send_text
         if delivered and execution_status == "waiting_user":
+            question_ok = False
+            settled = False
             try:
-                question_ok = questions.deliver_checkpoint_questions(ctx, job, bool(updated and not self.cut))
-            except Exception as exc:  # A failed form must not cause model execution on retry.
-                question_ok = False
-                runtime.log(f"checkpoint question delivery failed: {exc}")
-            if question_ok:
-                mark(job, 'delivered')
-            if standalone_question or standalone_verified:
-                record_attempt(ctx.state_dir, job_key(job.message_id, job.job_id), last_failure(), delivered=bool(question_ok))
-            if not question_ok:
-                turn.status = "failed"
-                turn.status_message = (f"问题登记失败；{retry_hint()} 可重新投递" if job.checkpoint_question_error
-                                  else f"问题卡发送失败；{retry_hint()} 可重新投递")
-                # If exact-question de-duplication assumed a form, restore the original
-                # text when that form fails. The sole question must remain accessible.
-                if question_omitted and turn.final_text.strip():
-                    def paint():
-                        original_card = cards.render_stream_final(job, turn.final_text, status="failed")
-                        return bool(job.progress and not cards.exceeds_stream_card_limit(original_card)
-                                    and self._paint(original_card, "original-result")
-                                    and not cards.body_cut(job))
-                    # As a redelivery restores it (app/turns/redelivery.py), which has no task card to paint.
-                    delivered = saved_send.restore_original(
-                        ctx, job, turn.final_text, delivery_text, key=f"{prefix}-original-result-{job.message_id}",
-                        send=send_text, artifacts=artifacts, log=runtime.log, paint=paint)
                 try:
-                    failed_line = worded(f"任务 #{job.job_id} 的问题卡未能发送；原始回复已保留，请{retry_hint()} 重新投递。", job)
-                    if self.isolated_external:
-                        self._notify_isolated_owner(failed_line, f"{prefix}-question-delivery-failed-{job.message_id}")
-                    elif self.external_channel:
-                        saved_send.send_plain_saved(
-                            self.runtime, ctx, job, failed_line,
-                            f"{prefix}-question-delivery-failed-{job.message_id}", kind="note",
-                        )
-                    else:
-                        send_text(self.top_ctx() if self.bare() else ctx, job.chat_id, failed_line,
-                                  f"{prefix}-question-delivery-failed-{job.message_id}")
-                except Exception as exc:
-                    runtime.log(f"question delivery notice failed: {exc}")
-            record_job_state(ctx, job, turn.status, turn.status_message, delivery_ok=bool(delivered),
-                                 question_delivery_ok=bool(question_ok))
+                    question_ok = questions.deliver_checkpoint_questions(ctx, job, bool(updated and not self.cut))
+                except Exception as exc:  # A failed form must not cause model execution on retry.
+                    question_ok = False
+                    runtime.log(f"checkpoint question delivery failed: {exc}")
+                if question_ok:
+                    mark(job, 'delivered')
+                if standalone_question or standalone_verified:
+                    try:
+                        record_attempt(ctx.state_dir, job_key(job.message_id, job.job_id), last_failure(), delivered=bool(question_ok))
+                    except Exception as exc:  # noqa: BLE001 - attempt log failure must not strand awaiting_form in running
+                        runtime.log(f"question delivery attempt record failed job=#{job.job_id}: {type(exc).__name__}")
+                if not question_ok:
+                    turn.status = "failed"
+                    turn.status_message = (f"问题登记失败；{retry_hint()} 可重新投递" if job.checkpoint_question_error
+                                      else f"问题卡发送失败；{retry_hint()} 可重新投递")
+                    # If exact-question de-duplication assumed a form, restore the original
+                    # text when that form fails. The sole question must remain accessible.
+                    if question_omitted and turn.final_text.strip():
+                        def paint():
+                            original_card = cards.render_stream_final(job, turn.final_text, status="failed")
+                            return bool(job.progress and not cards.exceeds_stream_card_limit(original_card)
+                                        and self._paint(original_card, "original-result")
+                                        and not cards.body_cut(job))
+                        try:
+                            # As a redelivery restores it (app/turns/redelivery.py), which has no task card to paint.
+                            delivered = saved_send.restore_original(
+                                ctx, job, turn.final_text, delivery_text, key=f"{prefix}-original-result-{job.message_id}",
+                                send=send_text, artifacts=artifacts, log=runtime.log, paint=paint)
+                        except Exception as exc:  # noqa: BLE001 - restore failure must still settle the job out of running
+                            delivered = False
+                            runtime.log(f"original reply restore failed job=#{job.job_id}: {type(exc).__name__}")
+                    try:
+                        failed_line = worded(f"任务 #{job.job_id} 的问题卡未能发送；原始回复已保留，请{retry_hint()} 重新投递。", job)
+                        if self.isolated_external:
+                            self._notify_isolated_owner(failed_line, f"{prefix}-question-delivery-failed-{job.message_id}")
+                        elif self.external_channel:
+                            saved_send.send_plain_saved(
+                                self.runtime, ctx, job, failed_line,
+                                f"{prefix}-question-delivery-failed-{job.message_id}", kind="note",
+                            )
+                        else:
+                            send_text(self.top_ctx() if self.bare() else ctx, job.chat_id, failed_line,
+                                      f"{prefix}-question-delivery-failed-{job.message_id}")
+                    except Exception as exc:
+                        runtime.log(f"question delivery notice failed: {exc}")
+                record_job_state(ctx, job, turn.status, turn.status_message, delivery_ok=bool(delivered),
+                                     question_delivery_ok=bool(question_ok), process_alive=False, command_since=None)
+                settled = True
+            finally:
+                if not settled:
+                    fallback_status = "waiting_user" if question_ok else "failed"
+                    fallback_msg = (turn.status_message if question_ok
+                                    else f"问题卡发送失败；{retry_hint()} 可重新投递")
+                    turn.status = fallback_status
+                    turn.status_message = fallback_msg
+                    record_job_state(ctx, job, fallback_status, fallback_msg, delivery_ok=bool(delivered),
+                                         question_delivery_ok=bool(question_ok), process_alive=False, command_since=None)
         return delivered
 
     def delivered_note(self, fallback=DELIVERED_ELSEWHERE):

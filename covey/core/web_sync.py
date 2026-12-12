@@ -147,7 +147,7 @@ REPORT_FROM = 99
 LEFT_GROUP_OPS = ("seen", "dismiss", "topic_pin", "topic_rename", "steps_fetch", "share_doc", "note_op", "artifact_fetch")
 # What the page may do on a 直答话题 a channel plugin opened outside the owner's own chats (core/agent_command.py outside_chat): look
 # at it and stop it. Nothing that writes into it, which would run a turn as the owner whose answer goes back to that chat.
-OUTSIDE_TOPIC_OPS = ("topic_fetch", "seen", "steps_fetch", "artifact_fetch", "stop")
+OUTSIDE_TOPIC_OPS = ("topic_fetch", "seen", "steps_fetch", "artifact_fetch", "stuck_look", "stop")
 CONFIG_ENV = "COVEY_WEB_CONFIG"  # The JSON file of the config.
 FOLDER = "web"
 LEDGER = "inbox.json"
@@ -174,7 +174,7 @@ KINDS = ("say", "answer", "stop", "reopen", "seen", "forget", "tidy", "settings"
          "recover", "login", "project_finish", "project_stop", "memory_undo", "revisit_cancel", "revisit_now", "bg_stop",
          "memory_edit", "upgrade", "quota_refresh", "schedule_save", "schedule_remove", "topic_pin", "topic_rename",
          "topic_move", "project_rename", "project_avatar", "topic_fetch", "steps_fetch", "share_doc", "queue_edit",
-         "owner_send_act", "plugin_op", "note_op", "artifact_fetch", "im_assist", "browser_op",
+         "owner_send_act", "plugin_op", "note_op", "artifact_fetch", "im_assist", "browser_op", "stuck_look",
          "end", "council", "council_say", "council_decide", "council_stop", "project_pin", "project_lane")
 TYPES = ("project", "topic", "turn", "question", "settings", "collab")
 SETTINGS_KEY = "settings"  # The one ``settings`` item's key (app/web/web_settings.py).
