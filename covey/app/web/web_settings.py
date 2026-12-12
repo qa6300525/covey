@@ -81,7 +81,7 @@ from covey.core import assist as assist_records
 from covey.core import budgets, butler, butler_settings, file_cache, home as homes, home_files, night_auto_advance, projects, repomap, web_sync
 from covey.core.defaults import EFFORT_ORDER
 from covey.core import home_switch as switch_records
-from covey.core import memstore, role_rules
+from covey.core import memstore, project_memory, role_rules
 from covey.app import worktrees
 from covey.app.launch import home_switch
 from covey.app.memory import rule_layers
@@ -604,6 +604,7 @@ class WebSettings:
     def __init__(self, env) -> None:
         self.env = env
         self.node_aliases = None  # ((state dir, registry mtime), aliases) of node_files.
+        self.project_memory_ids = None  # ((state dir, projects mtime), ids) of project_memory_files.
         self.worktrees = None  # (when, state dir, the page) of the last worktree scan (WORKTREE_CACHE).
         self.scan_lock, self.scanning = threading.Lock(), False  # A scan of the worktrees in its own thread (``worktree_view``).
         self.worktree_gen = 0  # Moved by a scan that found something new and by a prune: a source of ``stamps`` and of 常用路径's.
@@ -673,7 +674,8 @@ class WebSettings:
             # home.json and the change of home's record (v54); the home's own files are ``home_sources``, stamped coarsely (``home_stamps``).
             HOME: [homes.path(state), switch_records.path(state)],
             # 能做什么 reads each feature's own switch (the environment: fixed while the Bridge runs) and the butler's and 代答's settings.
-            ABOUT_PART: [butler_settings.path(state), proxy_records.proxy_dir(state) / "settings.json"],
+            ABOUT_PART: [butler_settings.path(state), proxy_records.proxy_dir(state) / "settings.json",
+                         *self.project_memory_files(state)],
         }
 
     def node_files(self, state) -> list:
@@ -690,6 +692,28 @@ class WebSettings:
         if kept is None or kept[0] != (str(state), stamp):
             kept = self.node_aliases = ((str(state), stamp), [alias for alias in nodes.active(state) if nodes.ALIAS.match(alias)])  # Never raises: read_object.
         return [nodes.node_dir(state, alias) / name for alias in kept[1] for name in ("link.json", "latest.json", "minutes")]
+
+    def project_memory_files(self, state) -> list:
+        """The state paths read by ``project_memory.diagnose_waterline`` (projects/ and each project's directory, plus
+        memory/.rev): cached on the ``projects`` directory mtime so idle polls stay a single stat."""
+        root = projects.folder(state)
+        try:
+            stamp = root.stat().st_mtime_ns
+        except OSError:
+            stamp = 0
+        kept = self.project_memory_ids
+        if kept is None or kept[0] != (str(state), stamp):
+            ids = []
+            try:
+                for entry in sorted(root.iterdir(), key=lambda p: p.name):
+                    if entry.name.endswith(".json") and not entry.is_symlink():
+                        pid = entry.name[:-5]
+                        if projects.valid_id(pid):
+                            ids.append(pid)
+            except OSError:
+                ids = []
+            kept = self.project_memory_ids = ((str(state), stamp), ids)
+        return [root, memstore.rev_path(state), *(root / pid for pid in kept[1])]
 
     @staticmethod
     def device_files(state) -> list:
@@ -810,7 +834,7 @@ class WebSettings:
 
     @staticmethod
     def coarse(path) -> bool:
-        return path.name in ("latest.json", "link.json") or path.parts[-2:] == ("jobs", ".index")
+        return path.name in ("latest.json", "link.json", projects.FOLDER) or path.parts[-2:] == ("jobs", ".index")
 
     def part_sources(self, ctx) -> dict:
         """{part: [path]}: the files each part of ``snapshot`` reads (``tab_sources``): 代答 also the model choices (配置's), the
@@ -976,7 +1000,14 @@ class WebSettings:
         extensions, state_dir}), but ``state_dir`` as its tail (PATH_SIZE characters, as the 常用路径's), not the whole local path."""
         from covey.app.panels import about_panel
         found = about_panel.facts(ctx.state_dir, self.apps(), self.env.runtime)
-        return {**found, "state_dir": tail(str(found.get("state_dir") or ""), PATH_SIZE)}
+        out = {**found, "state_dir": tail(str(found.get("state_dir") or ""), PATH_SIZE)}
+        try:
+            diag = project_memory.diagnose_waterline(ctx.state_dir)
+            if diag.get("flagged_count"):
+                out["project_memory"] = diag
+        except (OSError, ValueError, TypeError):
+            pass
+        return out
 
     def home(self, ctx) -> dict:
         """The home block (v52, SettingsHomePage): core/home_files.py ``page`` of the home (``default_workdir``), its files read

@@ -205,6 +205,38 @@ class SummaryTest(unittest.TestCase):
         self.assertIn("结论：没查成", text)
         self.assertIn("--root 指向 <数据根>/bridge-services", text)
 
+    def test_project_memory_waterline_renders_advisory_notes_without_fault(self):
+        self.assertEqual(doctor_words.project_memory_rows({}), [])
+        report = {
+            "status": "ready",
+            "runtime_status": "ready",
+            "manager": {"lag": 1.0},
+            "boot": {"status": "ready", "mode": "launchd"},
+            "services": [{
+                "id": "svc1",
+                "status": "ready",
+                "generation": 1,
+                "bridge": {"status": "ready", "event_transport": "none"},
+                "events": {"status": "ready", "scope": "web_only"},
+                "project_memory": {
+                    "thresholds": {"active_entries": 50, "paused_days": 7.0},
+                    "over_waterline_count": 1,
+                    "needs_archive_count": 2,
+                    "flagged_count": 3,
+                    "over_waterline": [{"project_id": "p1", "name": "活跃大专项", "active_entries": 62}],
+                    "needs_archive": [
+                        {"project_id": "p2", "name": "旧结项", "reason": "done", "active_entries": 20},
+                        {"project_id": "p3", "name": "长暂停", "reason": "long_paused", "active_entries": 10},
+                    ],
+                },
+            }],
+        }
+        text = "\n".join(doctor_words.lines(report, states={"svc1": "/tmp/demo"}))
+        self.assertIn("结论：都正常，有 2 条提示", text)
+        self.assertIn("! 有 1 个活跃专项的有效记忆超过 50 条：活跃大专项（62 条）", text)
+        self.assertIn("! 有 2 个待归档专项仍保留未归档有效记忆（已结项 1 个、长期暂停 1 个）：旧结项（20 条）、长暂停（10 条）", text)
+        self.assertIn("只读诊断，不会自动删改", text)
+
 
 class Terminal(io.StringIO):
     def isatty(self):

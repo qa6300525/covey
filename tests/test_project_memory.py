@@ -336,5 +336,114 @@ class ReviseTest(Case):
         self.assertEqual((len(row["fixes"]), row["fixes"][-1]["was"]["text"]), (10, "v12"))
 
 
+class WaterlineDiagnoseTest(unittest.TestCase):
+    """Read-only project memory waterline diagnostics (core/project_memory.py diagnose_waterline)."""
+
+    def setUp(self):
+        self.state = state_dir(self)
+
+    def _snapshot_tree(self):
+        return sorted(
+            (str(p.relative_to(self.state)), p.is_dir(), None if p.is_dir() else p.read_bytes())
+            for p in self.state.rglob("*")
+        )
+
+    def test_flags_over_waterline_active_and_unarchived_done_or_long_paused_without_writing(self):
+        # Active project at exact threshold (50) is NOT flagged; active project at 51 IS flagged.
+        projects.create(self.state, projects.new_record(chat_id=CHAT, name="刚好达线", project_id="p00001", now=NOW - DAY))
+        for i in range(50):
+            memory.add(self.state, "p00001", f"有效条目 {i}", "fact", now=NOW - DAY + i)
+        # Tombstone, style line, and retired entry do NOT push it over 50.
+        extra, _ = memory.add(self.state, "p00001", "会被删除", "fact", now=NOW - DAY + 100)
+        memory.delete(self.state, "p00001", extra["id"], now=NOW - DAY + 101)
+        retired, _ = memory.add(self.state, "p00001", "已收进历史", "fact", now=NOW - DAY + 102)
+        memory.retire(self.state, "p00001", retired["id"], why="已完成", now=NOW - DAY + 103)
+        memory.set_style(self.state, "p00001", "汇报风格：简洁", now=NOW - DAY + 104)
+
+        projects.create(self.state, projects.new_record(chat_id=CHAT, name="超水位活跃专项", project_id="p00002", now=NOW - DAY))
+        for i in range(51):
+            memory.add(self.state, "p00002", f"活跃条目 {i}", "fact", now=NOW - DAY + i)
+
+        # Done project with active memory -> flagged as needs_archive (reason="done").
+        rec_done = projects.new_record(chat_id=CHAT, name="已结项未归档", project_id="p00003", now=NOW - 3 * DAY)
+        rec_done["state"] = projects.DONE
+        projects.create(self.state, rec_done)
+        for i in range(3):
+            memory.add(self.state, "p00003", f"遗留条目 {i}", "fact", now=NOW - 3 * DAY + i)
+
+        # Done project whose entries are all retired/deleted -> clean (already archived).
+        rec_done_clean = projects.new_record(chat_id=CHAT, name="已结项已清净", project_id="p00004", now=NOW - 10 * DAY)
+        rec_done_clean["state"] = projects.DONE
+        projects.create(self.state, rec_done_clean)
+        gone, _ = memory.add(self.state, "p00004", "历史条目", "fact", now=NOW - 10 * DAY)
+        memory.retire(self.state, "p00004", gone["id"], why="已结项", now=NOW - 9 * DAY)
+
+        # Recently paused project (2 days < 7 days) -> NOT flagged.
+        rec_recent = projects.new_record(chat_id=CHAT, name="刚暂停专项", project_id="p00005", now=NOW - 2 * DAY)
+        rec_recent["state"] = projects.PAUSED
+        projects.create(self.state, rec_recent)
+        memory.add(self.state, "p00005", "保留中的条目", "fact", now=NOW - 2 * DAY)
+
+        # Long-paused project (9 days >= 7 days) with active memory -> flagged (reason="long_paused").
+        rec_paused = projects.new_record(chat_id=CHAT, name="长期暂停专项", project_id="p00006", now=NOW - 9 * DAY)
+        rec_paused["state"] = projects.PAUSED
+        projects.create(self.state, rec_paused)
+        for i in range(4):
+            memory.add(self.state, "p00006", f"旧暂停条目 {i}", "fact", now=NOW - 9 * DAY + i)
+
+        # Cancelled project with leftover memory -> ignored.
+        rec_cancel = projects.new_record(chat_id=CHAT, name="已取消专项", project_id="p00007", now=NOW - 12 * DAY)
+        rec_cancel["state"] = projects.CANCELLED
+        projects.create(self.state, rec_cancel)
+        memory.add(self.state, "p00007", "取消残留", "fact", now=NOW - 12 * DAY)
+
+        before = self._snapshot_tree()
+        report = memory.diagnose_waterline(self.state, now=NOW)
+        after = self._snapshot_tree()
+
+        self.assertEqual(before, after, "diagnose_waterline must be strictly read-only")
+        self.assertEqual(report["scanned"], 6)
+        self.assertEqual(report["thresholds"], {"active_entries": 50, "paused_days": 7.0})
+        self.assertEqual(report["over_waterline_count"], 1)
+        self.assertEqual(report["needs_archive_count"], 2)
+        self.assertEqual(report["flagged_count"], 3)
+
+        over = report["over_waterline"][0]
+        self.assertEqual((over["project_id"], over["name"], over["active_entries"], over["limit"]),
+                         ("p00002", "超水位活跃专项", 51, 50))
+        self.assertGreater(over["bytes"], 0)
+
+        archive = [(row["project_id"], row["reason"], row["active_entries"]) for row in report["needs_archive"]]
+        self.assertEqual(archive, [("p00006", "long_paused", 4), ("p00003", "done", 3)])
+        self.assertEqual(report["needs_archive"][0]["idle_days"], 9.0)
+
+    def test_effective_count_respects_v2_sidecar_and_decisions_jsonl_read_only(self):
+        projects.create(self.state, projects.new_record(chat_id=CHAT, name="混合存储专项", project_id="p00008", now=NOW - DAY))
+        keep, _ = memory.add(self.state, "p00008", "仍在生效", "fact", now=NOW - DAY)
+        arch, _ = memory.add(self.state, "p00008", "v2 已归档", "fact", now=NOW - DAY + 1)
+        mirror, _ = memory.add(self.state, "p00008", "镜像决定", "decision", now=NOW - DAY + 2)
+        pdir = projects.folder(self.state) / "p00008"
+        (pdir / memory.SIDECAR).write_text(json.dumps({
+            "version": 1,
+            "entries": {
+                arch["id"]: {"status": "archived"},
+                mirror["id"]: {"mirror_of": "d1"},
+            },
+        }), encoding="utf-8")
+        (pdir / memory.DECISIONS).write_text(
+            "\n".join([
+                json.dumps({"op": "add", "id": "d1", "text": "生效决定", "status": "active"}),
+                json.dumps({"op": "add", "id": "d2", "text": "办完决定", "status": "active"}),
+                json.dumps({"op": "set", "id": "d2", "fields": {"status": "done"}}),
+                "{bad json line",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        before = self._snapshot_tree()
+        count = memory.effective_count(self.state, projects.read_record(self.state, "p00008", readonly=True))
+        self.assertEqual(count, 2)  # keep + d1; arch, mirror, d2 excluded.
+        self.assertEqual(before, self._snapshot_tree())
+
+
 if __name__ == "__main__":
     unittest.main()

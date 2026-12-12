@@ -90,6 +90,19 @@ class WebSettingsTest(SettingsCase):
         self.assertNotIn("about", data)
         self.assertIn("config", data)
 
+    def test_about_carries_project_memory_waterline_when_flagged_and_omits_when_clean(self):
+        from covey.core import project_memory, projects
+        self.assertNotIn("project_memory", self.snap()["about"])
+        now = time.time()
+        done = projects.new_record(chat_id="oc_dm", name="结项待归档", project_id="wm0001", now=now - 86400)
+        done["state"] = projects.DONE
+        projects.create(self.ctx.state_dir, done)
+        project_memory.add(self.ctx.state_dir, "wm0001", "一条遗留记忆", "fact", now=now - 86400)
+        about = self.snap()["about"]
+        self.assertIn("project_memory", about)
+        self.assertEqual(about["project_memory"]["needs_archive_count"], 1)
+        self.assertEqual(about["project_memory"]["needs_archive"][0]["project_id"], "wm0001")
+
     def test_the_tabs_are_the_cards_in_its_order_and_say_what_holds(self):
         data = self.snap()
         if FIXTURE:

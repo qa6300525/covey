@@ -497,6 +497,55 @@ class HealthTests(unittest.TestCase):
             self.assertNotIn('agy_tools_left_out', bridge_snapshot(runtime, {}, state_dir=state))
             self.assertIsNone(doctor.agy_tools_row(state))
 
+    def test_project_memory_waterline_surfaces_in_health_snapshot_and_doctor_without_degrading(self):
+        from types import SimpleNamespace
+        from covey.app.health import bridge_snapshot
+        from covey.core import project_memory, projects
+        from covey.service import doctor
+        from covey.service.manager import process_identity, register, save
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / 'state'
+            state.mkdir()
+            runtime = SimpleNamespace(
+                feishu_enabled=False,
+                channels=None,
+                connection_health={},
+                web_sync_health=None,
+                availability_health='ok',
+                shutdown=threading.Event(),
+                jobs=SimpleNamespace(queue=SimpleNamespace(qsize=lambda: 0)),
+            )
+            clean = bridge_snapshot(runtime, {}, state_dir=state)
+            self.assertNotIn('project_memory', clean)
+            self.assertIsNone(doctor.project_memory_row(state))
+
+            now = time.time()
+            projects.create(state, projects.new_record(chat_id='oc_dm', name='超限专项', project_id='pm0001', now=now - 3600))
+            for i in range(51):
+                project_memory.add(state, 'pm0001', f'条目 {i}', 'fact', now=now - 3600 + i)
+            done_rec = projects.new_record(chat_id='oc_dm', name='待归档结项', project_id='pm0002', now=now - 86400)
+            done_rec['state'] = projects.DONE
+            projects.create(state, done_rec)
+            project_memory.add(state, 'pm0002', '遗留结论', 'fact', now=now - 86400)
+
+            snap = bridge_snapshot(runtime, {}, state_dir=state)
+            self.assertEqual(snap['status'], 'ready')
+            self.assertEqual(snap['project_memory']['over_waterline_count'], 1)
+            self.assertEqual(snap['project_memory']['needs_archive_count'], 1)
+
+            manifest = register(root, state, [sys.executable, '-c', 'pass'], workdir=root)
+            identity = process_identity(os.getpid())
+            save(root / 'status' / (service_key(state) + '.json'), {'process': identity, 'generation': manifest['generation']})
+            with mock.patch('covey.service.doctor.manager_health', return_value={'process': identity, 'lag': 0}), \
+                 mock.patch('covey.service.doctor.query', return_value={'process': identity, 'status': 'ready'}):
+                report = doctor.diagnose(root, check_events=False)
+            self.assertEqual(report['runtime_status'], 'ready')
+            pm = report['services'][0]['project_memory']
+            self.assertEqual(pm['over_waterline'][0]['project_id'], 'pm0001')
+            self.assertEqual(pm['needs_archive'][0]['project_id'], 'pm0002')
+
     def test_bridge_snapshot_survives_early_startup_with_plugin_static_view(self):
         from covey.app.health import bridge_snapshot
         from covey.app.unified import UnifiedBridgeApp

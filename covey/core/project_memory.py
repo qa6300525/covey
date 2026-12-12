@@ -69,6 +69,12 @@ ARCHIVE_ENTRIES = 300
 FILE = "memory.json"
 META = "memory-meta.json"
 ARCHIVE = "memory-archive.json"
+SIDECAR = "memory-v2.json"  # memstore.py's v2 fields beside memory.json (read only here).
+DECISIONS = "decisions.jsonl"  # memstore.py's decision log beside memory.json (read only here).
+WATERLINE_ACTIVE_LIMIT = 50  # Active project effective-entry count threshold (strictly greater triggers warning).
+WATERLINE_PAUSED_DAYS = 7  # Days paused before an unarchived project is flagged for archive review.
+_DECISION_ID = re.compile(r"^[0-9A-Za-z][0-9A-Za-z_\-]{0,80}$")
+_INACTIVE_V2_STATUSES = frozenset({"archived", "done", "void"})
 # What a full memory let go is told to this, (state_dir, project_id, rows, now): core/memstore.py sets it (it reads this
 # module, so this one never imports it) and logs each row in the memory's 记录.
 GONE_HOOK = None
@@ -798,3 +804,151 @@ def forget(state_dir, project_id, before) -> int:
         return _edit(state_dir, project_id, edit)
     except KeyError:
         return 0
+
+
+def _sidecar_rows(state_dir, project_id) -> dict:
+    """Read-only v2 sidecar map (entry id -> dict) from ``projects/<id>/memory-v2.json``; {} when absent or unreadable."""
+    def shape(data):
+        rows = data.get("entries") if isinstance(data, dict) else None
+        return rows if isinstance(rows, dict) else None
+    found = _read(projects.folder(state_dir) / project_id / SIDECAR, shape) or {}
+    return {str(key): value for key, value in found.items() if isinstance(value, dict)}
+
+
+def _active_decision_count(state_dir, project_id) -> int:
+    """Read-only count of active decisions in ``projects/<id>/decisions.jsonl``; 0 when absent or unreadable."""
+    path = projects.folder(state_dir) / project_id / DECISIONS
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0
+    found = {}
+    for raw in text.splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            event = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        entry_id = str(event.get("id") or "")
+        if not _DECISION_ID.match(entry_id):
+            continue
+        op = event.get("op")
+        if op == "add" and entry_id not in found:
+            found[entry_id] = dict(event)
+        elif op == "set" and entry_id in found and isinstance(event.get("fields"), dict):
+            found[entry_id].update(event["fields"])
+    return sum(1 for row in found.values() if str(row.get("status") or "active") == "active")
+
+
+def effective_count(state_dir, record) -> int:
+    """Read-only count of active, unarchived memory entries of ``record``: live non-style entries not settled into
+    history (``SETTLED``) and not archived/done/void or mirrored in ``memory-v2.json``, plus active rows in
+    ``decisions.jsonl``. Never writes any file or acquires any lock."""
+    pid = record.get("id") if isinstance(record, dict) else None
+    if not projects.valid_id(pid):
+        return 0
+    sidecar = _sidecar_rows(state_dir, pid)
+    count = 0
+    for row in entries(state_dir, record):
+        if row["deleted"] or row["kind"] == "style":
+            continue
+        if row.get("valid") in SETTLED:
+            continue
+        side = sidecar.get(row["id"]) or {}
+        if side.get("mirror_of"):
+            continue
+        if side.get("status") in _INACTIVE_V2_STATUSES:
+            continue
+        count += 1
+    return count + _active_decision_count(state_dir, pid)
+
+
+def _memory_bytes(state_dir, project_id) -> int:
+    """Read-only total byte size of ``memory.json`` and ``decisions.jsonl`` for ``project_id``."""
+    total = 0
+    for path in (memory_path(state_dir, project_id), projects.folder(state_dir) / project_id / DECISIONS):
+        try:
+            total += path.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def _timestamp(record) -> float:
+    for key in ("updated_at", "created_at"):
+        value = record.get(key) if isinstance(record, dict) else None
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            return float(value)
+    return 0.0
+
+
+def diagnose_waterline(state_dir, *, now=None, active_limit=None, paused_days=None) -> dict:
+    """Read-only waterline diagnostics across all non-cancelled projects under ``state_dir``.
+
+    Flags two categories without modifying any project or memory file:
+    1. ``over_waterline``: active projects whose effective memory count exceeds ``active_limit`` (default 50).
+    2. ``needs_archive``: ``done`` projects or ``paused`` projects idle for at least ``paused_days`` (default 7)
+       that still retain effective (unarchived) memory entries.
+    """
+    stamp = time.time() if now is None else float(now)
+    limit = WATERLINE_ACTIVE_LIMIT if active_limit is None else max(0, int(active_limit))
+    pause_window = float(WATERLINE_PAUSED_DAYS) if paused_days is None else max(0.0, float(paused_days))
+    scanned = 0
+    over_waterline = []
+    needs_archive = []
+    for record in projects.records(state_dir, readonly=True):
+        pid = record.get("id") if isinstance(record, dict) else None
+        if not projects.valid_id(pid):
+            continue
+        state = projects.state_of(record)
+        if state == projects.CANCELLED:
+            continue
+        scanned += 1
+        active_entries = effective_count(state_dir, record)
+        updated_at = _timestamp(record)
+        idle_seconds = max(0.0, stamp - updated_at) if updated_at > 0 else 0.0
+        idle_days = round(idle_seconds / 86400.0, 1) if updated_at > 0 else 0.0
+        name = " ".join(str(record.get("name") or "").split())[:60] or pid
+        if state == projects.ACTIVE and active_entries > limit:
+            over_waterline.append({
+                "project_id": pid,
+                "name": name,
+                "state": state,
+                "active_entries": active_entries,
+                "limit": limit,
+                "bytes": _memory_bytes(state_dir, pid),
+                "updated_at": updated_at,
+                "idle_days": idle_days,
+            })
+        elif active_entries > 0 and (
+            state == projects.DONE
+            or (state == projects.PAUSED and updated_at > 0 and idle_seconds >= pause_window * 86400.0)
+        ):
+            needs_archive.append({
+                "project_id": pid,
+                "name": name,
+                "state": state,
+                "reason": "done" if state == projects.DONE else "long_paused",
+                "active_entries": active_entries,
+                "bytes": _memory_bytes(state_dir, pid),
+                "updated_at": updated_at,
+                "idle_days": idle_days,
+            })
+    over_waterline.sort(key=lambda item: (-item["active_entries"], -item["bytes"], item["project_id"]))
+    needs_archive.sort(key=lambda item: (-item["active_entries"], -item["idle_days"], item["project_id"]))
+    return {
+        "thresholds": {
+            "active_entries": limit,
+            "paused_days": pause_window,
+        },
+        "scanned": scanned,
+        "over_waterline_count": len(over_waterline),
+        "needs_archive_count": len(needs_archive),
+        "flagged_count": len(over_waterline) + len(needs_archive),
+        "over_waterline": over_waterline,
+        "needs_archive": needs_archive,
+    }

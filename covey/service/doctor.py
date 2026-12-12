@@ -236,6 +236,17 @@ def agy_tools_row(state_dir):
     return {'items': items} if items else None
 
 
+def project_memory_row(state_dir, *, now=None):
+    """Read-only project memory waterline diagnostics (core/project_memory.py ``diagnose_waterline``); None when clean.
+    Never modifies memory files and never makes the service degraded."""
+    from covey.core import project_memory
+    try:
+        found = project_memory.diagnose_waterline(state_dir, now=now)
+    except (OSError, ValueError, TypeError):
+        return None
+    return found if found.get('flagged_count') else None
+
+
 def agy_custom_row(manifest):
     """Antigravity's custom agents on this machine (backends/agy/custom_agents.py ``found``: the service's HOME's
     ``~/.gemini/config``, and the workspace roots of its workdir and of each repository of the repo map on this machine), and
@@ -636,6 +647,8 @@ def diagnose(root, *, check_events=True, probe=False):
             row['dropped_config'] = dropped  # Set up and no longer used (an upgrade retired it): said, never degraded.
         if (baseline := agy_baseline_row(manifest)) is not None:
             row['agy_baseline'] = baseline  # agy's 中途汇报 rule and nudge hook in the service's HOME: said, never degraded.
+        if (found := project_memory_row(manifest['state_dir'])) is not None:
+            row['project_memory'] = found  # Project memory waterline diagnostics: read-only, never makes the service degraded.
         if manifest['desired_state'] != 'running':
             row['status'] = 'stopped'
             row['todo'] = todo_row(manifest, None)
