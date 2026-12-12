@@ -4,8 +4,9 @@ from __future__ import annotations
 import threading
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
-from covey.core.loops import every, supervised
+from covey.core.loops import BASE_DELAY, MAX_DELAY, STABLE_SECONDS, degraded_workers, every, supervised, worker_health_snapshot
 
 
 class Shutdown(threading.Event):
@@ -59,18 +60,97 @@ class EveryTests(unittest.TestCase):
 
 
 class SupervisedTests(unittest.TestCase):
-    def test_a_thread_restarts_its_target_after_a_failure(self):
-        rt, calls = runtime(3), []
+    def test_a_thread_restarts_its_target_with_exponential_backoff_and_never_trips_permanently(self):
+        rt, calls = runtime(8), []
 
         def target(ctx):
             calls.append((ctx, threading.current_thread().name))
             raise OSError("down")
+
         thread = supervised(rt, "outbox", target, "CTX")
         thread.join(10)
         self.assertEqual((thread.name, thread.daemon, thread.is_alive()), ("outbox", True, False))
-        self.assertEqual(calls, [("CTX", "outbox")] * 3)
-        self.assertEqual(rt.logs, ["worker outbox failed: OSError; restarting"] * 3)
-        self.assertEqual(rt.shutdown.waits, [5, 5, 5])
+        self.assertEqual(calls, [("CTX", "outbox")] * 8)
+        self.assertEqual(rt.shutdown.waits, [5, 10, 20, 40, 80, 160, 300, 300])
+        self.assertEqual(rt.logs[0], "worker outbox failed: OSError; consecutive=1 backoff=5s; restarting")
+        self.assertEqual(rt.logs[-1], "worker outbox failed: OSError; consecutive=8 backoff=300s; restarting")
+        degraded = degraded_workers(rt)
+        self.assertEqual(len(degraded), 1)
+        self.assertEqual(degraded[0]["name"], "outbox")
+        self.assertEqual(degraded[0]["consecutive_failures"], 8)
+        self.assertEqual(degraded[0]["total_failures"], 8)
+        self.assertEqual(degraded[0]["backoff_seconds"], MAX_DELAY)
+        self.assertEqual(degraded[0]["last_error"], "OSError")
+        self.assertEqual(degraded[0]["state"], "retrying")
+
+    def test_clean_return_resets_consecutive_failures_and_backoff(self):
+        rt, outcomes = runtime(5), [ValueError("e1"), ValueError("e2"), None, KeyError("e3"), None]
+        idx = 0
+
+        def target():
+            nonlocal idx
+            item = outcomes[idx]
+            idx += 1
+            if item is not None:
+                raise item
+
+        thread = supervised(rt, "scheduled-topics", target)
+        thread.join(10)
+        self.assertEqual(rt.shutdown.waits, [5, 10, BASE_DELAY, 5, BASE_DELAY])
+        self.assertEqual(degraded_workers(rt), [])
+        snap = worker_health_snapshot(rt)["scheduled-topics"]
+        self.assertEqual((snap["state"], snap["consecutive_failures"], snap["total_failures"], snap["backoff_seconds"]),
+                         ("ok", 0, 3, 0))
+
+    def test_stable_run_resets_backoff_before_counting_next_failure(self):
+        rt = runtime(4)
+        # 4 calls: first 3 fail quickly (0s elapsed), 4th runs STABLE_SECONDS+5 before failing.
+        clocks = iter([100.0, 100.1, 101.0, 101.1, 102.0, 102.1, 200.0, 200.0 + STABLE_SECONDS + 5])
+
+        def target():
+            raise RuntimeError("boom")
+
+        with mock.patch("covey.core.loops.time.monotonic", side_effect=lambda: next(clocks)):
+            thread = supervised(rt, "sync", target)
+            thread.join(10)
+        self.assertEqual(rt.shutdown.waits, [5, 10, 20, 5])
+        self.assertEqual(degraded_workers(rt)[0]["consecutive_failures"], 1)
+        self.assertEqual(degraded_workers(rt)[0]["total_failures"], 4)
+
+    def test_worker_health_is_observable_in_bridge_snapshot_and_doctor_words(self):
+        import queue
+        from covey.app.health import bridge_snapshot
+        from covey.service.doctor_words import bridge_problems
+
+        rt = SimpleNamespace(
+            shutdown=threading.Event(),
+            connection_health={"status": "receiving"},
+            availability_health="not_probed",
+            jobs=SimpleNamespace(queue=queue.Queue()),
+            worker_health={
+                "scheduled-topics": {
+                    "name": "scheduled-topics",
+                    "state": "retrying",
+                    "consecutive_failures": 4,
+                    "total_failures": 4,
+                    "backoff_seconds": 40,
+                    "last_error": "AttributeError",
+                    "last_failed_at": 1700000000.0,
+                    "last_started_at": 1700000000.0,
+                }
+            },
+        )
+        alive_thread = SimpleNamespace(is_alive=lambda: True)
+        with mock.patch("covey.app.health.consumers_snapshot", return_value={
+            "im.message.receive_v1": {"ready": True, "handling_seconds": 0},
+            "card.action.trigger": {"ready": True, "handling_seconds": 0},
+        }):
+            snap = bridge_snapshot(rt, {"scheduled-topics": alive_thread})
+        self.assertEqual(snap["status"], "ready")
+        self.assertEqual(len(snap["worker_health"]), 1)
+        self.assertEqual(snap["worker_health"][0]["backoff_seconds"], 40)
+        problems = bridge_problems({"alive": True, "bridge": snap})
+        self.assertTrue(any("scheduled-topics" in p and "退避 40s" in p for p in problems), problems)
 
 
 if __name__ == "__main__":

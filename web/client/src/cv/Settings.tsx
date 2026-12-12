@@ -1463,6 +1463,15 @@ const SettingsPage: React.FC = () => {
           <nav className="st-tabs" aria-label="设置分页">
             {tabs.map((t) => <NavLink key={t.key} to={`/settings/${t.key}`} className={({ isActive }) => (isActive ? 'on' : '')}>{t.label}</NavLink>)}
           </nav>
+          {snap?.data.worker_health?.length ? (
+            <ul className="st-problems" role="status" aria-label="后台部件退避状态">
+              {snap.data.worker_health.map((w) => (
+                <li key={w.name}>
+                  后台部件 {w.name} 连续出错 {w.consecutive_failures} 次（{w.last_error || '异常'}），当前退避 {w.backoff_seconds}s 自动重试中，详情见 bridge.log
+                </li>
+              ))}
+            </ul>
+          ) : null}
           {tab === 'appearance' ? (
             <Appearance />
           ) : snap ? (

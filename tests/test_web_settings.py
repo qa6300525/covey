@@ -580,3 +580,28 @@ class WebSettingsTest(UnifiedCase):
         self.assertIn("还有任务在排队或执行，请先停止", words)
         with mock.patch.object(self.app.runtime.access, "is_owner", return_value=False):
             self.assertEqual(self.switch(topic, "op-r6", **base), ("failed", "只有主人能换配置"))
+
+    def test_settings_snapshot_exposes_degraded_worker_health_and_clears_on_recovery(self):
+        self.assertNotIn("worker_health", self.snap())
+        before_stamp = self.web.stamps()
+        self.app.runtime.worker_health["scheduled-topics"] = {
+            "name": "scheduled-topics",
+            "state": "retrying",
+            "consecutive_failures": 5,
+            "total_failures": 5,
+            "backoff_seconds": 80,
+            "last_error": "AttributeError",
+            "last_failed_at": 1700000000.0,
+            "last_started_at": 1700000000.0,
+        }
+        after_stamp = self.web.stamps()
+        self.assertNotEqual(before_stamp, after_stamp)
+        snap = self.snap()
+        self.assertEqual(len(snap.get("worker_health") or ()), 1)
+        self.assertEqual(snap["worker_health"][0]["name"], "scheduled-topics")
+        self.assertEqual(snap["worker_health"][0]["backoff_seconds"], 80)
+
+        self.app.runtime.worker_health["scheduled-topics"]["consecutive_failures"] = 0
+        self.app.runtime.worker_health["scheduled-topics"]["state"] = "ok"
+        self.app.runtime.worker_health["scheduled-topics"]["backoff_seconds"] = 0
+        self.assertNotIn("worker_health", self.snap())

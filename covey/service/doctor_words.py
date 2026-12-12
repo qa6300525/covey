@@ -70,6 +70,16 @@ def bridge_problems(row) -> list:
         stopped = sorted(name for name, alive in _dict(bridge.get("workers")).items() if alive is False)
         if stopped:
             problems.append("后台部件停了：" + "、".join(stopped))
+        retrying = [
+            row for row in (bridge.get("worker_health") or ())
+            if isinstance(row, dict) and int(row.get("consecutive_failures") or 0) > 0
+        ]
+        if retrying:
+            items = [
+                f"{row.get('name')}（连续 {row.get('consecutive_failures')} 次，退避 {row.get('backoff_seconds')}s，{row.get('last_error') or '异常'}）"
+                for row in retrying[:5]
+            ]
+            problems.append("后台部件连续出错退避中：" + "、".join(items))
     events = _dict(row.get("events"))
     if events.get("status") == "unavailable":
         problems.append("读不到 lark-cli 的事件状态" + (f"（退出码 {events['exit_code']}）" if events.get("exit_code") else ""))

@@ -145,10 +145,14 @@ class WebSettings:
             health_stamp = 0
         out.append(health_stamp)
         from covey.app import web_quota
-        from covey.core import lanes, model_pricing
+        from covey.core import lanes, loops, model_pricing
         out.append(web_quota.stamp())
         out.append(model_pricing.stamp(state))
         out.append(lanes.stamp(state))
+        out.append(tuple(
+            (row["name"], row["consecutive_failures"], row["backoff_seconds"], row["last_error"])
+            for row in loops.degraded_workers(self.env.runtime)
+        ))
         return tuple(out)
 
     # -- the snapshot ------------------------------------------------------------------------------------------------------------
@@ -164,9 +168,15 @@ class WebSettings:
         tabs = [*tabs, *([PROXY_TAB] if self.proxy_panel() is not None else [])]
         # ``ops``: the page's operations this Covey does (core/web_sync.py KINDS, data contract v34), so a page shows a button only
         # for what is done (收尾、停止 of a project, 不对 on a memory line) and an older Covey's page stays as it was.
-        from covey.core import lanes
+        from covey.core import lanes, loops
         ops = [k for k in web_sync.KINDS if k != "project_lane" or lanes.enabled()]
-        data = {"tabs": [{"key": tab, "label": labels[tab]} for tab in tabs], "feishu": self.feishu(), "ops": ops}
+        degraded = loops.degraded_workers(self.env.runtime)
+        data = {
+            "tabs": [{"key": tab, "label": labels[tab]} for tab in tabs],
+            "feishu": self.feishu(),
+            "ops": ops,
+            **({"worker_health": degraded} if degraded else {}),
+        }
         build = {CONFIG: lambda: self.config(ctx, settings, choices, chat),
                  WORKSPACE: lambda: self.workspaces(ctx, settings), REDACTION: lambda: self.redaction(ctx),
                  GROUPS: lambda: self.groups(ctx, now), NODES: lambda: self.nodes(ctx),

@@ -223,6 +223,7 @@ class Runtime:
         self.adopted_keys: frozenset | set = frozenset()
         self.connection_health: dict = {}
         self.availability_health: dict = {}
+        self.worker_health: dict = {}
         self.job_ended: list = []
         self.card_queues: list = []
         self.sources = SourceBook()

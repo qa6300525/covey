@@ -1547,6 +1547,17 @@ export interface OpenUploadPart {
 }
 export const LAUNCH_RUN_MODES = ['direct', 'worktree'] as const;
 
+export interface SettingsWorkerHealth {
+  name: string;
+  state: 'ok' | 'retrying';
+  consecutive_failures: number;
+  total_failures: number;
+  backoff_seconds: number;
+  last_error: string;
+  last_failed_at?: number | null;
+  last_started_at?: number | null;
+}
+
 export interface SettingsData {
   launch?: LaunchData;
   /** v34：要你处理的权威计数 */
@@ -1555,6 +1566,8 @@ export interface SettingsData {
   feishu: string;
   /** v34：这个 Covey 认的网页操作；有 project_finish、project_stop、memory_undo 才画收尾、停止和记忆的「不对」，有 revisit_cancel（v35）才画定时回看的「取消」，有 project_join（v38）才能把话题拖进专项、手机上才有「移到专项」 */
   ops?: string[];
+  /** 后台 worker 连续出错退避中的只读诊断态（仅存在异常时携带） */
+  worker_health?: SettingsWorkerHealth[];
   config?: SettingsConfigPage | SettingsError;
   workspace?: SettingsWorkspacePage | SettingsError;
   redaction?: SettingsRedactionPage | SettingsError;
