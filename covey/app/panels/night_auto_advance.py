@@ -65,9 +65,20 @@ class NightAutoAdvance:
                 break
             found, topic = night_auto_advance.plan(record), str(record.get("topic_id") or "")
             if found is None:
+                if opened is not None and opened.mode == night_auto_advance.BUSY:
+                    from covey.app import lane_routing
+                    if lane_routing.should_suppress_busy_autonomy(
+                            state, topic_id=topic, chat_id=str(record.get("chat_id") or ""), now=now):
+                        continue
                 self.stamp_waiting(state, store, pasts, path, record, opened, now)
                 continue
             said = night_auto_advance.verdict(record, settings, now)
+            if (said in (night_auto_advance.DUE, night_auto_advance.WAIT)
+                    and night_auto_advance.stamped_mode(found) == night_auto_advance.BUSY):
+                from covey.app import lane_routing
+                if lane_routing.should_suppress_busy_autonomy(
+                        state, topic_id=topic, chat_id=str(record.get("chat_id") or ""), now=now):
+                    said = "副线工作日静默优先于忙碌托管"
             if said == night_auto_advance.WAIT:
                 continue
             target = self.target(state, record)

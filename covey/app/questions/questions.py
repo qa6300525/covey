@@ -157,6 +157,14 @@ class Questions:
         return any(waiting.classify_question(row).status in OPEN_QUESTIONS
                    and not str(row.get("request_id") or "").startswith("checkpoint-") for _, row in rows)
 
+    def has_checkpoint_questions(self, ctx, job_id, message_id: str = "") -> bool:
+        """Whether ``job_id`` already has a registered checkpoint question record (for same-turn idempotency)."""
+        rows = directory_store(ctx.state_dir / "questions").query(job_id=job_id)
+        if message_id:
+            wanted = "checkpoint-" + str(message_id)
+            return any(str(row.get("request_id") or "") == wanted for _, row in rows)
+        return any(str(row.get("request_id") or "").startswith("checkpoint-") for _, row in rows)
+
     def pending_questions(self, ctx, chat, include_held=False):
         rows = directory_store(ctx.state_dir / "questions").query(topic_id=ctx.topic_id, chat_id=chat, status="pending")
         matched = []
@@ -380,10 +388,16 @@ class Questions:
             if fields.get(night_auto_advance.FIELD) is True:
                 # The look that chose this card read the settings once, then answered the cards ahead of it: the owner may
                 # have gone back to 严格手动, ended 忙碌托管 or dropped the stamp since. Read again here, under the card's lock.
-                said = night_auto_advance.verdict(record, butler_settings.load(ctx.state_dir),
-                                                  float(fields[night_auto_advance.AT]))
+                at = float(fields[night_auto_advance.AT])
+                said = night_auto_advance.verdict(record, butler_settings.load(ctx.state_dir), at)
                 if said != night_auto_advance.DUE:
                     raise ValueError(f"这张问题卡现在不能自动推进：{said}")
+                from covey.app import lane_routing
+                if (night_auto_advance.stamped_mode(night_auto_advance.plan(record)) == night_auto_advance.BUSY
+                        and lane_routing.should_suppress_busy_autonomy(
+                            ctx.state_dir, topic_id=str(record.get("topic_id") or ""),
+                            chat_id=str(record.get("chat_id") or ""), now=at)):
+                    raise ValueError("这张问题卡现在不能自动推进：副线工作日静默优先于忙碌托管")
             # Persist intent first, who gave it in the same write (WAVE12 C2). Never retry an ambiguous write as another task.
             given_by = by_fields(by)
             # Whether he picked what was recommended (T993): his answer's, not a lead's in his place (project_answer).

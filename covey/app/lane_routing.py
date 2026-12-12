@@ -3,13 +3,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from covey.core import butler, butler_opened, lanes, projects, revisits, turn_source
+from covey.core import butler, butler_opened, lanes, night_auto_advance, projects, revisits, turn_source
 from covey.core.jobs import find_job_record, job_field
 from covey.core.state import read_object
 from covey.core.topics import set_topic_lane, topic_lane
 
 _OWNER_INTERACTIVE_PREFIXES = ("note-", "ask-", "triage-fix-", "edit-", "requeue-", "feishu-recover-")
-_NON_FEISHU_ANSWER_PREFIXES = ("web-", "main-", "lead-")
+_NON_FEISHU_ANSWER_PREFIXES = ("web-", "main-", "lead-", "night-auto-")
 _BACKGROUND_PREFIXES = (projects.WAKE_PREFIX, revisits.PREFIX, "collab-")
 
 
@@ -77,6 +77,14 @@ def _is_feishu_owner_answer(state_dir: Path, token: str) -> bool:
     answer_event = str(question.get("answer_event") or "")
     if answer_event.startswith(_NON_FEISHU_ANSWER_PREFIXES):
         return False
+    if str(question.get("response_kind") or "") == night_auto_advance.KIND:
+        return False
+    answer_by = question.get("answer_by")
+    if isinstance(answer_by, dict):
+        party = str(answer_by.get("party") or "")
+        channel = str(answer_by.get("channel") or "")
+        if (party and party != turn_source.PARTY_OWNER) or channel in ("auto", "web"):
+            return False
     return True
 
 
@@ -110,7 +118,7 @@ def owner_initiated_turn(state_dir, job, *, access=None, _depth: int = 0) -> boo
         return False
     state = Path(state_dir)
     source = turn_source.kind(job)
-    if source in (turn_source.ASK, turn_source.REPLY, turn_source.COUNCIL_SYNTH):
+    if source in (turn_source.ASK, turn_source.REPLY, turn_source.COUNCIL_SYNTH, turn_source.ANSWER_FOR):
         return False
     if source == turn_source.HANDOVER:
         origin = turn_source.origin(job)
@@ -189,6 +197,20 @@ def should_suppress_project_dm(state_dir, record: dict | None, *, now=None) -> b
     if not lanes.in_quiet_window(now, state_dir=state_dir):
         return False
     return projects.effective_lane(record) == lanes.SIDE
+
+
+def should_suppress_busy_autonomy(state_dir, *, topic_id: str = "", chat_id: str = "", now=None) -> bool:
+    """Whether side-lane weekday quiet window takes precedence over 忙碌托管.
+
+    Returns True only when ``COVEY_SIDE_QUIET`` is enabled, ``now`` is inside the weekday quiet window
+    (default 09:30–18:30), and the target non-butler topic's effective lane is ``'side'``.
+    """
+    if not lanes.in_quiet_window(now, state_dir=state_dir):
+        return False
+    tid = str(topic_id or "")
+    if not tid or butler.is_butler_root(tid, str(chat_id or "")):
+        return False
+    return effective_topic_lane(state_dir, tid) == lanes.SIDE
 
 
 def turn_lane_note(state_dir, topic_id: str, *, chat_id: str = "") -> str:

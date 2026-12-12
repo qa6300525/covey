@@ -405,5 +405,63 @@ class LeadPackTest(LeadCase):
         self.assertIn("活跃写仓与远端占用", project_lead.state_pack(self.state, self.reload(), "lead-2", full=False))
 
 
+class RemoteExecOccupancyTest(Case):
+    """FEAT-019 x T293/T248: remote execution placeholder workspaces allow non-conflicting turns and refuse concurrent
+    in-place writes without deadlocking after turn completion."""
+
+    def setUp(self):
+        super().setUp()
+        self.remote_ws = self.root / "remote-workspaces" / "rubrics"
+        self.remote_ws.mkdir(parents=True)
+        self.home = self.remote_ws
+        repomap.write(self.state, [
+            repomap.Repo(name="rubrics", path=str(self.remote_ws), kind="dir", write_mode="inplace"),
+        ])
+        self.topic(MINE, 312, "远端执行B6放行测试")
+        self.task = self.job(MINE, "om_mine_remote")
+        os.environ.update(COVEY_STATE=str(self.state), COVEY_HOME=str(self.home), COVEY_TOPIC=MINE,
+                          **{TASK_DIR_ENV: str(self.task)})
+
+    def run_main(self, *argv) -> tuple[int, str]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = repomap.main(list(argv))
+        return code, out.getvalue()
+
+    def test_remote_exec_placeholder_allows_parallel_non_writing_turns_and_refuses_concurrent_inplace_write(self):
+        # 1. Peer runs on the same remote placeholder workdir without claiming --write -> allowed (no false deadlock).
+        self.topic(PEER, 293, "远端执行只读任务")
+        peer_task = self.job(PEER, "om_peer_remote")
+        self.assertEqual(occupancy.in_place(self.state, occupancy.place_of(str(self.remote_ws)), mine=MINE), [])
+        code, out = self.run_main("use", "rubrics", "--write")
+        self.assertEqual(code, 0, out)
+        # Clear MINE's own request to test PEER holding in-place write.
+        (self.task / "repos.json").unlink()
+
+        # 2. Peer actively registers in-place --write on the remote placeholder -> MINE is refused (CONFLICT = 4).
+        topic_repos.add_request(peer_task, {
+            "at": time.time(), "name": "rubrics", "path": str(self.remote_ws), "mode": "write",
+            "worktree": str(self.remote_ws), "branch": "", "base": "", "base_oid": "",
+        })
+        code, out = self.run_main("use", "rubrics", "--write")
+        self.assertEqual(code, repomap.CONFLICT, out)
+        self.assertIn("T293《远端执行只读任务》", out)
+        self.assertIn("--force-concurrent", out)
+        self.assertEqual(topic_repos.requests(self.task), [])
+
+        # 3. Read-only use and explicit --force-concurrent remain allowed while peer writes.
+        self.assertEqual(self.run_main("use", "rubrics")[0], 0)
+        code, out = self.run_main("use", "rubrics", "--write", "--force-concurrent")
+        self.assertEqual(code, 0, out)
+        self.assertIn("已按 --force-concurrent 强开", out)
+        (self.task / "repos.json").unlink()
+
+        # 4. Once peer finishes (done), MINE is allowed again without --force-concurrent (no stale lock).
+        write_job(self.state, "om_peer_remote", topic_id=PEER, chat_id="oc_chat", job_id=293, kind="chat",
+                  status="done", workdir=str(self.remote_ws))
+        code, out = self.run_main("use", "rubrics", "--write")
+        self.assertEqual(code, 0, out)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -39,12 +39,13 @@ from covey.core.attachments import TOPIC_ROOT_HEAD, drop_topic_root, encoded_siz
 from covey.core import agy_tools, browser_client, butler_settings, context_breakdown, criteria, devices, gateways, job_archive, night_auto_advance, plugin_inject, quota_hold, reply_check, topic_first, turn_source, turn_words
 from covey.core.checkpoint import (BUTLER_CHECKPOINT_RULE, LEAD_RULE, TOPIC_GIST_RULE, ask_from_reply, audit_recovery,
                                             checkpoint_note, checkpoint_rules, gist_note, images_note, needs_owner,
-                                            normalize_questions, question_summary, read_checkpoint, release_user_wait)
+                                            normalize_questions, question_summary, read_checkpoint, release_user_wait,
+                                            same_turn_reply_ask)
 from covey.core import gates
 from covey.core.harness import (CONSULT, COORDINATOR, EXTERNAL, LEAD, TOOL_LIMIT, BridgeContext, JobCancelled, RunCallbacks, RunInputs, RunRequest, RunResult,
                                          backend_capabilities, normalize_run_result)
 from covey.core.jobs import BridgeReplyJob as ReplyJob
-from covey.core.jobs import upsert_job_record
+from covey.core.jobs import find_job_record, upsert_job_record
 from covey.core.by_line import SENDER_HEAD
 from covey.core import memory
 from covey.core import principles as owner_principles
@@ -166,6 +167,8 @@ class Runs:
     - ``rewinds``: a ↩️ 回退 the turn resumes for, and its prompt.
     - ``record_job_state``: the Harness's job-state recorder (late-bound: it sits above).
     """
+
+    reply_ask_duplicate_count: int = 0
 
     def __init__(self, harness, *, runtime, interaction, forks, switch, cards, questions, compaction, rewinds,
                  record_job_state) -> None:
@@ -368,7 +371,16 @@ class Runs:
             # carries that one when the owner's words are about an image, ``_images_note``); the same text every turn.
             return checkpoint_rules(steps=False, images=False, topic_first=topic_first.enabled())
         # 夜间托管 or 忙碌托管 on (core/night_auto_advance.py ``on``): the turn is told how a question may say it can go on by itself.
-        night_auto = night_auto_advance.on(butler_settings.load(ctx.state_dir), time.time())
+        # Side-lane weekday quiet window takes precedence over 忙碌托管.
+        now = time.time()
+        loaded = butler_settings.load(ctx.state_dir)
+        night_auto = night_auto_advance.on(loaded, now)
+        if night_auto and night_auto_advance.mode(loaded, now) == night_auto_advance.BUSY:
+            from covey.app import lane_routing
+            tid = (job.topic_id if job is not None else "") or ctx.topic_id
+            cid = (job.chat_id if job is not None else "") or ""
+            if lane_routing.should_suppress_busy_autonomy(ctx.state_dir, topic_id=tid, chat_id=cid, now=now):
+                night_auto = False
         if not resumed or job is None:
             return checkpoint_rules(topic_first=topic_first.enabled(), night_auto=night_auto)
         return checkpoint_rules(images=False, topic_first=topic_first.enabled(), night_auto=night_auto)
@@ -1243,6 +1255,18 @@ class Runs:
                 self.runtime.log(f"images note not shown: {type(exc).__name__}")
         return prompt + note, kept
 
+    def _reply_ask_already_done(self, ctx: BridgeContext, job: ReplyJob, cp: dict) -> tuple[bool, dict | None]:
+        """Whether ``job`` already supplemented or registered a checkpoint question in this same turn."""
+        saved = find_job_record(ctx.state_dir, job.message_id)
+        already = (
+            bool(job.checkpoint_question_deferred)
+            or same_turn_reply_ask(cp, job.message_id)
+            or (isinstance(saved, dict) and (saved.get("reply_ask_supplemented") is True
+                                             or saved.get("checkpoint_question_deferred") is True))
+            or self.questions.has_checkpoint_questions(ctx, job.job_id, job.message_id)
+        )
+        return already, saved if isinstance(saved, dict) else None
+
     def _leave_checkpoint_question(self, ctx: BridgeContext, job: ReplyJob, result: RunResult) -> None:
         """A checkpoint that asks the user becomes a deferred question; the reply is kept either way.
         A 代答 topic (app/proxy/proxy.py) never waits for the owner: the owner asked that its replies go out
@@ -1270,14 +1294,27 @@ class Runs:
         # in those words (core/checkpoint.py ask_from_reply), else the turn ends done, nothing stands 等你 and the choice is
         # missed. Not the butler's or a lead's turn (they ask the owner their own ways), not a 代答 topic (it never waits),
         # and not while a native question of the turn is open: its card asks already, and a checkpoint made to ask here
-        # would leave the turn 等你 with no card of its own.
+        # would leave the turn 等你 with no card of its own. Same-turn idempotency guard prevents duplicate supplementation
+        # and counts skipped duplicate attempts.
+        from_reply = False
         if (question_allowed and not result.is_error and not asks and job.checkpoint_path and not self.slim(ctx, job)
                 and not proxy_topic(ctx)):
             words = turn_words.left_to_owner(result.text)
             if words and not self.questions.has_open_native_questions(ctx, job.job_id):
-                cp = ask_from_reply(Path(job.checkpoint_path), words)
-                asks = True
-                self.runtime.log(f"checkpoint question from the reply job=#{job.job_id}: it leaves a choice to the owner")
+                already, saved = self._reply_ask_already_done(ctx, job, cp)
+                if already:
+                    dup_count = int((saved or {}).get("reply_ask_duplicate_count") or 0) + 1
+                    self.reply_ask_duplicate_count = int(getattr(self, "reply_ask_duplicate_count", 0)) + 1
+                    upsert_job_record(ctx.state_dir, job.message_id, reply_ask_duplicate_count=dup_count)
+                    self.runtime.log(
+                        f"checkpoint question from the reply skipped duplicate job=#{job.job_id}: "
+                        f"duplicate_count={dup_count}"
+                    )
+                else:
+                    cp = ask_from_reply(Path(job.checkpoint_path), words, job_key=job.message_id)
+                    asks = True
+                    from_reply = True
+                    self.runtime.log(f"checkpoint question from the reply job=#{job.job_id}: it leaves a choice to the owner")
         # Only a native question still waiting holds the checkpoint's back; answered ones do not.
         if asks and self.questions.has_open_native_questions(ctx, job.job_id):
             self.runtime.log(f"checkpoint question skipped job=#{job.job_id}: native question still open")
@@ -1290,7 +1327,8 @@ class Runs:
             try:
                 upsert_job_record(ctx.state_dir, job.message_id, final_text=result.text,
                                   execution_status="waiting_user", delivery_ok=False,
-                                  checkpoint_question_deferred=True, checkpoint_question_registration_pending=True)
+                                  checkpoint_question_deferred=True, checkpoint_question_registration_pending=True,
+                                  **({"reply_ask_supplemented": True} if from_reply else {}))
                 # As the turn wrote them, made into what a card takes (core/checkpoint.py normalize_questions).
                 questions = normalize_questions(cp.get("questions"), question_summary(cp))
                 # A lead's project_ask (app/project/project_tools.py): the record says so (the lead stays free while it waits).

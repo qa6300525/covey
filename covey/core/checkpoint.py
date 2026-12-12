@@ -260,14 +260,23 @@ def release_user_wait(path: Path, *, drop_questions: bool = False) -> None:
 # left_to_owner): the Bridge asks it in those words on a card of its own, so the turn waits (等你) instead of ending done.
 REPLY_ASK_HEADER = "要你定"
 REPLY_ASK_CONTEXT = "回复里把这件事留给你定，但没发问题卡，我照原话补了这张；直接回复就行。"
+REPLY_ASK_JOB_KEY = "reply_ask_job_key"
 
 
-def ask_from_reply(path: Path, words: str) -> dict:
+def same_turn_reply_ask(data, job_key: str) -> bool:
+    """Whether checkpoint ``data`` already recorded an auto-supplemented reply question for ``job_key``."""
+    return bool(job_key) and isinstance(data, dict) and str(data.get(REPLY_ASK_JOB_KEY) or "") == str(job_key)
+
+
+def ask_from_reply(path: Path, words: str, *, job_key: str = "") -> dict:
     """The checkpoint at ``path`` made to ask ``words`` (a reply's own, core/turn_words.py left_to_owner) as one free
-    question, the rest of it kept; written back and returned."""
+    question, the rest of it kept; written back and returned. When ``job_key`` is given, marks the turn that
+    supplemented it so the same turn never supplements a duplicate card."""
     data = read_checkpoint(path)
     data.update(requires_user=True, question=words, questions=[
         {"id": FREE_QUESTION_ID, "header": REPLY_ASK_HEADER, "question": words, "context": REPLY_ASK_CONTEXT}])
+    if job_key:
+        data[REPLY_ASK_JOB_KEY] = str(job_key)
     write_private_text(path, json.dumps(data, ensure_ascii=False))
     with _SKIP_LOCK:
         _SKIP.pop(str(Path(path)), None)
