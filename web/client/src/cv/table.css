@@ -1,4 +1,36 @@
 /* 回答里的 Markdown 表格（covey docs/ui.md 2.5）：横向滚动框、右缘渐隐、放大弹层。数值改这里，同时改规范 */
+.cv .mdt{position:relative;margin:4px 0 10px;max-width:100%}
+.cv .mdt-scroll{overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;border:1px solid var(--line);border-radius:10px;scrollbar-width:thin}
+.cv .mdt table,.cv .mdt-body table{display:table;width:max-content;min-width:100%;max-width:none;margin:0;border:0;border-collapse:separate;border-spacing:0;font-size:13px;line-height:1.55}
+.cv .mdt :is(th,td),.cv .mdt-body :is(th,td){border:0;border-bottom:1px solid var(--line);padding:5px 10px;vertical-align:top;text-align:left}
+.cv .mdt :is(th,td)+:is(th,td),.cv .mdt-body :is(th,td)+:is(th,td){border-left:1px solid var(--line)}
+.cv .mdt tbody tr:last-child td,.cv .mdt-body tbody tr:last-child td{border-bottom:0}
+/* 表头和短单元格不折行（“有问题”不再被拆成竖排）；长文字列到 28em 才折行 */
+.cv .mdt th,.cv .mdt-body th{white-space:nowrap;font-weight:500;color:var(--t2);background:var(--s1)}
+.cv .mdt td{max-width:28em;overflow-wrap:break-word;color:var(--read)}
+.cv .mdt-body td{max-width:24em;overflow-wrap:break-word;color:var(--read)}
+/* 表格单元格里的行内代码尽量整块不断行；超长必须换行时以完整圆角灰底折行，不影响正文与代码块 */
+.cv .mdt :is(td,th) code,.cv .mdt-body :is(td,th) code{display:inline-block;max-width:100%;box-sizing:border-box;white-space:normal;overflow-wrap:anywhere;line-height:1.45;vertical-align:baseline;box-decoration-break:clone;-webkit-box-decoration-break:clone}
+.cv .mdt pre code,.cv .mdt-body pre code{display:inline;max-width:none;white-space:inherit;overflow-wrap:normal;line-height:inherit;box-decoration-break:slice;-webkit-box-decoration-break:slice}
+/* 右边还有内容：右缘 40px 渐隐；滚到头就没了。左边同理 */
+.cv .mdt::before,.cv .mdt::after{content:"";position:absolute;top:1px;bottom:1px;width:40px;pointer-events:none;opacity:0;transition:opacity .2s;z-index:1}
+.cv .mdt::before{left:1px;border-radius:9px 0 0 9px;background:linear-gradient(to left,transparent,var(--bg))}
+.cv .mdt::after{right:1px;border-radius:0 9px 9px 0;background:linear-gradient(to right,transparent,var(--bg))}
+.cv .mdt.l::before,.cv .mdt.r::after{opacity:1}
+/* 放大：悬停时出现，触屏一直在 */
+.cv .mdt-zoom{position:absolute;top:5px;right:5px;z-index:2;width:28px;height:28px;display:grid;place-items:center;padding:0;border-radius:6px;border:1px solid var(--line2);background:var(--s3);color:var(--t2);cursor:pointer;opacity:0;transition:opacity .15s,color .15s}
+.cv .mdt-zoom svg{width:14px;height:14px}
+.cv .mdt:hover .mdt-zoom,.cv .mdt-zoom:focus-visible{opacity:1}
+.cv .mdt-zoom:hover{color:var(--t1)}
+/* 弹层：遮罩加面板，面板最大 1400px，表格在面板里两个方向都能滚 */
+.cv .mdt-modal{position:fixed;inset:0;z-index:1000;display:grid;place-items:center;padding:32px;background:rgba(4,5,8,.72);backdrop-filter:blur(4px);animation:mdt-in .16s ease-out}
+.cv .mdt-panel{display:flex;flex-direction:column;width:auto;max-width:min(1400px,100%);max-height:100%;min-width:min(480px,100%);background:var(--s1);border:1px solid var(--line2);border-radius:16px;box-shadow:0 24px 60px rgba(0,0,0,.5);overflow:hidden}
+.cv .mdt-head{flex:none;display:flex;align-items:center;gap:12px;height:48px;padding:0 10px 0 20px;border-bottom:1px solid var(--line);font-size:13px;font-weight:500;color:var(--t1)}
+.cv .mdt-hint{font-size:12px;font-weight:400;color:var(--t3)}
+.cv .mdt-close{margin-left:auto;width:32px;height:32px;display:grid;place-items:center;padding:0;border:0;border-radius:6px;background:none;color:var(--t2);cursor:pointer}
+.cv .mdt-close:hover{background:var(--hover);color:var(--t1)}
+.cv .mdt-body{overflow:auto;padding:16px 20px 20px;overscroll-behavior:contain}
+.cv .mdt-body table{border:1px solid var(--line);border-radius:10px}
 .cv.light .mdt-modal{background:rgba(20,25,45,.35)}
 .cv.light .mdt-panel{box-shadow:0 24px 60px rgba(20,25,45,.18)}
 @keyframes mdt-in{from{opacity:0}to{opacity:1}}

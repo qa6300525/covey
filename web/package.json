@@ -42,6 +42,7 @@
     "test:composer": "node --test scripts/composer-text.test.mjs",
     "test:switch": "node --test scripts/switch-config.test.mjs",
     "test:rich": "node --test scripts/rich-text.test.mjs",
+    "test:md-table": "node --test scripts/markdown-table.test.mjs",
     "test:rail": "node --test scripts/jump-rail.test.mjs",
     "test:hall": "node --test scripts/hall-look.test.mjs",
     "precommit": "node scripts/hooks/run-precommit.js",

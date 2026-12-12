@@ -5,6 +5,7 @@ import ReactMarkdown, { type Options } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 
 import { cn } from '@/lib/utils';
+import { remarkHtmlBr } from './markdown-br';
 
 export interface MarkdownProps extends Options {
   className?: string;
@@ -34,7 +35,7 @@ export function Markdown({
   return (
     <div className={cn('prose max-w-none dark:prose-invert', className)}>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, ...(remarkPlugins ?? [])]}
+        remarkPlugins={[remarkGfm, remarkHtmlBr, ...(remarkPlugins ?? [])]}
         components={{ ...defaultComponents, ...components }}
         {...props}
       />
