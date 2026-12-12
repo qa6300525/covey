@@ -6,6 +6,7 @@ import { usePaneActive } from '@client/src/lib/keepAlive';
 import { KEEP_MS, quietWhenHidden } from './query-shared';
 import { useMe } from './use-snapshot';
 
+export const ME_KEY = ['me'] as const;
 export const PEER_SETTINGS_KEY = ['peer-settings'] as const;
 
 export const usePeers = (): PeerInfo[] => {

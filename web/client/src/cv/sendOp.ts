@@ -412,7 +412,7 @@ export async function sendOp(body: OutboxRequest, qc: QueryClient, onSent?: () =
     : 0;
   let posted: OutboxResponse;
   try {
-    posted = await postOutbox(body, waitSec, peer);
+    posted = await (peer ? postOutbox(body, waitSec, peer) : postOutbox(body, waitSec));
   } catch (e) {
     const msg: string = errorText(e);
     const status: number | undefined = httpStatusOf(e);

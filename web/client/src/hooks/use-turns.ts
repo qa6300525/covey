@@ -4,6 +4,7 @@ import type { RoomResponse, RoomRoleFilter, RoomScopeKind, SnapshotProject, Snap
 import {
   fetchRoom,
   fetchTurns,
+  getLatestMe,
   ROOM_FIRST,
   ROOM_FIRST_PHONE,
   ROOM_PAGE,
@@ -13,7 +14,9 @@ import {
   type Intent,
   type RoomWire,
   type TurnsWire,
+  type WorkbenchMe,
 } from '@client/src/api/workbench';
+import { peersOfMe, type PeerInfo } from '@client/src/api/peer';
 import { bootRoom, rememberRoom } from '@client/src/data/snapCache';
 import { hasOlder, mergeRoomInc, mergeRoomOlder, mergeRoomPollResult, mergeTurnsInc, mergeTurnsOlder, olderRoomBefore, olderTurnsBefore, resolveRoomPollStrategy, roomNeedsFullRefetch } from '@client/src/data/feedPage';
 import { overlayTurns, pendingOps, type PendingOp } from '@client/src/data/pendingOps';
@@ -22,6 +25,7 @@ import { panePollInterval, trackFocusedQueryKey, UNFOCUSED_POLL_MS } from '@clie
 import { isRunningTurn } from '@client/src/cv/lib';
 import { useIsDesktop } from './use-breakpoint';
 import { POLL_MS, SLOW_POLL_MS, KEEP_MS, SNAPSHOT_KEY, quietWhenHidden, turnsKey, roomKey, type RoomQuerySpec } from './query-shared';
+import { ME_KEY, PEER_SETTINGS_KEY } from './use-peer-data';
 
 export { panePollInterval, UNFOCUSED_POLL_MS };
 
@@ -66,6 +70,14 @@ export function keepCursor(old: unknown, next: unknown): unknown {
  */
 const fetchedTopics = new Set<string>();
 
+/** 节点清单的内容签名（按 url + label 比较，避免 React Query 结构共享导致引用不等而反复失效设置缓存） */
+function mePeersSig(me: WorkbenchMe | null | undefined): string {
+  if (!me) return '';
+  return peersOfMe(me)
+    .map((p: PeerInfo) => `${p.url}=${p.label}`)
+    .join('\n');
+}
+
 /** 取一个话题的轮次：有缓存就按 after（和 since 游标）取增量并进去；没有、或缓存是冷启动放进来的，取最近 limit 轮（K2，旧服务端回 200 轮） */
 export async function fetchMerged(
   qc: QueryClient, key: string, o: { limit?: number; intent?: Intent; signal?: AbortSignal } = {},
@@ -79,6 +91,13 @@ export async function fetchMerged(
     ...(o.signal ? { signal: o.signal } : {}),
     ...(after === null ? { limit: o.limit ?? TURNS_FIRST } : {}),
   });
+  // 仅当 /api/me 返回的节点清单内容真正变化时（如新接入节点或配置机名更新），才同步 ME_KEY 并触发一次设置刷新
+  const latestMe: WorkbenchMe | null = getLatestMe();
+  const cachedMe: WorkbenchMe | undefined = qc.getQueryData<WorkbenchMe>(ME_KEY);
+  if (latestMe && mePeersSig(latestMe) !== mePeersSig(cachedMe)) {
+    qc.setQueryData<WorkbenchMe>(ME_KEY, latestMe);
+    void qc.invalidateQueries({ queryKey: PEER_SETTINGS_KEY });
+  }
   fetchedTopics.add(key);
   const merged: TurnsWire = seeded
     ? mergeTurnsInc(undefined, res)

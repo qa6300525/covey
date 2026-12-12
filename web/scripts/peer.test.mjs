@@ -1494,48 +1494,63 @@ test('T244 #4668 回归：节点清单稳定后空闲轮询 fetchMerged 不因�
   resetPeerRegistry();
   const webRoot = path.resolve(import.meta.dirname, '..');
   const ts = createRequire(path.join(webRoot, 'package.json'))('typescript');
-  const src = fs.readFileSync(path.join(webRoot, 'client/src/hooks/use-workbench.ts'), 'utf8');
+  const src = fs.readFileSync(path.join(webRoot, 'client/src/hooks/use-turns.ts'), 'utf8');
   const js = ts.transpileModule(src, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
   }).outputText;
 
   let latestMe = { name: 'owner', peers: [{ label: '数据机 win-pc', url: 'node:win-pc' }] };
-  const hooks = {};
+  const ME_KEY = ['me'];
+  const PEER_SETTINGS_KEY = ['peer-settings'];
+  const hooks = { ME_KEY, PEER_SETTINGS_KEY };
   new Function('exports', 'require', js)(hooks, (k) => ({
-    '@tanstack/react-query': { keepPreviousData: () => {}, useMutation: () => {}, useQuery: () => {}, useQueryClient: () => ({}) },
-    react: { useEffect: () => {}, useMemo: (f) => f(), useRef: (v) => ({ current: v }) },
+    '@tanstack/react-query': { replaceEqualDeep: (_a, b) => b, useQuery: () => {}, useQueryClient: () => ({}) },
+    react: { useCallback: (f) => f, useEffect: () => {}, useMemo: (f) => f() },
     '@client/src/api/workbench': {
-      fetchAllPeerSettings: async () => ({}),
-      fetchMe: async () => latestMe,
-      fetchReport: async () => ({}),
       fetchRoom: async () => ({}),
-      fetchSearch: async () => [],
-      fetchSettings: async () => null,
-      fetchStats: async () => ({}),
-      fetchSubagent: async () => ({}),
-      fetchTidy: async () => null,
-      fetchSnapshot: async () => ({}),
       fetchTurns: async () => ({
         topic: { key: 't-idle', kind: 'topic', title: 'Idle', state: '做完', round: 1, node: 'new-peer', workspace: '新接入评测机 / late-ws' },
         turns: [{ key: 'turn-1', seq: 1, role: 'agent', status: 'done', body: 'ok' }],
         question: null,
         outbox: [],
       }),
-      fetchUsage: async () => null,
       getLatestMe: () => latestMe,
-      isActionBurstWindow: () => false,
-      postOutbox: async () => ({}),
-      postTopicArchive: async () => ({}),
-      postTopicTitle: async () => ({}),
       ROOM_FIRST: 40,
+      ROOM_FIRST_PHONE: 25,
+      ROOM_PAGE: 40,
+      TURNS_FIRST: 40,
+      TURNS_FIRST_PHONE: 20,
+      TURNS_PAGE: 40,
     },
     '@client/src/api/peer': { isPeerTopic, peersOfMe, peerUrlForTopic },
-    '@client/src/cv/collab': { mergeCollabs: (a, b) => b ?? a },
-    '@client/src/cv/pollPlan': { ASIDE_TURNS_MS: 10000, subagentPollMs: () => 2500 },
-    '@client/src/cv/joinPlan': { applyPendingJoins: (x) => x },
-    '@client/src/cv/projectData': { askCounts: () => ({ waiting: 0, stopped: 0, stuck: 0 }), asks: () => [] },
-    '@client/src/data/roomFloor': { mergeOlderRoom: (x) => x, mergeRoomResponse: (x) => x, mergeTopicTurns: (_p, n) => n, olderRoomBefore: () => null },
-    '@client/src/cv/sendOp': { trackOp: () => {}, waitOutbox: async () => ({}) },
+    '@client/src/data/snapCache': { bootRoom: () => undefined, rememberRoom: () => {} },
+    '@client/src/data/feedPage': {
+      hasOlder: () => false,
+      mergeRoomInc: (_p, n) => n,
+      mergeRoomOlder: (_p, n) => n,
+      mergeRoomPollResult: (_p, n) => n,
+      mergeTurnsInc: (_p, n) => n,
+      mergeTurnsOlder: (_p, n) => n,
+      olderRoomBefore: () => null,
+      olderTurnsBefore: () => null,
+      resolveRoomPollStrategy: () => 'inc',
+      roomNeedsFullRefetch: () => false,
+    },
+    '@client/src/data/pendingOps': { overlayTurns: (x) => x, pendingOps: { reconcileTurns: () => {} } },
+    '@client/src/lib/keepAlive': { useFrozenExternalStore: () => [], usePaneActive: () => true, usePaneTier: () => 'active' },
+    '@client/src/data/snapshotMerge': { panePollInterval: () => 2500, trackFocusedQueryKey: () => () => {}, UNFOCUSED_POLL_MS: 10000 },
+    '@client/src/cv/lib': { isRunningTurn: () => false },
+    './use-breakpoint': { useIsDesktop: () => true },
+    './query-shared': {
+      POLL_MS: 2500,
+      SLOW_POLL_MS: 10000,
+      KEEP_MS: 1800000,
+      SNAPSHOT_KEY: ['snapshot'],
+      quietWhenHidden: () => 2500,
+      turnsKey: (key) => ['turns', key],
+      roomKey: () => ['room'],
+    },
+    './use-peer-data': { ME_KEY, PEER_SETTINGS_KEY },
   }[k]));
 
   // 模拟 React Query 结构共享：每次 setQueryData 都存一份克隆对象（引用永远 !== latestMe）

@@ -563,13 +563,12 @@ class AcceptanceCriteriaRoutingTest(unittest.TestCase):
                 "event_id": "evt_feishu_retry_99",
                 "action_value": {"kind": "bridge_job_retry", "topic_id": topic, "job_id": 42},
             }
-            with mock.patch("covey.app.clicks.task_controls.after_ack", lambda fn: fn()):
-                TaskControls.task_action(controls, ctx, event)
-            self.assertEqual(len(captured_mids), 1)
-            feishu_retry_job = {"topic_id": topic, "chat_id": "oc_owner", "message_id": captured_mids[0]}
-            web_recover_job = {"topic_id": topic, "chat_id": "oc_owner", "message_id": "recover-op99"}
-
             with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_PROJECTS": "1", "COVEY_FEISHU_QUIET": "0"}):
+                with mock.patch("covey.app.clicks.task_controls.after_ack", lambda fn: fn()):
+                    TaskControls.task_action(controls, ctx, event)
+                self.assertEqual(len(captured_mids), 1)
+                feishu_retry_job = {"topic_id": topic, "chat_id": "oc_owner", "message_id": captured_mids[0]}
+                web_recover_job = {"topic_id": topic, "chat_id": "oc_owner", "message_id": "recover-op99"}
                 self.assertTrue(lane_routing.owner_initiated_turn(state, feishu_retry_job))
                 self.assertFalse(lane_routing.should_suppress_dm(state, feishu_retry_job, now=MON_QUIET))
                 self.assertFalse(lane_routing.owner_initiated_turn(state, web_recover_job))

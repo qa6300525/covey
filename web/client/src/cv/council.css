@@ -675,21 +675,21 @@
 .mc-b-avatar.tone-codex,
 .mc-b-avatar.tone-1 {
   background: rgb(16 163 127 / 14%);
-  color: #0e8a6b;
+  color: var(--done);
   border-color: rgb(16 163 127 / 32%);
 }
 
 .mc-b-avatar.tone-agy,
 .mc-b-avatar.tone-2 {
   background: rgb(66 133 244 / 14%);
-  color: #2b6cb0;
+  color: var(--run);
   border-color: rgb(66 133 244 / 32%);
 }
 
 .mc-b-avatar.tone-maso,
 .mc-b-avatar.tone-3 {
   background: rgb(139 92 246 / 14%);
-  color: #6d28d9;
+  color: var(--wait);
   border-color: rgb(139 92 246 / 32%);
 }
 
