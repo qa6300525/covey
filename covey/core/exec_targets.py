@@ -1,0 +1,226 @@
+"""Remote execution targets for Antigravity workspaces (default off).
+
+Controlled by ``COVEY_EXEC_TARGETS``: empty or ``0``/``off``/``false`` leaves the feature off (reads no file, starts no
+thread, changes nothing). ``1``/``true``/``yes``/``on`` reads ``<data_home>/exec_targets.json``; any other non-empty
+value is read as the JSON config path directly. Each target maps an empty local placeholder workspace directory on this
+machine to a remote executor node reached via the relay. Standard library plus ``core/env`` and ``core/paths``.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import logging
+import os
+import time
+from pathlib import Path
+
+import covey.core.env as cenv
+from covey.core.paths import data_home
+
+SWITCH = "COVEY_EXEC_TARGETS"
+FILE_NAME = "exec_targets.json"
+DEFAULT_TIMEOUT_SECONDS = 660
+PROBE_SECONDS = 3.0
+_OFF = frozenset({"", "0", "false", "no", "off"})
+_ON = frozenset({"1", "true", "yes", "on"})
+
+
+@dataclasses.dataclass(frozen=True)
+class ExecTarget:
+    """One remote execution target mapped from an empty local placeholder workspace."""
+
+    name: str
+    workdir: Path
+    node: str
+    relay_url: str
+    key_file: Path
+    remote_root: str = ""
+    direct_relay: str = "auto"
+    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS
+
+
+def enabled(environ=None) -> bool:
+    """Whether remote execution targets are enabled by ``COVEY_EXEC_TARGETS``."""
+    raw = cenv.get(SWITCH, "", os.environ if environ is None else environ).strip()
+    return raw.lower() not in _OFF
+
+
+def config_path(environ=None) -> Path | None:
+    """Path to the exec_targets JSON config when enabled, else None."""
+    env = os.environ if environ is None else environ
+    raw = cenv.get(SWITCH, "", env).strip()
+    if raw.lower() in _OFF:
+        return None
+    if raw.lower() in _ON:
+        return data_home() / FILE_NAME
+    return Path(raw).expanduser().resolve(strict=False)
+
+
+def _resolve_relay(entry: dict, cfg_dir: Path) -> tuple[str, Path] | None:
+    relay_url = str(entry.get("relay_url") or "").strip().rstrip("/")
+    raw_key = str(entry.get("key_file") or "").strip()
+    raw_cfg = str(entry.get("relay_config") or "").strip()
+    if raw_cfg and (not relay_url or not raw_key):
+        cfg_file = Path(raw_cfg).expanduser()
+        if not cfg_file.is_absolute():
+            cfg_file = cfg_dir / cfg_file
+        try:
+            data = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return None
+        if isinstance(data, dict):
+            if not relay_url:
+                relay_url = str(data.get("base_url") or "").strip().rstrip("/")
+            if not raw_key:
+                kf = str(data.get("key_file") or "").strip()
+                if kf:
+                    kf_path = Path(kf).expanduser()
+                    if not kf_path.is_absolute():
+                        kf_path = cfg_file.parent / kf_path
+                    raw_key = str(kf_path)
+    if not relay_url or not raw_key:
+        return None
+    key_path = Path(raw_key).expanduser()
+    if not key_path.is_absolute():
+        key_path = cfg_dir / key_path
+    return relay_url, key_path.resolve(strict=False)
+
+
+def load(environ=None) -> dict[str, ExecTarget]:
+    """Load configured remote targets keyed by target name; empty when off or missing."""
+    path = config_path(environ)
+    if path is None or not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        logging.getLogger(__name__).warning("exec_targets config unreadable (%s): %s", path, type(exc).__name__)
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    mapping = raw.get("targets") if isinstance(raw.get("targets"), dict) else raw
+    found: dict[str, ExecTarget] = {}
+    for name, entry in mapping.items():
+        if not isinstance(name, str) or not name.strip() or not isinstance(entry, dict):
+            continue
+        raw_workdir = str(entry.get("workdir") or "").strip()
+        if not raw_workdir:
+            continue
+        relay = _resolve_relay(entry, path.parent)
+        if relay is None:
+            continue
+        relay_url, key_file = relay
+        node = str(entry.get("node") or name).strip()
+        if not node:
+            continue
+        remote_root = str(entry.get("remote_root") or "").strip()
+        direct = str(entry.get("direct_relay") or "auto").strip().lower() or "auto"
+        try:
+            timeout_s = max(60, int(entry.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)))
+        except (TypeError, ValueError):
+            timeout_s = DEFAULT_TIMEOUT_SECONDS
+        workdir = Path(raw_workdir).expanduser().resolve(strict=False)
+        found[name.strip()] = ExecTarget(
+            name=name.strip(),
+            workdir=workdir,
+            node=node,
+            relay_url=relay_url,
+            key_file=key_file,
+            remote_root=remote_root,
+            direct_relay=direct,
+            timeout_seconds=timeout_s,
+        )
+    return found
+
+
+def match(workdir, environ=None) -> ExecTarget | None:
+    """Return the configured ``ExecTarget`` matching ``workdir``, or None when off or unmatched."""
+    if not workdir or not enabled(environ):
+        return None
+    try:
+        resolved = Path(workdir).expanduser().resolve(strict=False)
+    except OSError:
+        return None
+    for target in load(environ).values():
+        if target.workdir == resolved:
+            return target
+    return None
+
+
+def _should_bypass_proxy(url: str, mode: str) -> bool:
+    import urllib.parse
+
+    flag = (mode or "auto").strip().lower()
+    if flag in ("1", "true", "yes"):
+        return True
+    if flag in ("0", "false", "no"):
+        return False
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1") or host.endswith(".feishuapp.com")
+
+
+def _age_words(age_sec) -> str:
+    try:
+        sec = float(age_sec)
+    except (TypeError, ValueError):
+        return ""
+    if sec < 0:
+        return ""
+    if sec < 90:
+        return f"{int(round(sec))} 秒前"
+    if sec < 5400:
+        return f"{int(round(sec / 60))} 分钟前"
+    if sec < 48 * 3600:
+        return f"{round(sec / 3600, 1)} 小时前"
+    return f"{int(round(sec / 86400))} 天前"
+
+
+def probe_online(target: ExecTarget, *, timeout: float = PROBE_SECONDS) -> tuple[bool, str]:
+    """Check whether ``target.node`` is online on its relay. Never logs or returns secrets."""
+    import urllib.error
+    import urllib.request
+
+    try:
+        key = target.key_file.read_text(encoding="utf-8-sig").strip()
+    except OSError as exc:
+        return False, f"远端执行端 {target.node} 的密钥文件无法读取（{type(exc).__name__}），这一轮没有开始；请检查 exec_targets.json 配置。"
+    if not key:
+        return False, f"远端执行端 {target.node} 的密钥文件为空，这一轮没有开始；请检查 exec_targets.json 配置。"
+
+    url = f"{target.relay_url.rstrip('/')}/sync/exec/nodes"
+    req = urllib.request.Request(
+        url,
+        headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
+        method="GET",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if _should_bypass_proxy(url, target.direct_relay) else None
+    try:
+        ctx = opener.open(req, timeout=timeout) if opener is not None else urllib.request.urlopen(req, timeout=timeout)
+        with ctx as resp:
+            data = json.loads(resp.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as exc:
+        return False, f"远端执行端 {target.node} 的中转服务返回 HTTP {exc.code}，这一轮没有开始；请检查密钥或中转状态后重试。"
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        reason = getattr(exc, "reason", exc)
+        return False, f"无法连上远端执行端 {target.node} 的中转服务（{reason}），这一轮没有开始；请检查网络后重试。"
+
+    nodes = data.get("nodes") if isinstance(data, dict) else None
+    if isinstance(nodes, list):
+        for item in nodes:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("node") or "").strip().lower() != target.node.lower():
+                continue
+            if item.get("online") is True:
+                return True, ""
+            age = _age_words(item.get("age_sec"))
+            seen = f"（最后在线：{age}）" if age else ""
+            return False, (f"远端执行端 {target.node} 当前离线{seen}，这一轮没有开始；"
+                           "请先确认远端 win_agent.py 已启动后点「继续」重试。")
+    return False, (f"远端执行端 {target.node} 尚未上线（中转未收到心跳），这一轮没有开始；"
+                   "请先确认远端 win_agent.py 已启动后点「继续」重试。")
+
+
+def format_timestamp() -> str:
+    """ISO-like local timestamp helper for diagnostics."""
+    return time.strftime("%Y-%m-%d %H:%M:%S")

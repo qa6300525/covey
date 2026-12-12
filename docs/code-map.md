@@ -319,6 +319,7 @@
 | `core/diff.py` | Per-job workspace diff capture for shared Harness bridge jobs |
 | `core/dispatch_records.py` | The records of the 派发卡 |
 | `core/env.py` | Environment variable names: `COVEY_<X>` is the name, `LARK_BRIDGE_<X>` the old one that still works |
+| `core/exec_targets.py` | Remote execution targets for Antigravity workspaces (default off) |
 | `core/extensions.py` | Optional extension packages: which are enabled, where they are found, the data and features they add |
 | `core/failure.py` | Why a turn did not succeed and what can be done next, in plain words |
 | `core/fast_json.py` | Fast JSON serialization and parsing backed by Rust orjson, falling back to stdlib json when unavailable |
@@ -500,6 +501,8 @@
 | `backends/agy/handoff.py` | A handoff summary from an Antigravity (`agy`) conversation the topic is leaving or rolling over (🔁 换配置 … |
 | `backends/agy/home.py` | agy's private home for one turn that takes a topic's own conversation store, the Bridge's tools … |
 | `backends/agy/judge.py` | One question to Antigravity and nothing else |
+| `backends/agy/remote_guard_hook.py` | agy PreToolUse guard hook for remote-execution workspaces (fail-closed, stdlib only) |
+| `backends/agy/remote_mcp_bridge.py` | Stdio MCP server bridging Antigravity tool calls to a remote executor via HTTP Keep-Alive relay |
 | `backends/agy/trajectory.py` | What an Antigravity (agy) conversation did, read from its local database for a 协作 ask |
 
 ### backends/claude

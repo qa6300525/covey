@@ -65,8 +65,13 @@ def agy_servers(config, env=None) -> dict:
     Bridge tools are left lazy (no ``tools.<name>.eager``) so agy never drops large schemas under its eager budget."""
     servers = {}
     for name, server in ((config or {}).get("mcpServers") or {}).items():
-        servers[name] = {"command": server["command"], "args": list(server.get("args") or ()),
-                         "env": dict(server.get("env") or {}), "timeoutSeconds": TOOL_SECONDS}
+        timeout_s = server.get("timeoutSeconds")
+        servers[name] = {
+            "command": server["command"],
+            "args": list(server.get("args") or ()),
+            "env": dict(server.get("env") or {}),
+            "timeoutSeconds": int(timeout_s) if isinstance(timeout_s, (int, float)) and timeout_s > 0 else TOOL_SECONDS,
+        }
     return servers
 
 
@@ -178,13 +183,17 @@ class PrivateHome:
     there, "" when they are (or there are none). ``conversation``: the one the turn resumes ('' a new one), moved into
     the topic's store when it is not there yet (``adopt``)."""
 
-    def __init__(self, state_dir, home, config, env, key="", rules="", budget=None, *, name_home=None, conversation=""):
+    def __init__(self, state_dir, home, config, env, key="", rules="", budget=None, *, name_home=None,
+                 conversation="", hooks=None, isolated_mcp: bool = False, extra_files=None):
         self.state_dir, self.home, self.config, self.env = Path(state_dir), Path(home), config, env
         self.name_home = Path(name_home) if name_home else self.home
         self.key = str(key or "")
         self.rules = str(rules or "")
         self.budget = budget
         self.conversation = str(conversation or "")
+        self.hooks = hooks
+        self.isolated_mcp = bool(isolated_mcp)
+        self.extra_files = extra_files
         self.path = None
         self.lock = None  # The descriptor that holds the topic's name while the turn runs.
         self.stored = None
@@ -223,7 +232,7 @@ class PrivateHome:
             except OSError:
                 pass  # A home that cannot take it: agy makes it where it can, as before.
             first, rest = rules_parts(self.rules)
-            need_config = bool(self.config or rest)
+            need_config = bool(self.config or rest or self.hooks or self.extra_files or self.isolated_mcp)
             linked(self.home, self.path, GEMINI)
             (self.path / GEMINI).mkdir(mode=0o700)
             self.stored = self.topic_store()
@@ -235,14 +244,27 @@ class PrivateHome:
                 self.sync(real / STATE_DIR)
                 os.symlink(self.stored, self.path / GEMINI / STATE_DIR)
             if need_config:
-                (self.path / GEMINI / CONFIG).mkdir(mode=0o700)
-                linked(real / CONFIG, self.path / GEMINI / CONFIG,
-                       *([MCP_FILE] if self.config else []),
-                       *([RULES_FILE] if rest else []))
-            if self.config:
-                own = self.owner_servers(real / CONFIG / MCP_FILE)
-                data = {"mcpServers": {**own, **agy_servers(self.config, self.env)}}
-                create(self.path / GEMINI / CONFIG / MCP_FILE, json.dumps(data, ensure_ascii=False, indent=2))
+                cfg_dir = self.path / GEMINI / CONFIG
+                cfg_dir.mkdir(mode=0o700)
+                extras = self.extra_files(self.path, cfg_dir) if callable(self.extra_files) else (self.extra_files or {})
+                skip_cfg = [
+                    *([MCP_FILE] if (self.config or self.isolated_mcp) else []),
+                    *([RULES_FILE] if rest else []),
+                    *([HOOKS_FILE] if self.hooks else []),
+                    *(["plugins"] if self.isolated_mcp else []),
+                    *list(extras.keys()),
+                ]
+                linked(real / CONFIG, cfg_dir, *skip_cfg)
+                for fname, content in extras.items():
+                    create(cfg_dir / fname, content)
+                resolved_config = self.config(self.path, cfg_dir) if callable(self.config) else self.config
+                if resolved_config or self.isolated_mcp:
+                    own = {} if self.isolated_mcp else self.owner_servers(real / CONFIG / MCP_FILE)
+                    data = {"mcpServers": {**own, **agy_servers(resolved_config, self.env)}}
+                    create(cfg_dir / MCP_FILE, json.dumps(data, ensure_ascii=False, indent=2))
+                if self.hooks:
+                    resolved_hooks = self.hooks(self.path, cfg_dir) if callable(self.hooks) else self.hooks
+                    create(cfg_dir / HOOKS_FILE, json.dumps(resolved_hooks, ensure_ascii=False, indent=2))
             if first:
                 own_rules = self._read_rules(real / RULES_FILE)
                 create(self.path / GEMINI / RULES_FILE,

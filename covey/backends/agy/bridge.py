@@ -52,16 +52,17 @@ import shlex
 import signal
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 
 from covey.backends.agy import accounts, trajectory
 from covey.backends.agy.custom_agents import BUILTIN_SUBAGENTS, custom_subagent
-from covey.backends.agy.home import STORES, PrivateHome, write_consult_hooks, write_scratch_rules
+from covey.backends.agy.home import STORES, PrivateHome, store, write_consult_hooks, write_scratch_rules
 from covey.core.harness import (BackendConfig, BackendRuntime, HARNESS_REGISTRY, HarnessCapabilities, HarnessSpec,
                                 CONSULT, JobCancelled, LEAD, READ, TOOL_LIMIT, UUID_RE, for_device, split_turn)
 from covey.core import env as cenv
-from covey.core import agy_home, extensions, model_health, procfs
+from covey.core import agy_home, exec_targets, extensions, model_health, procfs
 from covey.core.agy_home import ScratchHome
 from covey.core.failure import said_of
 from covey.core.file_lock import file_lock
@@ -898,10 +899,16 @@ class AntigravityBackend(BackendRuntime):
         return child_process_env(ctx.workdir, device=process_device(ctx))
 
     def start_refusal(self, ctx):
-        """(error code, words, reset, {"group"}) when a turn on ``ctx.model`` would only fail, refused before it starts
-        (app/runs.py): its group's quota held (accounts.holding on single-account machines, accounts.refusal when
-        multi-account is configured). A model missing from the periodic menu can still run."""
-        if not ctx.model or device_of(ctx):
+        """(error code, words, reset, {"group"}) when a turn would only fail, refused before it starts (app/runs.py):
+        offline remote execution target (core/exec_targets.py) or held quota on ``ctx.model``."""
+        if device_of(ctx):
+            return None
+        target = remote_target(ctx)
+        if target is not None:
+            ok, reason = exec_targets.probe_online(target)
+            if not ok:
+                return ("workdir_missing", reason, 0.0)
+        if not ctx.model:
             return None
         try:
             now = time.time()
@@ -1011,7 +1018,8 @@ class AntigravityBackend(BackendRuntime):
         stdin = json.dumps({"event": "user", "message": {"content": prompt_text}}, ensure_ascii=False) + "\n"
         argv, listed_model = self._command(ctx, request.session_id, allow_slash=has_slash)
         env = self.environment(ctx)
-        homes = Homes(ctx, rules, request.session_id)
+        checkpoint_path = request.inputs.checkpoint_path if request.inputs else ""
+        homes = Homes(ctx, rules, request.session_id, checkpoint_path=checkpoint_path)
         try:
             with extension_turn(ctx, env, run_id=request.inputs.run_id) as (env, switch):
                 result = run_stream(request, argv, stdin, homes.env(env), listed_model=listed_model,
@@ -1027,6 +1035,11 @@ class AntigravityBackend(BackendRuntime):
             return "Antigravity 权限模式：只读咨询，只能读文件和搜索，写文件、执行命令、联网和子代理都会被拒绝"
         if ctx.options.get(TOOL_LIMIT) == LEAD:
             return "Antigravity 权限模式：只读，这一轮写文件、执行命令和读网址都会被拒绝，Bridge 工具照常可用"
+        target = remote_target(ctx)
+        if target is not None:
+            root_note = f"（根目录 {target.remote_root}）" if target.remote_root else ""
+            return (f"Antigravity 远端执行模式：模型运行在本机，所有远端代码读写与命令通过 win_exec MCP 发往节点 {target.node}{root_note}；"
+                    "本机工作区为空占位目录，本机命令与非白名单文件读写已被守卫硬拦截")
         return ("Antigravity 权限模式：always-proceed（--dangerously-skip-permissions）" if ctx.skip_permissions
                 else "Antigravity 权限模式：request-review，要批准的操作会被跳过")
 
@@ -1053,9 +1066,32 @@ def council_guest(ctx) -> bool:
     return bool(ctx.options.get("council_read_only")) and not device_of(ctx)
 
 
+REMOTE_MCP_BRIDGE = Path(__file__).with_name("remote_mcp_bridge.py")
+REMOTE_GUARD_HOOK = Path(__file__).with_name("remote_guard_hook.py")
+REMOTE_GUARD_HOOK_NAME = "covey-remote-exec"
+REMOTE_EXEC_SETTINGS = {"permissions": {"deny": ["command(*)", "run_command(*)"]}}
+REMOTE_RULES_TEMPLATE = """# 远端执行模式（大脑在本机 · 执行环境在 {node}）
+
+当前话题运行在 **模型与执行机器解耦模式**：
+- 推理运行在本机，**真实文件与执行环境在远端节点 `{node}`**{root_hint}；本机工作目录仅为不含代码的空占位目录。
+- **严禁**调用本机命令或读写本机代码（已被工具守卫硬拦截）；本机只放行当前话题上下文 `agy-turn.md`、本轮检查点文件、拉回的附件与 MCP schema。
+- 所有远端操作必须经 `win_exec` MCP 服务器完成（Lazy 工具先用 `read_file` 读 `<appDataDir>/mcp/win_exec/<tool>.json` 再 `call_mcp_tool(ServerName="win_exec")`）：
+  - `win_info` / `win_list` / `win_read` / `win_grep`：查环境、列目录、读和搜索远端文件；
+  - `win_write` / `win_edit` / `win_exec`：修改远端文件或在远端执行命令（直接作用于远端机器，网络出错返回 `[uncertain]` 时禁止盲重试，须先只读核查远端状态）；
+  - `win_pull_file`：把远端图片或日志拉回本机临时目录后再用 `read_file` 查看。
+"""
+
+
+def remote_target(ctx):
+    """Configured remote execution target (core/exec_targets.py) for ``ctx.workdir``, or None."""
+    if device_of(ctx) or consulting(ctx) or council_guest(ctx):
+        return None
+    return exec_targets.match(getattr(ctx, "workdir", None))
+
+
 def settings_args(ctx) -> list:
     """agy's ``--settings`` of a turn: READ_ONLY_SETTINGS for LEAD/READ, COUNCIL_READ_ONLY_SETTINGS for council guests,
-    plus ``OUTSIDE`` for CONSULT."""
+    REMOTE_EXEC_SETTINGS for remote execution targets, plus ``OUTSIDE`` for CONSULT."""
     limit = ctx.options.get(TOOL_LIMIT)
     if limit == CONSULT:
         found = {**READ_ONLY_SETTINGS, **OUTSIDE}
@@ -1063,6 +1099,8 @@ def settings_args(ctx) -> list:
         found = COUNCIL_READ_ONLY_SETTINGS
     elif limit in HELD:
         found = READ_ONLY_SETTINGS
+    elif remote_target(ctx) is not None:
+        found = REMOTE_EXEC_SETTINGS
     else:
         found = None
     return ["--settings", json.dumps(found, separators=(",", ":"))] if found else []
@@ -1092,9 +1130,10 @@ class Homes:
     system level run each agy process in a home of its own (backends/agy/home.py) over its environment's HOME; a CONSULT
     turn runs in a ScratchHome with ``consult_hook.py``. Any other turn runs in the environment as it is."""
 
-    def __init__(self, ctx, rules="", conversation=""):
+    def __init__(self, ctx, rules="", conversation="", *, checkpoint_path=""):
         self.ctx, self.home, self.rules = ctx, None, "" if device_of(ctx) else str(rules or "")
         self.conversation = str(conversation or "")
+        self.checkpoint_path = str(checkpoint_path or "")
 
     def env(self, env):
         """``env`` for the next process, the home of the one before removed."""
@@ -1112,6 +1151,9 @@ class Homes:
                     self.close()
                     raise
             return {**env, "HOME": str(path)}
+        target = remote_target(self.ctx)
+        if target is not None:
+            return self.remote_env(env, target)
         config = self.ctx.options.get("mcp_config")
         key = "" if device_of(self.ctx) else str(getattr(self.ctx, "topic_id", "") or "")
         if not config and not self.rules and not key:
@@ -1120,6 +1162,93 @@ class Homes:
         home = PrivateHome(self.ctx.state_dir, env.get("HOME") or Path.home(), config, env, key=key,
                            rules=self.rules, name_home=Path.home(), conversation=self.conversation)
         path = home.__enter__()
+        self.home = home
+        if home.note:
+            logging.getLogger(__name__).warning("agy private home: %s", home.note)
+        return {**with_auto_compact_env(env), "HOME": str(path)}
+
+    def remote_env(self, env, target):
+        """PrivateHome for a remote-execution workspace: isolated win_exec MCP + fail-closed PreToolUse guard."""
+        key = str(getattr(self.ctx, "topic_id", "") or "")
+        real_home = Path(env.get("HOME") or Path.home())
+        name_home = Path.home()
+        state_dir = Path(self.ctx.state_dir)
+        pull_dir = state_dir / "tmp" / "remote-pull" / (key or "turn")
+        root_hint = f"（允许根目录 `{target.remote_root}`）" if target.remote_root else ""
+        remote_rules = REMOTE_RULES_TEMPLATE.format(node=target.node, root_hint=root_hint)
+        full_rules = (self.rules.rstrip("\n") + "\n\n" + remote_rules) if self.rules else remote_rules
+        base_servers = dict(((self.ctx.options.get("mcp_config") or {}).get("mcpServers")) or {})
+        allow_servers = ["win_exec", *sorted(base_servers.keys())]
+
+        def make_extra_files(home_path: Path, cfg_dir: Path) -> dict[str, str]:
+            allow_read_dirs = [str(pull_dir)]
+            for server_name in allow_servers:
+                allow_read_dirs.append(str(home_path / ".gemini" / "antigravity-cli" / "mcp" / server_name))
+                allow_read_dirs.append(str(real_home / ".gemini" / "antigravity-cli" / "mcp" / server_name))
+                if key:
+                    allow_read_dirs.append(str(store(key, name_home) / "mcp" / server_name))
+            allow_read_files = []
+            allow_write_files = []
+            if key:
+                topic_dir = state_dir / "topics" / key
+                allow_read_dirs.append(str(topic_dir / "incoming_media"))
+                allow_read_files.append(str(topic_dir / CONTEXT_FILE))
+            if self.checkpoint_path:
+                allow_read_files.append(self.checkpoint_path)
+                allow_write_files.append(self.checkpoint_path)
+            exec_cfg = {
+                "relay_url": target.relay_url,
+                "key_file": str(target.key_file),
+                "node": target.node,
+                "pull_dir": str(pull_dir),
+                "direct_relay": target.direct_relay,
+            }
+            guard_cfg = {
+                "node": target.node,
+                "allow_mcp_servers": allow_servers,
+                "allow_read_dirs": allow_read_dirs,
+                "allow_read_files": allow_read_files,
+                "allow_write_files": allow_write_files,
+            }
+            return {
+                "remote-exec.json": json.dumps(exec_cfg, ensure_ascii=False, indent=2),
+                "remote-guard.json": json.dumps(guard_cfg, ensure_ascii=False, indent=2),
+            }
+
+        def make_config(home_path: Path, cfg_dir: Path) -> dict:
+            servers = dict(base_servers)
+            servers["win_exec"] = {
+                "command": sys.executable,
+                "args": ["-I", "-B", str(REMOTE_MCP_BRIDGE.resolve()), str(cfg_dir / "remote-exec.json")],
+                "env": {},
+                "timeoutSeconds": target.timeout_seconds,
+            }
+            return {"mcpServers": servers}
+
+        def make_hooks(home_path: Path, cfg_dir: Path) -> dict:
+            command = " ".join(
+                shlex.quote(str(part))
+                for part in (
+                    sys.executable, "-I", "-B",
+                    str(REMOTE_GUARD_HOOK.resolve()),
+                    str(cfg_dir / "remote-guard.json"),
+                )
+            )
+            return {
+                REMOTE_GUARD_HOOK_NAME: {
+                    "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "timeout": 10, "command": command}]}]
+                }
+            }
+
+        home = PrivateHome(
+            self.ctx.state_dir, real_home, make_config, env, key=key, rules=full_rules,
+            name_home=name_home, conversation=self.conversation,
+            hooks=make_hooks, isolated_mcp=True, extra_files=make_extra_files,
+        )
+        try:
+            path = home.__enter__()
+        except OSError as exc:
+            raise RuntimeError(f"远端执行工具守卫没有写好（{type(exc).__name__}），这一轮没有启动") from None
         self.home = home
         if home.note:
             logging.getLogger(__name__).warning("agy private home: %s", home.note)
