@@ -28,9 +28,9 @@ json.dump(record, open(os.environ["FAKE_AGY_RECORD"], "w"))
 with open(os.environ["FAKE_AGY_RECORD"] + ".all", "a") as runs:  # Every process of the turn, in order.
     runs.write(json.dumps(record) + "\n")
 scenario = os.environ.get("FAKE_AGY_SCENARIO", "ok")
-if scenario == "steer" and "--conversation" in args:
+if scenario in ("steer", "steer-early") and "--conversation" in args:
     scenario = "ok"  # The process after the supplement: the turn goes on and ends.
-if scenario == "steer":
+if scenario in ("steer", "steer-early"):
     import signal
 
     def interrupted(*_):
@@ -94,7 +94,17 @@ if scenario == "empty-cid-once":
         sys.exit(1)
 emit({"event": "init", "conversation_id": "11111111-2222-4333-8444-555555555555" if scenario == "mismatch" else sid,
       "init": {"cwd": os.getcwd(), "tools": ["run_command", "view_file"], "permission_mode": "always-proceed"}})
+if scenario == "steer-early":
+    # Wait after init until the test releases .go so a supplement arriving in the ~150ms window is tested.
+    open(os.environ["FAKE_AGY_RECORD"] + ".init", "w").close()
+    waited = time.monotonic() + 30
+    while not os.path.exists(os.environ["FAKE_AGY_RECORD"] + ".go") and time.monotonic() < waited:
+        time.sleep(0.05)
 step(0, "DONE", "user_input")
+with open(os.environ["FAKE_AGY_RECORD"] + ".taken", "a", encoding="utf-8") as taken:
+    taken.write(json.dumps(json.loads(record["stdin"] or "{}").get("message", {}).get("content"), ensure_ascii=False) + "\n")
+if scenario == "steer-early":
+    time.sleep(30)  # Wait for the supplement's SIGINT.
 if spent == "after-input":
     result("ERROR", error="You have exhausted your quota on this model."); sys.exit(1)
 step(1, "ACTIVE", "agent_response", text_delta="先看一下")

@@ -1406,9 +1406,6 @@ class StreamRows:
                 return
             self.sid = value
             self.adapter.conversation = value
-            if self.control is not None:
-                with self.control.lock:
-                    self.control.ready = not self.control.closing
             if not self.resumed:  # A process after a supplement goes on with the conversation already reported.
                 try:
                     self.request.observers.session(value)
@@ -1443,6 +1440,11 @@ class StreamRows:
             index = step.get("step_index")
             if type(index) is int:
                 self.kinds[index] = str(step.get("step_type") or "")
+                if self.kinds[index] == "user_input" and self.control is not None:
+                    # Only now has agy taken this process's words into the conversation: a supplement's SIGINT
+                    # between init and user_input aborts the initial send and loses the turn's original message.
+                    with self.control.lock:
+                        self.control.ready = not self.control.closing
                 if self.kinds[index] == "agent_response" and isinstance(step.get("text_delta"), str):
                     self.texts[index] = self.texts.get(index, "") + step["text_delta"]
         try:
@@ -1609,7 +1611,9 @@ class AgyControl:
         self.user_requests = set()
         self.lock = threading.Lock()
         self.process = None
-        self.ready = False  # The running process said its conversation (init).
+        # The running process took its words in (root user_input step, StreamRows.on_line); a supplement before it
+        # gets SteerNotReady so steering holds and retries it once agy has accepted the prompt.
+        self.ready = False
         self.closing = False
         self.pending = []  # (text, event id), until a process takes them
         self.reaper = None  # The thread that stops what a stopped process left running, once it has exited.

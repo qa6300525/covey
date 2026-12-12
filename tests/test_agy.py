@@ -474,6 +474,68 @@ class AntigravityTests(unittest.TestCase):
         with self.assertRaises(SteerRefused):
             control.steer("  ", "ev")
 
+    def test_a_supplement_held_while_the_turn_starts_waits_until_agy_took_the_words_in(self):
+        """A supplement arriving right after init (~150ms window) must wait until root user_input is emitted;
+        otherwise SIGINT aborts agy's initial prompt send and the resumed process only receives the supplement."""
+        os.environ["FAKE_AGY_SCENARIO"] = "steer-early"
+        events, controls, sent, stop = [], [], threading.Event(), threading.Event()
+        done = {}
+        request = RunRequest(self.ctx, "做个任务", callbacks=RunCallbacks(
+            event=lambda kind, data, control: events.append((kind, data)), control=controls.append,
+            verified_reply=lambda reply: None), inputs=RunInputs(threading.Event(), run_id=RUN))
+
+        def held():
+            while not stop.is_set():
+                try:
+                    if controls and controls[0] is not None:
+                        controls[0].steer("改成 B", "ev-1")
+                        sent.set()
+                        return
+                except SteerNotReady:
+                    pass
+                time.sleep(0.02)
+
+        sender = threading.Thread(target=held)
+        sender.start()
+        self.addCleanup(stop.set)
+        worker = threading.Thread(target=lambda: done.update(result=self.backend.run(request)))
+        worker.start()
+        marker = self.root / "record.json.init"
+        waited = time.monotonic() + 20
+        while not marker.exists() and time.monotonic() < waited:
+            time.sleep(0.02)
+        self.assertTrue(marker.exists())
+        time.sleep(0.25)
+        early = sent.is_set()
+        (self.root / "record.json.go").write_text("")
+        self.assertTrue(sent.wait(20))
+        worker.join(40)
+        result = done["result"]
+        self.assertFalse(result.is_error, result.text)
+        taken = [json.loads(line) for line in (self.root / "record.json.taken").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(taken[0], "做个任务")
+        self.assertEqual(len(taken), 2)
+        self.assertTrue(taken[1].startswith("用户补充（") and taken[1].endswith("改成 B"), taken[1])
+        self.assertIn(("steer_read", {"event_id": "ev-1"}), events)
+        self.assertFalse(early)
+
+    def test_only_the_root_user_input_makes_a_supplement_ready(self):
+        from covey.backends.agy.bridge import AgyControl, AntigravityEventAdapter, StreamRows
+        control = AgyControl(lambda *a: None)
+        rows = StreamRows(mock.Mock(), AntigravityEventAdapter(lambda *a: None), None, control)
+        rows.on_line(json.dumps({"event": "init", "conversation_id": SID, "init": {}}))
+        with self.assertRaises(SteerNotReady):
+            control.steer("改成 B", "ev-1")
+        other = "11111111-2222-4333-8444-555555555555"
+        rows.on_line(json.dumps({"event": "step_update", "step_update": {
+            "conversation_id": other, "step_index": 0, "state": "DONE", "step_type": "user_input"}}))
+        with self.assertRaises(SteerNotReady):
+            control.steer("改成 B", "ev-1")
+        rows.on_line(json.dumps({"event": "step_update", "step_update": {
+            "conversation_id": SID, "step_index": 0, "state": "DONE", "step_type": "user_input"}}))
+        control.steer("改成 B", "ev-1")
+        self.assertEqual(control.pending, [("改成 B", "ev-1")])
+
     def test_an_unknown_budget_never_starts_agy(self):
         with self.assertRaises(ValueError):
             self.backend.run(RunRequest(dataclasses.replace(self.ctx, effort="ultra"), "x"))
