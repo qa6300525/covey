@@ -275,6 +275,59 @@ class Phase2DynamicProjectFoldAndBranchTests(ToolsCase):
         lead_goal = projects.read_record(self.state, PID)["lead_goal"]
         self.assertEqual(lead_goal["text"] if isinstance(lead_goal, dict) else lead_goal, "第二阶段：完成评测集清洗与线上回放对账")
 
+    def test_project_goal_ask_evidence_authorizes_owner_answer_and_rejects_unauthorized(self):
+        from covey.core.state import write_json
+
+        env = self.env
+        write_job(self.state, "lead-a1", topic_id=self.lead_tid, chat_id=self.chat, job_id=10, status="running")
+        with mock.patch("covey.app.project_tools.time.time", return_value=NOW):
+            first = project_tools.project_goal(
+                env,
+                Request(id="ra1", tool="project_goal", args={"text": "原目标：完成清洗"}, job_key="lead-a1", created_at=NOW),
+            )
+        self.assertTrue(first["ok"], first)
+
+        qdir = self.state / "questions"
+        qdir.mkdir(parents=True, exist_ok=True)
+        # 1) 未回答的问题不能授权
+        write_json(qdir / "q_open.json", {"topic_id": self.lead_tid, "status": "open", "created_at": NOW + 5})
+        # 2) 早于锁定时间的回答不能授权
+        write_json(qdir / "q_old.json", {"topic_id": self.lead_tid, "status": "answered", "answered_at": NOW - 5,
+                                         "answer_by": {"party": "owner"}})
+        # 3) 跨专项话题的问题不能授权
+        write_json(qdir / "q_other.json", {"topic_id": "99" * 16, "status": "answered", "answered_at": NOW + 15,
+                                           "answer_by": {"party": "owner"}})
+        # 4) 负责人代答（triage answered 或 party=lead）不能授权
+        write_json(qdir / "q_lead.json", {"topic_id": self.lead_tid, "status": "answered", "answered_at": NOW + 15,
+                                          "answer_by": {"party": "lead"}})
+        write_json(qdir / "q_triage.json", {"topic_id": self.lead_tid, "status": "answered", "answered_at": NOW + 15,
+                                            "triage": {"state": "answered_by_lead"}})
+        # 5) 合法的主人回答可授权更新专项目标
+        write_json(qdir / "q_ok.json", {"topic_id": self.lead_tid, "status": "answered", "answered_at": NOW + 20,
+                                        "answer_by": {"party": "owner"}})
+
+        write_job(self.state, "lead-a2", topic_id=self.lead_tid, chat_id=self.chat, job_id=11, status="running")
+        for bad in ("ask:q_missing", "ask:q_open", "ask:q_old", "ask:q_other", "ask:q_lead", "ask:q_triage"):
+            with self.subTest(evidence=bad):
+                res = project_tools.project_goal(
+                    env,
+                    Request(id="ra_bad", tool="project_goal", args={"text": "非法修改目标", "evidence": bad},
+                            job_key="lead-a2", created_at=NOW + 25),
+                )
+                self.assertFalse(res["ok"], res)
+                self.assertIn("目标已锁定", res["text"])
+        self.assertEqual(projects.read_record(self.state, PID)["lead_goal"]["text"], "原目标：完成清洗")
+
+        ok = project_tools.project_goal(
+            env,
+            Request(id="ra_ok", tool="project_goal", args={"text": "新目标：清洗并回归对账", "evidence": "ask:q_ok"},
+                    job_key="lead-a2", created_at=NOW + 30),
+        )
+        self.assertTrue(ok["ok"], ok)
+        rec = projects.read_record(self.state, PID)
+        self.assertEqual(rec["lead_goal"]["text"], "新目标：清洗并回归对账")
+        self.assertEqual(rec["goal_history"][-1]["text"], "原目标：完成清洗")
+
     def test_project_branch_splits_out_new_project_and_seeds_long_term_rule_memories(self):
         move_tid = "e5" * 16
         stay_tid = "f6" * 16

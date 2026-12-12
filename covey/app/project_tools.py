@@ -41,7 +41,7 @@ from covey.core.butler_tool_specs import ASK_MAX
 from covey.core.checkpoint import read_checkpoint
 from covey.core.jobs import checkpoint_file, find_job_record
 from covey.core.locks import resource_lock
-from covey.core.state import write_private_text
+from covey.core.state import read_object, write_private_text
 from covey.core.store import directory_store
 from covey.core.text import ZI_RULE, cut, kept_lines, zi_count
 from covey.core.topics import topic_label
