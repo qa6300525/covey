@@ -138,6 +138,62 @@ class ExecTargetsConfigTest(unittest.TestCase):
                 homes.env({"HOME": str(self.root)})
             self.assertIn("不会回退到本机", str(err.exception))
 
+    def test_unreadable_or_corrupt_primary_config_blocks_start_instead_of_local_fallback(self) -> None:
+        missing_cfg = self.data_home / "does-not-exist.json"
+        corrupt_cfg = self.data_home / "corrupt.json"
+        corrupt_cfg.write_text("{not valid json", encoding="utf-8")
+        list_cfg = self.data_home / "list.json"
+        list_cfg.write_text("[]", encoding="utf-8")
+        bad_targets_cfg = self.data_home / "bad_targets_field.json"
+        bad_targets_cfg.write_text(json.dumps({"targets": []}), encoding="utf-8")
+        noperm_cfg = self.data_home / "noperm.json"
+        noperm_cfg.write_text(self.cfg_file.read_text(encoding="utf-8"), encoding="utf-8")
+
+        cases: list[tuple[str, Path, str]] = [
+            ("missing", missing_cfg, "不存在"),
+            ("corrupt", corrupt_cfg, "JSON 损坏"),
+            ("non_dict", list_cfg, "不是 JSON 对象"),
+            ("bad_targets", bad_targets_cfg, "targets 字段不是 JSON 对象"),
+        ]
+        # PermissionError check (skip chmod check only if running as root where mode 000 is still readable).
+        chmod_applied = False
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            os.chmod(noperm_cfg, 0)
+            chmod_applied = True
+            cases.append(("no_permission", noperm_cfg, "无权读取"))
+
+        try:
+            for label, cfg_path, expected_hint in cases:
+                with self.subTest(case=label), mock.patch.dict(os.environ, {"COVEY_EXEC_TARGETS": str(cfg_path)}, clear=False):
+                    target, err = exec_targets.resolve(self.workdir)
+                    self.assertIsNone(target)
+                    self.assertIn(expected_hint, err)
+
+                    ctx = _make_ctx(self.root / "state", self.workdir)
+                    refused = agy_bridge.AntigravityBackend().start_refusal(ctx)
+                    self.assertIsNotNone(refused)
+                    assert refused is not None
+                    self.assertEqual(refused[0], "workdir_missing")
+                    self.assertIn(expected_hint, refused[1])
+                    self.assertIn("不会回退到本机", refused[1])
+
+                    homes = agy_bridge.Homes(ctx, rules="", conversation="")
+                    with self.assertRaises(RuntimeError) as exc:
+                        homes.env({"HOME": str(self.root)})
+                    self.assertIn("不会回退到本机", str(exc.exception))
+
+            # Contrast: switch ON + valid primary config + unmatched local workspace stays normal local mode.
+            local_ws = self.root / "ordinary-local-ws"
+            local_ws.mkdir()
+            with mock.patch.dict(os.environ, {"COVEY_EXEC_TARGETS": str(self.cfg_file)}, clear=False):
+                self.assertEqual(exec_targets.resolve(local_ws), (None, ""))
+                local_ctx = _make_ctx(self.root / "state", local_ws)
+                self.assertIsNone(agy_bridge.AntigravityBackend().start_refusal(local_ctx))
+                self.assertEqual(agy_bridge.settings_args(local_ctx), [])
+        finally:
+            if chmod_applied:
+                os.chmod(noperm_cfg, 0o600)
+
 
 class RemoteStartRefusalAndHomesTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -396,7 +452,8 @@ class RemoteGuardHookTest(unittest.TestCase):
                     "deny",
                 )
 
-            # Malformed / empty / bad-type configs must ALWAYS output deny (never raise).
+            # Malformed / empty / missing read_only / bad-type configs must ALWAYS output deny (never raise).
+            missing_ro_cfg = {k: v for k, v in cfg.items() if k != "read_only"}
             bad_configs = [
                 None,
                 {},
@@ -404,8 +461,12 @@ class RemoteGuardHookTest(unittest.TestCase):
                 {"node": "rubrics", "allow_mcp_servers": []},
                 {"node": "rubrics", "allow_mcp_servers": 123},
                 {"node": "rubrics", "allow_mcp_servers": "win_exec"},
+                missing_ro_cfg,
+                {**cfg, "read_only": None},
+                {**cfg, "read_only": "false"},
+                {**cfg, "read_only": 0},
                 {"node": "rubrics", "allow_mcp_servers": ["win_exec"], "read_only": "yes"},
-                {"node": "rubrics", "allow_mcp_servers": ["win_exec"], "allow_read_dirs": 42},
+                {"node": "rubrics", "allow_mcp_servers": ["win_exec"], "read_only": False, "allow_read_dirs": 42},
             ]
             for bad_cfg in bad_configs:
                 with self.subTest(bad_cfg=bad_cfg):
@@ -414,20 +475,25 @@ class RemoteGuardHookTest(unittest.TestCase):
                         bad_cfg,
                     )
                     self.assertEqual(ans["decision"], "deny")
-                    ans_direct = remote_guard_hook.decide({"toolCall": {"name": "win_exec", "arguments": {"command": "id"}}}, bad_cfg)
-                    self.assertEqual(ans_direct["decision"], "deny")
+                    for direct in ("win_exec", "mcp__win_exec__win_write", "win_exec:win_edit", "win_exec/win_exec"):
+                        ans_direct = remote_guard_hook.decide({"toolCall": {"name": direct, "arguments": {"command": "id"}}}, bad_cfg)
+                        self.assertEqual(ans_direct["decision"], "deny")
 
-            # Real subprocess execution via python -I -B <hook> <cfg_file> for bad-type config.
-            bad_file = root / "bad_guard.json"
-            bad_file.write_text(json.dumps({"node": "rubrics", "allow_mcp_servers": 123}), encoding="utf-8")
-            proc = subprocess.run(
-                [sys.executable, "-I", "-B", str(Path(remote_guard_hook.__file__).resolve()), str(bad_file)],
-                input=json.dumps({"toolCall": {"name": "win_write", "arguments": {"path": "a", "content": "b"}}}),
-                text=True,
-                capture_output=True,
-                check=True,
-            )
-            self.assertEqual(json.loads(proc.stdout)["decision"], "deny")
+            # Real subprocess execution via python -I -B <hook> <cfg_file> for bad-type and missing-read_only configs.
+            for fname, payload_cfg in (
+                ("bad_guard.json", {"node": "rubrics", "allow_mcp_servers": 123, "read_only": False}),
+                ("missing_ro_guard.json", missing_ro_cfg),
+            ):
+                bad_file = root / fname
+                bad_file.write_text(json.dumps(payload_cfg), encoding="utf-8")
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-B", str(Path(remote_guard_hook.__file__).resolve()), str(bad_file)],
+                    input=json.dumps({"toolCall": {"name": "win_write", "arguments": {"path": "a", "content": "b"}}}),
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                self.assertEqual(json.loads(proc.stdout)["decision"], "deny")
 
 
 class RemoteMcpBridgeSafetyAndReuseTest(unittest.TestCase):
@@ -450,6 +516,43 @@ class RemoteMcpBridgeSafetyAndReuseTest(unittest.TestCase):
                     assert resp is not None
                     self.assertTrue(resp["result"]["isError"])
                     self.assertIn("只读模式", resp["result"]["content"][0]["text"])
+
+                # Default McpServer must fail closed to read-only (never assume writable); non-bool raises ValueError.
+                default_srv = remote_mcp_bridge.McpServer(bridge)
+                default_names = {t["name"] for t in default_srv.listed_tools()}
+                self.assertEqual(default_names, set(remote_mcp_bridge.READ_ONLY_TOOLS))
+                with self.assertRaises(ValueError):
+                    remote_mcp_bridge.McpServer(bridge, read_only="false")  # type: ignore[arg-type]
+
+                # Missing or non-bool read_only in remote-exec.json must be rejected by parse_config & main().
+                key_file = Path(td) / "relay.key"
+                key_file.write_text("fake-key", encoding="utf-8")
+                base_cfg = {
+                    "relay_url": "http://127.0.0.1:1/openapi",
+                    "key_file": str(key_file),
+                    "node": "rubrics",
+                    "pull_dir": td,
+                }
+                for bad_exec_cfg in (
+                    dict(base_cfg),
+                    {**base_cfg, "read_only": None},
+                    {**base_cfg, "read_only": "false"},
+                    {**base_cfg, "read_only": 0},
+                ):
+                    with self.assertRaises(ValueError):
+                        remote_mcp_bridge.parse_config(bad_exec_cfg)
+
+                cfg_missing_ro = Path(td) / "exec_missing_ro.json"
+                cfg_missing_ro.write_text(json.dumps(base_cfg), encoding="utf-8")
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-B", str(Path(remote_mcp_bridge.__file__).resolve()), str(cfg_missing_ro)],
+                    input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n',
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(proc.returncode, 2)
+                self.assertEqual(proc.stdout.strip(), "")
+                self.assertIn("read_only", proc.stderr)
             finally:
                 bridge.close()
 
@@ -503,6 +606,12 @@ class RemoteMcpBridgeSafetyAndReuseTest(unittest.TestCase):
                 if kind == "timeout_cancel_fail":
                     self._send(200, {"call_id": "cid-timeout-99"})
                     return
+                if kind == "result_expired":
+                    self._send(200, {"call_id": f"cid-exp-{tool}"})
+                    return
+                if kind == "result_cancelled":
+                    self._send(200, {"call_id": f"cid-can-{tool}"})
+                    return
                 if kind == "400":
                     self._send(400, {"error": "invalid"})
                     return
@@ -515,6 +624,12 @@ class RemoteMcpBridgeSafetyAndReuseTest(unittest.TestCase):
                     return
                 if kind == "timeout_cancel_fail":
                     self._send(200, {"status": "running"})
+                    return
+                if kind == "result_expired":
+                    self._send(200, {"status": "expired", "error": "record expired"})
+                    return
+                if kind == "result_cancelled":
+                    self._send(200, {"status": "cancelled", "error": "cancelled while running"})
                     return
                 self._send(200, {"status": "done", "result": {"ok": True}})
 
@@ -532,7 +647,7 @@ class RemoteMcpBridgeSafetyAndReuseTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             bridge = remote_mcp_bridge.RelayBridge(f"http://127.0.0.1:{port}/openapi", "fake-key", "rubrics", Path(td))
-            mcp = remote_mcp_bridge.McpServer(bridge)
+            mcp = remote_mcp_bridge.McpServer(bridge, read_only=False)
             try:
                 # Case 1: Submit 502/drop -> uncertain, strictly 1 submit; read tool retries.
                 mode["kind"] = "submit_502"
@@ -583,6 +698,27 @@ class RemoteMcpBridgeSafetyAndReuseTest(unittest.TestCase):
                 self.assertIn("cid-timeout-99", str(ctx.exception))
                 self.assertIn("取消请求失败", str(ctx.exception))
                 self.assertEqual(hits["win_exec"], 1)
+
+                # Case 5 & 6: Relay returns expired or cancelled -> uncertain with call_id, strictly 1 submit.
+                for kind, prefix, token in (
+                    ("result_expired", "cid-exp-", "expired"),
+                    ("result_cancelled", "cid-can-", "cancelled"),
+                ):
+                    hits.clear()
+                    mode["kind"] = kind
+                    for wtool in ("win_write", "win_edit", "win_exec"):
+                        resp = mcp.call_tool({"name": wtool, "arguments": {"path": "a.py", "command": "echo hi"}})
+                        self.assertTrue(resp["isError"])
+                        msg = resp["content"][0]["text"]
+                        self.assertIn("[uncertain]", msg)
+                        self.assertIn(f"{prefix}{wtool}", msg)
+                        self.assertIn(token, msg)
+                        self.assertIn("只读核查", msg)
+                        self.assertEqual(hits[wtool], 1)
+                    # Read-only tool stays ordinary RuntimeError (not UncertainWriteError).
+                    with self.assertRaises(RuntimeError) as rctx:
+                        bridge.invoke_remote("win_read", {"path": "a.py"})
+                    self.assertNotIsInstance(rctx.exception, remote_mcp_bridge.UncertainWriteError)
 
                 # Explicit 400 rejection -> NOT UncertainWriteError, strictly 1 submit.
                 hits.clear()

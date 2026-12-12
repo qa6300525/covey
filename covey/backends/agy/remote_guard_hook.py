@@ -53,9 +53,9 @@ def _validate_cfg(cfg: Any) -> tuple[str, set[str], bool, list[Path], list[Path]
         raise ValueError("allow_mcp_servers 必须是非空字符串列表")
     allow_servers = {s.strip() for s in raw_servers}
 
-    raw_ro = cfg.get("read_only", False)
-    if not isinstance(raw_ro, bool):
-        raise ValueError("read_only 必须是布尔值")
+    if "read_only" not in cfg or not isinstance(cfg["read_only"], bool):
+        raise ValueError("read_only 必须显式提供且为布尔值")
+    raw_ro = cfg["read_only"]
 
     node = cfg.get("node", "远端节点")
     if not isinstance(node, str) or not node.strip():

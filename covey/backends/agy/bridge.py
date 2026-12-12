@@ -903,10 +903,10 @@ class AntigravityBackend(BackendRuntime):
         offline remote execution target (core/exec_targets.py) or held quota on ``ctx.model``."""
         if device_of(ctx):
             return None
-        target = remote_target(ctx)
+        target, config_error = remote_resolution(ctx)
+        if config_error:
+            return ("workdir_missing", config_error, 0.0)
         if target is not None:
-            if target.config_error:
-                return ("workdir_missing", target.config_error, 0.0)
             ok, reason = exec_targets.probe_online(target)
             if not ok:
                 return ("workdir_missing", reason, 0.0)
@@ -1100,11 +1100,17 @@ def remote_read_only(ctx) -> bool:
     return ctx.options.get(TOOL_LIMIT) in HELD
 
 
+def remote_resolution(ctx):
+    """Resolve ``(target, config_error)`` for ``ctx.workdir``; refuses unreadable primary or target config."""
+    if device_of(ctx) or consulting(ctx) or council_guest(ctx):
+        return None, ""
+    return exec_targets.resolve(getattr(ctx, "workdir", None))
+
+
 def remote_target(ctx):
     """Configured remote execution target (core/exec_targets.py) for ``ctx.workdir``, or None."""
-    if device_of(ctx) or consulting(ctx) or council_guest(ctx):
-        return None
-    return exec_targets.match(getattr(ctx, "workdir", None))
+    target, _ = remote_resolution(ctx)
+    return target
 
 
 def settings_args(ctx) -> list:
@@ -1117,10 +1123,9 @@ def settings_args(ctx) -> list:
         found = COUNCIL_READ_ONLY_SETTINGS
     elif limit in HELD:
         found = READ_ONLY_SETTINGS
-    elif remote_target(ctx) is not None:
-        found = REMOTE_EXEC_SETTINGS
     else:
-        found = None
+        target, config_error = remote_resolution(ctx)
+        found = REMOTE_EXEC_SETTINGS if (target is not None or config_error) else None
     return ["--settings", json.dumps(found, separators=(",", ":"))] if found else []
 
 
@@ -1169,7 +1174,9 @@ class Homes:
                     self.close()
                     raise
             return {**env, "HOME": str(path)}
-        target = remote_target(self.ctx)
+        target, config_error = remote_resolution(self.ctx)
+        if config_error:
+            raise RuntimeError(config_error)
         if target is not None:
             return self.remote_env(env, target)
         config = self.ctx.options.get("mcp_config")

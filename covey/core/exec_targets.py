@@ -98,19 +98,64 @@ def _resolve_relay(entry: dict, cfg_dir: Path, label: str) -> tuple[str, Path, s
     return relay_url, key_path.resolve(strict=False), ""
 
 
-def load(environ=None) -> dict[str, ExecTarget]:
-    """Load configured remote targets keyed by target name; invalid declared workdirs keep ``config_error``."""
+@dataclasses.dataclass(frozen=True)
+class LoadResult:
+    """Result of loading ``exec_targets.json``; ``error`` is non-empty when enabled but unreadable/corrupt."""
+
+    targets: dict[str, ExecTarget]
+    error: str = ""
+
+
+def load_result(environ=None) -> LoadResult:
+    """Load configured remote targets, distinguishing feature-off from unreadable/corrupt primary config."""
     path = config_path(environ)
-    if path is None or not path.is_file():
-        return {}
+    if path is None:
+        return LoadResult({}, "")
     try:
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError) as exc:
-        logging.getLogger(__name__).warning("exec_targets config unreadable (%s): %s", path, type(exc).__name__)
-        return {}
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return LoadResult(
+            {},
+            f"已开启远端执行开关（{SWITCH}），但主配置文件不存在（{path}）；"
+            "这一轮没有开始，不会回退到本机执行，请检查配置或关闭开关后重试。",
+        )
+    except PermissionError:
+        return LoadResult(
+            {},
+            f"已开启远端执行开关（{SWITCH}），但主配置文件无权读取（{path}: PermissionError）；"
+            "这一轮没有开始，不会回退到本机执行，请检查文件权限后重试。",
+        )
+    except OSError as exc:
+        return LoadResult(
+            {},
+            f"已开启远端执行开关（{SWITCH}），但主配置文件无法读取（{path}: {type(exc).__name__}）；"
+            "这一轮没有开始，不会回退到本机执行，请检查配置后重试。",
+        )
+    try:
+        raw = json.loads(text)
+    except ValueError as exc:
+        logging.getLogger(__name__).warning("exec_targets config corrupt (%s): %s", path, type(exc).__name__)
+        return LoadResult(
+            {},
+            f"已开启远端执行开关（{SWITCH}），但主配置文件 JSON 损坏（{path}: {type(exc).__name__}）；"
+            "这一轮没有开始，不会回退到本机执行，请修正 JSON 后重试。",
+        )
     if not isinstance(raw, dict):
-        return {}
-    mapping = raw.get("targets") if isinstance(raw.get("targets"), dict) else raw
+        return LoadResult(
+            {},
+            f"已开启远端执行开关（{SWITCH}），但主配置文件格式无效（{path} 顶层不是 JSON 对象）；"
+            "这一轮没有开始，不会回退到本机执行，请修正配置后重试。",
+        )
+    if "targets" in raw:
+        if not isinstance(raw["targets"], dict):
+            return LoadResult(
+                {},
+                f"已开启远端执行开关（{SWITCH}），但主配置文件的 targets 字段不是 JSON 对象（{path}）；"
+                "这一轮没有开始，不会回退到本机执行，请修正配置后重试。",
+            )
+        mapping = raw["targets"]
+    else:
+        mapping = raw
     found: dict[str, ExecTarget] = {}
     for name, entry in mapping.items():
         if not isinstance(name, str) or not name.strip() or not isinstance(entry, dict):
@@ -146,21 +191,45 @@ def load(environ=None) -> dict[str, ExecTarget]:
             timeout_seconds=timeout_s,
             config_error=err,
         )
-    return found
+    return LoadResult(found, "")
+
+
+def load(environ=None) -> dict[str, ExecTarget]:
+    """Load configured remote targets keyed by target name; invalid declared workdirs keep ``config_error``."""
+    return load_result(environ).targets
+
+
+def resolve(workdir, environ=None) -> tuple[ExecTarget | None, str]:
+    """Resolve ``(target, error)`` for ``workdir``.
+
+    Returns ``(None, "")`` only when the switch is off or the primary config is valid and does not declare
+    ``workdir``. Returns ``(None, error)`` when the switch is on but the primary config cannot be read/parsed,
+    and ``(target, target.config_error)`` when ``workdir`` matches a declared remote target.
+    """
+    if not enabled(environ):
+        return None, ""
+    loaded = load_result(environ)
+    if loaded.error:
+        return None, loaded.error
+    if not workdir:
+        return None, ""
+    try:
+        resolved = Path(workdir).expanduser().resolve(strict=False)
+    except OSError as exc:
+        return None, (
+            f"已开启远端执行开关（{SWITCH}），但工作区路径无法解析（{type(exc).__name__}），"
+            "无法确认是否属于远端执行目标；这一轮没有开始，不会回退到本机执行。"
+        )
+    for target in loaded.targets.values():
+        if target.workdir == resolved:
+            return target, target.config_error
+    return None, ""
 
 
 def match(workdir, environ=None) -> ExecTarget | None:
-    """Return the configured ``ExecTarget`` matching ``workdir``, or None when off or unmatched."""
-    if not workdir or not enabled(environ):
-        return None
-    try:
-        resolved = Path(workdir).expanduser().resolve(strict=False)
-    except OSError:
-        return None
-    for target in load(environ).values():
-        if target.workdir == resolved:
-            return target
-    return None
+    """Return the configured ``ExecTarget`` matching ``workdir``, or None when off, unreadable, or unmatched."""
+    target, _ = resolve(workdir, environ)
+    return target
 
 
 def _should_bypass_proxy(url: str, mode: str) -> bool:

@@ -512,10 +512,27 @@ class RelayBridge:
                         "结果未知且未重新提交；请先只读核查远端状态再决定是否重做。"
                     ) from None
                 raise
+            if not isinstance(res, dict):
+                if not read_only:
+                    raise UncertainWriteError(
+                        f"[uncertain] 写操作 {tool}（call_id={call_id}）查询结果格式异常，"
+                        "结果未知且未重新提交；请先只读核查远端状态再决定是否重做。"
+                    )
+                raise RuntimeError(f"远端执行结果格式异常（call_id={call_id}）")
             status = str(res.get("status") or "")
             if status == "done":
                 return res.get("result") if isinstance(res.get("result"), dict) else {"value": res.get("result")}
-            if status in ("error", "expired", "cancelled"):
+            if status in ("expired", "cancelled"):
+                detail = str(res.get("error") or "").strip()
+                extra = f"（{detail}）" if detail else ""
+                if not read_only:
+                    label = "已过期（expired）" if status == "expired" else "已取消（cancelled）"
+                    raise UncertainWriteError(
+                        f"[uncertain] 写操作 {tool}（call_id={call_id}）在中转返回 {label}{extra}，"
+                        "无法确认远端是否已执行写入，结果未知且已禁止自动重试；请先只读核查远端状态再决定是否重做。"
+                    )
+                raise RuntimeError(detail or f"远端执行失败（{status}）")
+            if status == "error":
                 raise RuntimeError(str(res.get("error") or f"远端执行失败（{status}）"))
 
     def pull_file_to_mac(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -552,9 +569,11 @@ class RelayBridge:
 
 
 class McpServer:
-    def __init__(self, bridge: RelayBridge, *, read_only: bool = False) -> None:
+    def __init__(self, bridge: RelayBridge, *, read_only: bool = True) -> None:
+        if not isinstance(read_only, bool):
+            raise ValueError("read_only 必须是布尔值")
         self.bridge = bridge
-        self.read_only = bool(read_only)
+        self.read_only = read_only
 
     def listed_tools(self) -> list[dict[str, Any]]:
         if self.read_only:
@@ -643,25 +662,51 @@ def serve_stdio(server: McpServer) -> None:
         t.join(timeout=30)
 
 
+def parse_config(cfg: Any) -> dict[str, Any]:
+    """Validate remote_mcp_bridge JSON config; fails closed when ``read_only`` is missing or non-bool."""
+    if not isinstance(cfg, dict):
+        raise ValueError("配置必须是 JSON 对象")
+    relay_url = str(cfg.get("relay_url") or "").strip()
+    key_file = str(cfg.get("key_file") or "").strip()
+    node = str(cfg.get("node") or "").strip()
+    if not relay_url or not key_file or not node:
+        raise ValueError("缺少 relay_url / key_file / node")
+    if "read_only" not in cfg or not isinstance(cfg["read_only"], bool):
+        raise ValueError("缺少有效的布尔类型 read_only 权限字段")
+    return {
+        "relay_url": relay_url,
+        "key_file": key_file,
+        "node": node,
+        "pull_dir": Path(str(cfg.get("pull_dir") or "/tmp/covey-remote-pull")),
+        "direct_relay": str(cfg.get("direct_relay") or "auto"),
+        "read_only": cfg["read_only"],
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if not args:
         sys.stderr.write("Missing remote_mcp_bridge config path\n")
         return 2
-    cfg = json.loads(Path(args[0]).read_text(encoding="utf-8-sig"))
-    relay_url = str(cfg.get("relay_url") or "").strip()
-    key_file = str(cfg.get("key_file") or "").strip()
-    node = str(cfg.get("node") or "").strip()
-    pull_dir = Path(str(cfg.get("pull_dir") or "/tmp/covey-remote-pull"))
-    direct_mode = str(cfg.get("direct_relay") or "auto")
-    if not relay_url or not key_file or not node:
-        sys.stderr.write("Incomplete remote_mcp_bridge config\n")
-        return 2
-    key = Path(key_file).expanduser().read_text(encoding="utf-8-sig").strip()
-    read_only = bool(cfg.get("read_only", False))
-    bridge = RelayBridge(relay_url, key, node, pull_dir, direct_mode=direct_mode)
     try:
-        serve_stdio(McpServer(bridge, read_only=read_only))
+        raw_cfg = json.loads(Path(args[0]).read_text(encoding="utf-8-sig"))
+        parsed = parse_config(raw_cfg)
+        key = Path(parsed["key_file"]).expanduser().read_text(encoding="utf-8-sig").strip()
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"Invalid remote_mcp_bridge config: {exc}\n")
+        return 2
+    if not key:
+        sys.stderr.write("Empty remote_mcp_bridge key file\n")
+        return 2
+    bridge = RelayBridge(
+        parsed["relay_url"],
+        key,
+        parsed["node"],
+        parsed["pull_dir"],
+        direct_mode=parsed["direct_relay"],
+    )
+    try:
+        serve_stdio(McpServer(bridge, read_only=parsed["read_only"]))
     finally:
         bridge.close()
     return 0
