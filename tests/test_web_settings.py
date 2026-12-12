@@ -436,7 +436,7 @@ class WebSettingsTest(UnifiedCase):
         with mock.patch.dict(os.environ, COVEY_EXEC_TARGETS=str(targets)):
             spaces = {w["name"]: w for w in self.snap()["launch"]["workspaces"]}
             self.assertEqual(spaces["project"]["exec_node"], "build-box")
-            self.assertEqual(spaces["project"]["harnesses"], ["agy", "claude"])
+            self.assertEqual(spaces["project"]["harnesses"], ["agy", "claude", "codex"])
             self.assertNotIn("exec_node", spaces["docs"])
 
     def launch(self, op_id="op-l1", **payload):
@@ -516,7 +516,7 @@ class WebSettingsTest(UnifiedCase):
             self.assertEqual(self.launch("op-b5", **{**base, "redaction": "on"}), ("failed", "这个模型不能脱敏"))
         targets = self.root / "exec_targets.json"
         write_json(targets, {"build-box": {"workdir": str(self.root), "relay_url": "http://127.0.0.1:18765",
-                                           "key_file": "test.key"}})
+                                           "key_file": "test.key", "harnesses": ["agy", "claude"]}})
         with mock.patch.dict(os.environ, COVEY_EXEC_TARGETS=str(targets)):
             models = self.snap()["launch"]["models"]
             other = next(m for m in models if m["harness"] not in ("agy", "claude"))
@@ -529,6 +529,19 @@ class WebSettingsTest(UnifiedCase):
                 ok_status, ok_words = self.launch(
                     "op-b7", text="远端测试", workspace="docs",
                     model=claude_model["key"], effort=claude_model["start_budget"], run_mode="direct",
+                )
+                self.assertEqual(ok_status, "done", ok_words)
+        # Default target (without explicit harnesses restriction) also allows Codex.
+        write_json(targets, {"build-box": {"workdir": str(self.root), "relay_url": "http://127.0.0.1:18765",
+                                           "key_file": "test.key"}})
+        with mock.patch.dict(os.environ, COVEY_EXEC_TARGETS=str(targets)):
+            models = self.snap()["launch"]["models"]
+            codex_model = next((m for m in models if m["harness"] == "codex"), None)
+            if codex_model is not None:
+                self.app.messenger.create_and_send_card = mock.Mock(return_value=("card-rx", "om_root_rx"))
+                ok_status, ok_words = self.launch(
+                    "op-b8", text="Codex 远端测试", workspace="docs",
+                    model=codex_model["key"], effort=codex_model["start_budget"], run_mode="direct",
                 )
                 self.assertEqual(ok_status, "done", ok_words)
 

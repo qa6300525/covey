@@ -96,24 +96,29 @@ test('modelFamily 剥离 claude: 路由前缀后与 codex/agy 一致分组排序
   assert.deepEqual(sorted.map((x) => x.family.label), ['Claude', 'GPT', 'Gemini', '自动路由']);
 });
 
-test('远端执行工作区换配置按 harnesses 门禁拦截（含空数组 fail-closed）', () => {
+test('远端执行工作区换配置按 harnesses 门禁拦截（含空数组 fail-closed 与 Codex 放开）', () => {
   const remoteData = {
-    ...D,
+    ...L,
     workspaces: [
       { name: 'covey', device: '', harnesses: [] },
-      { name: 'rubrics', device: '', exec_node: 'rubrics', harnesses: ['agy', 'claude'] },
+      { name: 'rubrics', device: '', exec_node: 'rubrics', harnesses: ['agy', 'claude', 'codex'] },
+      { name: 'no-codex', device: '', exec_node: 'no-codex', harnesses: ['agy', 'claude'] },
       { name: 'broken', device: '', exec_node: 'broken', harnesses: [] },
       { name: 'legacy', device: '', exec_node: 'legacy' },
     ],
   };
   const base = S.fromConfig(remoteData, C);
-  // 合法远端目标：允许 claude，拦 codex
+  // 默认远端目标（含 codex）：允许 claude 与 codex，拦 pi
   assert.equal(S.switchBlock(remoteData, base, { ...base, workspace: 'rubrics', model: 'claude:opus' }, false), '');
-  assert.match(S.switchBlock(remoteData, base, { ...base, workspace: 'rubrics', model: 'codex:gpt' }, false), /暂不支持/u);
+  assert.equal(S.switchBlock(remoteData, base, { ...base, workspace: 'rubrics', model: 'codex:gpt' }, false), '');
+  assert.match(S.switchBlock(remoteData, base, { ...base, workspace: 'rubrics', model: 'pi:gpt' }, false), /暂不支持/u);
+  // 显式限制不含 codex 的目标：拦 codex
+  assert.match(S.switchBlock(remoteData, base, { ...base, workspace: 'no-codex', model: 'codex:gpt' }, false), /暂不支持/u);
   // 配置非法导致 harnesses=[]：所有 Harness 均 fail-closed 拦截
   assert.match(S.switchBlock(remoteData, base, { ...base, workspace: 'broken', model: 'claude:opus' }, false), /没有可用的 Harness/u);
   assert.match(S.switchBlock(remoteData, base, { ...base, workspace: 'broken', model: 'codex:gpt' }, false), /没有可用的 Harness/u);
-  // 旧快照未带 harnesses 字段：沿用默认 ['agy', 'claude']
+  // 旧快照未带 harnesses 字段：沿用默认 ['agy', 'claude', 'codex']
   assert.equal(S.switchBlock(remoteData, base, { ...base, workspace: 'legacy', model: 'claude:opus' }, false), '');
-  assert.match(S.switchBlock(remoteData, base, { ...base, workspace: 'legacy', model: 'codex:gpt' }, false), /暂不支持/u);
+  assert.equal(S.switchBlock(remoteData, base, { ...base, workspace: 'legacy', model: 'codex:gpt' }, false), '');
+  assert.match(S.switchBlock(remoteData, base, { ...base, workspace: 'legacy', model: 'pi:gpt' }, false), /暂不支持/u);
 });

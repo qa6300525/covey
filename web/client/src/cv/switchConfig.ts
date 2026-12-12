@@ -43,7 +43,7 @@ export function switchBlock(d: LaunchData, base: SwitchSel, sel: SwitchSel, runn
   if (lead) return '';
   const ws = d.workspaces.find((w) => w.name === sel.workspace);
   if (ws?.exec_node) {
-    const allowed = Array.isArray(ws.harnesses) ? ws.harnesses : ['agy', 'claude'];
+    const allowed = Array.isArray(ws.harnesses) ? ws.harnesses : ['agy', 'claude', 'codex'];
     if (!allowed.includes(m.harness)) {
       if (!allowed.length) {
         return `远端执行 ${ws.exec_node} 当前没有可用的 Harness（请检查 exec_targets.json 配置）`;

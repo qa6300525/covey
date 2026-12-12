@@ -73,7 +73,7 @@ export function pickModel(d: LaunchData, sel: Sel, key: string): Sel {
 /** 远端执行目标支持的 Harness 列表：显式数组原样返回（含空数组，fail-closed），仅旧快照缺失字段时回退默认 */
 export function remoteHarnessesOf(ws: LaunchWorkspace | undefined): string[] {
   if (!ws?.exec_node) return [];
-  return Array.isArray(ws.harnesses) ? ws.harnesses : ['agy', 'claude'];
+  return Array.isArray(ws.harnesses) ? ws.harnesses : ['agy', 'claude', 'codex'];
 }
 
 /** 规则 4：换工作区 */

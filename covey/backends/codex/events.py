@@ -15,6 +15,17 @@ STEP_NAMES = {"commandExecution": "bash", "fileChange": "edit", "webSearch": "we
               "dynamicToolCall": "调用工具", "plan": "更新计划"}
 # The Bridge's own workspace tools (server bridge_workspace), named for what they do, their path as the detail.
 WORKSPACE_TOOLS = {"workspace_read_file": "读取文件", "workspace_list_directory": "浏览目录"}
+TURN_FILE_TOOLS = {"turn_read_file": "读取文件", "turn_list_dir": "浏览目录", "turn_write_checkpoint": "更新检查点"}
+REMOTE_EXEC_TOOLS = {
+    "win_info": "远端环境",
+    "win_list": "远端目录",
+    "win_read": "远端读文件",
+    "win_grep": "远端搜索",
+    "win_write": "远端写文件",
+    "win_edit": "远端改文件",
+    "win_exec": "远端执行",
+    "win_pull_file": "远端拉回文件",
+}
 FAILED = {"failed", "declined", "errored", "interrupted", "cancelled"}
 
 
@@ -79,6 +90,17 @@ class CodexEventAdapter:
             args = item.get("arguments")
             if item.get("tool") in WORKSPACE_TOOLS and isinstance(args, dict) and isinstance(args.get("path"), str):
                 detail = args["path"]
+        elif kind == "mcpToolCall" and item.get("server") == "bridge_turn_files":
+            name = TURN_FILE_TOOLS.get(item.get("tool"), name)
+            args = item.get("arguments")
+            if isinstance(args, dict) and isinstance(args.get("path"), str):
+                detail = args["path"]
+        elif kind == "mcpToolCall" and item.get("server") == "win_exec":
+            tool_name = item.get("tool")
+            name = REMOTE_EXEC_TOOLS.get(tool_name, name)
+            args = item.get("arguments")
+            if isinstance(args, dict):
+                detail = str(args.get("command") or args.get("path") or args.get("pattern") or detail)[:160]
         if kind == "fileChange":
             detail = ", ".join(str(c.get("path", "")) for c in (item.get("changes") or []))
         if kind == "webSearch":

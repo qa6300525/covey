@@ -546,6 +546,8 @@
 | `backends/codex/gateway.py` | A model gateway's OpenAI Responses models inside the regular Codex Harness |
 | `backends/codex/handoff.py` | A handoff summary from a Codex thread the topic is leaving, as backends/claude/handoff.py writes Claude Code's |
 | `backends/codex/judge.py` | One question to Codex and nothing else: the small model's questions where no Claude Code is enabled |
+| `backends/codex/remote_exec.py` | Codex remote-execution support |
+| `backends/codex/remote_turn_files.py` | Narrow fail-closed stdio MCP server for Codex remote turns |
 | `backends/codex/rpc.py` | The Codex App Server process and its JSON-RPC over stdio (AppServer) |
 | `backends/codex/sessions.py` | Codex rollout session store for the Lark bridge |
 | `backends/codex/turn.py` | One Codex turn read to its end (read_turn) |

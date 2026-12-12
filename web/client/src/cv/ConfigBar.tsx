@@ -122,7 +122,9 @@ export const ConfigBar: React.FC<{
   const effectiveHarness: string = model?.harness ?? topic?.harness ?? '';
   const remoteWs = !nodeInfo.isPeer ? all?.workspaces.find((w) => w.name === effectiveWorkspace) : undefined;
   const remoteAllowed = !!remoteWs?.exec_node && (
-    Array.isArray(remoteWs.harnesses) ? remoteWs.harnesses.includes(effectiveHarness) : (effectiveHarness === 'agy' || effectiveHarness === 'claude')
+    Array.isArray(remoteWs.harnesses)
+      ? remoteWs.harnesses.includes(effectiveHarness)
+      : (effectiveHarness === 'agy' || effectiveHarness === 'claude' || effectiveHarness === 'codex')
   );
   const remote = remoteAllowed ? remoteWs?.exec_node : undefined;
   const label: string = [
