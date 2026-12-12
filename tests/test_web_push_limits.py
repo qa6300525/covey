@@ -625,6 +625,238 @@ class Sync429RetryTest(WebCase):
         waited.assert_called_once_with(0.5)
 
 
+class PushTransientRetryTest(WebCase):
+    """W50 B4 (NEW-W50-1): single jittered fast retry for idempotent POST /sync/upsert, aggregated transient logging,
+    and strict Rule 1 no-auto-retry boundary for inbox and uncertain write operations."""
+
+    def test_idempotent_push_fast_retries_once_with_jitter_on_transient_errors(self):
+        real_request = self.sync.client.request
+        for idx, exc in enumerate((
+            WebError("TimeoutError"),
+            WebError("ConnectionResetError"),
+            WebError("http 500", 500),
+            WebError("http 502", 502),
+            WebError("http 503", 503),
+            WebError("http 504", 504),
+        ), start=1):
+            self.topic(title=f"瞬时抖动{idx}", status="running")
+            self.sync.collector.touch(TOPIC)
+            self.logs.clear()
+            calls = {"n": 0}
+
+            def flaky(method, path, body=None, _exc=exc, _calls=calls):
+                if path == "/sync/upsert" and any(it.get("type") == "topic" for it in (body or {}).get("items") or ()):
+                    _calls["n"] += 1
+                    if _calls["n"] == 1:
+                        raise _exc
+                return real_request(method, path, body)
+
+            with mock.patch.object(self.sync.client, "request", side_effect=flaky), \
+                    mock.patch.object(self.sync.runtime.shutdown, "wait", return_value=False) as waited:
+                sent = self.sync.push_hot(T0 + idx)
+            self.assertGreater(sent, 0, exc)
+            self.assertEqual(calls["n"], 2, exc)
+            waited.assert_called_once()
+            delay = waited.call_args.args[0]
+            self.assertGreaterEqual(delay, app_web.PUSH_RETRY_MIN_WAIT)
+            self.assertLessEqual(delay, app_web.PUSH_RETRY_MAX_WAIT)
+            self.assertFalse(any("failed" in line or "not pushed" in line for line in self.logs), self.logs)
+
+        # Two consecutive transient errors stop after exactly one retry (2 attempts total).
+        self.topic(title="连续两次失败", status="running")
+        self.sync.collector.touch(TOPIC)
+        with mock.patch.object(self.sync.client, "request", side_effect=WebError("http 502", 502)) as req, \
+                mock.patch.object(self.sync.runtime.shutdown, "wait", return_value=False) as waited:
+            with self.assertRaises(WebError) as caught:
+                self.sync.push_hot(T0 + 20)
+        self.assertEqual(caught.exception.status, 502)
+        self.assertEqual(req.call_count, 2)
+        waited.assert_called_once()
+
+        # Shutdown cancels the fast retry without making a second request.
+        self.topic(title="关机不重试", status="running")
+        self.sync.collector.touch(TOPIC)
+        with mock.patch.object(self.sync.client, "request", side_effect=WebError("TimeoutError")) as req, \
+                mock.patch.object(self.sync.runtime.shutdown, "wait", return_value=True) as waited:
+            with self.assertRaises(WebError):
+                self.sync.push_hot(T0 + 21)
+        self.assertEqual(req.call_count, 1)
+        waited.assert_called_once()
+
+        # Non-transient errors (config error, 401/403) never fast-retry.
+        for bad_exc in (WebError("config: key_file 是空的"), WebError("http 401", 401), WebError("http 403", 403)):
+            self.topic(title=f"非瞬时-{bad_exc}", status="running")
+            self.sync.collector.touch(TOPIC)
+            with mock.patch.object(self.sync.client, "request", side_effect=bad_exc) as req, \
+                    mock.patch.object(self.sync.runtime.shutdown, "wait", return_value=False) as waited:
+                with self.assertRaises(WebError):
+                    self.sync.push_hot(T0 + 22)
+            self.assertEqual(req.call_count, 1, bad_exc)
+            waited.assert_not_called()
+
+        # post_after_ack also uses idempotent fast retry on transient 502 without unbundling.
+        item = web_sync.item("topic", TOPIC, {"title": "补推"}, ver=self.sync.ver_clock.next())
+        after_calls = {"n": 0}
+
+        def flaky_after(method, path, body=None):
+            after_calls["n"] += 1
+            if after_calls["n"] == 1:
+                raise WebError("http 502", 502)
+            return real_request(method, path, body)
+
+        self.logs.clear()
+        with mock.patch.object(self.sync.client, "request", side_effect=flaky_after), \
+                mock.patch.object(self.sync.runtime.shutdown, "wait", return_value=False) as waited:
+            self.sync.post_after_ack([item])
+        self.assertEqual(after_calls["n"], 2)
+        waited.assert_called_once()
+        self.assertFalse(any("ack items not posted" in line for line in self.logs), self.logs)
+
+    def test_inbox_and_non_idempotent_write_ops_never_auto_retry_on_transient_errors(self):
+        # Contrast boundary: on the exact same transient TimeoutError, idempotent push fast-retries once,
+        # while GET /sync/inbox, late ack, and uncertain write ops strictly never auto-retry (Rule 1).
+        real_request = self.sync.client.request
+        self.topic(title="边界对比", status="running")
+        self.sync.collector.touch(TOPIC)
+        push_hits = {"n": 0}
+
+        def flaky_push(method, path, body=None):
+            if path == "/sync/upsert" and any(it.get("type") == "topic" for it in (body or {}).get("items") or ()):
+                push_hits["n"] += 1
+                if push_hits["n"] == 1:
+                    raise WebError("TimeoutError")
+            return real_request(method, path, body)
+
+        with mock.patch.object(self.sync.client, "request", side_effect=flaky_push), \
+                mock.patch.object(self.sync.runtime.shutdown, "wait", return_value=False) as waited:
+            self.assertGreater(self.sync.push_hot(T0 + 30), 0)
+        self.assertEqual(push_hits["n"], 2)
+        waited.assert_called_once()
+
+        # Rule 1: GET /sync/inbox never fast-retries on TimeoutError, ConnectionResetError, 500 or 502.
+        for exc in (
+            WebError("TimeoutError"),
+            WebError("ConnectionResetError"),
+            WebError("http 500", 500),
+            WebError("http 502", 502),
+        ):
+            with mock.patch.object(self.sync.client, "request", side_effect=exc) as req, \
+                    mock.patch.object(self.sync.runtime.shutdown, "wait", return_value=False) as waited:
+                with self.assertRaises(WebError):
+                    self.sync.inbox_once()
+            self.assertEqual(req.call_count, 1, exc)
+            waited.assert_not_called()
+
+        # Rule 1: late POST /sync/ack in inbox_once never fast-retries on transient 500 / TimeoutError.
+        self.sync.inbox_once()
+        self.sync.ledger.take("op_late_no_retry", 11)
+        self.sync.ledger.finish("op_late_no_retry", "done", "ok")
+        self.web.op("seen", 11, "op_late_no_retry", topic=TOPIC)
+        for exc in (WebError("TimeoutError"), WebError("http 500", 500)):
+            ack_hits = {"n": 0}
+
+            def fail_late_ack(method, path, body=None, _exc=exc, _hits=ack_hits):
+                if method == "POST" and path == "/sync/ack":
+                    _hits["n"] += 1
+                    raise _exc
+                return real_request(method, path) if body is None else real_request(method, path, body)
+
+            with mock.patch.object(self.sync.client, "request", side_effect=fail_late_ack), \
+                    mock.patch.object(self.sync.runtime.shutdown, "wait", return_value=False) as waited:
+                with self.assertRaises(WebError):
+                    self.sync.inbox_once()
+            self.assertEqual(ack_hits["n"], 1, exc)
+            waited.assert_not_called()
+
+        # Rule 1: an uncertain write op ("received" in ledger without result) is never re-executed on replay.
+        self.web.outbox.clear()
+        self.web.acks.clear()
+        self.sync.ledger.take("op_uncertain_say", 12)
+        self.web.op("say", 12, "op_uncertain_say", topic=TOPIC, text="绝不重发")
+        with mock.patch.object(self.sync.ops, "run", wraps=self.sync.ops.run) as run_op:
+            self.assertEqual(self.sync.inbox_once(), 0)
+        run_op.assert_not_called()
+        ack = next(each for each in self.web.acks if each["op_id"] == "op_uncertain_say")
+        self.assertEqual(ack["state"], "failed")
+        self.assertIn("结果不确定", ack["message"])
+
+    def test_transient_push_logs_aggregate_and_surface_user_visible_three_in_a_row(self):
+        # 1. Transient retries + short (<3) push-loop failures stay quiet per-event and flush as one summary line.
+        now = [1000.0]
+        self.sync.transient_log = app_web.TransientLog(self.runtime.log, every=300.0, clock=lambda: now[0])
+        self.logs.clear()
+
+        self.sync.transient_log.note_retry_ok(WebError("TimeoutError"))
+        self.sync.transient_log.note_retry_ok(WebError("http 502", 502))
+        self.sync.transient_log.note_retry_ok(WebError("TimeoutError"))
+
+        # Two consecutive transient push-loop failures then recovery: suppressed, no failed/recovered spam.
+        calls = {"n": 0}
+
+        def two_blips_then_ok():
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise WebError("http 502", 502)
+            self.runtime.shutdown.set()
+            return 1
+
+        self.runtime.shutdown.wait = lambda seconds: self.runtime.shutdown.is_set()
+        self.sync.loop("push", two_blips_then_ok, lambda: 0)
+        self.assertEqual(self.logs, [])
+
+        # Advance past the 300s aggregation window -> exactly one summary line with counts & reasons.
+        now[0] += 300.0
+        self.assertTrue(self.sync.transient_log.flush())
+        self.assertEqual(len(self.logs), 1)
+        summary = self.logs[0]
+        self.assertIn("web sync push transient summary (300s):", summary)
+        self.assertIn("retried_ok=3", summary)
+        self.assertIn("suppressed=2", summary)
+        self.assertIn("TimeoutError=2", summary)
+        self.assertIn("http 502=1", summary)
+        # Flushing again without new events emits nothing.
+        self.assertFalse(self.sync.transient_log.flush())
+
+        # 2. Three consecutive push-loop transient failures cross USER_VISIBLE_FAILURES -> explicit failed (3) + recovered.
+        self.logs.clear()
+        self.runtime.shutdown.clear()
+        streak = {"n": 0}
+
+        def three_blips_then_ok():
+            streak["n"] += 1
+            if streak["n"] <= 3:
+                raise WebError("http 502", 502)
+            self.runtime.shutdown.set()
+            return 1
+
+        self.runtime.shutdown.wait = lambda seconds: self.runtime.shutdown.is_set()
+        self.sync.loop("push", three_blips_then_ok, lambda: 0)
+        failed_lines = [line for line in self.logs if "web sync push failed" in line]
+        recovered_lines = [line for line in self.logs if line == "web sync push recovered"]
+        self.assertEqual(len(failed_lines), 1, self.logs)
+        self.assertIn("web sync push failed (3): WebError: http 502", failed_lines[0])
+        self.assertEqual(len(recovered_lines), 1, self.logs)
+
+        # 3. Non-transient push-loop error logs immediately on first failure (or when escalating from transient).
+        self.logs.clear()
+        self.runtime.shutdown.clear()
+        mix = {"n": 0}
+
+        def transient_then_auth():
+            mix["n"] += 1
+            if mix["n"] == 1:
+                raise WebError("TimeoutError")
+            if mix["n"] == 2:
+                raise WebError("http 401", 401)
+            self.runtime.shutdown.set()
+            return 1
+
+        self.runtime.shutdown.wait = lambda seconds: self.runtime.shutdown.is_set()
+        self.sync.loop("push", transient_then_auth, lambda: 0)
+        self.assertTrue(any("web sync push failed (2): WebError: http 401" in line for line in self.logs), self.logs)
+        self.assertTrue(any(line == "web sync push recovered" for line in self.logs), self.logs)
+
+
 @unittest.skipUnless(Image, "needs Pillow (optional)")
 class EncodeTest(unittest.TestCase):
     def test_the_large_image_is_kept_under_the_size_given(self):

@@ -46,6 +46,7 @@ import functools
 import hashlib
 import itertools
 import json
+import random
 import threading
 import time
 from pathlib import Path
@@ -131,6 +132,25 @@ ACK_PROBE_SECONDS = 600.0
 ACK_RETRY_WAIT = 0.25  # Short backoff before one immediate retry of a transient POST /sync/ack failure.
 ACK_429_RETRY_WAIT = 1.6  # Wait for gateway cooldown before retrying a rate-limited POST /sync/ack.
 SYNC_429_RETRY_WAIT = 1.6  # Default wait before one lightweight retry on HTTP 429 for sync push, plugins, and inbox calls.
+PUSH_RETRY_MIN_WAIT = 0.2  # Minimum jittered wait (s) before one fast retry of an idempotent POST /sync/upsert.
+PUSH_RETRY_MAX_WAIT = 0.6  # Maximum jittered wait (s) before one fast retry of an idempotent POST /sync/upsert.
+PUSH_TRANSIENT_STATUSES = frozenset({500, 502, 503, 504})
+PUSH_TRANSIENT_ERRORS = frozenset({
+    "TimeoutError",
+    "ConnectionResetError",
+    "ConnectionAbortedError",
+    "BrokenPipeError",
+    "ConnectionRefusedError",
+    "SSLEOFError",
+    "SSLZeroReturnError",
+    "SSLError",
+    "OSError",
+    "URLError",
+    "gaierror",
+})
+PUSH_TRANSIENT_LOG_LABELS = frozenset({"push", "pass", "touch", "reread"})
+USER_VISIBLE_FAILURES = 3  # Consecutive push-loop failures before emitting an explicit failed log line.
+TRANSIENT_LOG_SECONDS = 300.0  # Aggregation window (s) for transient push retry/failure summary logs.
 PLUGIN_ACK_MIN_GAP = 0.14  # Space plugin_op acks retried after a 429 on remote HTTPS pages so they do not hit the gateway together.
 STEPS_ACK_413_FIRST_BYTES = 400_000  # First shrunk payload budget on HTTP 413 for steps_fetch ack.
 STEPS_ACK_413_FLOOR_BYTES = 24_576  # Tight 24 KiB floor before falling back to a clean failed ack on HTTP 413.
@@ -212,6 +232,92 @@ class Pace:
             self.since[label] = now
             at = lambda share: got[min(len(got) - 1, int(len(got) * share))] * 1000  # noqa: E731
             self.log(f"web sync {label} steps={len(got)} p50={at(0.5):.0f}ms p90={at(0.9):.0f}ms max={got[-1] * 1000:.0f}ms")
+
+
+def is_transient_push_error(exc: Exception) -> bool:
+    """Whether ``exc`` is a transient network/gateway WebError safe for one fast retry on idempotent POST /sync/upsert."""
+    if not isinstance(exc, WebError):
+        return False
+    if exc.status in PUSH_TRANSIENT_STATUSES:
+        return True
+    if exc.status != 0:
+        return False
+    return str(exc).strip() in PUSH_TRANSIENT_ERRORS
+
+
+class TransientLog:
+    """Aggregate transient idempotent-push retries and suppressed short loop failures into one periodic summary line."""
+
+    def __init__(self, log, every=TRANSIENT_LOG_SECONDS, clock=time.monotonic) -> None:
+        self.log, self.every, self.clock = log, every, clock
+        self.lock = threading.Lock()
+        self.since = None
+        self.retried_ok = 0
+        self.retried_failed = 0
+        self.suppressed = 0
+        self.retry_reasons = collections.Counter()
+        self.suppressed_reasons = collections.Counter()
+
+    @staticmethod
+    def reason_of(exc: Exception) -> str:
+        detail = str(exc).strip()[:40] if isinstance(exc, WebError) else ""
+        return detail or type(exc).__name__
+
+    def _record(self, field: str, reasons: collections.Counter, exc: Exception) -> None:
+        line = None
+        with self.lock:
+            now = self.clock()
+            if self.since is None:
+                self.since = now
+            setattr(self, field, getattr(self, field) + 1)
+            reasons[self.reason_of(exc)] += 1
+            if now - self.since >= self.every:
+                line = self._drain_locked(now)
+        if line:
+            self.log(line)
+
+    def note_retry_ok(self, exc: Exception) -> None:
+        self._record("retried_ok", self.retry_reasons, exc)
+
+    def note_retry_failed(self, exc: Exception) -> None:
+        self._record("retried_failed", self.retry_reasons, exc)
+
+    def note_suppressed(self, exc: Exception) -> None:
+        self._record("suppressed", self.suppressed_reasons, exc)
+
+    def flush(self, *, force: bool = False) -> bool:
+        line = None
+        with self.lock:
+            if self.since is None:
+                return False
+            now = self.clock()
+            if force or now - self.since >= self.every:
+                line = self._drain_locked(now)
+        if line:
+            self.log(line)
+            return True
+        return False
+
+    def _drain_locked(self, now: float) -> str | None:
+        total = self.retried_ok + self.retried_failed + self.suppressed
+        if not total:
+            self.since = None
+            return None
+        elapsed = max(1, int(round(now - (self.since if self.since is not None else now))))
+        counts = self.retry_reasons if (self.retried_ok or self.retried_failed) else self.suppressed_reasons
+        top = ", ".join(f"{name}={count}" for name, count in counts.most_common(6))
+        line = (
+            f"web sync push transient summary ({elapsed}s): "
+            f"retried_ok={self.retried_ok} retried_failed={self.retried_failed} "
+            f"suppressed={self.suppressed} ({top})"
+        )
+        self.since = None
+        self.retried_ok = 0
+        self.retried_failed = 0
+        self.suppressed = 0
+        self.retry_reasons.clear()
+        self.suppressed_reasons.clear()
+        return line
 
 
 PLUGIN_LANE_CONCURRENCY = {
@@ -434,7 +540,9 @@ class WebSync:
         # lane -> Event set once the answer handed to its ``beside:`` lane has queued its new turn (AFTER_ANSWER), under inflight_lock.
         self.answer_follow_ups = {}
         self.pace = Pace(runtime.log)  # The quick looks' and the touches' step times, logged once a minute.
+        self.transient_log = TransientLog(runtime.log)  # Aggregated summary for transient push retries & suppressed short failures.
         self.down = {}  # thread name -> failures in a row.
+        self.down_logged = {}  # thread name -> whether the active failure streak logged an explicit failed line.
         self.health_lock = threading.Lock()
         self.loop_health = {}  # thread name -> {failures, failing_since, last_error, last_error_at, last_ok_at}.
         self.images_wait, self.images_down = 0.0, 0  # push_images: no sending before this time; failures in a row.
@@ -532,6 +640,7 @@ class WebSync:
                       lambda: self.collector.moved, stuck=HOT_STUCK_SECONDS, wake=self.wake, where=lambda: self.collector.doing)
         finally:
             store.unlisten(self.heard)
+            self.transient_log.flush(force=True)
             if self.sent_changed and self.env.state_dir:
                 self.save_sent()
 
@@ -570,7 +679,12 @@ class WebSync:
                 if label in PACED:
                     self.pace.note(label, time.monotonic() - began)
                 if self.down.pop(label, 0):
-                    self.runtime.log(f"web sync {label} recovered")
+                    if self.down_logged.pop(label, False):
+                        self.runtime.log(f"web sync {label} recovered")
+                else:
+                    self.down_logged.pop(label, None)
+                if label in PUSH_TRANSIENT_LOG_LABELS:
+                    self.transient_log.flush()
                 self.note_loop_ok(label)
                 piles = 0
                 wait = 0 if again and got else seconds()
@@ -598,7 +712,10 @@ class WebSync:
             except Exception as exc:  # noqa: BLE001 - a failing page must not stop anything else
                 failed = self.down[label] = self.down.get(label, 0) + 1
                 self.note_loop_error(label, failed, exc)
-                if failed == 1 or failed % 10 == 0:
+                if label in PUSH_TRANSIENT_LOG_LABELS and is_transient_push_error(exc) and failed < USER_VISIBLE_FAILURES:
+                    self.transient_log.note_suppressed(exc)
+                elif not self.down_logged.get(label) or failed % 10 == 0:
+                    self.down_logged[label] = True
                     self.runtime.log(f"web sync {label} failed ({failed}): {type(exc).__name__}: {self.why(exc)}")
                 wait, backing = min(MAX_BACKOFF, 2 ** min(failed, 5)), True
             if wake is None or backing:
@@ -1142,6 +1259,32 @@ class WebSync:
                 raise
             return call()
 
+    def _push_retry_delay(self) -> float:
+        """Short jittered wait before one fast retry of an idempotent POST /sync/upsert."""
+        return random.uniform(PUSH_RETRY_MIN_WAIT, PUSH_RETRY_MAX_WAIT)
+
+    def _post_upsert(self, body: dict) -> dict:
+        """POST /sync/upsert with at most one retry: cooldown-aware on HTTP 429, or jittered fast retry on transient
+        network/5xx errors. Strictly for idempotent push upserts; inbox and non-idempotent write ops never use this (Rule 1)."""
+        try:
+            return self.client.request("POST", "/sync/upsert", body)
+        except WebError as exc:
+            if exc.status == 429:
+                if self.runtime.shutdown.wait(self._retry_429_delay(exc)):
+                    raise
+                return self.client.request("POST", "/sync/upsert", body)
+            if not is_transient_push_error(exc):
+                raise
+            if self.runtime.shutdown.wait(self._push_retry_delay()):
+                raise
+            try:
+                answer = self.client.request("POST", "/sync/upsert", body)
+            except WebError as retry_exc:
+                self.transient_log.note_retry_failed(retry_exc)
+                raise retry_exc
+            self.transient_log.note_retry_ok(exc)
+            return answer
+
     def post_halves(self, body, lone=False) -> dict:
         """POST /sync/upsert. The page refuses a whole batch (400) for one item or deletion it does not take, so one bad item held up
         every topic, turn and deletion behind it for good. A refused batch goes again in two halves, down to the one the page refuses:
@@ -1150,7 +1293,7 @@ class WebSync:
         pushes): the other pushes of one item handle a refusal themselves (an older page that does not know the key). The halves'
         answers in one, with ``refused``: how many were left out."""
         try:
-            return self._request_with_429_retry("POST", "/sync/upsert", body)
+            return self._post_upsert(body)
         except WebError as exc:
             parts = [("items", each) for each in body.get("items") or ()] + [("deleted", each) for each in body.get("deleted") or ()]
             if exc.status != 400 or not parts or (len(parts) == 1 and not lone):
@@ -2191,7 +2334,7 @@ class WebSync:
             try:
                 if size > self.client.body_bytes():  # The page would refuse it: its 用量 page goes on without the detail.
                     raise ValueError(f"{size} bytes, more than the page takes")
-                self.client.request("POST", "/sync/upsert", body)
+                self._post_upsert(body)
             except Exception as exc:  # noqa: BLE001 - logged; tried again DETAIL_SECONDS later
                 self.detail_failed += 1
                 if self.detail_failed == 1 or self.detail_failed % 10 == 0:
@@ -3073,7 +3216,7 @@ class WebSync:
         try:
             with self.client.urgent():
                 for batch in web_sync.batches(items, self.client.batch_bytes()):
-                    self.client.request("POST", "/sync/upsert", {"items": batch, "deleted": []})
+                    self._post_upsert({"items": batch, "deleted": []})
         except WebError as exc:
             self.runtime.log(f"web sync ack items not posted: {self.why(exc) or type(exc).__name__}")
             self.unbundle(items)

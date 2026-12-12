@@ -1695,9 +1695,18 @@ class RefusedItemTest(WebCase):
                          {"ok": True, "refused": 1})
 
     def test_a_page_that_fails_otherwise_is_not_split(self):
+        items = [web_sync.item("turn", f"k{n}", {"seq": n}) for n in range(4)]
         self.web.fail = 500
+        with mock.patch.object(self.sync.runtime.shutdown, "wait", return_value=False):
+            with self.assertRaises(WebError):
+                self.sync.post_halves({"items": items, "deleted": []}, True)
+        # Transient 500 does one fast retry of the whole batch (2 POSTs), never bisecting into halves.
+        self.assertEqual(len([1 for method, _, _ in self.web.seen if method == "POST"]), 2)
+        self.web.seen.clear()
+        self.web.fail = 403
         with self.assertRaises(WebError):
-            self.sync.post_halves({"items": [web_sync.item("turn", f"k{n}", {"seq": n}) for n in range(4)], "deleted": []}, True)
+            self.sync.post_halves({"items": items, "deleted": []}, True)
+        # Non-transient non-400 error is neither fast-retried nor split.
         self.assertEqual(len([1 for method, _, _ in self.web.seen if method == "POST"]), 1)
 
 
