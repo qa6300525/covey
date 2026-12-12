@@ -11,7 +11,7 @@ over STALE seconds are one grey line of topic numbers (such ones can wait for da
 ``proposals``, drawn as the 看板 draws them: cards/project_proposal.py waiting_block), 停住了 (a topic's result that stopped however
 long ago, a project a guard paused) and 可能卡住, listed in that order (docs/ui.md 5.1). A stop the owner made himself is
 已停止, background (core/look.py record_tone). Every row opens what it is about (``url``: a question's card, a task's
-task card, a result's card in its thread), the whole row. ``web``: the web page's address, 打开网页 on the last line.
+task card, a result's card in its thread), the whole row. ``web``: the web page's address, 打开 Covey on the last line.
 
 ``view`` is plain data from app/overview.py: ``waiting`` rows (label, title, ask, since, url), newest first, ``stopped``
 rows (label, title, status, at, line: why it stopped, url: its task card or its project's card), ``running`` rows (label,
@@ -381,7 +381,7 @@ def _drawn(view, now, stamp, where, shown):
         summary = f"{TITLE} · {counts_words(view, empty)}"
     if stamp:
         line = note(f"更新于 {stamp} · 只列这个{where}里的任务")
-        elements.append(item(line, ui.link_button("打开网页", view["web"])) if view.get("web") else line)
+        elements.append(item(line, ui.link_button(ui.OPEN_COVEY, view["web"])) if view.get("web") else line)
     return ui.styled(styled_panel(head(subtitle, found), elements, summary, spacing="8px"))
 
 

@@ -84,9 +84,11 @@ class ProjectCardButtonsWebAndColdFoldTest(unittest.TestCase):
             with_web = pc.project_card(self.project())
             done_with_web = pc.project_card(self.project(status=pc.DONE))
         more = buttons_of(find_element(with_web, "pj_btns_more"))
-        self.assertEqual([(b["text"]["content"], b["type"]) for b in more], [("打开网页", "text"), ("不要专项", "text")])
-        self.assertEqual(more[0]["element_id"], "pj_web")
-        self.assertEqual(more[0]["behaviors"][0]["default_url"], "https://example.invalid/app/x/projects/pj%2F1")
+        self.assertEqual([(b["text"]["content"], b["type"]) for b in more], [("不要专项", "text")])
+        entry, = buttons_of(find_element(with_web, "pj_open"))
+        self.assertEqual(entry["text"]["content"], "打开 Covey")
+        self.assertEqual(entry["element_id"], "pj_web")
+        self.assertEqual(entry["behaviors"][0]["default_url"], "https://example.invalid/app/x/projects/pj%2F1")
         done_more = buttons_of(find_element(done_with_web, "pj_btns_more"))
         self.assertEqual([b["element_id"] for b in done_more], ["pj_web"])
         self.assertIsNone(find_element(done_with_web, "pj_btns"))
@@ -176,7 +178,7 @@ class PaddingNestedBorderAndOriginPreservationTest(unittest.TestCase):
 
 class FeishuQuietProjectWebEntryTest(unittest.TestCase):
     """When COVEY_FEISHU_QUIET=1 suppresses standalone project cards, every Feishu card surface representing a project
-    (the lead's top-level question card, answer card, pause ask_card, and the 看板's project blocks) carries 「打开网页」
+    (the lead's top-level question card, answer card, pause ask_card, and the 看板's project blocks) carries 「打开 Covey」
     straight to /projects/<id>."""
 
     def test_lead_question_answer_pause_and_board_cards_carry_project_web_entry_under_feishu_quiet(self):
@@ -230,13 +232,13 @@ class FeishuQuietProjectWebEntryTest(unittest.TestCase):
                 "status": "pending",
                 "at_top": True,
                 "mirror_ask": ask,
-                "questions": [{"id": "q1", "header": "专项卡实点", "question": "你看到的「打开网页」按钮显示完整吗？"}],
+                "questions": [{"id": "q1", "header": "专项卡实点", "question": "你看到的「打开 Covey」按钮显示完整吗？"}],
             }
             ctx = SimpleNamespace(state_dir=state)
             q_card = question_display.top_card(ctx, q_rec)
             q_web = find_element(q_card, "pj_web")
             self.assertIsNotNone(q_web)
-            self.assertEqual((q_web["text"]["content"], q_web["type"]), ("打开网页", "text"))
+            self.assertEqual((q_web["text"]["content"], q_web["type"]), ("打开 Covey", "text"))
             self.assertEqual(q_web["behaviors"][0]["default_url"],
                              f"https://bytedance.feishuapp.com/app/app_demo/projects/{pid}")
 
@@ -262,7 +264,7 @@ class FeishuQuietProjectWebEntryTest(unittest.TestCase):
             self.assertEqual(pause_web["behaviors"][0]["default_url"],
                              f"https://bytedance.feishuapp.com/app/app_demo/projects/{pid}")
 
-            # 5. Bot-menu 看板 project block carries 打开网页 button & fallback open_url when Feishu project card url is ''
+            # 5. Bot-menu 看板 project block carries 打开 Covey button & fallback open_url when Feishu project card url is ''
             b_card = board.board_card({
                 "waiting": [], "stale": [], "running": [], "done": [],
                 "projects": [{"id": pid, "name": "Covey协作体验改造", "goal": "协作体验升级",
@@ -273,7 +275,7 @@ class FeishuQuietProjectWebEntryTest(unittest.TestCase):
             })
             b_json = json.dumps(b_card, ensure_ascii=False)
             self.assertIn(f"https://bytedance.feishuapp.com/app/app_demo/projects/{pid}", b_json)
-            self.assertGreaterEqual(b_json.count('"content": "打开网页"'), 2)  # Project block + board footer
+            self.assertGreaterEqual(b_json.count('"content": "打开 Covey"'), 2)  # Project block + board footer
 
 
     def test_multi_project_board_links_stay_with_their_projects_and_ids_are_unique(self):
@@ -288,7 +290,7 @@ class FeishuQuietProjectWebEntryTest(unittest.TestCase):
         ids = [node["element_id"] for node in nodes if node.get("element_id")]
         self.assertEqual(len(ids), len(set(ids)))
         links = [node for node in nodes if node.get("tag") == "button" and
-                 node.get("text", {}).get("content") == "打开网页"]
+                 node.get("text", {}).get("content") == "打开 Covey"]
         self.assertEqual([node["behaviors"][0]["default_url"] for node in links], [p["web"] for p in projects])
         for project in projects:
             block, = [node for node in nodes if node.get("tag") == "interactive_container" and
@@ -309,6 +311,7 @@ class SubmittedProjectQuestionEntryTest(QuestionFixture, unittest.TestCase):
 
         def check_link(record):
             card = question_display.top_card(self.ctx_topic, record)
+            self.assertEqual(find_element(card, "pj_web")["text"]["content"], "打开 Covey")
             self.assertEqual(find_element(card, "pj_web")["behaviors"][0]["default_url"], url)
             ids = [node["element_id"] for node in walk_dicts(card) if node.get("element_id")]
             self.assertEqual(len(ids), len(set(ids)))

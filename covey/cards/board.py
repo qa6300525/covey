@@ -24,7 +24,7 @@ A topic that stopped, whose record 检查并继续 can take on (``recover``: app
 (app/digest.py Digest.recover) and the 看板 is redrawn in place, saying what came of it (``notice``); one that cannot
 (a refusal, a pending automatic retry, a newer turn, 换配置) keeps 去任务卡.
 
-With the web page's address set (core/web_sync.py page_url, COVEY_WEB=1: ``web``) the last line has 打开网页.
+With the web page's address set (core/web_sync.py page_url, COVEY_WEB=1: ``web``) the last line has 打开 Covey.
 
 With nothing listed it says which kind of empty it is (ui.empty_words, ``empty_state``): 还没有话题 for an owner who never had
 one (``first_use``), 某个时刻的记录 for a card redrawn from its saved view long after it was read (``at``, ``now``),
@@ -87,7 +87,7 @@ FOLD_SHOWN = 20  # Projects past the blocks, or folded away, listed a line each 
 FIT_SHOWN = (SHOWN, 6, 4, 3, 2, 1)  # Blocks a group shows, tried in turn until the card fits (``board_card``).
 NODES, BYTES = CARD_NODES - 10, CARD_BYTES - 1500  # Room left under CardKit's limits for what CardKit adds.
 GO = "继续"
-WEB = "打开网页"  # The last line's link to the web page (``web``).
+WEB = ui.OPEN_COVEY
 
 
 def heading(key, count):
@@ -258,7 +258,7 @@ def project_state(project) -> str:
 
 def project_block(project):
     """A live project: its name, its own state (``project_state``), its goal and how its topics stand; 继续 when a guard
-    paused it (PROJECT_GO_KIND) and 打开网页 when ``project['web']`` points to ``/projects/<id>``."""
+    paused it (PROJECT_GO_KIND) and 打开 Covey when ``project['web']`` points to ``/projects/<id>``."""
     stand, state = stand_words(project), project_state(project)
     left = [md(f"**{literal_text(project.get('name') or '专项')}**" + (f"　{state}" if state else "")
                + (f"　{grey(stand)}" if stand else ""), size="normal_v2")]
@@ -425,7 +425,7 @@ def _drawn(view, now, shown, notice=""):
     elements += done_fold(found, view.get("done_since") or "", shown)
     if view.get("stamp"):
         # 刷新 redraws it here; a second click on the menu's 看板 folds it (the owner wanted fresh figures, not a fold).
-        # 打开网页 with the web page's address set (``web``).
+        # 打开 Covey with the web page's address set (``web``).
         elements.append(item(note(f"更新于 {view['stamp']}"), text_button("刷新", {"kind": REFRESH_KIND}),
                              *([link_button(WEB, view["web"])] if view.get("web") else [])))
     tags = counts(found, empty, sizes)

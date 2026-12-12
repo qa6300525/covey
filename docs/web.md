@@ -34,7 +34,7 @@
    - `base_url` 不带末尾斜杠；`key_file` 是存密钥的文件，建议权限 600。
    - 密钥只从 `key_file` 读，不进日志、记录和报告；换了密钥文件，10 秒内自动读到。
    - `push_seconds` 默认 1，`poll_seconds` 默认 0.5。文件缺了或写错，只记一行失败、退避重试。
-   - 可选 `page_url`：你在浏览器里打开网页工作台的地址（`https://` 开头，例如 `https://<域名>/app/<应用 id>`）。写了它，菜单「看板」、置顶的「手上的事」和早晚汇总最后一行多一个「打开网页」；不写就没有，卡片和原来一样。
+   - 可选 `page_url`：你在浏览器里打开网页工作台的地址（`https://` 开头，例如 `https://<域名>/app/<应用 id>/`）。写了它，菜单「看板」、置顶的「手上的事」和早晚汇总最后一行多一个「打开 Covey」；不写就没有，卡片和原来一样。 飞书把链接交给 Chrome 且已安装的 Covey 接管该地址时，应用会打开对应页面，已有窗口时会复用该窗口。未接管时，同一链接仍可在网页中打开。
 2. 服务清单里设 `COVEY_WEB=1` 和 `COVEY_WEB_CONFIG=<上面那个文件>`，重新注册服务（见[配置 · 改开关三步](configuration.md#改开关三步)）。
 3. **确认连上了**：一两分钟内网页上出现你私聊里最近的话题，“最后同步”的时间在走；在网页上对一个话题说一句，飞书的话题里出现这一轮。`bridge.log` 里没有 `web sync … failed`。
 4. 关掉：设 `COVEY_WEB=0` 重新注册。网页上已有的内容留着，只是不再更新。
@@ -52,7 +52,7 @@
 不想依赖外面的网页应用时，网页也可以跑在同一台机器上：Manager 拉起一个只监听 `127.0.0.1` 的 Node 进程，Covey 通过回环地址（`http://127.0.0.1:端口/openapi`）和它说话。构建产物和部署说明在 `web/deploy/selfhost/README.md`。Covey 一侧：
 
 1. 构建网页：`bash web/deploy/selfhost/build.sh /absolute/path/to/covey-web`（把 `web/` 拷到那个目录、`npm ci`、构建，打印 `dist-selfhost` 的路径；详见 `web/deploy/selfhost/README.md`）。
-2. 备好密钥和配置：`python3 -B -m covey.service.web_selfhost --dir /absolute/path/to/covey-web/dist-selfhost`（可加 `--port`、`--data-root`、`--page-url`）。它在数据根的 `web/` 下生成开放接口密钥文件（权限 600，已存在不覆盖）和 `web.json`（`base_url` 为 `http://127.0.0.1:18650/openapi`，`page_url` 默认 `http://127.0.0.1:18650/`：飞书卡片「打开网页」打开的地址；从别的设备访问时用 `--page-url` 换成那边能打开的地址，已有的 `page_url` 不给参数时保留），并打印要设的开关。
+2. 备好密钥和配置：`python3 -B -m covey.service.web_selfhost --dir /absolute/path/to/covey-web/dist-selfhost`（可加 `--port`、`--data-root`、`--page-url`）。它在数据根的 `web/` 下生成开放接口密钥文件（权限 600，已存在不覆盖）和 `web.json`（`base_url` 为 `http://127.0.0.1:18650/openapi`，`page_url` 默认 `http://127.0.0.1:18650/`：飞书卡片「打开 Covey」打开的地址；从别的设备访问时用 `--page-url` 换成那边能打开的地址，已有的 `page_url` 不给参数时保留），并打印要设的开关。
 3. 服务清单里设打印出来的 `COVEY_WEB=1`、`COVEY_WEB_CONFIG`、`COVEY_WEB_SELFHOST=1`、`COVEY_WEB_SELFHOST_DIR`（端口不是默认的再设 `COVEY_WEB_SELFHOST_PORT`），重新注册服务。
 4. Manager 之后拉起 `node <COVEY_WEB_SELFHOST_DIR>/server/selfhost/main.js`（`node` 按服务清单的 `PATH` 找），环境变量 `COVEY_WEB_HOST=127.0.0.1`、`COVEY_WEB_PORT`、`COVEY_WEB_DB_DIR=<数据根>/web/db`、`COVEY_WEB_KEY_FILE=<数据根>/web/web-openapi.key`；挂了按服务的退避（5 秒到 5 分钟）重启，Manager 退出时整组回收（Manager 被强杀时，网页进程发现父进程不在了几秒内自己退出，不占着端口），日志在 `<数据根>/web/logs/selfhost.log`（超过 10 MB 轮转）。机器上要有 `node`，找不到只在 `manager.log` 记一次、之后照退避重试。
 

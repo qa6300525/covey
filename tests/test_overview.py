@@ -427,7 +427,7 @@ class OverviewTests(OverviewCase):
             self.assertEqual(self.overview.link(self.state, "", ""), "")
 
     def test_the_web_page_s_link_is_on_the_last_line_only_once_its_address_is_set(self):
-        """B9 (T657): with COVEY_WEB=1 and the web page's address in its config (``page_url``) the last line has 打开网页; with
+        """B9 (T657): with COVEY_WEB=1 and the web page's address in its config (``page_url``) the last line has 打开 Covey; with
         the switch off or no address the card is as it was."""
         from covey.core import web_sync
         import tempfile
@@ -445,9 +445,9 @@ class OverviewTests(OverviewCase):
                 shown = self.overview.view(self.ctx, "oc_dm", NOW)
         self.assertEqual(shown["web"], "https://example.invalid/app/x")
         drawn = json.dumps(overview_card(shown, NOW, "14:40"), ensure_ascii=False)
-        self.assertIn('"content": "打开网页"', drawn)
+        self.assertIn('"content": "打开 Covey"', drawn)
         self.assertIn('"default_url": "https://example.invalid/app/x"', drawn)
-        self.assertNotIn("打开网页", json.dumps(overview_card(plain_view, NOW, "14:40"), ensure_ascii=False))
+        self.assertNotIn("打开 Covey", json.dumps(overview_card(plain_view, NOW, "14:40"), ensure_ascii=False))
 
     def test_a_task_that_ended_stays_under_recently_ended_for_a_while(self):
         self.job("om_a", 1, timings={"backend_started": NOW})

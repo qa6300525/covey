@@ -93,6 +93,7 @@ class Phase1OriginAndDeepLinkTests(unittest.TestCase):
         plain_orig = board_read.topic_origin(self.state, self.plain_tid)
         self.assertEqual(plain_orig["scope"], "covey")
         self.assertIn(f"/topics/{self.plain_tid}", plain_orig["web_url"])
+        self.assertIn(f"[打开 Covey ↗]({plain_orig['web_url']})", answer_card.origin_note(plain_orig)["content"])
 
     def test_question_and_relay_cards_carry_scoped_summary_and_origin_note(self):
         orig = board_read.topic_origin(self.state, self.member_tid)

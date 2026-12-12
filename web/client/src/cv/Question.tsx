@@ -277,7 +277,7 @@ export const QuestionPanel: React.FC<{ form: QuestionForm; text: string; onWrite
   const written: boolean = text.trim().length > 0;
   if (folded) {
     return (
-      <button type="button" className="qc" aria-expanded="false" onClick={() => setFolded(false)} style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%', cursor: 'pointer', color: 'var(--wait)', fontSize: 12, textAlign: 'left' }}>
+      <button type="button" className="qc" data-expand-question aria-expanded="false" onClick={() => setFolded(false)} style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%', cursor: 'pointer', color: 'var(--wait)', fontSize: 12, textAlign: 'left' }}>
         <CircleHelp style={{ width: 14, height: 14 }} />
         <span>等你 · 要你定 · 展开</span>
         <span className="t3" style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{question.questions[0]?.question ?? ''}</span>

@@ -1098,45 +1098,57 @@ const Sidebar: React.FC<{ mini: boolean; drawer?: boolean; open?: boolean; onSea
 };
 
 /** 妙搭平台在右下角悬浮的“妙搭生成”（@lark-apaas/client-toolkit 的 Watermark，挂在 #root 下、不在 .cv 里）。
- * 应用里关不掉（主人可以在它的菜单里点“不再显示”）：量出它占了多宽，手机标签栏右边让出来；它没了就不让 */
-function badgeGap(): number {
+ * 底栏给它留出右侧宽度；键盘弹起时让配置行占用这段高度，发送键留在上一行。 */
+function badgeGap(): { right: number; bottom: number } {
   const w: number = window.innerWidth;
-  const h: number = window.innerHeight;
+  const vv = window.visualViewport;
+  const h: number = vv ? vv.offsetTop + vv.height : window.innerHeight;
   const els: Element[] = [...document.querySelectorAll('[data-custom-element$="-watermark-mobile"]')];
   for (const [x, y] of [[w - 24, h - 30], [w - 40, h - 40]]) {
     for (const el of document.elementsFromPoint(x, y)) {
       if (el !== document.body && el !== document.documentElement && el.id !== 'root' && !el.closest('.cv')) els.push(el);
     }
   }
-  let gap = 0;
+  let right = 0;
+  let bottom = 0;
   for (const el of els) {
     const r: DOMRect = el.getBoundingClientRect();
-    if (r.width > 0 && r.width < w * 0.6 && r.bottom > h - 70 && r.top < h) gap = Math.max(gap, Math.ceil(w - r.left + 6));
+    if (r.width > 0 && r.width < w * 0.6 && r.bottom > h - 70 && r.top < h) {
+      right = Math.max(right, Math.ceil(w - r.left + 6));
+      bottom = Math.max(bottom, Math.ceil(h - r.top));
+    }
   }
-  return gap;
+  return { right, bottom };
 }
 
-function usePlatformBadgeGap(): number {
-  const [gap, setGap] = useState<number>(0);
+function usePlatformBadgeGap(desktop: boolean) {
+  const [gap, setGap] = useState({ right: 0, bottom: 0 });
   useEffect(() => {
-    const measure = (): void => setGap(badgeGap());
+    if (desktop) return;
+    const measure = (): void => {
+      const next = badgeGap();
+      setGap(prev => prev.right === next.right && prev.bottom === next.bottom ? prev : next);
+    };
     measure();
     // 它是页面载入、问过平台以后才挂上的，主人点“不再显示”又会拿掉：盯着 #root 的直接子节点
     const root: HTMLElement | null = document.getElementById('root');
     const mo = new MutationObserver(() => window.requestAnimationFrame(measure));
     if (root) mo.observe(root, { childList: true });
     window.addEventListener('resize', measure);
+    window.visualViewport?.addEventListener('resize', measure);
+    window.visualViewport?.addEventListener('scroll', measure);
     return () => {
       mo.disconnect();
       window.removeEventListener('resize', measure);
+      window.visualViewport?.removeEventListener('resize', measure);
+      window.visualViewport?.removeEventListener('scroll', measure);
     };
-  }, []);
+  }, [desktop]);
   return gap;
 }
 
 /** 手机（<768px）底部标签栏：话题（左侧，从左往右呼出抽屉）、看板、大厅、专项、设置。直接切换路由并配合后台预热实现「先切再加载」 */
 const TabBar: React.FC = () => {
-  const gap: number = usePlatformBadgeGap();
   const qc = useQueryClient();
   const loc = useLocation();
   const nav = useNavigate();
@@ -1152,7 +1164,7 @@ const TabBar: React.FC = () => {
   };
   const onTopics: boolean = (ui.menu && ui.focus === 'topics') || (loc.pathname.startsWith('/topics/') && !ui.menu);
   return (
-    <nav className="nb-tabs" aria-label="主导航" style={gap ? { paddingRight: gap } : undefined}>
+    <nav className="nb-tabs" aria-label="主导航">
       <button
         type="button"
         className={onTopics ? 'on' : ''}
@@ -1463,6 +1475,7 @@ const Shell: React.FC = () => {
   const ui = useUi();
   useStaleReload();
   const { inFeishu, kbOpen } = useMobileNativeShell(desktop, ui.palette, ui.light);
+  const gap = usePlatformBadgeGap(desktop);
   const { isLoading, isError, error, refetch, data, fetchStatus } = useSnapshot();
   const loc = useLocation();
   const staleNow: number = useTick(15000);
@@ -1552,7 +1565,11 @@ const Shell: React.FC = () => {
   }
   return (
     <div className={cls}>
-      <div className="app">
+      <div
+        className="app"
+        data-platform-badge={(!desktop && gap.right > 0) || undefined}
+        style={{ '--badge-right': `${gap.right}px`, '--badge-bottom': `${gap.bottom}px` } as React.CSSProperties}
+      >
         {desktop ? <Sidebar mini={ui.collapsed} onSearch={openSearch} /> : null}
         <main className="main">
           {staleWordsLine ? <StaleBar words={staleWordsLine} onRetry={() => void refetch()} /> : null}

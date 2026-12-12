@@ -316,6 +316,10 @@ html.covey-standalone .cv.m.kb-open {
   transition: transform 0.18s var(--ease), opacity 0.14s var(--ease);
 }
 
+.cv.m [data-platform-badge] .nb-tabs {
+  padding-right: var(--badge-right);
+}
+
 .cv.m .nb-tabs a,
 .cv.m .nb-tabs button {
   gap: 2px;
@@ -406,6 +410,20 @@ html.covey-standalone .cv.m.kb-open {
 .cv.m.kb-open .mcomp {
   margin-bottom: 0;
   padding-bottom: 8px;
+}
+
+.cv.m.kb-open [data-platform-badge] .mcfg {
+  order: 1;
+  flex: none;
+  display: flex;
+  align-items: center;
+  min-height: var(--badge-bottom);
+  margin: 0 var(--badge-right) 0 10px;
+}
+
+/* 没有配置行的输入区也要让出浮标的位置。 */
+.cv.m.kb-open [data-platform-badge] .mcomp:not(.mcfg ~ .mcomp) {
+  margin-bottom: var(--badge-bottom);
 }
 
 .cv.m .mcomp .in {

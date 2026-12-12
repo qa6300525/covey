@@ -360,8 +360,11 @@ def topic_ref(label, title="", url="") -> str:
     return f"{ref} {literal(title)}" if title else ref
 
 
+OPEN_COVEY = "打开 Covey"
+
+
 def link_button(label, url) -> dict:
-    """A small text button that opens ``url`` (``打开网页``): what a card points to elsewhere, never its main button."""
+    """A small text button that opens ``url``: what a card points to elsewhere, never its main button."""
     return {"tag": "button", "text": {"tag": "plain_text", "content": label}, "type": "text", "size": "small",
             "behaviors": [{"type": "open_url", "default_url": url}]}
 

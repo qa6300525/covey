@@ -25,7 +25,7 @@ lead's speaker row, as the lead's answers have (cards/ui.py speaker_row, docs/ui
   the last two has a 删 button, and a row of the first that the lead answered for the owner a 不对 button (``triage_rows``);
 - ``pj_io``: the grey 输入/输出 box (cards/answer_card.py ``box``);
 - ``pj_btns``: at most three bordered buttons: 补充 (``pj_steer``), 换配置 (``pj_switch``: the lead's Harness, model and budget, app/harness_switch.py's card
-  with the project named, ``SWITCH_LEAD``), 停止专项 (``pj_stop``, while the project is at work); ``pj_btns_more`` under it: 打开网页 (``pj_web``, when ``page_url`` is set) and 不要专项 (``pj_down``) as text buttons.
+  with the project named, ``SWITCH_LEAD``), 停止专项 (``pj_stop``, while it is at work). 打开 Covey (``pj_web``) has its own row above 不要专项.
 
 Two cards of the project's own more, with COVEY_PROJECT_ASK=1 (``ask_card``, ``asked_card``): the one a guard's pause sends the owner,
 a message of its own where the project's card is (``pa_why`` the reason in a sentence, ``pa_note``, ``pa_btns``: 继续 ``pa_go``,
@@ -288,24 +288,24 @@ def library_rows(project) -> list:
             for (name, *rest) in project.library]
 
 
-MAIN_BUTTONS = 3  # Bordered buttons of the card's row; 打开网页 and 不要专项 go under them as text (docs/ui.md 6).
+MAIN_BUTTONS = 3  # Bordered buttons in the first row.
 WEB_PATH = "/projects/{}"  # The web page's 专项页 (docs/web.md 专项页): its key is the project's id.
 
 
 def web_link(project_id) -> dict | None:
-    """「打开网页」 to the project's page on the web page (``page_url`` + WEB_PATH), a text button on the card's second row;
+    """「打开 Covey」 to the project's page on the web page (``page_url`` + WEB_PATH), a text button on the card's second row;
     None without the page (or a ``page_url`` with a query or fragment)."""
     url = web_sync.project_url(project_id)
     if not url:
         return None
-    return {**ui.link_button("打开网页", url), "element_id": "pj_web"}
+    return {**ui.link_button(ui.OPEN_COVEY, url), "element_id": "pj_web"}
 
 
 def buttons(project) -> list:
     """补充 and 换配置 (the lead's Harness, model and budget: 换配置's own kind, the project named, SWITCH_LEAD) until the project
     is done, 停止专项 while it is at work, 不要专项 until it is done: the lead's topic id and the project's id are what a click
     carries (the click routes to the lead's topic, which the card's message belongs to). At most MAIN_BUTTONS bordered
-    buttons in the first row (``pj_btns``); 不要专项 (and 打开网页 when ``page_url`` is set) is a text button on a row of its own
+    buttons in the first row (``pj_btns``); 不要专项 is a text button on a row of its own
     under it (``pj_btns_more``)."""
     web = web_link(project.project_id)
     if project.status == DONE:
@@ -321,9 +321,11 @@ def buttons(project) -> list:
     if len(row) > MAIN_BUTTONS:
         row.remove(switch)
         quiet.insert(0, switch)
+    rows = [button_row(row, "pj_btns")]
     if web:
-        quiet.insert(0, web)
-    return [button_row(row, "pj_btns"), button_row([{**one, "type": "text"} for one in quiet], "pj_btns_more")]
+        rows.append(button_row([web], "pj_open"))
+    rows.append(button_row([{**one, "type": "text"} for one in quiet], "pj_btns_more"))
+    return rows
 
 
 def summary(project) -> str:

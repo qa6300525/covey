@@ -678,6 +678,12 @@ a.rtl-nm:hover span:last-child{color:var(--accent-t)}
 .cv .a-ovmini .a-ol{padding-top:0}
 .cv .a-ovmini .a-om{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cv .a-ovmini svg{width:14px;height:14px;color:var(--t3);flex:none}
+.cv .a-pending{display:flex;align-items:stretch;background:color-mix(in srgb,var(--wait) 7%,var(--s1));border-color:color-mix(in srgb,var(--wait) 30%,var(--line2))}
+.cv .a-pending .a-ovmini{flex:1;padding-right:4px}
+.cv .a-pending .a-ol{color:var(--wait);font-weight:600}
+.cv .a-pending .a-expand{display:grid;place-items:center;flex:none;width:40px;border:0;background:none;color:var(--t2);cursor:pointer}
+.cv .a-pending .a-expand svg{width:16px;height:16px}
+.cv .a-pending .a-expand:hover{background:var(--hover)}
 .cv .um .a-who{display:block;font-size:11px;font-weight:600;color:var(--lk-brand);margin-bottom:2px}
 .cv .a-fail{display:flex;gap:12px;align-items:flex-start;background:color-mix(in srgb,var(--fail) 7%,transparent);border:1px solid color-mix(in srgb,var(--fail) 32%,transparent);border-radius:10px;padding:10px 12px;flex-wrap:wrap}
 .cv .a-fail.a-retrying{background:color-mix(in srgb,var(--a1) 7%,transparent);border-color:color-mix(in srgb,var(--a1) 28%,transparent)}

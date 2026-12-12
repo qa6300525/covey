@@ -104,8 +104,14 @@ export const TopicOverview: React.FC<{
   if (!t) return null;
   const goAnswer = (): void => {
     onAnswer?.();
-    // 弹层收起后再滚：先等这一帧画完
-    window.requestAnimationFrame(() => document.getElementById('a-question')?.scrollIntoView({ block: 'start', behavior: 'smooth' }));
+    const panel = document.getElementById('a-question');
+    if (!panel) return;
+    panel.querySelector<HTMLButtonElement>('[data-expand-question]')?.click();
+    // 只滚动对话区。手机键盘打开时，scrollIntoView 还会带动外层视口。
+    window.requestAnimationFrame(() => {
+      const feed = panel.closest('.feed');
+      if (feed) feed.scrollBy({ top: panel.getBoundingClientRect().top - feed.getBoundingClientRect().top, behavior: 'smooth' });
+    });
   };
   const p: TopicProgress | undefined = v.progress;
   // 目标用“本质”（对象 + 要达成的事，做完也不变）；旧要点的“现在的目标”常写成了状态（T542：“已全部上线…”）
@@ -182,6 +188,23 @@ export const TopicOverview: React.FC<{
   }
 
   if (compact) {
+    if (question?.state === 'open' && question.questions.length) {
+      const first = question.questions[0].question;
+      const expand = mobile ? '看总览和步骤' : '展开总览';
+      return (
+        <section className="a-ov a-ovc a-pending" aria-label="话题总览（已收起）">
+          <button type="button" className="a-ovmini" onClick={goAnswer} title={first} aria-controls="a-question">
+            <Dot tone="waiting" />
+            <span className="a-ol">等你{question.questions.length > 1 ? ` · ${question.questions.length} 题` : ''}</span>
+            <span className="a-om">{first}</span>
+            <span className="btn pri sm">去回答</span>
+          </button>
+          <button type="button" className="a-expand" onClick={onExpand} aria-label={expand} title={expand} aria-expanded="false">
+            <ChevronDown />
+          </button>
+        </section>
+      );
+    }
     const tn: ToneKey = v.failed && !isRunning(t) && !question ? (pressing ? 'stopped' : 'cancelled') : question ? 'waiting' : toneOf(t);
     const line: string = subLine || (p?.stopping ? STOPPING_WORD : p?.phase)
       || (v.live ? `在做第 ${lastRound?.n ?? t.round} 轮` : v.failed ? `第 ${lastRound?.n ?? t.round} 轮${pressing ? '停住了' : '已停止'}：${splitTitle((v.last?.failure ?? FALLBACK_FAILURE).title)[0]}` : question || isWaiting(t) ? '等你' : concl ? `最新结论：${concl}` : '');

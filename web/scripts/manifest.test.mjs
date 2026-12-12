@@ -29,6 +29,7 @@ test('manifest.webmanifest 使用相对路径，在妙搭子路径和根路径�
   );
   assert.equal(manifest.start_url, './');
   assert.equal(manifest.scope, './');
+  assert.equal(manifest.launch_handler.client_mode, 'navigate-existing');
   assert.ok(Array.isArray(manifest.icons) && manifest.icons.length > 0);
   for (const icon of manifest.icons) {
     assert.ok(
@@ -43,7 +44,7 @@ test('manifest.webmanifest 使用相对路径，在妙搭子路径和根路径�
   const miaodaScope = new URL(manifest.scope, miaodaManifestUrl).href;
   assert.equal(miaodaStart, 'https://example.feishuapp.com/app/app_demo/');
   assert.equal(miaodaScope, 'https://example.feishuapp.com/app/app_demo/');
-  for (const route of ['projects/p1', 'topics/t156', 'butler', 'settings']) {
+  for (const route of ['board', 'projects/p1', 'projects/p1/graph?sel=t156', 'topics/t156', 'butler', 'settings']) {
     const target = new URL(route, miaodaScope).href;
     assert.ok(target.startsWith(miaodaScope), `${target} 应落在 scope ${miaodaScope} 内`);
   }

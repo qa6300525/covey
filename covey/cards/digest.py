@@ -13,7 +13,7 @@ a record of its time) and the questions waiting over a day as one grey line of t
 ``done`` rows as the 看板's (label, title, line, meta, url, card, tone, stuck, seen), ``older`` (results not seen that
 ended before ``since``), ``stale`` rows {topic, label, title, url}, ``pending`` (proposals), ``projects`` (the projects a guard
 paused), ``knowledge`` and ``wanted`` (rows {what, why, would}: 我本来想找你的事), ``dismissable``, ``cleared`` (the labels
-taken off from this card), ``web`` (the web page's address: 打开网页 on the last line). A view saved by an older release
+taken off from this card), ``web`` (the web page's address: 打开 Covey on the last line). A view saved by an older release
 (its link in its label, a ``state`` and ``took`` in place of a line and figures, no ``tone``) is drawn the same way
 (``shaped``). ``asked``: the bot menu's 看板 of an older release (随时查看 in the title).
 
